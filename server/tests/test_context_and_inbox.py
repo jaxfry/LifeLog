@@ -108,6 +108,45 @@ async def test_inbox_classification_decision_updates_capture(
 
 
 @pytest.mark.asyncio
+@pytest.mark.integration
+async def test_inferred_progress_does_not_count_until_inbox_confirmation(
+    async_client,
+    session,
+    mock_user,
+):
+    from app.models.files import Commitment, CommitmentProgress
+    from app.services.progress import propose_progress
+
+    await _persist_user(session, mock_user)
+    commitment = Commitment(owner_user_id=mock_user.id, title="Finish chemistry questions", status="planned")
+    session.add(commitment)
+    await session.flush()
+    observation = await propose_progress(
+        session,
+        owner_user_id=mock_user.id,
+        commitment_id=commitment.id,
+        amount=20,
+        unit="minutes",
+        origin="activity_inference",
+        source_type="event",
+        source_id=uuid.uuid4(),
+        confidence=0.68,
+        note="A chemistry document was active for about 20 minutes.",
+    )
+    await session.commit()
+    assert observation.confirmation_state == "pending"
+    item = (await async_client.get("/api/v1/inbox")).json()[0]
+    decided = await async_client.post(
+        f"/api/v1/inbox/{item['id']}/decision",
+        json={"decision": "accept"},
+    )
+    assert decided.status_code == 200
+    persisted = await session.get(CommitmentProgress, observation.id)
+    await session.refresh(persisted)
+    assert persisted.confirmation_state == "confirmed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.unit
 async def test_connector_sdk_validates_paging_revisions_and_secret_hygiene():
     payload = {"course": "Calculus", "due": "2026-09-04"}

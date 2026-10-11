@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.cron import CronTrigger
 from sqlmodel import select
@@ -180,7 +181,11 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
             safe_error = _redact_error(exc, secrets)
             connection = await session.get(SourceConnection, connection_id)
             if connection is not None:
-                connection.status = "error"
+                needs_reauthorization = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code in {401, 403}
+                )
+                connection.status = "disconnected" if needs_reauthorization else "error"
                 connection.last_sync_error = str(safe_error)
                 connection.updated_at = _now()
                 session.add(connection)

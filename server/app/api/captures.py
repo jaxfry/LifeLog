@@ -1,29 +1,38 @@
 import json
 import os
+import shutil
+import tempfile
 import uuid
+import zipfile
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 from starlette.datastructures import Headers
+from starlette.responses import StreamingResponse
 
 from app.core.config import settings
 from app.core.database import get_session
 from app.core.dependencies import CaptureActor, get_capture_actor
-from app.core.files import create_attachment
+from app.core.files import UPLOAD_DIR, create_attachment
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact, ProcessingJob, UploadSession
 from app.models.context import ReviewItem
-from app.models.files import FileAttachment
+from app.models.files import ContentChunk, FileAttachment
+from app.models.retrieval import SearchDocument
+from app.models.school import ClassMeeting
 from app.models.sources import SourceConnection
 from app.services.context import copy_context, copy_policy, get_owned_area, link_target, recognize_areas, set_policy
 from app.services.jobs import complete_job, refresh_capture_status, start_job
 from app.services.retrieval import upsert_search_document
+from app.services.workflows import queue_processing_job
 
 router = APIRouter()
 UPLOAD_SESSION_DIR = Path("storage/upload_sessions")
@@ -85,6 +94,11 @@ class UploadSessionCreate(BaseModel):
     filename: str = Field(min_length=1, max_length=500)
     mime_type: str = Field(min_length=1, max_length=200)
     total_bytes: int = Field(gt=0)
+    role: str = Field(default="original", min_length=1, max_length=100)
+    sequence: int | None = Field(default=None, ge=0)
+    occurred_at: datetime | None = None
+    offset_ms: int | None = Field(default=None, ge=0)
+    metadata: dict = Field(default_factory=dict)
 
 
 class UploadSessionOut(BaseModel):
@@ -102,6 +116,15 @@ class ClassificationReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(min_length=1, max_length=200)
+
+
+class CapturePrivacyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    keep_local: bool | None = None
+    process: bool | None = None
+    excluded: bool | None = None
+    retention_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class CaptureDetail(BaseModel):
@@ -132,53 +155,78 @@ async def _validate_connection(
 
 async def _detail(session: AsyncSession, capture: Capture) -> CaptureDetail:
     links = (
-        await session.execute(
-            select(CaptureArtifact)
-            .where(CaptureArtifact.capture_id == capture.id)
-            .order_by(CaptureArtifact.sequence)
+        (
+            await session.execute(
+                select(CaptureArtifact)
+                .where(CaptureArtifact.capture_id == capture.id)
+                .order_by(CaptureArtifact.sequence)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     files = []
     for link in links:
         attachment = await session.get(FileAttachment, link.file_id)
         if attachment is not None:
             files.append(attachment)
     jobs = (
-        await session.execute(
-            select(ProcessingJob)
-            .where(ProcessingJob.capture_id == capture.id)
-            .order_by(ProcessingJob.created_at)
+        (
+            await session.execute(
+                select(ProcessingJob).where(ProcessingJob.capture_id == capture.id).order_by(ProcessingJob.created_at)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs))
 
 
 async def _enqueue_file(request: Request, file_id: uuid.UUID) -> None:
+    """Compatibility nudge; durable dispatch is recorded in the transaction."""
     pool = getattr(request.app.state, "arq_pool", None)
     if pool is not None:
-        await pool.enqueue_job("task_process_file", str(file_id))
+        await pool.enqueue_job("task_dispatch_workflow_outbox")
 
 
-def _add_artifact_jobs(
+async def _add_artifact_jobs(
     session: AsyncSession,
     capture: Capture,
     attachment: FileAttachment,
 ) -> None:
-    for stage, processor in (
-        ("content_extraction", "core.artifact"),
-        ("classification", "core.artifact_classifier"),
-        ("memory_enrichment", "core.artifact_memory"),
-    ):
-        session.add(
-            ProcessingJob(
-                capture_id=capture.id,
-                target_type="file_attachment",
-                target_id=attachment.id,
-                stage=stage,
-                processor=processor,
-                input_version=attachment.processing_version,
-            )
-        )
+    extraction = ProcessingJob(
+        capture_id=capture.id,
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="content_extraction",
+        processor="core.artifact",
+        input_version=attachment.processing_version,
+    )
+    session.add(extraction)
+    await session.flush()
+    classification = ProcessingJob(
+        capture_id=capture.id,
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="classification",
+        processor="core.artifact_classifier",
+        input_version=attachment.processing_version,
+        dependency_job_ids=[str(extraction.id)],
+    )
+    session.add(classification)
+    await session.flush()
+    enrichment = ProcessingJob(
+        capture_id=capture.id,
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="memory_enrichment",
+        processor="core.artifact_memory",
+        input_version=attachment.processing_version,
+        dependency_job_ids=[str(classification.id)],
+    )
+    session.add(enrichment)
+    await session.flush()
+    await queue_processing_job(session, extraction)
 
 
 async def _new_capture(
@@ -198,15 +246,40 @@ async def _new_capture(
     text_content: str | None = None,
 ) -> tuple[Capture, bool]:
     await _validate_connection(session, source_connection_id, user)
+    school_course = None
+    school_meeting = None
+    course_id_value = context_hints.get("course_section_id")
+    meeting_id_value = context_hints.get("class_meeting_id")
+    try:
+        if course_id_value:
+            from app.services.school import owned_course
+
+            school_course = await owned_course(session, uuid.UUID(str(course_id_value)), user.id)
+            if school_course is None:
+                raise HTTPException(status_code=400, detail="Unknown School course")
+        if meeting_id_value:
+            from app.models.school import ClassMeeting
+
+            school_meeting = await session.get(ClassMeeting, uuid.UUID(str(meeting_id_value)))
+            if school_meeting is None or school_meeting.owner_user_id != user.id:
+                raise HTTPException(status_code=400, detail="Unknown School class meeting")
+            if school_course is not None and school_meeting.course_section_id != school_course.id:
+                raise HTTPException(status_code=400, detail="School class meeting does not match the course")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="School context IDs must be UUIDs") from exc
     if idempotency_key:
         existing = (
-            await session.execute(
-                select(Capture).where(
-                    Capture.user_id == user.id,
-                    Capture.idempotency_key == idempotency_key,
+            (
+                await session.execute(
+                    select(Capture).where(
+                        Capture.user_id == user.id,
+                        Capture.idempotency_key == idempotency_key,
+                    )
                 )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if existing is not None:
             return existing, False
     capture = Capture(
@@ -224,14 +297,21 @@ async def _new_capture(
     )
     session.add(capture)
     await session.flush()
+    if school_meeting is not None:
+        if school_meeting.capture_id is not None and school_meeting.capture_id != capture.id:
+            raise HTTPException(status_code=409, detail="School class meeting already has a capture")
+        school_meeting.capture_id = capture.id
+        school_meeting.actual_start_at = school_meeting.actual_start_at or capture.captured_at
+        if school_meeting.status == "scheduled":
+            school_meeting.status = "recording"
+        school_meeting.updated_at = _now()
+        session.add(school_meeting)
     explicit_ids = set(life_area_ids or [])
     for area_id in explicit_ids:
         if await get_owned_area(session, area_id, user.id) is None:
             raise HTTPException(status_code=400, detail=f"Unknown Life Area: {area_id}")
         await link_target(session, area_id, "capture", capture.id, source="user")
-    recognition_text = " ".join(
-        filter(None, [intent, text_content, json.dumps(context_hints, default=str)])
-    )
+    recognition_text = " ".join(filter(None, [intent, text_content, json.dumps(context_hints, default=str)]))
     for area, confidence in await recognize_areas(session, user.id, recognition_text):
         if area.id not in explicit_ids:
             await link_target(
@@ -246,9 +326,7 @@ async def _new_capture(
     if visibility in ("global", "selected_areas", "private"):
         allowed_area_ids: list[uuid.UUID] = []
         try:
-            allowed_area_ids = [
-                uuid.UUID(str(area_id)) for area_id in (privacy.get("allowed_area_ids") or [])
-            ]
+            allowed_area_ids = [uuid.UUID(str(area_id)) for area_id in (privacy.get("allowed_area_ids") or [])]
         except (TypeError, ValueError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -390,38 +468,45 @@ async def create_capture(
     if source_connection_id:
         connection = await session.get(SourceConnection, source_connection_id)
         extension_id = connection.extension_id if connection else None
-    for sequence, upload in enumerate(files):
-        attachment = await create_attachment(
-            session,
-            upload,
-            owner_user_id=actor.user.id,
-            category=intent,
-            source_extension_id=extension_id,
-            user_metadata={"capture_id": str(capture.id), "context_hints": hints},
-        )
-        session.add(
-            CaptureArtifact(
-                capture_id=capture.id,
-                file_id=attachment.id,
-                sequence=sequence,
+    try:
+        for sequence, upload in enumerate(files):
+            attachment = await create_attachment(
+                session,
+                upload,
+                owner_user_id=actor.user.id,
+                category=intent,
+                source_extension_id=extension_id,
+                user_metadata={"capture_id": str(capture.id), "context_hints": hints},
             )
-        )
-        await copy_context(
-            session,
-            from_type="capture",
-            from_id=capture.id,
-            to_type="file_attachment",
-            to_id=attachment.id,
-        )
-        await copy_policy(
-            session,
-            user_id=actor.user.id,
-            from_type="capture",
-            from_id=capture.id,
-            to_type="file_attachment",
-            to_id=attachment.id,
-        )
-        _add_artifact_jobs(session, capture, attachment)
+            session.add(
+                CaptureArtifact(
+                    capture_id=capture.id,
+                    file_id=attachment.id,
+                    sequence=sequence,
+                )
+            )
+            await copy_context(
+                session,
+                from_type="capture",
+                from_id=capture.id,
+                to_type="file_attachment",
+                to_id=attachment.id,
+            )
+            await copy_policy(
+                session,
+                user_id=actor.user.id,
+                from_type="capture",
+                from_id=capture.id,
+                to_type="file_attachment",
+                to_id=attachment.id,
+            )
+            await _add_artifact_jobs(session, capture, attachment)
+    except OSError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Capture storage is unavailable; nothing was marked preserved",
+        ) from exc
     capture.status = "preserved"
     capture.updated_at = _now()
     session.add(capture)
@@ -446,7 +531,9 @@ async def list_captures(
                 .order_by(col(Capture.created_at).desc())
                 .limit(min(max(limit, 1), 500))
             )
-        ).scalars().all()
+        )
+        .scalars()
+        .all()
     )
 
 
@@ -459,6 +546,178 @@ async def get_capture(
     capture = await _owned_capture(session, capture_id, actor.user)
     await refresh_capture_status(session, capture.id)
     return await _detail(session, capture)
+
+
+@router.get("/captures/{capture_id}/export")
+async def export_capture(
+    capture_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> StreamingResponse:
+    capture = await _owned_capture(session, capture_id, actor.user)
+    detail = await _detail(session, capture)
+    links = list(
+        (
+            await session.execute(
+                select(CaptureArtifact)
+                .where(CaptureArtifact.capture_id == capture.id)
+                .order_by(CaptureArtifact.sequence)
+            )
+        ).scalars().all()
+    )
+    chunks = list(
+        (
+            await session.execute(
+                select(ContentChunk)
+                .where(ContentChunk.file_id.in_([item.id for item in detail.artifacts]))
+                .order_by(ContentChunk.file_id, ContentChunk.sequence)
+            )
+        ).scalars().all()
+    ) if detail.artifacts else []
+    manifest = {
+        "export_version": 1,
+        "exported_at": _now(),
+        "capture": detail.capture,
+        "artifacts": detail.artifacts,
+        "capture_artifact_links": links,
+        "content_chunks": chunks,
+        "processing_jobs": detail.jobs,
+    }
+    archive = BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+        output.writestr(
+            "manifest.json",
+            json.dumps(jsonable_encoder(manifest), indent=2, sort_keys=True),
+        )
+        for index, attachment in enumerate(detail.artifacts):
+            source = (UPLOAD_DIR / attachment.stored_path).resolve()
+            storage_root = UPLOAD_DIR.resolve()
+            if source.is_file() and source.is_relative_to(storage_root):
+                safe_name = Path(attachment.filename).name or f"artifact-{attachment.id}"
+                output.write(source, f"originals/{index:03d}-{attachment.id}-{safe_name}")
+    archive.seek(0)
+    headers = {"Content-Disposition": f'attachment; filename="lifelog-capture-{capture.id}.zip"'}
+    return StreamingResponse(archive, media_type="application/zip", headers=headers)
+
+
+@router.patch("/captures/{capture_id}/privacy", response_model=CaptureDetail)
+async def update_capture_privacy(
+    capture_id: uuid.UUID,
+    body: CapturePrivacyUpdate,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> CaptureDetail:
+    capture = await _owned_capture(session, capture_id, actor.user)
+    changes = body.model_dump(exclude_unset=True)
+    capture.privacy = {**(capture.privacy or {}), **changes}
+    capture.updated_at = _now()
+    session.add(capture)
+    stop_processing = body.process is False or body.excluded is True
+    if stop_processing:
+        await session.execute(
+            update(ProcessingJob)
+            .where(
+                ProcessingJob.capture_id == capture.id,
+                ProcessingJob.status.in_(["pending", "running"]),
+            )
+            .values(status="cancelled", completed_at=_now(), updated_at=_now())
+        )
+    if body.excluded is True:
+        capture.status = "cancelled"
+        file_ids = list(
+            (
+                await session.execute(
+                    select(CaptureArtifact.file_id).where(CaptureArtifact.capture_id == capture.id)
+                )
+            ).scalars().all()
+        )
+        chunk_ids = list(
+            (
+                await session.execute(select(ContentChunk.id).where(ContentChunk.file_id.in_(file_ids)))
+            ).scalars().all()
+        ) if file_ids else []
+        source_ids = [capture.id, *chunk_ids]
+        await session.execute(
+            update(SearchDocument)
+            .where(SearchDocument.owner_user_id == actor.user.id, SearchDocument.source_id.in_(source_ids))
+            .values(is_superseded=True)
+        )
+        meeting = (
+            await session.execute(
+                select(ClassMeeting).where(
+                    ClassMeeting.owner_user_id == actor.user.id,
+                    ClassMeeting.capture_id == capture.id,
+                )
+            )
+        ).scalars().first()
+        if meeting is not None and meeting.summary_id is not None:
+            await session.execute(
+                update(SearchDocument)
+                .where(
+                    SearchDocument.owner_user_id == actor.user.id,
+                    SearchDocument.source_type == "memory_summary",
+                    SearchDocument.source_id == meeting.summary_id,
+                )
+                .values(is_superseded=True)
+            )
+        await session.execute(
+            update(ReviewItem)
+            .where(
+                ReviewItem.user_id == actor.user.id,
+                ReviewItem.capture_id == capture.id,
+                ReviewItem.status == "pending",
+            )
+            .values(status="dismissed", decided_at=_now(), updated_at=_now())
+        )
+        await set_policy(
+            session,
+            actor.user.id,
+            "capture",
+            capture.id,
+            visibility="private",
+            sensitivity="excluded",
+            reason="User excluded this capture from processing and recall",
+        )
+    await session.commit()
+    return await _detail(session, capture)
+
+
+@router.delete("/captures/{capture_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_capture_everywhere(
+    capture_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> None:
+    capture = await _owned_capture(session, capture_id, actor.user)
+    from app.services.capture_privacy import erase_capture
+
+    stored_paths = await erase_capture(
+        session,
+        capture=capture,
+        owner_user_id=actor.user.id,
+    )
+    staging = Path(tempfile.mkdtemp(prefix=f"lifelog-delete-{capture.id}-"))
+    moved: list[tuple[Path, Path]] = []
+    try:
+        roots = (UPLOAD_DIR.resolve(), UPLOAD_SESSION_DIR.resolve())
+        for index, relative in enumerate(stored_paths):
+            candidates = [relative] if relative.is_absolute() else [root / relative for root in roots]
+            source = next((item.resolve() for item in candidates if item.exists()), None)
+            if source is None or not any(source.is_relative_to(root) for root in roots):
+                continue
+            destination = staging / f"{index:04d}-{source.name}"
+            source.replace(destination)
+            moved.append((source, destination))
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        for source, staged in reversed(moved):
+            source.parent.mkdir(parents=True, exist_ok=True)
+            if staged.exists():
+                staged.replace(source)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 @router.post("/captures/{capture_id}/retry", response_model=CaptureDetail)
@@ -510,15 +769,19 @@ async def review_capture_classification(
     capture.updated_at = _now()
     session.add(capture)
     review_item = (
-        await session.execute(
-            select(ReviewItem).where(
-                ReviewItem.user_id == actor.user.id,
-                ReviewItem.source_type == "capture_classification",
-                ReviewItem.source_id == capture.id,
-                ReviewItem.status == "pending",
+        (
+            await session.execute(
+                select(ReviewItem).where(
+                    ReviewItem.user_id == actor.user.id,
+                    ReviewItem.source_type == "capture_classification",
+                    ReviewItem.source_id == capture.id,
+                    ReviewItem.status == "pending",
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if review_item is not None:
         review_item.status = "accepted"
         review_item.decided_at = _now()
@@ -540,13 +803,17 @@ async def cancel_capture(
     capture.updated_at = _now()
     session.add(capture)
     jobs = (
-        await session.execute(
-            select(ProcessingJob).where(
-                ProcessingJob.capture_id == capture.id,
-                ProcessingJob.status.in_(("pending", "running")),
+        (
+            await session.execute(
+                select(ProcessingJob).where(
+                    ProcessingJob.capture_id == capture.id,
+                    ProcessingJob.status.in_(("pending", "running")),
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for job in jobs:
         job.status = "cancelled"
         job.error_type = "UserCancelled"
@@ -555,13 +822,17 @@ async def cancel_capture(
         job.updated_at = _now()
         session.add(job)
     uploads = (
-        await session.execute(
-            select(UploadSession).where(
-                UploadSession.capture_id == capture.id,
-                UploadSession.status.in_(("pending", "uploading")),
+        (
+            await session.execute(
+                select(UploadSession).where(
+                    UploadSession.capture_id == capture.id,
+                    UploadSession.status.in_(("pending", "uploading")),
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for upload in uploads:
         upload.status = "cancelled"
         upload.updated_at = _now()
@@ -586,16 +857,24 @@ async def create_upload_session(
     max_bytes = settings.MAX_ARTIFACT_SIZE_MB * 1024 * 1024
     if body.total_bytes > max_bytes:
         raise HTTPException(status_code=413, detail=f"Upload exceeds {settings.MAX_ARTIFACT_SIZE_MB} MB")
-    UPLOAD_SESSION_DIR.mkdir(parents=True, exist_ok=True)
     upload_id = uuid.uuid4()
     temp_path = UPLOAD_SESSION_DIR / f"{upload_id}.part"
-    temp_path.touch(exist_ok=False)
+    try:
+        UPLOAD_SESSION_DIR.mkdir(parents=True, exist_ok=True)
+        temp_path.touch(exist_ok=False)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Upload staging storage is unavailable") from exc
     upload = UploadSession(
         id=upload_id,
         capture_id=capture_id,
         filename=body.filename,
         mime_type=body.mime_type,
         total_bytes=body.total_bytes,
+        role=body.role,
+        sequence=body.sequence,
+        occurred_at=_normalize_dt(body.occurred_at) if body.occurred_at else None,
+        offset_ms=body.offset_ms,
+        metadata_=body.metadata,
         temp_path=str(temp_path),
         expires_at=_now() + timedelta(hours=settings.UPLOAD_SESSION_TTL_HOURS),
     )
@@ -616,10 +895,10 @@ async def append_upload_chunk(
 ) -> UploadSession:
     await _owned_capture(session, capture_id, actor.user)
     upload = (
-        await session.execute(
-            select(UploadSession).where(UploadSession.id == upload_id).with_for_update()
-        )
-    ).scalars().first()
+        (await session.execute(select(UploadSession).where(UploadSession.id == upload_id).with_for_update()))
+        .scalars()
+        .first()
+    )
     if upload is None or upload.capture_id != capture_id:
         raise HTTPException(status_code=404, detail="Upload session not found")
     if upload.status in ("complete", "cancelled", "expired"):
@@ -639,10 +918,13 @@ async def append_upload_chunk(
         raise HTTPException(status_code=400, detail="Chunk is empty")
     if upload.received_bytes + len(chunk) > upload.total_bytes:
         raise HTTPException(status_code=413, detail="Chunk exceeds declared upload size")
-    with open(upload.temp_path, "ab") as stream:
-        stream.write(chunk)
-        stream.flush()
-        os.fsync(stream.fileno())
+    try:
+        with open(upload.temp_path, "ab") as stream:
+            stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Upload staging storage is unavailable") from exc
     upload.received_bytes += len(chunk)
     upload.status = "uploading"
     upload.updated_at = _now()
@@ -695,14 +977,12 @@ async def complete_upload(
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
-    capture = (
-        await session.execute(select(Capture).where(Capture.id == capture.id).with_for_update())
-    ).scalar_one()
+    capture = (await session.execute(select(Capture).where(Capture.id == capture.id).with_for_update())).scalar_one()
     upload = (
-        await session.execute(
-            select(UploadSession).where(UploadSession.id == upload_id).with_for_update()
-        )
-    ).scalars().first()
+        (await session.execute(select(UploadSession).where(UploadSession.id == upload_id).with_for_update()))
+        .scalars()
+        .first()
+    )
     if upload is None or upload.capture_id != capture_id:
         raise HTTPException(status_code=404, detail="Upload session not found")
     if upload.status == "complete":
@@ -715,19 +995,32 @@ async def complete_upload(
             detail={"message": "Upload is incomplete", "received_bytes": upload.received_bytes},
         )
     connection = await _validate_connection(session, capture.source_connection_id, actor.user)
-    with open(upload.temp_path, "rb") as stream:
-        file = UploadFile(
-            file=stream,
-            filename=upload.filename,
-            headers=Headers({"content-type": upload.mime_type}),
-        )
-        attachment = await create_attachment(
-            session,
-            file,
-            owner_user_id=actor.user.id,
-            source_extension_id=connection.extension_id if connection else None,
-            user_metadata={"capture_id": str(capture.id), "context_hints": capture.context_hints},
-        )
+    try:
+        with open(upload.temp_path, "rb") as stream:
+            file = UploadFile(
+                file=stream,
+                filename=upload.filename,
+                headers=Headers({"content-type": upload.mime_type}),
+            )
+            attachment = await create_attachment(
+                session,
+                file,
+                owner_user_id=actor.user.id,
+                source_extension_id=connection.extension_id if connection else None,
+                user_metadata={
+                    "capture_id": str(capture.id),
+                    "context_hints": capture.context_hints,
+                    "bundle_item": upload.metadata_,
+                    "bundle_offset_ms": upload.offset_ms,
+                    "bundle_role": upload.role,
+                },
+            )
+    except OSError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Capture storage is unavailable; upload remains retryable",
+        ) from exc
     upload.status = "complete"
     upload.content_hash = attachment.content_hash
     upload.updated_at = _now()
@@ -737,11 +1030,16 @@ async def complete_upload(
             select(func.max(CaptureArtifact.sequence)).where(CaptureArtifact.capture_id == capture.id)
         )
     ).scalar_one()
+    next_sequence = (current_sequence if current_sequence is not None else -1) + 1
     session.add(
         CaptureArtifact(
             capture_id=capture.id,
             file_id=attachment.id,
-            sequence=(current_sequence if current_sequence is not None else -1) + 1,
+            role=upload.role,
+            sequence=upload.sequence if upload.sequence is not None else next_sequence,
+            occurred_at=upload.occurred_at,
+            offset_ms=upload.offset_ms,
+            metadata_=upload.metadata_,
         )
     )
     await copy_context(
@@ -759,7 +1057,7 @@ async def complete_upload(
         to_type="file_attachment",
         to_id=attachment.id,
     )
-    _add_artifact_jobs(session, capture, attachment)
+    await _add_artifact_jobs(session, capture, attachment)
     capture.status = "preserved"
     capture.updated_at = _now()
     session.add(capture)

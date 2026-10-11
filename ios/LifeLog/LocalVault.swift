@@ -336,6 +336,30 @@ actor LocalVault {
         return changedArtifacts
     }
 
+    func excludeCaptureBundle(_ captureID: UUID, deleteLocal: Bool) throws -> [BufferedArtifact] {
+        var changed: [BufferedArtifact] = []
+        for offset in index.artifacts.indices where index.artifacts[offset].captureID == captureID {
+            if deleteLocal {
+                try? FileManager.default.removeItem(
+                    at: artifactsDirectory.appendingPathComponent(index.artifacts[offset].localFilename)
+                )
+            }
+            index.artifacts[offset].state = .excluded
+            index.artifacts[offset].redactionAudit.append(
+                deleteLocal ? "user-deleted-capture" : "user-excluded-capture"
+            )
+            changed.append(index.artifacts[offset])
+        }
+        if deleteLocal {
+            let ids = changed.map(\.id)
+            index.artifacts.removeAll { ids.contains($0.id) }
+            try appendJournal(VaultJournalEntry(removedArtifactIDs: ids))
+        } else {
+            try appendJournal(VaultJournalEntry(artifacts: changed))
+        }
+        return changed
+    }
+
     func pruneVerified(olderThan cutoff: Date) throws {
         let removedSignalIDs = index.signals
             .filter { $0.state == .serverVerified && $0.occurredAt < cutoff }

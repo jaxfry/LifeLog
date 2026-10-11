@@ -17,9 +17,10 @@ import {
   Camera,
   Plug,
   Layers3,
-  Inbox
+  Inbox,
+  GraduationCap
 } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuth } from '../contexts/useAuth';
 
 const Layout = ({ children }) => {
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -36,6 +37,7 @@ const Layout = ({ children }) => {
     { name: 'Dashboard', path: '/', icon: LayoutDashboard },
     { name: 'Timeline', path: '/timeline', icon: Clock },
     { name: 'Capture', path: '/captures', icon: Camera },
+    { name: 'School', path: '/school', icon: GraduationCap },
     { name: 'Life Areas', path: '/life-areas', icon: Layers3 },
     { name: 'Inbox', path: '/inbox', icon: Inbox },
     { name: 'Sources', path: '/sources', icon: Plug },

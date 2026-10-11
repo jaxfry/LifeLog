@@ -226,6 +226,11 @@ async def test_find_conflicts_and_generate_plan(session, mock_user):
         arguments={"horizon_days": 1, "daily_capacity_minutes": 120, "block_minutes": 45},
     )
     assert "blocks" in plan
+    assert plan["note"] == "Simulation only; no blocks or state changes were saved."
+    saved_suggestions = (
+        await session.execute(select(PlanBlock).where(PlanBlock.status == "suggested"))
+    ).scalars().all()
+    assert saved_suggestions == []
 
 
 @pytest.mark.asyncio
@@ -296,7 +301,7 @@ async def test_resolve_source_history_tool(session, mock_user):
     record = SourceRecord(
         connection_id=connection_id,
         external_key="canvas:assignment:789",
-        current_revision="r2",
+        current_revision="revision-2",
         source_updated_at=T0,
         update_policy="replace",
     )
@@ -309,7 +314,7 @@ async def test_resolve_source_history_tool(session, mock_user):
         payload_hash="h1",
         source_record_id=record.id,
         external_key="canvas:assignment:789",
-        external_revision="r2",
+        external_revision="revision-2",
         source_updated_at=T0,
     )
     session.add(raw)
@@ -325,7 +330,7 @@ async def test_resolve_source_history_tool(session, mock_user):
         arguments={"external_key": "canvas:assignment:789"},
     )
     assert result["update_policy"] == "replace"
-    assert result["revisions"][0]["revision"] == "r2"
+    assert result["revisions"][0]["revision"] == "revision-2"
     assert result["revisions"][0]["events"][0]["event_type"] == "assignment"
 
 

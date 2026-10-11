@@ -40,13 +40,39 @@ class SearchDocument(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
 
+class EmbeddingRecord(SQLModel, table=True):
+    """Versioned embeddings decoupled from the disposable recall projection."""
+
+    __tablename__ = "embedding_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "search_document_id",
+            "embedding_model",
+            "content_hash",
+            name="uq_embedding_record_version",
+        ),
+        Index("ix_embedding_records_current", "search_document_id", "is_current"),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    owner_user_id: uuid.UUID | None = Field(default=None, foreign_key="users.id", index=True)
+    search_document_id: uuid.UUID = Field(
+        foreign_key="search_documents.id",
+        nullable=False,
+        index=True,
+    )
+    embedding: list[float] = Field(sa_column=Column(Vector(768), nullable=False))
+    embedding_model: str = Field(nullable=False, index=True)
+    content_hash: str = Field(nullable=False, index=True)
+    is_current: bool = Field(default=True, nullable=False, index=True)
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
 class ProcessingFailure(SQLModel, table=True):
     """Durable dead-letter record for work that must never vanish into logs."""
 
     __tablename__ = "processing_failures"
-    __table_args__ = (
-        Index("ix_processing_failures_open", "status", "stage"),
-    )
+    __table_args__ = (Index("ix_processing_failures_open", "status", "stage"),)
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     source_type: str = Field(nullable=False, index=True)

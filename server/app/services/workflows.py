@@ -1,0 +1,225 @@
+"""Lease-based, transactional orchestration primitives for derived work.
+
+The database is the source of truth for each unit of work. Redis/ARQ only
+transports committed outbox messages, so a process crash between a commit and a
+queue call cannot silently lose a capture, evidence span, or consolidation.
+"""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.models.captures import ProcessingJob, WorkflowOutbox
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def queue_processing_job(session: AsyncSession, job: ProcessingJob) -> WorkflowOutbox:
+    """Record a dispatch request in the same transaction as the job state."""
+    generation = job.attempts + 1
+    key = f"processing-job:{job.id}:{generation}"
+    event = (
+        await session.execute(select(WorkflowOutbox).where(WorkflowOutbox.deduplication_key == key))
+    ).scalar_one_or_none()
+    if event is None:
+        event = WorkflowOutbox(
+            topic="processing_job",
+            payload={"job_id": str(job.id)},
+            deduplication_key=key,
+        )
+        session.add(event)
+        await session.flush()
+    return event
+
+
+async def claim_processing_job(
+    session: AsyncSession,
+    job_id: uuid.UUID,
+    *,
+    lease_for: timedelta = timedelta(minutes=5),
+) -> tuple[ProcessingJob, uuid.UUID] | None:
+    """Claim one ready job or reclaim a job whose worker stopped heartbeating."""
+    now = _now()
+    job = (
+        await session.execute(select(ProcessingJob).where(ProcessingJob.id == job_id).with_for_update(skip_locked=True))
+    ).scalar_one_or_none()
+    if job is None or job.status in ("completed", "skipped", "cancelled"):
+        return None
+    if job.available_at is not None and job.available_at > now:
+        return None
+    lease_expired = job.lease_expires_at is None or job.lease_expires_at <= now
+    if job.status == "running" and not lease_expired:
+        return None
+    if job.attempts >= job.max_attempts:
+        job.status = "failed"
+        job.error_type = "MaxAttemptsExceeded"
+        job.error_message = "No retry budget remains for this processing unit"
+        job.completed_at = now
+        job.updated_at = now
+        session.add(job)
+        await session.flush()
+        return None
+    if not await _dependencies_complete(session, job):
+        return None
+    token = uuid.uuid4()
+    job.status = "running"
+    job.attempts += 1
+    job.lease_token = token
+    job.lease_expires_at = now + lease_for
+    job.heartbeat_at = now
+    job.started_at = now
+    job.completed_at = None
+    job.error_type = None
+    job.error_message = None
+    job.updated_at = now
+    session.add(job)
+    await session.flush()
+    return job, token
+
+
+async def heartbeat_processing_job(
+    session: AsyncSession,
+    job: ProcessingJob,
+    lease_token: uuid.UUID,
+    *,
+    lease_for: timedelta = timedelta(minutes=5),
+) -> bool:
+    if job.status != "running" or job.lease_token != lease_token:
+        return False
+    now = _now()
+    job.heartbeat_at = now
+    job.lease_expires_at = now + lease_for
+    job.updated_at = now
+    session.add(job)
+    await session.flush()
+    return True
+
+
+async def release_processing_job(
+    session: AsyncSession,
+    job: ProcessingJob,
+    lease_token: uuid.UUID,
+    *,
+    output_refs: dict | None = None,
+) -> bool:
+    """Complete a job only when the worker still owns its lease."""
+    if job.status != "running" or job.lease_token != lease_token:
+        return False
+    now = _now()
+    job.status = "completed"
+    job.output_refs = {**job.output_refs, **(output_refs or {})}
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.heartbeat_at = now
+    job.completed_at = now
+    job.updated_at = now
+    session.add(job)
+    await session.flush()
+    return True
+
+
+async def retry_processing_job(
+    session: AsyncSession,
+    job: ProcessingJob,
+    lease_token: uuid.UUID,
+    error: Exception,
+    *,
+    retry_after: timedelta | None = None,
+) -> bool:
+    """Release a failed unit for independent retry with bounded exponential delay."""
+    if job.status != "running" or job.lease_token != lease_token:
+        return False
+    now = _now()
+    job.error_type = type(error).__name__
+    job.error_message = str(error)[:2_000]
+    job.lease_token = None
+    job.lease_expires_at = None
+    job.heartbeat_at = now
+    job.updated_at = now
+    if job.attempts >= job.max_attempts:
+        job.status = "failed"
+        job.completed_at = now
+    else:
+        delay = retry_after or timedelta(seconds=min(300, 2 ** min(job.attempts, 8)))
+        job.status = "pending"
+        job.available_at = now + delay
+        await queue_processing_job(session, job)
+    session.add(job)
+    await session.flush()
+    return True
+
+
+async def claim_outbox_messages(
+    session: AsyncSession,
+    *,
+    limit: int = 50,
+    lease_for: timedelta = timedelta(minutes=2),
+) -> list[WorkflowOutbox]:
+    """Lease committed messages for dispatch; crashed dispatchers are recoverable."""
+    now = _now()
+    events = (
+        (
+            await session.execute(
+                select(WorkflowOutbox)
+                .where(
+                    WorkflowOutbox.available_at <= now,
+                    (WorkflowOutbox.status == "pending")
+                    | (
+                        (WorkflowOutbox.status == "dispatching")
+                        & (WorkflowOutbox.lease_expires_at.is_not(None))
+                        & (WorkflowOutbox.lease_expires_at <= now)
+                    ),
+                )
+                .order_by(col(WorkflowOutbox.created_at))
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for event in events:
+        event.status = "dispatching"
+        event.attempts += 1
+        event.lease_expires_at = now + lease_for
+        event.updated_at = now
+        session.add(event)
+    await session.flush()
+    return list(events)
+
+
+async def mark_outbox_dispatched(session: AsyncSession, event: WorkflowOutbox) -> None:
+    now = _now()
+    event.status = "dispatched"
+    event.lease_expires_at = None
+    event.dispatched_at = now
+    event.updated_at = now
+    session.add(event)
+    await session.flush()
+
+
+async def mark_outbox_failed(session: AsyncSession, event: WorkflowOutbox, error: Exception) -> None:
+    now = _now()
+    event.status = "pending" if event.attempts < 10 else "failed"
+    event.lease_expires_at = None
+    event.available_at = now + timedelta(seconds=min(300, 2 ** min(event.attempts, 8)))
+    event.last_error = str(error)[:2_000]
+    event.updated_at = now
+    session.add(event)
+    await session.flush()
+
+
+async def _dependencies_complete(session: AsyncSession, job: ProcessingJob) -> bool:
+    if not job.dependency_job_ids:
+        return True
+    dependency_ids = [uuid.UUID(value) for value in job.dependency_job_ids]
+    dependencies = (
+        (await session.execute(select(ProcessingJob).where(ProcessingJob.id.in_(dependency_ids)))).scalars().all()
+    )
+    return len(dependencies) == len(dependency_ids) and all(
+        dependency.status in ("completed", "skipped") for dependency in dependencies
+    )

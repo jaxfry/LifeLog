@@ -102,8 +102,9 @@ async def reconcile_claim(
 
 
 def _overlaps(left: MemoryClaim, right: MemoryClaim) -> bool:
-    lower = datetime.min.replace(tzinfo=None)
-    upper = datetime.max.replace(tzinfo=None)
+    # Fixed bounds in the same naive-UTC representation as claim validity.
+    lower = datetime(1, 1, 1)
+    upper = datetime(9999, 12, 31, 23, 59, 59, 999999)
     left_start = left.valid_from or lower
     left_end = left.valid_until or upper
     right_start = right.valid_from or lower

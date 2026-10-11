@@ -1,0 +1,238 @@
+sha,author_date,committer_date,author,bot,source,subject,files_changed,added_excluding_generated,deleted_excluding_generated
+880bd7658874f1d7f3152855c94dad455649c202,2025-05-13T17:05:41-07:00,2025-05-13T17:05:41-07:00,Jaxon Fryling,False,local,Add initial tests and configuration for activitywatch and enrich contract,12,2382,0
+49289a1cd95b666a5110aed3d445b1f5497b9e3b,2025-05-13T19:18:29-07:00,2025-05-13T19:18:29-07:00,Jaxon Fryling,False,local,Enhance event loading and filtering in activitywatch,1,74,28
+885a73d220954df98dee54d4c8c3ec492cf5f76c,2025-05-13T20:44:06-07:00,2025-05-13T20:44:06-07:00,Jaxon Fryling,False,local,Add tests for filtering and JSON extraction functionality,9,470,1913
+6ebf34517947df2a6d0a0ddeaff395ce770fad3e,2025-05-13T21:17:59-07:00,2025-05-13T21:17:59-07:00,Jaxon Fryling,False,local,Add project normalization and postprocessing functions for timeline entries,2,430,113
+050f4fcd8480ca7916f1f6db4dded8d2a95a31ec,2025-05-13T21:51:13-07:00,2025-05-13T21:51:13-07:00,Jaxon Fryling,False,local,Implement automatic project-name resolution with aliasing and embedding similarity,3,440,484
+00015c2d22872f2834889ad5f51c1291185931a2,2025-05-13T22:04:45-07:00,2025-05-13T22:04:45-07:00,Jaxon Fryling,False,local,Add daily summary functionality and CLI command for summarizing activity,3,207,0
+6e445aad19d795a6fbd1403353fb60b6c64e4222,2025-05-14T10:25:48-07:00,2025-05-14T10:25:48-07:00,Jaxon Fryling,False,local,A bunch of broken stuff,72,49536,0
+77a6863cfdf28c20be94ce17a72f01ffeb87dd99,2025-05-14T12:12:10-07:00,2025-05-14T12:12:10-07:00,Jaxon Fryling,False,local,Still more broken stuff,14,226,88
+492e02a91491a7dd069d65c7a30108c92fbf4999,2025-05-14T13:31:17-07:00,2025-05-14T13:31:17-07:00,Jaxon Fryling,False,local,feat: integrate Tailwind CSS and enhance UI components,8,188,111
+40a2177d34a5dc2c94e6e6c589f895bcabe1f68e,2025-05-14T18:23:21-07:00,2025-05-14T18:23:21-07:00,Jaxon Fryling,False,local,refactor: enhance Timeline and DayView components for better readability and functionality,4,850,668
+1955ce07b10cf0990fd4632dd90ac154677024eb,2025-05-18T16:35:32-07:00,2025-05-18T16:35:32-07:00,Jaxon Fryling,False,local,Refactor daily data retrieval and response formatting,10,797,1613
+0580412f7b00ef068036c6797e14d05f72554699,2025-05-21T22:40:51-07:00,2025-05-21T22:40:51-07:00,Jaxon Fryling,False,local,Totaly rewrite ingest script like 4 times,15,460,827
+547681b20b0d5e50ef3fdaf262ae220b53b2f93a,2025-05-21T23:13:54-07:00,2025-05-21T23:13:54-07:00,Jaxon Fryling,False,local,"Fully working ingest script with afk detection, awesome filtering, etc.",2,301,172
+42649323855bdf1de6c87b3a2d8063b99d02ea55,2025-05-22T10:05:17-07:00,2025-05-22T10:05:17-07:00,Jaxon Fryling,False,local,"feat: implement CLI commands for data ingestion and enrichment, enhance settings for LLM integration",9,541,112
+0f1040434911e7b3f76da4742a6af5b2b169eea3,2025-05-22T11:11:28-07:00,2025-05-22T11:11:28-07:00,Jaxon Fryling,False,local,"feat: enhance CLI with new summarize command, integrate summary generation and LLM caching, improve settings for summary LLM responses refactor: update daily summary generation logic, improve error handling, and optimize embedding process",3,458,303
+9adaced3843fc18cae46e1e063890aeac108eff3,2025-05-23T11:43:47-07:00,2025-05-23T11:43:47-07:00,Jaxon Fryling,False,local,"feat: add 'process-day' CLI command for full ingestion, enrichment, and summarization pipeline; update enrichment model name and enhance timeline generation prompts (EVERYTHING WORKING, more or less...)",6,185,33
+b062c06a421a0031675b9f86059c4af3194a23cf,2025-05-23T18:44:28-07:00,2025-05-23T18:44:28-07:00,Jaxon Fryling,False,local,feat: refactor get_day_data to improve UTC handling and error logging; enhance data loading and filtering for timeline entries,1,67,16
+6a5d704c38813b37b993d21c2cfc7a2aaf3150c9,2025-05-23T23:21:28-07:00,2025-05-23T23:21:28-07:00,Jaxon Fryling,False,local,small tweeks,2,187,1
+d741166481082b91b9e42b28ada893428dfb19e6,2025-05-24T08:24:49-07:00,2025-05-24T08:24:49-07:00,Jaxon Fryling,False,local,fixed timestamps,1,250,45
+650ee4232de53c0c85517f1cb3babdeceb721714,2025-05-24T21:51:26-07:00,2025-05-24T21:51:26-07:00,Jaxon Fryling,False,local,Update .gitignore and timeline_generator.py for better project handling and add temp_read_parquet.py to .gitignore,4,65,373
+96a803a3e9d0dcc9566215beb83435232f424041,2025-05-26T19:32:21-07:00,2025-05-26T19:32:21-07:00,Jaxon Fryling,False,local,Phase One Complete of UI Redesign,17,2614,17
+72f6cc59409aaaa2209459b53016a2732f76ddd0,2025-05-27T18:06:21Z,2025-05-27T18:06:21Z,google-labs-jules[bot],True,local,feat: Add initial README.md for LifeLog project,1,223,0
+789cd3b5a69c873d9c1d0c059d7621841b19d65d,2025-05-27T11:23:23-07:00,2025-05-27T11:23:23-07:00,jaxfry,False,local,Merge pull request #7 from jaxfry/add-readme,1,223,0
+f8253d0685c6ab3d6f206532c93235b8aed17138,2025-05-27T12:20:14-07:00,2025-05-27T12:20:14-07:00,Jaxon Fryling,False,local,"srsly, everythings messed up.",13,1074,114
+707979050540e664d27c26667e6b7139846c605c,2025-05-27T20:59:31-07:00,2025-05-27T20:59:31-07:00,Jaxon Fryling,False,local,"Refactor UI components for improved styling and functionality; add filter options and state management in DayLayout and TimelineTopBar, enhance ActivityTimeline, and update design tokens for consistent theming.",8,125,99
+3bf132eb5fe49373bbc13df05122a1bc5b5869d0,2025-05-29T11:16:37-07:00,2025-05-29T11:16:37-07:00,Jaxon Fryling,False,local,feat: Refactor frontend components for semantic HTML and design token integration,45,2107,1455
+7542c3bc8b724760611ef26a4c8b8636cd5dcc1d,2025-05-31T17:04:00-07:00,2025-05-31T17:04:00-07:00,Jaxon Fryling,False,local,Fixed silly bad things,11,879,14
+2a9c4459821879c83b5b39590ea0b798f56c76c7,2025-05-31T17:11:56-07:00,2025-05-31T17:11:56-07:00,Jaxon Fryling,False,local,Clean garbage,10,0,470
+a55b372e22d9938154f85347e46b66f7d66315a9,2025-05-31T20:13:03-07:00,2025-05-31T20:13:03-07:00,Jaxon Fryling,False,local,light mode and bugs,20,1282,308
+2e08296db3574decb6ab036074e103b3131af114,2025-06-01T14:25:10-07:00,2025-06-01T14:25:10-07:00,Jaxon Fryling,False,local,"feat: Enhance UI with new font integration, improved styling, and custom scrollbar; update calendar day styles for better visibility",8,55,23
+113f298da3b92f57e4021209573acfbc5180f6c6,2025-06-02T10:11:56-07:00,2025-06-02T10:11:56-07:00,Jaxon Fryling,False,local,fix path,1,5,5
+adb6c6d2195c9ba706dd2d3fb50ff6a514b0d7bb,2025-06-02T10:21:19-07:00,2025-06-02T10:21:19-07:00,Jaxon Fryling,False,local,feat: Add LLM prompts for timeline enrichment and daily summary; refactor prompt generation in timeline_generator and daily modules,3,113,95
+cdeabf4253ad9eb8a09b94fc7cd992c9c317683b,2025-06-03T11:40:48-07:00,2025-06-03T11:40:48-07:00,Jaxon Fryling,False,local,feat: Implement search functionality in DayLayout and TimelineTopBar; refactor SearchBar for controlled input,5,51,32
+30d5414795978d718925e563595980cfda1b2331,2025-06-04T11:08:26-07:00,2025-06-04T11:08:26-07:00,jaxfry,False,local,Remove empty unused files,9,0,0
+1f718446f498ce6ce40b52a245ad5361196905fa,2025-06-04T11:10:00-07:00,2025-06-04T11:10:00-07:00,jaxfry,False,local,Merge pull request #8 from jaxfry/codex/remove-empty-or-outdated-files,9,0,0
+b4481c409cd4d31211b785b5443be82988c95c64,2025-06-04T15:46:36-07:00,2025-06-04T15:46:36-07:00,Jaxon Fryling,False,local,Merge remote-tracking branch 'origin/main' into ui-improvements,1,223,0
+e7978de184f6c1d7a670b607a34d86b15efead7c,2025-06-04T15:47:38-07:00,2025-06-04T15:47:38-07:00,jaxfry,False,local,Merge pull request #9 from jaxfry/ui-improvements,50,6000,327
+eae259532edcc52e8f01e47d8af4a511241ed28b,2025-06-04T16:20:51-07:00,2025-06-04T16:20:51-07:00,Jaxon Fryling,False,local,feat: Add comprehensive guide for AI assistants in LifeLog project,7,414,849
+e6482462c4de3babf47e52488d7c839e78dd1c03,2025-06-04T17:25:03-07:00,2025-06-04T17:25:03-07:00,jaxfry,False,local,test: restore project tests and example helpers,7,233,24
+e02c6cc3e2994c3dc41074334c6006b9314de1ce,2025-06-05T09:13:51-07:00,2025-06-05T09:17:41-07:00,Jaxon Fryling,False,local,feat: Update settings to use project root path and enhance project resolution logic,3,24,19
+e08d69aa90d8b0bc4e302adb3c923f9552800dbc,2025-06-05T10:23:53-07:00,2025-06-05T10:23:53-07:00,jaxfry,False,local,Merge pull request #10 from jaxfry/codex/brainstorm-project-feature-implementation,8,244,30
+15467b6656fd50d83c3e0c26d10c411996c25783,2025-06-05T11:58:02-07:00,2025-06-05T11:58:02-07:00,Jaxon Fryling,False,local,Add test data,1,0,0
+9b5af7fcc2ec46edf6af9a287d138ba0b5417219,2025-06-05T21:02:44-07:00,2025-06-05T21:02:44-07:00,jaxfry,False,local,docs: add sample-data setup script,3,63,1
+cacc60de9af405f6dd937d594d45baa42e2375f9,2025-06-05T21:07:20-07:00,2025-06-05T21:07:20-07:00,jaxfry,False,local,fix: ensure full-day coverage with idle entries,1,53,1
+6a0b8e1a20f3f1c38ed97b2262d314f84be6616f,2025-06-05T21:07:41-07:00,2025-06-05T21:07:41-07:00,jaxfry,False,local,Merge pull request #12 from jaxfry/codex/compare-changes-between-commits-and-fix-data-cutoff-issue,1,53,1
+a51f3ce89d7f8d624505b74c698af6f43cba7266,2025-06-05T21:16:34-07:00,2025-06-05T21:16:34-07:00,jaxfry,False,local,Add CLI command and auto-setup for sample test data,6,72,42
+b7f670ba734d79f852360260fc97b7bc4fa900ae,2025-06-05T21:37:24-07:00,2025-06-05T21:37:24-07:00,Jaxon Fryling,False,local,docs: Update AGENTS.md with test data setup documentation,1,69,0
+302345e88b46a111e6989015c6849930473dfa7e,2025-06-05T21:37:55-07:00,2025-06-05T21:37:55-07:00,jaxfry,False,local,Merge pull request #11 from jaxfry/codex/test-with-test-data-day,7,162,1
+c4c9358fb38373aab490432141da4200e4ca02da,2025-06-05T22:19:40-07:00,2025-06-05T22:19:40-07:00,jaxfry,False,local,Fix tests and lint,3,11,9
+1ce5c126f6a63a1be77b35d3765316aa5ee194c1,2025-06-05T22:22:09-07:00,2025-06-05T22:22:09-07:00,jaxfry,False,local,"Merge pull request #13 from jaxfry/codex/update-and-run-tests,-fix-issues",3,11,9
+3d327b39dded8b36bede6634d8af2d69f7679b21,2025-06-06T16:36:02Z,2025-06-06T16:36:02Z,jaxfry,False,github_pr,feat(frontend): add customizable dashboard,0,0,0
+415a18ac534dc36019cde78246144f261377ad32,2025-06-06T16:55:02Z,2025-06-06T16:55:02Z,jaxfry,False,github_pr,Improve dashboard with widgets,0,0,0
+ce65a92d48d5ecb72d6a5e5d09d239c459430b90,2025-06-06T22:56:25Z,2025-06-06T22:56:25Z,jaxfry,False,github_pr,Add environment setup script,0,0,0
+1e7e4cfc93df98e98db40b995bd16d3b9edbf80d,2025-06-07T00:18:23Z,2025-06-07T00:18:23Z,jaxfry,False,github_pr,feat(frontend): add AI Insights widget,0,0,0
+b1f5f5e76133a86271513f7fadd923d2bf26ada0,2025-06-09T11:38:20-07:00,2025-06-09T11:38:20-07:00,jaxfry,False,local,Add dashboard page and route as home,2,20,2
+64383a11b67a70597cabc9764b5f2afc0dd08442,2025-06-09T11:38:44-07:00,2025-06-09T11:38:44-07:00,Jaxon Fryling,False,local,refactor: remove activity overview section from AIInsights component,1,0,10
+adc0113fef7a9e18ded146f830417088db7ef070,2025-06-09T18:53:28-07:00,2025-06-09T18:53:28-07:00,jaxfry,False,local,Add collapsible sidebar layout with context zone,8,349,6
+6ccf50658368b97a20ecf12786c2cbf117cf8763,2025-06-09T19:02:09-07:00,2025-06-09T19:02:09-07:00,jaxfry,False,local,Improve sidebar appearance,2,64,36
+ecbc526ab091b36bc7edea4783ab39ef8b1e32e7,2025-06-09T19:07:54-07:00,2025-06-09T19:07:54-07:00,jaxfry,False,local,Fix sidebar collapse toggle spacing,1,2,2
+d56c3e352f0ca5c82e2119076834118e2c16ad25,2025-06-09T19:21:02-07:00,2025-06-09T19:21:02-07:00,jaxfry,False,local,Merge pull request #16 from jaxfry/codex/create-new-home-page-as-root-path,9,396,7
+e0c864f89ba9b4e849f94b48bcfb1b15f963b21b,2025-06-10T03:44:51Z,2025-06-10T03:44:51Z,jaxfry,False,github_pr,feat: add dashboard widget system,0,0,0
+dd5356df88a234733d39c21a7df10a549b94a603,2025-06-10T03:50:48Z,2025-06-10T03:50:48Z,jaxfry,False,github_pr,fix dashboard widget interface import,0,0,0
+02d4f5fefcc9e692783205f2e3cd59df93c89295,2025-06-10T04:34:41Z,2025-06-10T04:34:41Z,Jaxon Fryling,False,github_pr,feat: enhance day data retrieval and improve widget grid layout handling,0,0,0
+dec29cebbd865a412da82d9a4360329c8089dfdf,2025-06-10T11:40:15-07:00,2025-06-10T11:40:15-07:00,Jaxon Fryling,False,local,refactor,34,1607,1444
+beb9ec2fd94445afae7d3838571623d09556b57c,2025-06-10T17:48:00-07:00,2025-06-10T17:48:00-07:00,Jaxon Fryling,False,local,slight beginings of a UI overhall,61,2199,4881
+dd0c9d66d3552933bd31bb6bb652bb3e2e607cc9,2025-06-10T18:52:50-07:00,2025-06-10T18:52:50-07:00,Jaxon Fryling,False,local,Add routing and layout structure for main application pages,12,568,180
+879313fcc90aafbc88dc40563b3a4c41869c3db8,2025-06-10T22:11:39-07:00,2025-06-10T22:11:39-07:00,Jaxon Fryling,False,local,Add routing and layout structure for main application pages,9,538,153
+9877ddd0021d984cb8b3294f7f1205256f0351fd,2025-06-11T17:45:43-07:00,2025-06-11T17:45:43-07:00,Jaxon Fryling,False,local,feat: implement summary cards for today's and yesterday's data,10,377,1037
+f1e157df45142d573fbce09c9a2f772e34a0e487,2025-06-11T21:20:51-07:00,2025-06-11T21:20:51-07:00,jaxfry,False,local,Merge pull request #26 from jaxfry/customizable-widget-system,82,3445,5851
+04e4a84e1a8117aa6648b34a6e32ce12e7d20247,2025-06-12T04:50:49Z,2025-06-12T04:50:49Z,jaxfry,False,github_pr,feat(database): implement unified DuckDB schema and utilities for LifeLog v3 (#18),0,0,0
+ac7682ff3de1f40351e8f0be501d432c686acd9f,2025-06-12T04:54:22Z,2025-06-12T04:54:22Z,jaxfry,False,github_pr,Update LifeLog/cli.py,0,0,0
+88f2aa193fe78b02fe717104a4b192463c9f80f9,2025-06-12T05:00:11Z,2025-06-12T05:00:11Z,Jaxon Fryling,False,github_pr,fix(cli): correct DB_PATH reference and handler registration for init-db command (PR #27 alignment),0,0,0
+2e56d2277c0e5569726fe536e5a5ee67f6bbb953,2025-06-12T05:22:35Z,2025-06-12T05:22:35Z,jaxfry,False,github_pr,"feat: implement real-time ActivityWatch live collector with CLI, config, systemd template, and tests",0,0,0
+33daf78619085b0a0ecb4fdeb33a62113c34cde3,2025-06-12T05:23:55Z,2025-06-12T05:23:55Z,jaxfry,False,github_pr,feat(activitywatch): add real-time event fetcher for live collector,0,0,0
+0d75924940642dd9455c256860f2f52cb82288dd,2025-06-12T07:02:18Z,2025-06-12T07:02:18Z,jaxfry,False,github_pr,"Refactor timeline enrichment pipeline to use DuckDB for enrichment and updates, implement batch DB updates, error handling, CLI integration, and maintain file fallback for backwards compatibility",0,0,0
+c9c83d8d84ae07fb74dc9664a7aac4281c2c64a6,2025-06-13T00:17:35Z,2025-06-13T00:17:35Z,jaxfry,False,github_pr,Refactor enrichment to update DuckDB,0,0,0
+7b717a373993761ce5465662d782a09932a6f823,2025-06-13T00:43:00Z,2025-06-13T00:43:00Z,jaxfry,False,github_pr,Fix DB enrichment pipeline,0,0,0
+5fa963270384bcd33418756b44fa99ed314614f9,2025-06-13T02:14:24Z,2025-06-13T02:14:24Z,jaxfry,False,github_pr,feat: allow summaries from database,0,0,0
+eddee68454d597a91ff1cc7f82545b1bbfd5c945,2025-06-13T02:23:00Z,2025-06-13T02:23:00Z,jaxfry,False,github_pr,Refactor ingestion and enrichment for DB,0,0,0
+10dd64a4cd0b6560183f1795d509bc6571c5fc34,2025-06-13T13:23:55-07:00,2025-06-13T13:23:55-07:00,Jaxon Fryling,False,local,chore: add initial requirements for the project,1,13,0
+a25aaff1b791ea58a3d3488578c7d03918ba48f6,2025-06-13T17:57:54-07:00,2025-06-13T17:57:54-07:00,Jaxon Fryling,False,local,update requirements.txt,1,1,0
+2fa4648c5c458b5a89fad050e87d0fbba50f3643,2025-06-13T18:14:06-07:00,2025-06-13T18:14:06-07:00,Jaxon Fryling,False,local,Move old code to legacy folder,19,2004,2061
+01a0563e21291410b567c4dbf36b99ccad084ebc,2025-06-13T20:12:04-07:00,2025-06-13T20:12:04-07:00,Jaxon Fryling,False,local,Start process of converting to duckdb,35,2160,2281
+c1a91c051a663c4c229eba9432abbb9fe5647a2e,2025-06-13T20:14:41-07:00,2025-06-13T20:14:41-07:00,Jaxon Fryling,False,local,Remove db from git and clean schema.sql,1,25,41
+b12a028777d95e564095f55d6926db20ba98c848,2025-06-18T10:35:52-07:00,2025-06-18T10:35:52-07:00,Jaxon Fryling,False,local,"Remove legacy models, prompts, and daily summary logic from the z_legacy module. This includes the deletion of TimelineEntry model, associated prompts for timeline enrichment and daily summary, and the entire daily summary generation logic. This cleanup is part of the effort to streamline the codebase and remove unused components.",29,695,2281
+fe3bb5d02de0725eb998caf10c45f4a2fa469476,2025-06-18T11:38:49-07:00,2025-06-18T11:38:49-07:00,Jaxon Fryling,False,local,Refactor ActivityWatch ingestion and timeline processing,5,908,223
+9bb16328a646a73afe232be76694569bd0619120,2025-06-20T18:22:46-07:00,2025-06-20T18:22:46-07:00,Jaxon Fryling,False,local,Enhance ingestion and processing logic: - Add real-time watcher for immediate event processing. - Introduce on-demand processing command for manual timeline updates. - Refactor project resolution to improve accuracy and logging. - Update database interactions for better performance and error handling. - Add logic to handle web bucket intersections for accurate event tracking.,8,543,147
+32c03303e1993792c1f1a6f486cd36bf6eadf0f5,2025-06-20T20:57:11-07:00,2025-06-20T20:57:11-07:00,Jaxon Fryling,False,local,Add data ingestion command and update schema and requirements,4,61,15
+3dd6b29c472736ffe94dca3137572b434ac7fd20,2025-06-22T21:31:11-07:00,2025-06-22T21:31:11-07:00,Jaxon Fryling,False,local,Refactor timeline processing and event management,12,525,375
+04373c364aa64e94bd9d9d1036307f48b0706de4,2025-06-23T13:21:58-07:00,2025-06-23T13:21:58-07:00,Jaxon Fryling,False,local,Implement CRUD operations and API endpoints for projects and timeline entries; add system processing trigger and status check; enhance authentication context and protected routes in frontend; create login page; add script for processing specific days.,35,2522,463
+fc87bc7bf171e60d675166ca43e9f9268fdbfaa3,2025-06-23T13:51:15-07:00,2025-06-23T13:51:15-07:00,Jaxon Fryling,False,local,Prepare repository for public release,46,151,48302
+097868445e494b79395a7ce9e0f4bf7a6582c4cb,2025-06-23T15:23:57-07:00,2025-06-23T15:23:57-07:00,Jaxon Fryling,False,local,Refactor API title and description for clarity; update welcome message in root endpoint,2,3,477
+767930cfb365ee3c53db1551f8f5735fd2da73c7,2025-06-23T15:24:57-07:00,2025-06-23T15:24:57-07:00,jaxfry,False,local,Merge pull request #32 from jaxfry/lifelog-v2-refactor,110,3828,50897
+d304bcce6f35310a72550bb142ff6de90ec2109f,2025-06-23T16:33:13-07:00,2025-06-23T16:33:13-07:00,Jaxon Fryling,False,local,Refactor system processing and status management,8,935,534
+831c7d4ee143da05a79f55b15eefd30e61998991,2025-06-24T10:45:08-07:00,2025-06-24T10:45:08-07:00,Jaxon Fryling,False,local,Refactor system processing and status management,15,951,141
+544dd8fb19bb600144fb4f99020850f0fe9a036c,2025-06-25T21:25:29-07:00,2025-06-25T21:25:29-07:00,Jaxon Fryling,False,local,"Refactor database interactions to use SQLAlchemy with async support, replace DuckDB with PostgreSQL, and implement project embedding service",31,1480,2028
+b04952a3508a34c3d6445ad163d62e7659b1e2b6,2025-06-27T00:17:38-07:00,2025-06-27T00:17:38-07:00,Jaxon Fryling,False,local,feat: Implement local daemon sender for batching and sending events to central server,81,3886,3560
+668cfc3edefa87cc4d68731c6923c7d742c19584,2025-06-27T13:36:16-07:00,2025-06-27T13:36:16-07:00,Jaxon Fryling,False,local,feat: Implement system status and processing endpoints,32,2378,63
+95f98a0a8a9190edc8a135c7735e211e31dc4c63,2025-06-28T12:49:04-07:00,2025-06-28T12:49:04-07:00,Jaxon Fryling,False,local,feat: Enhance day handling and UI components,14,482,201
+ab5daa03bdde41b1bbfcd5236b0500674897ec07,2025-06-28T14:30:10-07:00,2025-06-28T14:30:10-07:00,Jaxon Fryling,False,local,feat: Add ActivityIcon component and integrate sidebar context for dynamic footer management,10,358,315
+ced61a2975c366f763b6902bd07c3322444aa3d0,2025-06-28T14:50:22-07:00,2025-06-28T14:50:22-07:00,jaxfry,False,local,Merge pull request #33 from jaxfry/postgres-migration,113,6758,4341
+388970f1425dd99f99acf39fb24dec9ddb18767f,2025-06-29T22:11:28-07:00,2025-06-29T22:11:28-07:00,Jaxon Fryling,False,local,Enhance API client and components with detailed documentation and error handling,54,1213,1537
+3d5913f528279a829d17983e1d11493078c99faf,2025-06-30T20:44:03-07:00,2025-06-30T20:44:03-07:00,Jaxon Fryling,False,local,Refactor ActivityWatchCollector to optimize event collection process,21,1115,598
+94b7c3b873af4ff690fc7186deb565b9068c0519,2025-07-06T01:44:27-07:00,2025-07-06T01:44:27-07:00,Jaxon Fryling,False,local,refactor projects system,25,1082,381
+153acc059ede831baa989ee2542c838cab6ba679,2025-07-22T14:13:32-07:00,2025-07-22T14:13:32-07:00,Jaxon Fryling,False,local,api stuff,13,266,30
+375340b1e4e830d304b2dc6b46ca954bc3b04beb,2025-07-22T14:15:56-07:00,2025-07-22T14:15:56-07:00,Jaxon Fryling,False,local,Start rewrite from scratch,144,1,12079
+9c2b4800905b17da4268c2e0d7efc6060e307c78,2025-07-22T15:32:55-07:00,2025-07-22T15:32:55-07:00,jaxfry,False,local,Merge pull request #34 from jaxfry/deslopify,46,2197,979
+b602f2492bca7a1b684f7ba267bfbf96e1e7df0d,2025-07-22T19:22:43-07:00,2025-07-22T19:22:43-07:00,Jaxon Fryling,False,local,Add readme,3,127,182
+137e4d6592a4865836cf4f635a5b496df2f5a4b0,2025-07-22T19:26:35-07:00,2025-07-22T19:26:35-07:00,Jaxon Fryling,False,local,warning,1,1,1
+1d2ff6224668aac46daa1e2a1d8fd23c0e4367d5,2025-07-22T19:27:55-07:00,2025-07-22T19:27:55-07:00,Jaxon Fryling,False,local,fix: version change,1,1,1
+3c4710137a851bfe55bda6fc1d517911f67cf2b6,2025-08-29T16:58:46-07:00,2025-08-29T16:58:46-07:00,Jaxon Fryling,False,local,Start Rewrite,36,2549,0
+a434f089d23c61416cb418bd0cb212bcf6cdd9ec,2025-08-29T23:58:52Z,2025-08-29T23:58:52Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+dc1ea060d44afe854002648c1bfc0720fbd01853,2025-08-30T00:06:50Z,2025-08-30T00:06:50Z,copilot-swe-agent[bot],True,local,Implement API restructuring with authentication and versioning,7,305,26
+19913a9b99af6e04b1d7e8538cc4a8f78e605b1c,2025-08-30T00:11:10Z,2025-08-30T00:11:10Z,copilot-swe-agent[bot],True,local,Complete API refactoring with service layer and authentication,5,221,107
+0c8dbdd1379d6ff0753537a99b5b4d0c40a0b8bf,2025-08-30T00:13:01Z,2025-08-30T00:13:01Z,copilot-swe-agent[bot],True,local,Add comprehensive API refactoring documentation and summary,1,91,0
+27d8ab3c65ec557c11792f2ea655ec1e048eb2bf,2025-10-20T17:09:25-07:00,2025-10-20T17:09:25-07:00,Jaxon Fryling,False,local,"Enhance API with device authentication, logging, and processing routing",12,230,40
+13eb6237059de5aab9ffbcc2776d34ac92f88bf3,2025-10-22T17:49:20-07:00,2025-10-22T17:49:20-07:00,Jaxon Fryling,False,local,Implement device management API with authentication and key rotation,15,615,181
+8ac4d654df9f470ad2d0b69a47d91fabeb28f507,2025-10-22T21:07:39-07:00,2025-10-22T21:07:39-07:00,Jaxon Fryling,False,local,Add LiteLLM proxy configuration and integrate embedding service,22,899,7
+862a04a1eaa23bd102497c9bb118eed038015d01,2025-10-23T04:16:55Z,2025-10-23T04:16:55Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+32805984bc288eb4ceb94dcb2ed34b0d599b1d52,2025-10-23T04:22:59Z,2025-10-23T04:22:59Z,copilot-swe-agent[bot],True,local,Fix duplicate imports and deprecated datetime.utcnow(),5,21,18
+1a58eb51e0f55003abd88b39d8b246244df23c07,2025-10-23T04:26:54Z,2025-10-23T04:26:54Z,copilot-swe-agent[bot],True,local,Replace tabs with spaces and print() with proper logging,7,80,63
+2fa64bd8ee262bfa574687d10ca308dbb709f158,2025-10-23T04:28:20Z,2025-10-23T04:28:20Z,copilot-swe-agent[bot],True,local,Add code quality fixes documentation,1,111,0
+9b597295f56e92a182e2c4090230859af9128c42,2025-10-23T04:29:39Z,2025-10-23T04:29:39Z,copilot-swe-agent[bot],True,local,Add security analysis summary - no vulnerabilities found,1,28,0
+886e92b8eebe11c522a8a6d0e69358057cf1b3b2,2025-10-22T21:50:21-07:00,2025-10-22T21:50:21-07:00,jaxfry,False,local,Merge pull request #36 from jaxfry/copilot/review-code-quality-issues,13,240,81
+0b9269254c86518bd51b051b30e728045cbe1e65,2025-10-23T19:21:37-07:00,2025-10-23T19:21:37-07:00,Jaxon Fryling,False,local,"Add .env.litellm for Prisma configuration, update README with embedding service notes, modify docker-compose to include .env.litellm, remove embedding service, implement TIMESTAMPTZ migration, enhance EventService with event supersession logic, and improve AI embedding handling.",14,394,83
+947d6d91efefea1b928f88600db63c4f4be49015,2025-10-23T19:36:48-07:00,2025-10-23T19:36:48-07:00,Jaxon Fryling,False,local,"chore(cleanup): remove AI-generated docs, deprecated registry, caches, ollama data",7,0,163
+59118ab88a1c8350b766c3ef8bf4c2f8883d89de,2025-10-23T19:54:17-07:00,2025-10-23T19:54:17-07:00,Jaxon Fryling,False,local,feat(extensions): implement complete manifest system with versioning and reprocessing,8,792,5
+a7c6071317df17a06cd5bd0aeaf6acbe3de3aded,2025-10-29T19:15:26-07:00,2025-10-29T19:15:26-07:00,Jaxon Fryling,False,local,feat: Add dynamic extension loading and managed schema support,17,2229,19
+51b94fae4a4b8f515c14cbc01e3d351b5d3eef41,2025-10-30T02:17:42Z,2025-10-30T02:17:42Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+7147683ab410c4e5f502fda2f7b9b5c354052591,2025-10-30T02:21:54Z,2025-10-30T02:21:54Z,copilot-swe-agent[bot],True,local,Add comprehensive readiness documentation,2,369,4
+4796ad1b1c629258656dba1175cf2dcccecd9074,2025-10-30T02:23:03Z,2025-10-30T02:23:03Z,copilot-swe-agent[bot],True,local,Enhance readiness doc with status table and decision guide,1,34,0
+539cff369955ef485a1af105913e873504b12256,2025-10-30T02:24:22Z,2025-10-30T02:24:22Z,copilot-swe-agent[bot],True,local,Clarify environment setup instructions,2,5,2
+de2452281e9cb5c5eb5ef6362e38c3a6ca5021f0,2025-11-01T19:26:03-07:00,2025-11-01T19:26:03-07:00,Jaxon Fryling,False,local,feat: Add site customization for disabling network access in isolated processes,72,8169,983
+3b5cf53fab01a84684fe545453b56d43b1f5a516,2025-11-03T16:58:38-08:00,2025-11-03T16:58:38-08:00,Jaxon Fryling,False,local,chore: remove outdated documentation and mock server files,6,0,1273
+569ddd980617ccd49b023689b02fea17780b4e5d,2025-11-04T04:49:32Z,2025-11-04T04:49:32Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+2b9ae04035bd24842617f0c97733206cb8a56508,2025-11-04T04:59:20Z,2025-11-04T04:59:20Z,copilot-swe-agent[bot],True,local,"Add timeline block models, chunking service, and LLM integration",10,1102,5
+ce2473ece9426b93fe3bd856cedbed45b6511d65,2025-11-04T05:02:05Z,2025-11-04T05:02:05Z,copilot-swe-agent[bot],True,local,Add scheduled jobs and timeline blocks API endpoints,4,342,1
+f8c8880a6df941ef4cc881b1561218c0fc2a94a7,2025-11-04T05:05:15Z,2025-11-04T05:05:15Z,copilot-swe-agent[bot],True,local,Add comprehensive documentation and test files for timeline generation,3,987,0
+2f8d154e3e0f0fdabb52fbce499b15cb87f0a427,2025-11-04T05:06:38Z,2025-11-04T05:06:38Z,copilot-swe-agent[bot],True,local,Add implementation summary document,1,387,0
+4dd0aa0d4bab3402ee4dcf8d5a729fb086a91fb6,2025-11-04T05:08:39Z,2025-11-04T05:08:39Z,copilot-swe-agent[bot],True,local,Address code review feedback - fix AI provider defaults and add documentation,2,8,6
+354d7ad4151bba01a8865ae3508a183f42a6eee0,2025-11-16T17:14:11-08:00,2025-11-16T17:14:11-08:00,Jaxon Fryling,False,local,litteral garbage code,35,3871,1884
+2c4dc73e0406b5115ef06c582fae1d777e75abe3,2025-11-17T01:14:57Z,2025-11-17T01:14:57Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+a8c41c7e0d201d011a93df408afa36bc45c8e60e,2025-11-17T01:21:35Z,2025-11-17T01:21:35Z,copilot-swe-agent[bot],True,local,Fix embeddings and device config persistence,4,26,10
+1e0993bcb9e51255c5ec858de608f758ea050cd3,2025-11-17T01:26:17Z,2025-11-17T01:26:17Z,copilot-swe-agent[bot],True,local,Add comprehensive documentation for all fixes,1,332,0
+f9f5e05438ec19732d5920652b126e3bab24d2e7,2025-11-18T18:58:25-08:00,2025-11-18T18:58:25-08:00,Jaxon Fryling,False,local,chore: start empty rewrite branch,0,0,0
+f5fd872d270e30b049255d9e61a1ad34d1ef1419,2025-11-20T22:05:18-08:00,2025-11-20T22:05:18-08:00,Jaxon Fryling,False,local,init: haha I did this all in a week with the power of AI,139,6250,0
+3510c472d65db1b0ce3952728fea6c679e9bfd9b,2025-11-21T06:06:08Z,2025-11-21T06:06:08Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+b7e77be679f43dfe4b168e6c3e3ca230793fa30f,2025-11-21T06:09:03Z,2025-11-21T06:09:03Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+4729a01ced9f004e3f07679748974878c36f4ffa,2025-11-21T06:10:21Z,2025-11-21T06:10:21Z,copilot-swe-agent[bot],True,local,Security: Remove sensitive .env file and temp files from git tracking,33,89,2078
+4b71dc59185ca755e83cb3176acfc790d8384275,2025-11-21T06:13:19Z,2025-11-21T06:13:19Z,copilot-swe-agent[bot],True,local,Initial analysis complete - preparing cleanup plan,22,0,0
+7a68bc47039d0bb95e0db6920110a564378f292a,2025-11-21T06:13:51Z,2025-11-21T06:13:51Z,copilot-swe-agent[bot],True,local,Refactor: Replace print statements with proper logging and remove duplicate extensions,13,115,236
+2b09189d5e8e0854846b0f3c559eac0f9fd25516,2025-11-21T06:14:13Z,2025-11-21T06:14:13Z,copilot-swe-agent[bot],True,local,"Clean up temporary files, duplicates, and fix security issues",102,87,2461
+accd32bfe8fc55ad48c1f4e9d4e3013284b6b059,2025-11-21T06:15:58Z,2025-11-21T06:15:58Z,copilot-swe-agent[bot],True,local,"Cleanup: Remove unused imports, add documentation, improve code quality",14,161,20
+314df60c3d06cc9a693d7325afeb58a7d26a9ab2,2025-11-21T06:17:18Z,2025-11-21T06:17:18Z,copilot-swe-agent[bot],True,local,Docs: Fix spelling and add documentation to empty __init__.py,2,12,1
+b393e5423890f97cda104e3acf0b1a6afb0981a3,2025-11-21T06:17:50Z,2025-11-21T06:17:50Z,copilot-swe-agent[bot],True,local,"Optimize code: improve error handling, add logging, and better documentation",9,114,69
+b00341f5f84f4d26deb9da460f18269afdee4d80,2025-11-21T06:19:26Z,2025-11-21T06:19:26Z,copilot-swe-agent[bot],True,local,Add comprehensive README documentation,3,635,0
+bf923d076981609643e483f7926eed6f71beafdc,2025-11-21T06:19:38Z,2025-11-21T06:19:38Z,copilot-swe-agent[bot],True,local,Docs: Add comprehensive cleanup summary document,1,165,0
+791a0349da81768d3b68aff9e713e7fcf36d359b,2025-11-21T06:21:42Z,2025-11-21T06:21:42Z,copilot-swe-agent[bot],True,local,Fix: Address code review feedback - restore model imports and mark stub functions,2,19,2
+7762fed9974225dea1b2f3005909e3ec04865379,2025-11-21T06:21:58Z,2025-11-21T06:21:58Z,copilot-swe-agent[bot],True,local,Address code review feedback: improve exception handling and validation,2,14,2
+3ccb8dfcb815c0dca86aa9cc51cd4cd7e6dd3728,2025-11-20T22:35:42-08:00,2025-11-20T22:35:42-08:00,jaxfry,False,local,Merge pull request #40 from jaxfry/copilot/cleanup-and-optimize-code,55,556,2332
+23add65ca436275ea6558b1f3c61256d9a252e47,2025-11-20T22:38:37-08:00,2025-11-20T22:38:37-08:00,Jaxon Fryling,False,local,update gitignore,1,195,1
+9195c1def59eb4a6b8f6b65a41f1e01b92a20c69,2025-11-21T20:15:06-08:00,2025-11-21T20:15:06-08:00,Jaxon Fryling,False,local,feat: Add DailySummary and SystemConfig tables with corresponding endpoints,63,663,244
+e5d9bb8fe37cbc961237c9d2d10b7ba1a2c98254,2025-11-21T20:31:16-08:00,2025-11-21T20:31:16-08:00,Jaxon Fryling,False,local,yay,2,10,3
+0cb867e421143c0e3f77346c987c44b0832d7511,2025-11-22T04:32:47Z,2025-11-22T04:32:47Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+15f031120b560871e4f0433b84077c819eb0ed28,2025-11-22T04:40:02Z,2025-11-22T04:40:02Z,copilot-swe-agent[bot],True,local,Add comprehensive development roadmap and analysis documentation,4,1514,0
+c20f65e254601fc502bc4104a180f48584485d3d,2025-11-22T04:41:34Z,2025-11-22T04:41:34Z,copilot-swe-agent[bot],True,local,Add documentation index and update README with doc links,2,180,2
+bfbffe6779d78d0b98ffbd4206c8f17ded2e17e6,2025-11-22T04:43:26Z,2025-11-22T04:43:26Z,copilot-swe-agent[bot],True,local,Add developer cheat sheet for quick reference,1,367,0
+b96f2cc5abea202eee10d9a6490384554af73790,2025-11-21T21:04:46-08:00,2025-11-21T21:04:46-08:00,jaxfry,False,local,Merge pull request #42 from jaxfry/copilot/analyze-code-and-documentation,6,2059,0
+aef0763429472969b1b55f53e90d92ef584f2bfa,2025-11-22T05:36:27Z,2025-11-22T05:36:27Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+66edea025091def9ec7ba51425bd64c1fc4fb785,2025-11-22T05:41:46Z,2025-11-22T05:41:46Z,copilot-swe-agent[bot],True,local,Add health endpoints and comprehensive tests,6,260,1
+9f345cc999b05856e68555b0eafe2ca8c995ea76,2025-11-22T05:42:31Z,2025-11-22T05:42:31Z,copilot-swe-agent[bot],True,local,Remove ad hoc test scripts and update documentation,8,48,329
+2217fc25f06fafd30e2f88d4f4337afb40ca3f6a,2025-11-22T05:45:01Z,2025-11-22T05:45:01Z,copilot-swe-agent[bot],True,local,Add test documentation and proper test markers,7,122,11
+c2b13920fa601ce6eaad1b90673eed2c6790087e,2025-11-22T05:47:10Z,2025-11-22T05:47:10Z,copilot-swe-agent[bot],True,local,Address code review feedback: improve health endpoint implementation,2,21,15
+a32c5ea4119f3bfd0ac822d1fb5b3082084e2d5e,2025-11-21T22:04:21-08:00,2025-11-21T22:04:21-08:00,Jaxon Fryling,False,local,test suite,22,527,494
+143adf2111b9fc4cb75b6843cb74bf802288dd87,2025-11-22T06:10:28Z,2025-11-22T06:10:28Z,copilot-swe-agent[bot],True,local,Fix test_config_endpoints to use dedicated test config keys,1,16,14
+b8953b5d73eedfb55ce958ec7f318f8450c9e1f0,2025-11-22T23:10:39-08:00,2025-11-22T23:10:39-08:00,jaxfry,False,local,Merge pull request #43 from jaxfry/copilot/implement-full-test-suite,20,425,330
+ecc5d06e278b3057d1a1b920d1e2859af3cf96da,2025-11-22T23:12:58-08:00,2025-11-22T23:12:58-08:00,jaxfry,False,local,Merge branch 'prototypefinal' into copilot/disturbed-ant,0,0,0
+86e218185ab7ddeed95e683f9b095655048db342,2025-11-22T23:13:48-08:00,2025-11-22T23:13:48-08:00,jaxfry,False,local,Merge pull request #44 from jaxfry/copilot/disturbed-ant,6,120,180
+8cea391d8ab24e06baf1da1ad61a34a9663f42f4,2025-11-23T00:25:50-08:00,2025-11-23T00:25:50-08:00,Jaxon Fryling,False,local,feat: Implement user authentication and device registration,29,823,183
+ec1f246e7ac8bf0d802915a02efdd9ed30d8fd5c,2025-11-23T08:28:22Z,2025-11-23T08:28:22Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+e2ec309bc146dd0f7c9b6ee7f6ece5197cbefdaa,2025-11-23T08:34:28Z,2025-11-23T08:34:28Z,copilot-swe-agent[bot],True,local,Fix technical debt: deprecated datetime usage and documentation typo,9,232,231
+488d24d7da2d0778ebf5bb4d7eab96044ea8db0c,2025-11-23T10:52:43-08:00,2025-11-23T10:52:43-08:00,jaxfry,False,local,Merge pull request #45 from jaxfry/copilot/fix-technical-debt-and-docs,8,81,80
+a9ee0c5b8ec6078dc063808d0eb52566986a4b49,2025-11-23T19:53:41Z,2025-11-23T19:53:41Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+fa0f835e8c98c44e68bd220f42c4395b26c5a230,2025-11-23T20:08:21Z,2025-11-23T20:08:21Z,copilot-swe-agent[bot],True,local,Implement fully functional web dashboard with React + Vite,29,2290,0
+e8a0221182e5f1297bcef69ed66c9481f6c78482,2025-11-23T20:12:24Z,2025-11-23T20:12:24Z,copilot-swe-agent[bot],True,local,Address code review feedback: fix ESLint config and improve error handling,4,21,53
+e270e8725eb97194f204b86a75e47e699f5e440a,2025-11-23T15:59:48-08:00,2025-11-23T15:59:48-08:00,Jaxon Fryling,False,local,"feat: Add analytics endpoints for session statistics, activity volume, and status distribution",15,701,134
+7a0d697fe0b11ed384a10ff905c4dea1d52f2610,2025-11-24T00:00:01Z,2025-11-24T00:00:01Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+f8a73254c6916bbc01ce6cd27b4ae2bd99177485,2025-11-24T00:10:42Z,2025-11-24T00:10:42Z,copilot-swe-agent[bot],True,local,Add new pages and API endpoints for enhanced web UI,13,1677,18
+48181a13c986a68b41a62fb13304103fec14a670,2025-11-24T00:24:53Z,2025-11-24T00:24:53Z,copilot-swe-agent[bot],True,local,Address code review feedback and add performance optimizations,5,24,14
+cba875104b688a9b165995064327ccca8a791aed,2025-11-23T17:30:15-08:00,2025-11-23T17:30:15-08:00,Jaxon Fryling,False,local,feat: Enhance extensions management with upload functionality and API adjustments,15,392,95
+a97ef6bf306df590c319675234c4a6d7a6399e9d,2025-11-23T17:31:06-08:00,2025-11-23T17:31:06-08:00,jaxfry,False,local,Merge pull request #47 from jaxfry/copilot/update-web-ui-design,22,2064,98
+6583cbb5e3e686fb8cf14c9b9fb5d1cd78a07429,2025-11-23T17:31:33-08:00,2025-11-23T17:31:33-08:00,jaxfry,False,local,Merge pull request #46 from jaxfry/copilot/implement-web-dashboard,51,4878,87
+ff1dfc2444b962bae4b98f4962aa52625dd34f0a,2025-11-23T21:29:22-08:00,2025-11-23T21:29:22-08:00,Jaxon Fryling,False,local,feat: Add 'DIRTY' status to sessionstatus enum in database schema,1,30,0
+967ad40ff74c70f57366f7ab064a85c710d7c507,2025-11-26T01:29:00Z,2025-11-26T01:29:00Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+8b79f563d17d4199b1d0bbdbe535d041030a5ecf,2025-11-25T17:29:27-08:00,2025-11-25T17:29:27-08:00,Jaxon Fryling,False,local,refactor: remove outdated documentation and guides,20,319,2445
+9b7e542da48673f3841e0a79977dec10a36cfc6f,2025-11-25T22:53:33-08:00,2025-11-25T22:53:33-08:00,Jaxon Fryling,False,local,"feat: Implement timezone-aware daily summaries and chapter generation with new time utilities, database migration, and client timezone capture.",11,321,23
+0d4b19726f2eec6d7cc003eaf815315f82ada44f,2025-11-25T22:53:52-08:00,2025-11-25T22:53:52-08:00,Jaxon Fryling,False,local,"feat: Implement timezone-aware daily summaries and chapter generation with new time utilities, database migration, and client timezone capture.",1,26,11
+c4c57c1c7f691e142bf88293d1a55ff6ff10c00c,2025-11-26T07:20:38Z,2025-11-26T07:20:38Z,google-labs-jules[bot],True,local,feat: Replace native date pickers with react-day-picker,5,75,39
+01d9a3dcec5c924e289f17e02ee065fcd7bd5a98,2025-11-26T17:25:06-08:00,2025-11-26T17:25:06-08:00,Jaxon Fryling,False,local,"feat: introduce a new DateRangePicker component and integrate it into the Timeline page, replacing native date inputs.",2,215,77
+9fa308c084175ef8b7adf5e552a1b7ecf4fdf36c,2025-11-26T22:24:50-08:00,2025-11-26T22:24:50-08:00,Jaxon Fryling,False,local,feat: Implement hybrid search functionality for Timeline and DailyChapter,19,1323,37
+0bf8781be346dc1d33b2580407bd6f9397447a30,2025-11-27T06:26:38Z,2025-11-27T06:26:38Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+2f7b68a599f8cbcece8bf695378abd0804a8d478,2025-11-27T06:33:08Z,2025-11-27T06:33:08Z,copilot-swe-agent[bot],True,local,Fix start_of_day undefined error and add embedding logging to search,2,11,0
+1083423308482cc1cbdf2579cd2a3826dcab5c35,2025-11-27T06:35:26Z,2025-11-27T06:35:26Z,copilot-swe-agent[bot],True,local,Fix pagination bug where controls disappear on non-full pages,1,1,1
+c4b86e985afebba1a15da649dc1fc25e83d02aaf,2025-11-26T23:03:51-08:00,2025-11-26T23:03:51-08:00,Jaxon Fryling,False,local,update search,3,150,13
+c3befd180d86499c65614334950cbcbbc7ee0096,2025-11-26T23:04:05-08:00,2025-11-26T23:04:05-08:00,jaxfry,False,local,Merge pull request #50 from jaxfry/copilot/fix-daily-summary-error,5,162,14
+e9e63e46f0c2a9b4a3ed631ade7479808cacd382,2025-12-01T22:12:08-08:00,2025-12-01T22:12:08-08:00,Jaxon Fryling,False,local,feat: Add database checks and API enhancements for daily summaries and timeline processing,21,569,50
+efd80294eff6286069797c4e04cfbb13aff9e756,2025-12-01T22:14:02-08:00,2025-12-01T22:14:02-08:00,Jaxon Fryling,False,local,Merge branch 'copilot/fix-daily-summary-error' into prototypefinal,21,569,50
+a3ef3f2e366ab48d6a94a4fd7024afefe1866980,2025-12-02T12:21:44-08:00,2025-12-02T12:21:44-08:00,Jaxon Fryling,False,local,feat: Enhance daily summary generation with local timezone support,23,453,336
+5273858bbb4b68955c19ea57f3ae82c869a6d618,2025-12-09T20:27:53-08:00,2025-12-09T20:27:53-08:00,Jaxon Fryling,False,local,feat: Implement file upload and management system with AI analysis,20,1470,29
+b16c589bb8e2195bcc9e281beccb6d8b038a3429,2025-12-10T05:39:23Z,2025-12-10T05:39:23Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+6891a380ac5e874b4373a4ee60ae60aa3defb12b,2025-12-10T05:45:37Z,2025-12-10T05:45:37Z,copilot-swe-agent[bot],True,local,Add application usage statistics to AI chat context,1,81,3
+23c3e5ebd6fbfc3f7a929af324894855844ab372,2025-12-10T05:46:36Z,2025-12-10T05:46:36Z,copilot-swe-agent[bot],True,local,Improve timeline and summary prompts for media application recognition,1,7,0
+917efa54577c95ebd3ef01cfd2c14568ec08bec7,2025-12-10T05:50:02Z,2025-12-10T05:50:02Z,copilot-swe-agent[bot],True,local,Add documentation for AI chat app usage tracking improvements,1,155,0
+185ce2f2785f490284e7422ba7a3a1a2cb507553,2025-12-10T05:51:26Z,2025-12-10T05:51:26Z,copilot-swe-agent[bot],True,local,Address code review feedback: use is_(False) and f-strings,1,2,2
+44bcc0c98c2e3e0c42313c94631d134ab23aba47,2025-12-10T05:52:37Z,2025-12-10T05:52:37Z,copilot-swe-agent[bot],True,local,Revert to == False for consistency with codebase,1,1,1
+ca036a280af1baa995ae7859824ba151557d6ab4,2025-12-10T05:54:18Z,2025-12-10T05:54:18Z,copilot-swe-agent[bot],True,local,Add duration validation and improve documentation,2,8,1
+541a1025c9e1ac032a5216d58b5c9ee428486775,2025-12-09T22:51:33-08:00,2025-12-09T22:51:33-08:00,jaxfry,False,local,Merge pull request #51 from jaxfry/copilot/track-anime-watching-activity,3,250,3
+5942dc2f8dcbfc96a828d4a710d3ad2ac45095a2,2026-04-06T22:29:42-07:00,2026-04-06T22:29:42-07:00,Jaxon Fryling,False,local,Pre-wipe backup: all uncommitted changes and new files,12,219,117
+cb4bf7487e57d1d763d2be02d96f2480cf4d4053,2026-04-15T22:12:41-07:00,2026-04-15T22:12:41-07:00,Jaxon Fryling,False,local,random changes,18,588,183
+c09572059a5bc68262af36f4e3c8f9785bd9c151,2026-04-16T05:16:15Z,2026-04-16T05:16:15Z,copilot-swe-agent[bot],True,local,Initial plan,0,0,0
+d00e93c84220523573bcbdd19eff34c9cb60addf,2026-04-16T05:23:27Z,2026-04-16T05:23:27Z,copilot-swe-agent[bot],True,local,"Fix security gaps: JWT secret validation, ingestion auth, timing-safe login, daemon token warning",8,323,12
+d17a78a25a2da9dc52d80cad54a5afb87fe8096c,2026-04-16T05:25:10Z,2026-04-16T05:25:10Z,copilot-swe-agent[bot],True,local,"Address code review: clearer error message, exact call-count assertion, remove key-length from log",2,5,5
+a8d30d16effc1baad493a0b14d978c7e7510d944,2026-07-06T21:39:10-07:00,2026-07-06T21:39:10-07:00,JaxFry,False,local,docs: add production refactor plan,1,526,0
+6a8b43bcabd3f197eff7a58a9ee8505021b3c82c,2026-07-06T21:44:56-07:00,2026-07-06T21:44:56-07:00,JaxFry,False,local,Phase 0: project scaffold,38,693,1125
+383c5e2dae4719b8ffb892efc5efb1486c20719d,2026-07-06T21:49:31-07:00,2026-07-06T21:49:31-07:00,JaxFry,False,local,Phase 1: auth & security,12,417,249
+b6e629e77acad9712960bc88987c252391594a73,2026-07-06T21:55:55-07:00,2026-07-06T21:55:55-07:00,JaxFry,False,local,Phase 2: ingestion pipeline,5,220,54
+df031c2c61f5b6f8a81e8e42c66101c38f2f0ef8,2026-07-06T21:59:38-07:00,2026-07-06T21:59:38-07:00,JaxFry,False,local,Phase 3: processing pipeline (sessionizer + scheduler),3,203,2
+238221f4f9135d0d30a7e1a58275f88a0e53530f,2026-07-06T22:01:45-07:00,2026-07-06T22:01:45-07:00,JaxFry,False,local,"Phase 4: AI enrichment (LiteLLM, timeline, summarizer, prompt seed, cache)",6,578,1
+2b05c11b90bc584460e37d8ea211c8e178e343d7,2026-07-06T22:02:37-07:00,2026-07-06T22:02:37-07:00,JaxFry,False,local,"Phase 5: API layer (timeline, summaries, admin endpoints)",4,228,358
+d2e5d49663b3add1e55e1bb1abfef72f860873ae,2026-07-06T22:05:29-07:00,2026-07-06T22:05:29-07:00,JaxFry,False,local,"Phase 6: client refactor (packaging, crash recovery, state fix, backoff, processor wiring)",5,169,106
+5c3fb665891ae48c185b8369bf4086c9c28249ff,2026-07-06T22:09:57-07:00,2026-07-06T22:09:57-07:00,JaxFry,False,local,"Phase 7: tests for sessionizer and processing pipeline, fix conftest for SQLite compatibility",3,301,13
+4e8f25ef7d60bbeb6c68f9ccc9065d3a494f4588,2026-08-13T00:01:42-07:00,2026-08-13T00:01:42-07:00,JaxFry,False,local,refactor(server): complete services migration and memory kernel,91,4029,3878
+6ec742e63db38efa73ed78940cfc7a97980b00da,2026-08-13T00:02:06-07:00,2026-08-13T00:02:06-07:00,JaxFry,False,local,feat(memory): add artifact intelligence and hybrid lifetime recall,36,3788,1112
+1a044cf52c3edfe3311356fd61d0142ef2fc718c,2026-08-13T00:02:57-07:00,2026-08-13T00:02:57-07:00,JaxFry,False,local,feat(extensions): add scheduled adapters and document current architecture,13,1033,769
+7c8e4832272db8baaf90ac4fd8932c98fb19b7aa,2026-08-28T18:31:36-07:00,2026-08-28T18:31:36-07:00,JaxFry,False,local,"Pre-wipe checkpoint: full working state of prod-refactor (sources, captures, evidence-backed memory, intelligence, iOS client, web UI)",190,27004,763
+20eeee952da51996bde7042bdf04fda2819428a6,2026-08-29T20:16:11-07:00,2026-08-29T20:16:11-07:00,JaxFry,False,local,chore: purge tracked runtime data and R2 references,1,6,0
+22d42d12852b28a591643bb223a1a095ad182698,2026-08-29T20:36:10-07:00,2026-08-29T20:36:10-07:00,JaxFry,False,local,docs: restore clean continuity report after history rewrite,1,147,0

@@ -16,7 +16,9 @@ from app.services.extraction import extract_event_facts
 from app.services.failures import record_processing_failure
 from app.services.ingestion import supersede_previous_source_events
 from app.services.jobs import complete_job, fail_job, start_job
+from app.services.progress_inference import infer_school_progress_from_event
 from app.services.retrieval import upsert_search_document
+from app.services.school_reconciliation import reconcile_school_observation
 
 logger = get_logger(__name__)
 
@@ -40,6 +42,7 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
         ).scalars().all()
         for event in existing_events:
             await extract_event_facts(session, event)
+            await infer_school_progress_from_event(session, event)
         await session.commit()
         return list(existing_events)
 
@@ -103,6 +106,8 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
         for event in created_events:
             await extract_event_facts(session, event)
             await reconcile_event_commitments(session, event, log)
+            await reconcile_school_observation(session, event, log)
+            await infer_school_progress_from_event(session, event)
             await upsert_search_document(
                 session,
                 source_type="event",

@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.database import engine
 from app.core.logger import get_logger
 from app.services.extension_runtime import poll_extension, poll_source_connection
-from app.workers.files import task_process_file, task_process_file_batch
+from app.workers.files import task_dispatch_workflow_outbox, task_process_file, task_process_file_batch
 from app.workers.process import process_log
 
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
@@ -29,9 +29,7 @@ async def task_normalize_log(ctx, log_id_str: str):
     log_id = UUID(log_id_str)
     logger.info("Worker: Processing log %s", log_id)
 
-    async_session = sessionmaker(
-        engine, class_=AsyncSession, expire_on_commit=False
-    )
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async with async_session() as session:
         try:
@@ -60,5 +58,6 @@ class WorkerSettings:
         task_poll_extension,
         task_process_file,
         task_process_file_batch,
+        task_dispatch_workflow_outbox,
     ]
     redis_settings = RedisSettings.from_dsn(REDIS_URL)

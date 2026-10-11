@@ -13,7 +13,7 @@ Python modular monolith using PostgreSQL/pgvector, FastAPI, SQLModel, ARQ, Redis
 LiteLLM, and Pydantic AI. Database changes, backfills, and compatibility code are
 implementation mechanics inside the upgrade, not a separate product migration.
 
-### Implementation snapshot (2026-08-28)
+### Implementation snapshot (2026-08-31)
 
 The first production-shaped slice of this plan is now implemented. This table is
 the authoritative status summary; the phase descriptions below remain the full
@@ -22,21 +22,20 @@ or a real longitudinal pilot.
 
 | Area | Status | Implemented now | Still required |
 | --- | --- | --- | --- |
-| Explicit ownership | Implemented | Owner identity is carried through raw logs, events, sessions, timeline, summaries, files, commitments, actions, relations, measurements, usage, and recall candidates. Legacy read/search/analytics paths filter before returning candidates. | Run the PostgreSQL backfill against a production copy and inspect quarantined ambiguous rows. |
+| Explicit ownership | Implemented | Owner identity is carried through raw logs, events, sessions, timeline, summaries, files, commitments, actions, relations, measurements, usage, and recall candidates. Legacy read/search/analytics paths filter before returning candidates. The isolated PostgreSQL migration and owner-isolation suite passes. | Inspect quarantined ambiguous legacy rows before upgrading any existing production dataset. |
 | Model harness | Implemented core | Capability roles, compatible deployment selection, fallbacks, timeouts, circuit breaking, versioned cache keys, redacted readiness, per-owner accounting, and optional daily budgets. | Calibrate provider price/capability metadata and add load/concurrency policy from real deployments. |
-| Evidence and claims | Implemented core | Versioned `EvidenceDocument`/`EvidenceSpan`, exact locators, claim/mention/evidence ledgers, deterministic projection claims, dual-write compatibility, derivation lineage, and recall indexing. | Layout-aware Docling fixtures and time/speaker-aligned transcription adapters remain to be integrated and evaluated. |
-| Ontology and identity | Implemented conservative core | A bounded core ontology, compatible manifest contributions, exact owner/type/alias resolution, durable decisions, rejected-pair constraints, and review for ambiguity. | Fuzzy/vector/context candidate generation is intentionally disabled until a labelled precision corpus exists. |
+| Evidence and claims | Implemented core | Versioned `EvidenceDocument`/`EvidenceSpan`, exact locators, claim/mention/evidence ledgers, deterministic projection claims, dual-write compatibility, derivation lineage, recall indexing, layout-aware PDF blocks, media quality states, and an optional WhisperX time/speaker adapter. | Production provider fixtures and real classroom transcription/whiteboard quality evaluation remain release gates. |
+| Ontology and identity | Implemented conservative core | A bounded core ontology, compatible manifest contributions, exact owner/type/alias resolution, durable decisions, rejected-pair constraints, and bounded lexical/semantic/context candidate generation that always requires review. | Calibrate candidate thresholds against a larger labelled real-use corpus; semantic similarity must never auto-merge. |
 | Reconciliation | Implemented core | Owner-scoped corroboration/conflict handling, many-to-many fact evidence, valid-time and knowledge-time queries, grouped review, and coalesced dirty scopes. | Complete source-removal support accounting and projection invalidation for every legacy projection. |
-| Recall and assistant | Implemented core | Owner filtering before lexical/vector ranking, separate span/claim source types, typed query planning, exact evidence/history/coverage tools, deterministic aggregate/action-state tools, typed citations, clause-level citation checks, and a read-only bounded agent. | Version embeddings independently, add evaluated reranking/diversity, and build the complete question-family evaluation set. |
-| Durable stage DAG | Partial | Existing versioned `ProcessingJob` stages, append-only derivation attempts, idempotent keys, ARQ execution, progressive capture state, DLQ, and degradation-safe lexical preservation. | Transactional outbox, per-page/window fan-out, leases/heartbeats, and independent retry of one failed span/window. |
-| Longitudinal consolidation | Schema only | `MemorySummary` and `DirtyScope` persistence contracts exist. | Summary generation is deliberately deferred; no free-running background agent has been added. |
-| Evaluation and pilot | Partial | Unit/integration ownership, grounding, identity, reconciliation, query-planning, citation, and migration checks exist. | PostgreSQL/pgvector execution, fixture corpora, quality thresholds, cost/load tests, and several weeks of messy real use remain release gates. |
+| Recall and assistant | Implemented core | Owner filtering before lexical/vector ranking, separate span/claim source types, typed query planning, exact evidence/history/coverage tools, deterministic aggregate/action-state tools, typed citations, clause-level citation checks, independently versioned embeddings, deterministic reranking/diversity, and a read-only bounded agent. | Build and maintain the complete question-family evaluation set against real user-approved fixtures. |
+| Durable stage DAG | Implemented core | Versioned `ProcessingJob` stages, transactional outbox dispatch, leases/heartbeats, append-only derivation attempts, idempotent keys, per-span fan-out, independently retryable span jobs, ARQ execution, progressive capture state, DLQ, and degradation-safe lexical preservation. Admin readiness exposes queue, lease, outbox, DLQ, storage, source, and budget state. | Calibrate alert thresholds under production load. |
+| Longitudinal consolidation | Implemented core | `MemorySummary` and `DirtyScope` persistence contracts plus a bounded deterministic consumer that produces evidence-linked, superseding summary projections. | Add model-written synthesis only after an evaluation corpus and policy thresholds exist; no free-running background agent has been added. |
+| Evaluation and pilot | Partial | Unit/integration ownership, grounding, identity, reconciliation, query-planning, citation, migrations, School extraction thresholds, PostgreSQL/pgvector, Redis, backup/restore, provider degradation, web production build, dependency audit, and Swift syntax gates pass. | Signed-device reliability, real provider data, expanded consented multimodal/assistant corpora, load/cost calibration, and a controlled real school pilot remain release gates. |
 
-Migrations `013`–`017` introduce the new evidence/claim/lineage records and carry
-explicit ownership through memory and recall. They form one Alembic head and
-compile for PostgreSQL. A live PostgreSQL upgrade is still required before a
-production deployment because a local database service was not available during
-this implementation pass.
+Migrations `013`–`027` form one Alembic head. An isolated PostgreSQL/pgvector
+database has upgraded from zero to `027`, and the complete PostgreSQL suite has
+passed. Existing deployments must still take a verified backup and inspect their
+own legacy-data migration before upgrading.
 
 The normative product boundaries remain:
 

@@ -92,6 +92,40 @@ struct LocalVaultTests {
         #expect(await vault.snapshot().signals.count == 1)
     }
 
+    @Test func classBundleChildrenKeepOneIdentityAndTimelineOffsetsAcrossRelaunch() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.deletingLastPathComponent().appendingPathComponent("class-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: source) }
+        try Data("class evidence".utf8).write(to: source)
+        let key = SymmetricKey(size: .bits256)
+        let bundleID = UUID()
+        let vault = LocalVault(rootURL: root, encryptionKey: key)
+
+        _ = try await vault.preserveArtifact(
+            sourceURL: source,
+            kind: .audio,
+            mimeType: "audio/mp4",
+            intent: "class_capture",
+            context: ["bundle_role": "audio_segment", "bundle_sequence": "0", "offset_seconds": "0"],
+            captureID: bundleID
+        )
+        _ = try await vault.preserveArtifact(
+            sourceURL: source,
+            kind: .photo,
+            mimeType: "image/jpeg",
+            intent: "class_capture",
+            context: ["bundle_role": "class_photo", "bundle_sequence": "1", "offset_seconds": "125"],
+            captureID: bundleID
+        )
+
+        let reopened = LocalVault(rootURL: root, encryptionKey: key)
+        let artifacts = await reopened.snapshot().artifacts
+        #expect(artifacts.count == 2)
+        #expect(artifacts.allSatisfy { $0.captureID == bundleID })
+        #expect(Set(artifacts.compactMap { $0.context["offset_seconds"] }) == Set(["0", "125"]))
+    }
+
     private func temporaryRoot() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("LifeLogVaultTests-\(UUID().uuidString)")
     }

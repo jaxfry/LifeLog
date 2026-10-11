@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 90
     SOURCE_SECRET_KEY: str | None = None
+    SOURCE_SECRET_PREVIOUS_KEYS: str = ""
 
     # CORS
     ALLOWED_HOSTS: str = "localhost,127.0.0.1"
@@ -64,6 +65,10 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSIONS: int = 768
     RERANK_MODEL: str | None = None
     TRANSCRIPTION_MODEL: str = "whisper-1"
+    TRANSCRIPTION_BACKEND: str = "provider"
+    WHISPERX_MODEL: str = "small"
+    WHISPERX_DEVICE: str = "cpu"
+    WHISPERX_DIARIZATION_TOKEN: str | None = None
     HACK_CLUB_AI_BASE_URL: str = "https://ai.hackclub.com/proxy/v1"
     ASSISTANT_MAX_REQUESTS: int = 12
     ASSISTANT_MAX_TOOL_CALLS: int = 8

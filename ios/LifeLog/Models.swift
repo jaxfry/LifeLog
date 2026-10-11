@@ -33,6 +33,11 @@ enum QueueState: String, Codable, Sendable {
     case failed
 }
 
+struct ExportedCapture: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 struct BufferedSignal: Identifiable, Codable, Sendable, Hashable {
     let id: UUID
     let kind: SignalKind
@@ -112,6 +117,350 @@ struct BufferedArtifact: Identifiable, Codable, Sendable, Hashable {
     var nextAttemptAt: Date?
     var lastError: String?
     var redactionAudit: [String]
+}
+
+struct ActiveClassCapture: Codable, Sendable, Equatable {
+    let bundleID: UUID
+    let courseSectionID: UUID
+    let classMeetingID: UUID?
+    let courseName: String
+    let startedAt: Date
+
+    var elapsed: TimeInterval { Date().timeIntervalSince(startedAt) }
+}
+
+struct SchoolCourse: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let displayName: String
+    let code: String?
+    let room: String?
+    let color: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, code, room, color
+        case displayName = "display_name"
+    }
+}
+
+struct SchoolTerm: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let name: String
+    let timezone: String
+    let startsOn: String
+    let endsOn: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, timezone
+        case startsOn = "starts_on"
+        case endsOn = "ends_on"
+    }
+}
+
+struct SchoolCommitment: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let title: String
+    let description: String?
+    let status: String
+    let dueAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, status
+        case dueAt = "due_at"
+    }
+}
+
+struct SchoolWork: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let kind: String
+    let estimateMinMinutes: Int?
+    let estimateMaxMinutes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind
+        case estimateMinMinutes = "estimate_min_minutes"
+        case estimateMaxMinutes = "estimate_max_minutes"
+    }
+}
+
+struct SchoolWorkItem: Codable, Sendable, Hashable, Identifiable {
+    let academicWork: SchoolWork
+    let commitment: SchoolCommitment
+    let course: SchoolCourse
+    let isOverdue: Bool
+
+    var id: UUID { academicWork.id }
+
+    enum CodingKeys: String, CodingKey {
+        case commitment, course
+        case academicWork = "academic_work"
+        case isOverdue = "is_overdue"
+    }
+}
+
+struct SchoolClassMeeting: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let courseSectionID: UUID
+    let scheduledStartAt: Date
+    let scheduledEndAt: Date?
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, status
+        case courseSectionID = "course_section_id"
+        case scheduledStartAt = "scheduled_start_at"
+        case scheduledEndAt = "scheduled_end_at"
+    }
+}
+
+struct SchoolToday: Codable, Sendable {
+    let generatedAt: Date
+    let nextMeeting: SchoolClassMeeting?
+    let upcomingMeetings: [SchoolClassMeeting]
+    let openWork: [SchoolWorkItem]
+    let overdueCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case generatedAt = "generated_at"
+        case nextMeeting = "next_meeting"
+        case upcomingMeetings = "upcoming_meetings"
+        case openWork = "open_work"
+        case overdueCount = "overdue_count"
+    }
+}
+
+struct SchoolEvidenceSpan: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let text: String
+    let pageNumber: Int?
+    let startSeconds: Double?
+    let endSeconds: Double?
+    let speakerLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, text
+        case pageNumber = "page_number"
+        case startSeconds = "start_seconds"
+        case endSeconds = "end_seconds"
+        case speakerLabel = "speaker_label"
+    }
+}
+
+struct SchoolProgressEntry: Identifiable, Codable, Sendable {
+    let id: UUID
+    let amount: Double
+    let unit: String
+    let note: String?
+    let origin: String?
+    let confirmationState: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, amount, unit, note, origin
+        case confirmationState = "confirmation_state"
+    }
+}
+
+struct SchoolBreakdownItem: Identifiable, Codable, Sendable {
+    let id: UUID
+    let title: String
+    let estimatedMinutes: Int
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, status
+        case estimatedMinutes = "estimated_minutes"
+    }
+}
+
+struct SchoolPlanBlock: Identifiable, Codable, Sendable {
+    let id: UUID
+    let startAt: Date
+    let endAt: Date
+    let status: String
+    let rationale: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, status, rationale
+        case startAt = "start_at"
+        case endAt = "end_at"
+    }
+}
+
+struct SchoolSubmissionState: Identifiable, Codable, Sendable {
+    let id: UUID
+    let state: String
+    let observedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id, state
+        case observedAt = "observed_at"
+    }
+}
+
+struct SchoolWorkDetail: Codable, Sendable {
+    let academicWork: SchoolWork
+    let commitment: SchoolCommitment
+    let course: SchoolCourse
+    let submissionHistory: [SchoolSubmissionState]
+    let progress: [SchoolProgressEntry]
+    let breakdown: [SchoolBreakdownItem]
+    let planBlocks: [SchoolPlanBlock]
+    let evidenceSpan: SchoolEvidenceSpan?
+
+    enum CodingKeys: String, CodingKey {
+        case commitment, course, progress, breakdown
+        case academicWork = "academic_work"
+        case submissionHistory = "submission_history"
+        case planBlocks = "plan_blocks"
+        case evidenceSpan = "evidence_span"
+    }
+}
+
+struct SchoolCaptureStatus: Codable, Sendable {
+    let id: UUID
+    let status: String
+}
+
+struct SchoolAttachmentStatus: Identifiable, Codable, Sendable {
+    let id: UUID
+    let filename: String
+    let mimeType: String
+    let processingStatus: String
+    let processingError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename
+        case mimeType = "mime_type"
+        case processingStatus = "processing_status"
+        case processingError = "processing_error"
+    }
+}
+
+struct SchoolEvidenceChunk: Identifiable, Codable, Sendable {
+    let id: UUID
+    let content: String
+    let contentType: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, content
+        case contentType = "content_type"
+    }
+}
+
+struct SchoolClassChunk: Codable, Sendable, Identifiable {
+    let chunk: SchoolEvidenceChunk
+    let evidenceSpan: SchoolEvidenceSpan?
+    var id: UUID { chunk.id }
+
+    enum CodingKeys: String, CodingKey {
+        case chunk
+        case evidenceSpan = "evidence_span"
+    }
+}
+
+struct SchoolClassArtifactLink: Codable, Sendable {
+    let role: String
+    let offsetMilliseconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case offsetMilliseconds = "offset_ms"
+    }
+}
+
+struct SchoolClassArtifact: Codable, Sendable, Identifiable {
+    let link: SchoolClassArtifactLink
+    let attachment: SchoolAttachmentStatus
+    let chunks: [SchoolClassChunk]
+    var id: UUID { attachment.id }
+}
+
+struct SchoolReadinessCapability: Identifiable, Codable, Sendable {
+    let key: String
+    let label: String
+    let status: String
+    let detail: String
+    var id: String { key }
+}
+
+struct SchoolReadiness: Codable, Sendable {
+    let status: String
+    let capabilities: [SchoolReadinessCapability]
+}
+
+struct SchoolLearningObjective: Identifiable, Codable, Sendable {
+    let id: UUID
+    let description: String
+}
+
+struct SchoolClassSummary: Identifiable, Codable, Sendable {
+    let id: UUID
+    let summaryText: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case summaryText = "summary_text"
+    }
+}
+
+struct SchoolClassDetail: Codable, Sendable {
+    let meeting: SchoolClassMeeting
+    let course: SchoolCourse?
+    let capture: SchoolCaptureStatus?
+    let artifacts: [SchoolClassArtifact]
+    let summary: SchoolClassSummary?
+    let learningObjectives: [SchoolLearningObjective]
+
+    enum CodingKeys: String, CodingKey {
+        case meeting, course, capture, artifacts, summary
+        case learningObjectives = "learning_objectives"
+    }
+}
+
+struct SchoolFocusSession: Identifiable, Codable, Sendable {
+    let id: UUID
+    let commitmentID: UUID
+    let startedAt: Date
+    let plannedMinutes: Int?
+    let status: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, status
+        case commitmentID = "commitment_id"
+        case startedAt = "started_at"
+        case plannedMinutes = "planned_minutes"
+    }
+}
+
+struct LifeLogNotification: Identifiable, Codable, Sendable {
+    let id: UUID
+    let kind: String
+    let title: String
+    let body: String?
+    let scheduledFor: Date
+    let status: String
+    let deepLink: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, body, status
+        case scheduledFor = "scheduled_for"
+        case deepLink = "deep_link"
+    }
+}
+
+struct SchoolReviewItem: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let kind: String
+    let title: String
+    let summary: String?
+    let consequential: Bool
+    let priority: String
+    let status: String
+    let choices: [SchoolReviewChoice]
+}
+
+struct SchoolReviewChoice: Codable, Sendable, Hashable {
+    let id: String
+    let label: String
 }
 
 struct VaultSnapshot: Sendable {

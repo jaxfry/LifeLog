@@ -64,11 +64,19 @@ private struct UploadSessionBody: Encodable {
     let filename: String
     let mimeType: String
     let totalBytes: Int64
+    let role: String
+    let sequence: Int?
+    let occurredAt: Date
+    let offsetMilliseconds: Int?
+    let metadata: [String: String]
 
     enum CodingKeys: String, CodingKey {
         case filename
         case mimeType = "mime_type"
         case totalBytes = "total_bytes"
+        case role, sequence, metadata
+        case occurredAt = "occurred_at"
+        case offsetMilliseconds = "offset_ms"
     }
 }
 
@@ -132,7 +140,12 @@ struct LifeLogAPI: Sendable {
         let body = UploadSessionBody(
             filename: artifact.originalFilename,
             mimeType: artifact.mimeType,
-            totalBytes: artifact.byteCount
+            totalBytes: artifact.byteCount,
+            role: artifact.context["bundle_role"] ?? (artifact.kind == .audio ? "audio_segment" : "original"),
+            sequence: Int(artifact.context["bundle_sequence"] ?? artifact.context["segment_index"] ?? ""),
+            occurredAt: artifact.createdAt,
+            offsetMilliseconds: artifact.context["offset_seconds"].flatMap(Double.init).map { Int($0 * 1_000) },
+            metadata: artifact.context
         )
         let request = try request(
             path: "/api/v1/captures/\(captureID)/uploads",
@@ -173,6 +186,38 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
+    func excludeCapture(_ captureID: UUID) async throws {
+        struct Body: Encodable {
+            let excluded = true
+            let process = false
+            let keepLocal = true
+            enum CodingKeys: String, CodingKey {
+                case excluded, process
+                case keepLocal = "keep_local"
+            }
+        }
+        let request = try request(
+            path: "/api/v1/captures/\(captureID)/privacy",
+            method: "PATCH",
+            body: Body()
+        )
+        _ = try await perform(request)
+    }
+
+    func deleteCapture(_ captureID: UUID) async throws {
+        let request = try request(path: "/api/v1/captures/\(captureID)", method: "DELETE")
+        _ = try await perform(request)
+    }
+
+    func exportCapture(_ captureID: UUID) async throws -> URL {
+        let request = try request(path: "/api/v1/captures/\(captureID)/export", method: "GET")
+        let data = try await perform(request)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lifelog-capture-\(captureID).zip")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
     func uploadRequest(captureID: UUID, uploadID: UUID, offset: Int64) throws -> URLRequest {
         var request = try request(
             path: "/api/v1/captures/\(captureID)/uploads/\(uploadID)",
@@ -202,6 +247,305 @@ struct LifeLogAPI: Sendable {
         return try decoder.decode(ChatResponse.self, from: try await perform(request)).response
     }
 
+    func schoolToday() async throws -> SchoolToday {
+        let request = try authenticatedRequest(path: "/api/v1/school/today", method: "GET")
+        return try decoder.decode(SchoolToday.self, from: try await perform(request))
+    }
+
+    func schoolReadiness() async throws -> SchoolReadiness {
+        let request = try authenticatedRequest(path: "/api/v1/school/readiness", method: "GET")
+        return try decoder.decode(SchoolReadiness.self, from: try await perform(request))
+    }
+
+    func schoolTerms() async throws -> [SchoolTerm] {
+        let request = try authenticatedRequest(path: "/api/v1/school/terms", method: "GET")
+        return try decoder.decode([SchoolTerm].self, from: try await perform(request))
+    }
+
+    func setupSchool(
+        name: String,
+        startsOn: String,
+        endsOn: String,
+        recordingPermissionAcknowledged: Bool
+    ) async throws -> SchoolTerm {
+        struct TermData: Encodable {
+            let recordingPermissionAcknowledged: Bool
+            enum CodingKeys: String, CodingKey {
+                case recordingPermissionAcknowledged = "recording_permission_acknowledged"
+            }
+        }
+        struct Body: Encodable {
+            let name: String
+            let timezone: String
+            let startsOn: String
+            let endsOn: String
+            let data: TermData
+            enum CodingKeys: String, CodingKey {
+                case name, timezone, data
+                case startsOn = "starts_on"
+                case endsOn = "ends_on"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/school/setup", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(
+                name: name,
+                timezone: TimeZone.current.identifier,
+                startsOn: startsOn,
+                endsOn: endsOn,
+                data: TermData(recordingPermissionAcknowledged: recordingPermissionAcknowledged)
+            )
+        )
+        return try decoder.decode(SchoolTerm.self, from: try await perform(request))
+    }
+
+    func saveSchoolPlanningProfile(capacityMinutes: Int, quietStart: String, quietEnd: String) async throws {
+        struct Body: Encodable {
+            let timezone: String
+            let dailyCapacityMinutes: [String: Int]
+            let preferredBlockMinutes = [5, 15, 25]
+            let bufferDays = 1
+            let quietHours: [String: String]
+            enum CodingKeys: String, CodingKey {
+                case timezone
+                case dailyCapacityMinutes = "daily_capacity_minutes"
+                case preferredBlockMinutes = "preferred_block_minutes"
+                case bufferDays = "buffer_days"
+                case quietHours = "quiet_hours"
+            }
+        }
+        let schoolDays = Dictionary(
+            uniqueKeysWithValues: ["monday", "tuesday", "wednesday", "thursday", "friday"]
+                .map { ($0, capacityMinutes) }
+        )
+        var request = try authenticatedRequest(path: "/api/v1/planning/profile", method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(
+                timezone: TimeZone.current.identifier,
+                dailyCapacityMinutes: schoolDays,
+                quietHours: ["start": quietStart, "end": quietEnd]
+            )
+        )
+        _ = try await perform(request)
+    }
+
+    func downloadFile(_ id: UUID, filename: String) async throws -> URL {
+        let request = try authenticatedRequest(path: "/api/v1/files/\(id)/download", method: "GET")
+        let data = try await perform(request)
+        let safeName = filename.replacingOccurrences(of: "/", with: "-")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lifelog-\(id)-\(safeName)")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    func createSchoolCourse(termID: UUID, name: String, code: String, room: String) async throws -> SchoolCourse {
+        struct Body: Encodable {
+            let termID: UUID
+            let displayName: String
+            let code: String?
+            let room: String?
+            enum CodingKeys: String, CodingKey {
+                case code, room
+                case termID = "term_id"
+                case displayName = "display_name"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/school/courses", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(
+                termID: termID,
+                displayName: name,
+                code: code.isEmpty ? nil : code,
+                room: room.isEmpty ? nil : room
+            )
+        )
+        return try decoder.decode(SchoolCourse.self, from: try await perform(request))
+    }
+
+    func createSchoolWork(
+        courseID: UUID,
+        title: String,
+        kind: String,
+        dueAt: Date?,
+        estimateMinutes: Int?
+    ) async throws -> SchoolWorkItem {
+        struct Body: Encodable {
+            let courseSectionID: UUID
+            let title: String
+            let kind: String
+            let dueAt: Date?
+            let estimateMinMinutes: Int?
+            let estimateMaxMinutes: Int?
+            enum CodingKeys: String, CodingKey {
+                case title, kind
+                case courseSectionID = "course_section_id"
+                case dueAt = "due_at"
+                case estimateMinMinutes = "estimate_min_minutes"
+                case estimateMaxMinutes = "estimate_max_minutes"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/school/work", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(
+                courseSectionID: courseID,
+                title: title,
+                kind: kind,
+                dueAt: dueAt,
+                estimateMinMinutes: estimateMinutes,
+                estimateMaxMinutes: estimateMinutes
+            )
+        )
+        return try decoder.decode(SchoolWorkItem.self, from: try await perform(request))
+    }
+
+    func createMeetingPattern(
+        courseID: UUID,
+        weekday: Int,
+        startsAt: String,
+        endsAt: String,
+        effectiveFrom: String,
+        effectiveUntil: String
+    ) async throws {
+        struct Body: Encodable {
+            let weekday: Int
+            let startsAt: String
+            let endsAt: String
+            let effectiveFrom: String
+            let effectiveUntil: String
+            enum CodingKeys: String, CodingKey {
+                case weekday
+                case startsAt = "starts_at"
+                case endsAt = "ends_at"
+                case effectiveFrom = "effective_from"
+                case effectiveUntil = "effective_until"
+            }
+        }
+        var request = try authenticatedRequest(
+            path: "/api/v1/school/courses/\(courseID)/meeting-patterns",
+            method: "POST"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(
+                weekday: weekday,
+                startsAt: startsAt,
+                endsAt: endsAt,
+                effectiveFrom: effectiveFrom,
+                effectiveUntil: effectiveUntil
+            )
+        )
+        _ = try await perform(request)
+    }
+
+    func schoolCourses() async throws -> [SchoolCourse] {
+        let request = try authenticatedRequest(path: "/api/v1/school/courses", method: "GET")
+        return try decoder.decode([SchoolCourse].self, from: try await perform(request))
+    }
+
+    func schoolWorkDetail(_ id: UUID) async throws -> SchoolWorkDetail {
+        let request = try authenticatedRequest(path: "/api/v1/school/work/\(id)", method: "GET")
+        return try decoder.decode(SchoolWorkDetail.self, from: try await perform(request))
+    }
+
+    func schoolClassDetail(_ id: UUID) async throws -> SchoolClassDetail {
+        let request = try authenticatedRequest(path: "/api/v1/school/meetings/\(id)", method: "GET")
+        return try decoder.decode(SchoolClassDetail.self, from: try await perform(request))
+    }
+
+    func addSchoolBreakdownItem(commitmentID: UUID, title: String, minutes: Int = 15) async throws {
+        struct Body: Encodable {
+            let title: String
+            let estimatedMinutes: Int
+            enum CodingKeys: String, CodingKey {
+                case title
+                case estimatedMinutes = "estimated_minutes"
+            }
+        }
+        var request = try authenticatedRequest(
+            path: "/api/v1/commitments/\(commitmentID)/breakdown",
+            method: "POST"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(title: title, estimatedMinutes: minutes))
+        _ = try await perform(request)
+    }
+
+    func pendingReviews() async throws -> [SchoolReviewItem] {
+        let request = try authenticatedRequest(path: "/api/v1/inbox?status=pending", method: "GET")
+        return try decoder.decode([SchoolReviewItem].self, from: try await perform(request))
+    }
+
+    func decideReview(_ id: UUID, decision: String) async throws {
+        struct Body: Encodable {
+            let decision: String
+            let value: [String: String] = [:]
+        }
+        var request = try authenticatedRequest(path: "/api/v1/inbox/\(id)/decision", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(decision: decision))
+        _ = try await perform(request)
+    }
+
+    func completeSchoolCommitment(_ id: UUID) async throws {
+        struct Update: Encodable { let status = "completed" }
+        var request = try authenticatedRequest(path: "/api/v1/commitments/\(id)", method: "PATCH")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Update())
+        _ = try await perform(request)
+    }
+
+    func startSchoolFocus(commitmentID: UUID, plannedMinutes: Int = 25) async throws -> SchoolFocusSession {
+        struct Body: Encodable {
+            let commitmentID: UUID
+            let plannedMinutes: Int
+            enum CodingKeys: String, CodingKey {
+                case commitmentID = "commitment_id"
+                case plannedMinutes = "planned_minutes"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/focus/start", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(commitmentID: commitmentID, plannedMinutes: plannedMinutes))
+        return try decoder.decode(SchoolFocusSession.self, from: try await perform(request))
+    }
+
+    func finishSchoolFocus(
+        _ id: UUID,
+        status: String = "completed",
+        completeCommitment: Bool = false
+    ) async throws -> SchoolFocusSession {
+        struct Body: Encodable {
+            let status: String
+            let completeCommitment: Bool
+            enum CodingKeys: String, CodingKey {
+                case status
+                case completeCommitment = "complete_commitment"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/focus/\(id)/finish", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(status: status, completeCommitment: completeCommitment))
+        return try decoder.decode(SchoolFocusSession.self, from: try await perform(request))
+    }
+
+    func pendingNotifications() async throws -> [LifeLogNotification] {
+        let request = try authenticatedRequest(path: "/api/v1/notifications", method: "GET")
+        return try decoder.decode([LifeLogNotification].self, from: try await perform(request))
+    }
+
+    func acknowledgeNotification(_ id: UUID) async throws {
+        let request = try authenticatedRequest(
+            path: "/api/v1/notifications/\(id)/delivered",
+            method: "POST"
+        )
+        _ = try await perform(request)
+    }
+
     private var encoder: JSONEncoder {
         let value = JSONEncoder()
         value.dateEncodingStrategy = .iso8601
@@ -221,6 +565,15 @@ struct LifeLogAPI: Sendable {
         request.timeoutInterval = 60
         request.setValue(configuration.deviceAPIKey, forHTTPHeaderField: "X-API-Key")
         return request
+    }
+
+    private func authenticatedRequest(path: String, method: String) throws -> URLRequest {
+        guard !configuration.bearerToken.isEmpty else {
+            throw APIError.message("Add an account token in Settings to use School.")
+        }
+        var value = try request(path: path, method: method)
+        value.setValue("Bearer \(configuration.bearerToken)", forHTTPHeaderField: "Authorization")
+        return value
     }
 
     private func request<T: Encodable>(path: String, method: String, body: T) throws -> URLRequest {

@@ -20,7 +20,7 @@ from app.models.context import ReviewItem
 from app.models.evidence import EvidenceSpan
 from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
 from app.models.kernel import Entity, Relation
-from app.services.ai import call_llm, transcribe_audio
+from app.services.ai import call_llm
 from app.services.claims import (
     link_claim_projection,
     mark_mention_resolved,
@@ -34,6 +34,7 @@ from app.services.evidence import ensure_artifact_evidence
 from app.services.inbox import upsert_review_item
 from app.services.jobs import complete_job, fail_job, refresh_capture_status, skip_job, start_job
 from app.services.kernel import create_entity, create_relation, get_current_entity_by_name
+from app.services.media import extract_pdf_layout, transcribe_media
 from app.services.model_router import ModelRole
 from app.services.reconciliation import reconcile_claim
 from app.services.retrieval import upsert_search_document
@@ -94,10 +95,10 @@ async def process_artifact(
 ) -> FileAttachment:
     """Extract, chunk, and semantically enrich an attachment as one durable job."""
     attachment = (
-        await session.execute(
-            select(FileAttachment).where(FileAttachment.id == file_id).with_for_update()
-        )
-    ).scalars().first()
+        (await session.execute(select(FileAttachment).where(FileAttachment.id == file_id).with_for_update()))
+        .scalars()
+        .first()
+    )
     if attachment is None:
         raise ValueError(f"file {file_id} does not exist")
     if attachment.processing_status == "ready" and not force:
@@ -109,10 +110,10 @@ async def process_artifact(
         attachment.processing_version += 1
     version = attachment.processing_version
     capture_link = (
-        await session.execute(
-            select(CaptureArtifact).where(CaptureArtifact.file_id == attachment.id).limit(1)
-        )
-    ).scalars().first()
+        (await session.execute(select(CaptureArtifact).where(CaptureArtifact.file_id == attachment.id).limit(1)))
+        .scalars()
+        .first()
+    )
     capture_id = capture_link.capture_id if capture_link else None
     extraction_job = await start_job(
         session,
@@ -143,12 +144,16 @@ async def process_artifact(
         .values(is_superseded=True, invalidated_at=_utcnow())
     )
     suggested_commitments = (
-        await session.execute(
-            select(Commitment)
-            .where(Commitment.source_file_id == attachment.id)
-            .where(Commitment.status == "suggested")
+        (
+            await session.execute(
+                select(Commitment)
+                .where(Commitment.source_file_id == attachment.id)
+                .where(Commitment.status == "suggested")
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for commitment in suggested_commitments:
         commitment.status = "cancelled"
         commitment.updated_at = _utcnow()
@@ -173,9 +178,7 @@ async def process_artifact(
         capture = await session.get(Capture, capture_id) if capture_id else None
         evidence_spans: dict[uuid.UUID, EvidenceSpan] = {}
         evidence_owner_id = (
-            capture.user_id
-            if capture is not None and capture.user_id is not None
-            else attachment.owner_user_id
+            capture.user_id if capture is not None and capture.user_id is not None else attachment.owner_user_id
         )
         if evidence_owner_id is not None:
             derivation_run, derivation_attempt, should_run = await start_derivation(
@@ -211,6 +214,13 @@ async def process_artifact(
                         "evidence_span_ids": [str(span.id) for span in evidence_spans.values()],
                     },
                 )
+            await record_extraction_quality(
+                session,
+                owner_user_id=evidence_owner_id,
+                attachment=attachment,
+                capture_id=capture.id if capture else None,
+                blocks=extracted,
+            )
         for chunk in chunks:
             await copy_context(
                 session,
@@ -243,6 +253,37 @@ async def process_artifact(
             capture_id=capture_id,
         )
         active_job = classification_job
+        if _only_status_chunks(chunks):
+            await complete_job(
+                session,
+                classification_job,
+                output_refs={"label": "unreadable_media", "quality_state": "unusable"},
+            )
+            memory_job = await start_job(
+                session,
+                target_type="file_attachment",
+                target_id=attachment.id,
+                stage="memory_enrichment",
+                processor="core.artifact_memory",
+                processor_version=str(MEMORY_EXTRACTION_VERSION),
+                input_version=version,
+                capture_id=capture_id,
+            )
+            await skip_job(session, memory_job, "No usable extracted content")
+            attachment.is_processed = True
+            attachment.processing_status = "ready"
+            attachment.processing_error = "Original preserved; no usable text or speech was extracted."
+            attachment.processed_at = _utcnow()
+            attachment.updated_at = _utcnow()
+            session.add(attachment)
+            if capture_id is not None:
+                await session.flush()
+                from app.services.school_recaps import maybe_generate_class_recap
+
+                await maybe_generate_class_recap(session, capture)
+                await refresh_capture_status(session, capture_id)
+            await session.flush()
+            return attachment
         classification = await classify_artifact(session, capture_id, attachment, chunks)
         await complete_job(session, classification_job, output_refs=classification)
         memory_job = await start_job(
@@ -271,9 +312,7 @@ async def process_artifact(
                     "locator": chunk.locator,
                     "content_type": chunk.content_type,
                     "owner_user_id": (
-                        str(capture.user_id)
-                        if capture is not None and capture.user_id is not None
-                        else None
+                        str(capture.user_id) if capture is not None and capture.user_id is not None else None
                     ),
                 },
             )
@@ -302,14 +341,58 @@ async def process_artifact(
             await complete_job(session, memory_job)
 
         if capture is not None and capture.user_id is not None:
+            course_id_value = (capture.context_hints or {}).get("course_section_id")
+            if course_id_value:
+                academic_job = await start_job(
+                    session,
+                    target_type="file_attachment",
+                    target_id=attachment.id,
+                    stage="academic_extraction",
+                    processor="school.academic_extraction",
+                    processor_version="1",
+                    input_version=version,
+                    capture_id=capture.id,
+                )
+                active_job = academic_job
+                try:
+                    from app.models.school import AcademicTerm, CourseSection
+                    from app.services.academic_extraction import extract_academic_memory
+
+                    course = await session.get(CourseSection, uuid.UUID(str(course_id_value)))
+                    if course is None or course.owner_user_id != capture.user_id:
+                        raise ValueError("Capture references an unavailable course")
+                    term = await session.get(AcademicTerm, course.term_id)
+                    created = await extract_academic_memory(
+                        session,
+                        owner_user_id=capture.user_id,
+                        attachment=attachment,
+                        course=course,
+                        chunks=chunks,
+                        evidence_spans=evidence_spans,
+                        timezone=term.timezone if term is not None else capture.timezone or "UTC",
+                    )
+                    await complete_job(
+                        session,
+                        academic_job,
+                        output_refs={"review_items_created": created},
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    logger.warning("Academic extraction unavailable for file %s: %s", attachment.id, exc)
+                    await skip_job(session, academic_job, exc)
+
+        if capture is not None and capture.user_id is not None:
             pending_proposals = (
-                await session.execute(
-                    select(MemoryProposal).where(
-                        MemoryProposal.file_id == attachment.id,
-                        MemoryProposal.status == "pending",
+                (
+                    await session.execute(
+                        select(MemoryProposal).where(
+                            MemoryProposal.file_id == attachment.id,
+                            MemoryProposal.status == "pending",
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             for proposal in pending_proposals:
                 await upsert_review_item(
                     session,
@@ -334,6 +417,10 @@ async def process_artifact(
         attachment.updated_at = _utcnow()
         session.add(attachment)
         if capture_id is not None:
+            await session.flush()
+            from app.services.school_recaps import maybe_generate_class_recap
+
+            await maybe_generate_class_recap(session, capture)
             await refresh_capture_status(session, capture_id)
         await session.flush()
         return attachment
@@ -415,47 +502,69 @@ async def extract_content(
     if not file_path.exists():
         raise ValueError("stored artifact is missing")
     if mime_type == "application/pdf":
-        from pypdf import PdfReader
-
-        blocks = []
-        empty_pages = []
-        for page_number, page in enumerate(PdfReader(file_path).pages, start=1):
-            text = (page.extract_text() or "").strip()
-            if text:
-                blocks.append((text, "document_text", {"page": page_number}))
-            else:
-                empty_pages.append(page_number)
+        blocks = await extract_pdf_layout(file_path)
+        pages_with_text = {int(block[2]["page"]) for block in blocks if block[2].get("page")}
+        try:
+            import pymupdf
+        except ImportError:
+            pymupdf = None
+        if pymupdf is None:
+            empty_pages = []
+        else:
+            with pymupdf.open(file_path) as document:
+                empty_pages = [index + 1 for index in range(len(document)) if index + 1 not in pages_with_text]
         if empty_pages:
             try:
-                import pymupdf
+                with pymupdf.open(file_path) as document:
+                    for page_number in empty_pages:
+                        pixmap = document[page_number - 1].get_pixmap(
+                            matrix=pymupdf.Matrix(2, 2),
+                            alpha=False,
+                        )
+                        image_data = base64.b64encode(pixmap.tobytes("jpeg")).decode("ascii")
+                        text = await _ocr_image(
+                            session,
+                            image_data,
+                            "image/jpeg",
+                            f"{filename} page {page_number}",
+                            source_file_id,
+                        )
+                        quality = _ocr_quality(text)
+                        blocks.append(
+                            (
+                                text or "[No legible text was extracted from this page.]",
+                                "ocr" if text else "ocr_status",
+                                {
+                                    "page": page_number,
+                                    "parser": "vision_ocr",
+                                    "quality_state": quality,
+                                    "requires_review": quality != "unreviewed",
+                                },
+                            )
+                        )
             except ImportError as exc:
                 raise RuntimeError("PyMuPDF is required to OCR scanned PDF pages") from exc
-            with pymupdf.open(file_path) as document:
-                for page_number in empty_pages:
-                    pixmap = document[page_number - 1].get_pixmap(
-                        matrix=pymupdf.Matrix(2, 2),
-                        alpha=False,
-                    )
-                    image_data = base64.b64encode(pixmap.tobytes("jpeg")).decode("ascii")
-                    text = await _ocr_image(
-                        session,
-                        image_data,
-                        "image/jpeg",
-                        f"{filename} page {page_number}",
-                        source_file_id,
-                    )
-                    if text:
-                        blocks.append((text, "ocr", {"page": page_number}))
         return sorted(blocks, key=lambda block: int(block[2].get("page", 0)))
     if mime_type.startswith("image/"):
         image_data = _process_image(file_path)
         if image_data is None:
             raise ValueError("image could not be decoded")
         text = await _ocr_image(session, image_data, mime_type, filename, source_file_id)
-        return [(text, "ocr", {"page": 1})]
+        quality = _ocr_quality(text)
+        return [
+            (
+                text or "[No legible text was extracted from this image.]",
+                "ocr" if text else "ocr_status",
+                {
+                    "page": 1,
+                    "parser": "vision_ocr",
+                    "quality_state": quality,
+                    "requires_review": quality != "unreviewed",
+                },
+            )
+        ]
     if mime_type.startswith("audio/") or mime_type.startswith("video/"):
-        text = await transcribe_audio(str(file_path))
-        return [(text.strip(), "transcript", {"start_seconds": 0})]
+        return await transcribe_media(file_path)
     try:
         text = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -485,6 +594,64 @@ async def _ocr_image(
         role=ModelRole.VISION,
     )
     return text.strip()
+
+
+def _ocr_quality(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return "unusable"
+    uncertainty_markers = cleaned.casefold().count("[illegible]") + cleaned.casefold().count("[unclear]")
+    if len(cleaned) < 12 or uncertainty_markers * 20 > len(cleaned.split()):
+        return "low"
+    return "unreviewed"
+
+
+def _only_status_chunks(chunks: list[ContentChunk]) -> bool:
+    return bool(chunks) and all(chunk.content_type in {"ocr_status", "transcription_status"} for chunk in chunks)
+
+
+async def record_extraction_quality(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    attachment: FileAttachment,
+    capture_id: uuid.UUID | None,
+    blocks: list[tuple[str, str, dict[str, Any]]],
+) -> str:
+    states = [str(locator.get("quality_state")) for _, _, locator in blocks if locator.get("quality_state")]
+    if "unusable" in states:
+        quality = "unusable"
+    elif "low" in states:
+        quality = "low"
+    elif states:
+        quality = "unreviewed" if "unreviewed" in states else "text_layer"
+    else:
+        quality = "not_applicable"
+    attachment.ai_metadata = {
+        **(attachment.ai_metadata or {}),
+        "extraction_quality": quality,
+        "quality_states": states,
+    }
+    session.add(attachment)
+    if quality in {"low", "unusable"}:
+        await upsert_review_item(
+            session,
+            user_id=owner_user_id,
+            kind="processing_quality",
+            source_type="artifact_quality",
+            source_id=attachment.id,
+            capture_id=capture_id,
+            title=f"Check {attachment.filename}",
+            summary=(
+                "LifeLog could not read this clearly. The original is safe; review it or retry "
+                "processing from the capture."
+            ),
+            payload={"file_id": str(attachment.id), "quality_state": quality},
+            choices=[{"id": "accept", "label": "Keep as is"}],
+            priority="high" if quality == "unusable" else "normal",
+        )
+    await session.flush()
+    return quality
 
 
 async def _persist_chunks(
@@ -583,18 +750,12 @@ async def _persist_and_promote_memory(
         if (
             item.confidence >= threshold
             and (
-                claim_bundle is None
-                or (
-                    mention is not None
-                    and mention.attributes.get("ontology_type_known") is True
-                )
+                claim_bundle is None or (mention is not None and mention.attributes.get("ontology_type_known") is True)
             )
             and _quote_is_grounded(item.evidence_quote, chunk.content)
         ):
             entity_type = mention.entity_type if mention is not None else item.entity_type
-            entity = await get_current_entity_by_name(
-                session, entity_type, item.name, owner_user_id=owner_user_id
-            )
+            entity = await get_current_entity_by_name(session, entity_type, item.name, owner_user_id=owner_user_id)
             if entity is None:
                 entity = await create_entity(
                     session,
@@ -798,26 +959,31 @@ async def retrieve_artifact_context(
     candidates = (await session.execute(statement.limit(100))).scalars().all()
     if terms:
         matched_entities = (
-            await session.execute(
-                select(Entity.id)
-                .where(Entity.is_superseded == False)
-                .where(or_(*(col(Entity.name).ilike(f"%{term}%") for term in terms)))
-                .limit(25)
+            (
+                await session.execute(
+                    select(Entity.id)
+                    .where(Entity.is_superseded == False)
+                    .where(or_(*(col(Entity.name).ilike(f"%{term}%") for term in terms)))
+                    .limit(25)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if matched_entities:
             graph_chunk_ids = (
-                await session.execute(
-                    select(Relation.source_chunk_id)
-                    .where(Relation.is_superseded == False)
-                    .where(Relation.source_chunk_id.is_not(None))
-                    .where(
-                        (Relation.subject_id.in_(matched_entities))
-                        | (Relation.object_id.in_(matched_entities))
+                (
+                    await session.execute(
+                        select(Relation.source_chunk_id)
+                        .where(Relation.is_superseded == False)
+                        .where(Relation.source_chunk_id.is_not(None))
+                        .where((Relation.subject_id.in_(matched_entities)) | (Relation.object_id.in_(matched_entities)))
+                        .limit(50)
                     )
-                    .limit(50)
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             if graph_chunk_ids:
                 candidates.extend(
                     (
@@ -826,7 +992,9 @@ async def retrieve_artifact_context(
                             .where(ContentChunk.id.in_(graph_chunk_ids))
                             .where(ContentChunk.is_superseded == False)
                         )
-                    ).scalars().all()
+                    )
+                    .scalars()
+                    .all()
                 )
     unique_candidates = {chunk.id: chunk for chunk in candidates}
     if area_id is not None:
@@ -883,24 +1051,28 @@ async def review_memory_proposal(
         proposal.decided_at = _utcnow()
         session.add(proposal)
         review_item = (
-            await session.execute(
-                select(ReviewItem).where(
-                    ReviewItem.source_type == "memory_proposal",
-                    ReviewItem.source_id == proposal.id,
-                    ReviewItem.status == "pending",
+            (
+                await session.execute(
+                    select(ReviewItem).where(
+                        ReviewItem.source_type == "memory_proposal",
+                        ReviewItem.source_id == proposal.id,
+                        ReviewItem.status == "pending",
+                    )
                 )
             )
-        ).scalars().first()
+            .scalars()
+            .first()
+        )
         if review_item is not None:
             review_item.status = "rejected"
             review_item.decided_at = _utcnow()
             review_item.updated_at = _utcnow()
             session.add(review_item)
         capture_link = (
-            await session.execute(
-                select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)
-            )
-        ).scalars().first()
+            (await session.execute(select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)))
+            .scalars()
+            .first()
+        )
         if capture_link is not None:
             await refresh_capture_status(session, capture_link.capture_id)
         await session.flush()
@@ -913,20 +1085,14 @@ async def review_memory_proposal(
         raise ValueError("proposal evidence is no longer grounded in its source chunk")
     payload = proposal.payload
     capture_link = (
-        await session.execute(
-            select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)
-        )
-    ).scalars().first()
-    capture = (
-        await session.get(Capture, capture_link.capture_id)
-        if capture_link is not None
-        else None
+        (await session.execute(select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)))
+        .scalars()
+        .first()
     )
+    capture = await session.get(Capture, capture_link.capture_id) if capture_link is not None else None
     attachment = await session.get(FileAttachment, proposal.file_id)
     owner_user_id = (
-        capture.user_id
-        if capture is not None
-        else attachment.owner_user_id if attachment is not None else None
+        capture.user_id if capture is not None else attachment.owner_user_id if attachment is not None else None
     )
     if proposal.kind == "entity":
         entity = await get_current_entity_by_name(
@@ -1005,13 +1171,17 @@ async def review_memory_proposal(
             )
     else:
         entity_proposals = (
-            await session.execute(
-                select(MemoryProposal)
-                .where(MemoryProposal.chunk_id == proposal.chunk_id)
-                .where(MemoryProposal.kind == "entity")
-                .where(MemoryProposal.status == "accepted")
+            (
+                await session.execute(
+                    select(MemoryProposal)
+                    .where(MemoryProposal.chunk_id == proposal.chunk_id)
+                    .where(MemoryProposal.kind == "entity")
+                    .where(MemoryProposal.status == "accepted")
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         by_ref = {item.payload.get("ref"): item.promoted_id for item in entity_proposals}
         subject_id = by_ref.get(payload.get("subject_ref"))
         object_id = by_ref.get(payload.get("object_ref"))
@@ -1038,24 +1208,28 @@ async def review_memory_proposal(
     proposal.decided_at = _utcnow()
     session.add(proposal)
     review_item = (
-        await session.execute(
-            select(ReviewItem).where(
-                ReviewItem.source_type == "memory_proposal",
-                ReviewItem.source_id == proposal.id,
-                ReviewItem.status == "pending",
+        (
+            await session.execute(
+                select(ReviewItem).where(
+                    ReviewItem.source_type == "memory_proposal",
+                    ReviewItem.source_id == proposal.id,
+                    ReviewItem.status == "pending",
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if review_item is not None:
         review_item.status = "accepted"
         review_item.decided_at = _utcnow()
         review_item.updated_at = _utcnow()
         session.add(review_item)
     capture_link = (
-        await session.execute(
-            select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)
-        )
-    ).scalars().first()
+        (await session.execute(select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)))
+        .scalars()
+        .first()
+    )
     if capture_link is not None:
         await refresh_capture_status(session, capture_link.capture_id)
     await session.flush()

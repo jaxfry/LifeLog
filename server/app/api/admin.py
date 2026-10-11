@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -11,9 +12,12 @@ from app.core.dependencies import get_current_superuser
 from app.core.logger import get_logger
 from app.models.accounting import AIUsage
 from app.models.auth import User
+from app.models.captures import ProcessingJob, WorkflowOutbox
 from app.models.config import Prompt
 from app.models.processing import Session
 from app.models.retrieval import ProcessingFailure
+from app.models.sources import SourceConnection
+from app.services.readiness import storage_readiness
 
 logger = get_logger(__name__)
 
@@ -37,6 +41,84 @@ class PromptResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+@router.get("/admin/operations/readiness")
+async def operational_readiness(
+    current_user: User = Depends(get_current_superuser),
+    db_session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Expose release signals without returning credentials or captured content."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    pending_jobs = (
+        await db_session.execute(
+            select(func.count()).select_from(ProcessingJob).where(
+                ProcessingJob.status.in_(["pending", "running"])
+            )
+        )
+    ).scalar_one()
+    expired_leases = (
+        await db_session.execute(
+            select(func.count()).select_from(ProcessingJob).where(
+                ProcessingJob.status == "running",
+                ProcessingJob.lease_expires_at < now,
+            )
+        )
+    ).scalar_one()
+    pending_outbox = (
+        await db_session.execute(
+            select(func.count()).select_from(WorkflowOutbox).where(
+                WorkflowOutbox.status.in_(["pending", "dispatching", "failed"])
+            )
+        )
+    ).scalar_one()
+    oldest_outbox = (
+        await db_session.execute(
+            select(func.min(WorkflowOutbox.created_at)).where(
+                WorkflowOutbox.status.in_(["pending", "dispatching", "failed"])
+            )
+        )
+    ).scalar_one_or_none()
+    open_failures = (
+        await db_session.execute(
+            select(func.count()).select_from(ProcessingFailure).where(
+                ProcessingFailure.status == "open"
+            )
+        )
+    ).scalar_one()
+    source_errors = (
+        await db_session.execute(
+            select(func.count()).select_from(SourceConnection).where(
+                SourceConnection.status == "error"
+            )
+        )
+    ).scalar_one()
+    daily_ai_cost = float(
+        (
+            await db_session.execute(
+                select(func.coalesce(func.sum(AIUsage.cost), 0.0)).where(
+                    AIUsage.created_at >= now - timedelta(days=1)
+                )
+            )
+        ).scalar_one()
+    )
+    storage = storage_readiness()
+    unhealthy = bool(expired_leases or open_failures or storage["status"] != "ok")
+    return {
+        "status": "attention" if unhealthy else "ready",
+        "storage": storage,
+        "queue": {
+            "pending_jobs": pending_jobs,
+            "expired_leases": expired_leases,
+            "pending_outbox": pending_outbox,
+            "oldest_outbox_age_seconds": (
+                max(int((now - oldest_outbox).total_seconds()), 0) if oldest_outbox else 0
+            ),
+            "open_dead_letters": open_failures,
+        },
+        "sources": {"connections_in_error": source_errors},
+        "ai": {"last_24h_cost_usd": round(daily_ai_cost, 6)},
+    }
 
 
 @router.get("/admin/prompts")

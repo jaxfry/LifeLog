@@ -320,21 +320,21 @@ async def main() -> None:
             extension_id="com.lifelog.school",
             source_connection_id=canvas.id,
             external_key="canvas:assignment:789",
-            external_revision="r2",
+            external_revision="revision-2",
             source_updated_at=T(9, 0, 9),
             update_policy="replace",
             payload={"kind": "assignment", "title": "Problem Set 3", "course": "Calculus 12", "aliases": ["MATH 210"], "due_at": "2026-09-14T23:59:00", "description": "Taylor series"},
         )
         await process_log(s, log.id)
 
-        say("2b. Canvas re-sends the SAME r2 payload (flaky network)")
+        say("2b. Canvas re-sends the SAME revision-2 payload (flaky network)")
         log, created = await ingest_log(
             s,
             device_id=f"source:{canvas.id}",
             extension_id="com.lifelog.school",
             source_connection_id=canvas.id,
             external_key="canvas:assignment:789",
-            external_revision="r2",
+            external_revision="revision-2",
             source_updated_at=T(9, 0, 9),
             update_policy="replace",
             payload={"kind": "assignment", "title": "Problem Set 3", "course": "Calculus 12", "aliases": ["MATH 210"], "due_at": "2026-09-14T23:59:00", "description": "Taylor series"},

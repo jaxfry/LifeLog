@@ -5,8 +5,9 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic_ai import Agent, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.models.google import GoogleModel
@@ -28,9 +29,8 @@ class EvidenceLedger:
 
     def add_source(self, hit: dict[str, Any]) -> str:
         for citation in self.citations:
-            if (
-                citation.get("source_type") == hit.get("source_type")
-                and citation.get("source_id") == hit.get("source_id")
+            if citation.get("source_type") == hit.get("source_type") and citation.get("source_id") == hit.get(
+                "source_id"
             ):
                 return citation["id"]
         marker = f"S{1 + sum(item['id'].startswith('S') for item in self.citations)}"
@@ -39,16 +39,12 @@ class EvidenceLedger:
 
     def add_tool(self, name: str, arguments: dict[str, Any], result: dict[str, Any]) -> str:
         marker = f"T{1 + sum(item['id'].startswith('T') for item in self.citations)}"
-        self.citations.append(
-            {"id": marker, "tool": name, "arguments": arguments, "result": result}
-        )
+        self.citations.append({"id": marker, "tool": name, "arguments": arguments, "result": result})
         return marker
 
     def add_fact(self, name: str, arguments: dict[str, Any], result: dict[str, Any]) -> str:
         marker = f"F{1 + sum(item['id'].startswith('F') for item in self.citations)}"
-        self.citations.append(
-            {"id": marker, "fact_tool": name, "arguments": arguments, "result": result}
-        )
+        self.citations.append({"id": marker, "fact_tool": name, "arguments": arguments, "result": result})
         return marker
 
 
@@ -104,7 +100,10 @@ assistant_agent: Agent[IntelligenceDeps, str] = Agent(
 
 @assistant_agent.instructions
 async def runtime_context(ctx: RunContext[IntelligenceDeps]) -> str:
-    now = datetime.now().astimezone().isoformat()
+    try:
+        now = datetime.now(UTC).astimezone(ZoneInfo(ctx.deps.timezone)).isoformat()
+    except ZoneInfoNotFoundError:
+        now = datetime.now(UTC).isoformat()
     history = "\n".join(f"{role.title()}: {content}" for role, content in ctx.deps.history)
     return (
         f"Current local datetime supplied by the server: {now}. User timezone: "
@@ -114,9 +113,7 @@ async def runtime_context(ctx: RunContext[IntelligenceDeps]) -> str:
     )
 
 
-async def _run_read_tool(
-    ctx: RunContext[IntelligenceDeps], name: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
+async def _run_read_tool(ctx: RunContext[IntelligenceDeps], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     result = await execute_tool(
         ctx.deps.session,
         user_id=ctx.deps.user_id,
@@ -130,9 +127,7 @@ async def _run_read_tool(
     return {"citation": f"[{marker}]", **result}
 
 
-async def _run_fact_tool(
-    ctx: RunContext[IntelligenceDeps], name: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
+async def _run_fact_tool(ctx: RunContext[IntelligenceDeps], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     result = await execute_tool(
         ctx.deps.session,
         user_id=ctx.deps.user_id,
@@ -147,9 +142,7 @@ async def _run_fact_tool(
 
 
 @assistant_agent.tool
-async def search_lifelog(
-    ctx: RunContext[IntelligenceDeps], query: str, limit: int = 10
-) -> dict[str, Any]:
+async def search_lifelog(ctx: RunContext[IntelligenceDeps], query: str, limit: int = 10) -> dict[str, Any]:
     """Search the user's indexed lifetime memory. Refine the query if needed."""
     result = await execute_tool(
         ctx.deps.session,
@@ -250,9 +243,7 @@ async def compare_recorded_periods(
 
 
 @assistant_agent.tool
-async def plan_memory_query(
-    ctx: RunContext[IntelligenceDeps], question: str
-) -> dict[str, Any]:
+async def plan_memory_query(ctx: RunContext[IntelligenceDeps], question: str) -> dict[str, Any]:
     """Plan retrieval for a complex, ambiguous, longitudinal, or multi-part question."""
     return await execute_tool(
         ctx.deps.session,
@@ -316,9 +307,143 @@ async def list_open_deadlines(
 
 
 @assistant_agent.tool
-async def inspect_commitment_work(
-    ctx: RunContext[IntelligenceDeps], commitment_title: str
+async def get_school_today(
+    ctx: RunContext[IntelligenceDeps],
+    now: datetime | None = None,
 ) -> dict[str, Any]:
+    """Read the exact School dashboard: next class, open work, and overdue state."""
+    return await _run_read_tool(ctx, "school_today", {"now": now})
+
+
+@assistant_agent.tool
+async def inspect_course_evidence(
+    ctx: RunContext[IntelligenceDeps],
+    course_name: str,
+    query: str | None = None,
+    limit: int = 12,
+) -> dict[str, Any]:
+    """Read exact cited class/document spans before explaining or creating study material."""
+    return await _run_fact_tool(
+        ctx,
+        "inspect_course_evidence",
+        {"course_name": course_name, "query": query, "limit": limit},
+    )
+
+
+@assistant_agent.tool
+async def inspect_schoolwork(
+    ctx: RunContext[IntelligenceDeps],
+    course_name: str | None = None,
+    include_completed: bool = False,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Read canonical assignments, tests, projects, and exact commitment state."""
+    return await _run_read_tool(
+        ctx,
+        "inspect_schoolwork",
+        {
+            "course_name": course_name,
+            "include_completed": include_completed,
+            "limit": limit,
+        },
+    )
+
+
+@assistant_agent.tool
+async def inspect_course_mastery(
+    ctx: RunContext[IntelligenceDeps],
+    course_name: str,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Read evidence-backed learning objectives and mastery coverage, preserving unknowns."""
+    return await _run_fact_tool(
+        ctx,
+        "inspect_mastery",
+        {"course_name": course_name, "limit": limit},
+    )
+
+
+@assistant_agent.tool
+async def list_school_courses(
+    ctx: RunContext[IntelligenceDeps],
+    include_inactive: bool = False,
+) -> dict[str, Any]:
+    """List the user's exact current School course sections."""
+    return await _run_read_tool(ctx, "list_courses", {"include_inactive": include_inactive})
+
+
+@assistant_agent.tool
+async def inspect_class_meeting(
+    ctx: RunContext[IntelligenceDeps],
+    meeting_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Inspect a class and its timestamped/page-addressable evidence."""
+    return await _run_fact_tool(ctx, "inspect_class_meeting", {"meeting_id": meeting_id})
+
+
+@assistant_agent.tool
+async def calculate_school_workload(
+    ctx: RunContext[IntelligenceDeps],
+    due_until: datetime | None = None,
+) -> dict[str, Any]:
+    """Calculate exact remaining known effort, preserving unknown estimates."""
+    return await _run_read_tool(ctx, "calculate_school_workload", {"due_until": due_until})
+
+
+@assistant_agent.tool
+async def simulate_school_plan(
+    ctx: RunContext[IntelligenceDeps],
+    horizon_days: int = 7,
+    daily_capacity_minutes: int = 120,
+    block_minutes: int = 25,
+) -> dict[str, Any]:
+    """Simulate a deterministic plan without changing saved planning state."""
+    return await _run_read_tool(
+        ctx,
+        "simulate_school_plan",
+        {
+            "horizon_days": horizon_days,
+            "daily_capacity_minutes": daily_capacity_minutes,
+            "block_minutes": block_minutes,
+        },
+    )
+
+
+@assistant_agent.tool
+async def inspect_school_progress_candidates(
+    ctx: RunContext[IntelligenceDeps],
+    commitment_title: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Inspect unconfirmed passive progress without treating it as completed work."""
+    return await _run_fact_tool(
+        ctx,
+        "inspect_progress_candidates",
+        {"commitment_title": commitment_title, "limit": limit},
+    )
+
+
+@assistant_agent.tool
+async def prepare_grounded_practice(
+    ctx: RunContext[IntelligenceDeps],
+    course_name: str,
+    topic: str,
+    question_count: int = 5,
+) -> dict[str, Any]:
+    """Load exact course evidence required to create cited practice questions."""
+    return await _run_fact_tool(
+        ctx,
+        "generate_grounded_practice",
+        {
+            "course_name": course_name,
+            "topic": topic,
+            "question_count": question_count,
+        },
+    )
+
+
+@assistant_agent.tool
+async def inspect_commitment_work(ctx: RunContext[IntelligenceDeps], commitment_title: str) -> dict[str, Any]:
     """Inspect deterministic progress observations for one commitment."""
     return await _run_read_tool(
         ctx,
@@ -342,9 +467,7 @@ async def find_schedule_conflicts(
 
 
 @assistant_agent.tool
-async def inspect_source_revisions(
-    ctx: RunContext[IntelligenceDeps], external_key: str
-) -> dict[str, Any]:
+async def inspect_source_revisions(ctx: RunContext[IntelligenceDeps], external_key: str) -> dict[str, Any]:
     """Inspect when an owner-scoped connected source changed or corrected a record."""
     return await _run_read_tool(
         ctx,
@@ -371,11 +494,7 @@ async def inspect_data_coverage(
 async def validate_citations(ctx: RunContext[IntelligenceDeps], output: str) -> str:
     known = {f"[{item['id']}]" for item in ctx.deps.ledger.citations}
     words = output.replace("(", " ").replace(")", " ").split()
-    mentioned = {
-        word.rstrip(".,;:!?")
-        for word in words
-        if word.startswith(("[S", "[F", "[T"))
-    }
+    mentioned = {word.rstrip(".,;:!?") for word in words if word.startswith(("[S", "[F", "[T"))}
     unknown = mentioned - known
     if unknown:
         raise ModelRetry(f"Use only citations returned by tools. Unknown: {sorted(unknown)}")
@@ -390,8 +509,7 @@ async def validate_citations(ctx: RunContext[IntelligenceDeps], output: str) -> 
             unsupported.append(cleaned[:160])
     if unsupported:
         raise ModelRetry(
-            "Every sentence asserting a personal fact needs its supporting marker. "
-            f"Uncited: {unsupported[:3]}"
+            f"Every sentence asserting a personal fact needs its supporting marker. Uncited: {unsupported[:3]}"
         )
     return output
 
@@ -402,9 +520,7 @@ def _requires_personal_citation(
 ) -> bool:
     """Conservatively distinguish personal assertions from standalone advice."""
     lowered = sentence.casefold()
-    advisory = bool(
-        re.search(r"\b(you (?:could|should|might|can)|consider|try|one option)\b", lowered)
-    )
+    advisory = bool(re.search(r"\b(you (?:could|should|might|can)|consider|try|one option)\b", lowered))
     evidence_language = bool(
         re.search(
             r"\b(your|you (?:did|were|had|have|spent|studied|slept|said|told|missed|completed)|"
@@ -434,11 +550,7 @@ def _requires_personal_citation(
         "with",
         "would",
     }
-    sentence_terms = {
-        token
-        for token in re.findall(r"[a-z0-9][a-z0-9_-]{3,}", lowered)
-        if token not in stopwords
-    }
+    sentence_terms = {token for token in re.findall(r"[a-z0-9][a-z0-9_-]{3,}", lowered) if token not in stopwords}
     overlap = {term for term in sentence_terms if term in corpus}
     factual_verb = bool(
         re.search(

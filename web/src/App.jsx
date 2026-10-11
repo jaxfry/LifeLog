@@ -1,23 +1,26 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthProvider } from './contexts/AuthContext';
 import Layout from './components/Layout';
 import ProtectedRoute from './components/ProtectedRoute';
-import Login from './pages/Login';
-import Dashboard from './pages/Dashboard';
-import Timeline from './pages/Timeline';
-import DailySummaries from './pages/DailySummaries';
-import Analytics from './pages/Analytics';
-import Settings from './pages/Settings';
-import Devices from './pages/Devices';
-import Extensions from './pages/Extensions';
-import DataExplorer from './pages/DataExplorer';
-import AIInsights from './pages/AIInsights';
-import Files from './pages/Files';
-import Captures from './pages/Captures';
-import Sources from './pages/Sources';
-import LifeAreas from './pages/LifeAreas';
-import Inbox from './pages/Inbox';
+
+const Login = lazy(() => import('./pages/Login'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const Timeline = lazy(() => import('./pages/Timeline'));
+const DailySummaries = lazy(() => import('./pages/DailySummaries'));
+const Analytics = lazy(() => import('./pages/Analytics'));
+const Settings = lazy(() => import('./pages/Settings'));
+const Devices = lazy(() => import('./pages/Devices'));
+const Extensions = lazy(() => import('./pages/Extensions'));
+const DataExplorer = lazy(() => import('./pages/DataExplorer'));
+const AIInsights = lazy(() => import('./pages/AIInsights'));
+const Files = lazy(() => import('./pages/Files'));
+const Captures = lazy(() => import('./pages/Captures'));
+const Sources = lazy(() => import('./pages/Sources'));
+const LifeAreas = lazy(() => import('./pages/LifeAreas'));
+const Inbox = lazy(() => import('./pages/Inbox'));
+const School = lazy(() => import('./pages/School'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -34,7 +37,8 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
         <Router>
-          <Routes>
+          <Suspense fallback={<main className="p-6 text-slate-600">Loading LifeLog…</main>}>
+            <Routes>
             <Route path="/login" element={<Login />} />
             <Route
               path="/"
@@ -96,6 +100,7 @@ function App() {
             />
             <Route path="/life-areas" element={<ProtectedRoute><Layout><LifeAreas /></Layout></ProtectedRoute>} />
             <Route path="/inbox" element={<ProtectedRoute><Layout><Inbox /></Layout></ProtectedRoute>} />
+            <Route path="/school/*" element={<ProtectedRoute><Layout><School /></Layout></ProtectedRoute>} />
             <Route
               path="/files"
               element={
@@ -147,7 +152,8 @@ function App() {
               }
             />
             <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+            </Routes>
+          </Suspense>
         </Router>
       </AuthProvider>
     </QueryClientProvider>

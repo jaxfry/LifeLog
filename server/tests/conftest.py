@@ -216,14 +216,16 @@ async def mock_superuser(session):
     yield user
     app.dependency_overrides.pop(get_current_superuser, None)
 
-@pytest.fixture
-def mock_device_auth():
+@pytest_asyncio.fixture
+async def mock_device_auth(session):
     """Override verify_api_key dependency."""
     from app.core.dependencies import CaptureActor, get_capture_actor, verify_device
     from app.main import app
     from app.models.auth import Device, User
 
     owner = User(username="device-owner", hashed_password="x")
+    session.add(owner)
+    await session.flush()
     device = Device(
         id="test-device-1",
         user_id=owner.id,
@@ -231,6 +233,8 @@ def mock_device_auth():
         device_type="test",
         api_key_hash="hash",
     )
+    session.add(device)
+    await session.commit()
     app.dependency_overrides[verify_device] = lambda: device
     app.dependency_overrides[get_capture_actor] = lambda: CaptureActor(user=owner, device=device)
     yield device

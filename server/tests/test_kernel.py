@@ -266,7 +266,7 @@ async def test_merge_entities_reparents_relations(session):
         object_id=other.id,
         object_type="entity",
     )
-    r2 = await create_relation(
+    relation_two = await create_relation(
         session,
         subject_id=other.id,
         subject_type="entity",
@@ -284,7 +284,7 @@ async def test_merge_entities_reparents_relations(session):
 
     result = await session.execute(select(Relation).where(Relation.id == r1.id))
     assert result.scalars().first().subject_id == merged.id
-    result = await session.execute(select(Relation).where(Relation.id == r2.id))
+    result = await session.execute(select(Relation).where(Relation.id == relation_two.id))
     assert result.scalars().first().object_id == merged.id
 
     result = await session.execute(select(Entity).where(Entity.id == survivor.id))

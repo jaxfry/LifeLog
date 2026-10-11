@@ -325,8 +325,54 @@ export const capturesAPI = {
     })).data;
   },
   retry: async (id) => (await api.post(`/captures/${id}/retry`)).data,
+  updatePrivacy: async (id, value) => (await api.patch(`/captures/${id}/privacy`, value)).data,
+  delete: async (id) => api.delete(`/captures/${id}`),
+  export: async (id) => (await api.get(`/captures/${id}/export`, { responseType: 'blob' })).data,
   confirmClassification: async (id, label) => (
     await api.post(`/captures/${id}/classification`, { label })
+  ).data,
+};
+
+export const schoolAPI = {
+  dashboard: async () => (await api.get('/school/today')).data,
+  readiness: async () => (await api.get('/school/readiness')).data,
+  terms: async () => (await api.get('/school/terms')).data,
+  setup: async (term) => (await api.post('/school/setup', term)).data,
+  courses: async (termId = null) => (
+    await api.get('/school/courses', { params: termId ? { term_id: termId } : {} })
+  ).data,
+  courseDetail: async (id) => (await api.get(`/school/courses/${id}`)).data,
+  createCourse: async (course) => (await api.post('/school/courses', course)).data,
+  createMeetingPattern: async (courseId, pattern) => (
+    await api.post(`/school/courses/${courseId}/meeting-patterns`, pattern)
+  ).data,
+  meetings: async (params = {}) => (await api.get('/school/meetings', { params })).data,
+  meetingDetail: async (id) => (await api.get(`/school/meetings/${id}`)).data,
+  downloadFile: async (id) => (await api.get(`/files/${id}/download`, { responseType: 'blob' })).data,
+  createMeeting: async (meeting) => (await api.post('/school/meetings', meeting)).data,
+  work: async (params = {}) => (await api.get('/school/work', { params })).data,
+  workDetail: async (id) => (await api.get(`/school/work/${id}`)).data,
+  createWork: async (work) => (await api.post('/school/work', work)).data,
+  submissionState: async (workId, state) => (
+    await api.post(`/school/work/${workId}/submission-state`, state)
+  ).data,
+  updateCommitment: async (commitmentId, changes) => (
+    await api.patch(`/commitments/${commitmentId}`, changes)
+  ).data,
+  startFocus: async (value) => (await api.post('/focus/start', value)).data,
+  finishFocus: async (id, value = { status: 'completed' }) => (
+    await api.post(`/focus/${id}/finish`, value)
+  ).data,
+  plan: async (params = {}) => (await api.get('/plan', { params })).data,
+  generatePlan: async (value) => (await api.post('/plan/generate', value)).data,
+  updatePlanBlock: async (id, status) => (await api.patch(`/plan/${id}`, { status })).data,
+  planningProfile: async () => (await api.get('/planning/profile')).data,
+  savePlanningProfile: async (value) => (await api.put('/planning/profile', value)).data,
+  breakdown: async (commitmentId) => (
+    await api.get(`/commitments/${commitmentId}/breakdown`)
+  ).data,
+  addBreakdown: async (commitmentId, value) => (
+    await api.post(`/commitments/${commitmentId}/breakdown`, value)
   ).data,
 };
 

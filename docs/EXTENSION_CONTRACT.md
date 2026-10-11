@@ -4,6 +4,12 @@ LifeLog extensions are source adapters. They connect LifeLog to a particular
 system, device, service, or capture workflow. They do not own durable memory or
 general intelligence infrastructure.
 
+This runtime is deliberately **not** a universal product-plugin system. A
+first-party Life Area module such as School may own typed domain vocabulary,
+invariants, workflows, and views while still reusing base evidence, commitments,
+planning, privacy, and assistant capabilities. A Canvas or Classroom extension
+only adapts that external system to the School module's registered contracts.
+
 This contract describes the **Source** part of LifeLog's product model. Base
 **Capabilities** and user-facing **Life Areas** are separate concepts; see
 [PRODUCT_MODEL.md](PRODUCT_MODEL.md). Prefer source-specific adapters such as
@@ -23,6 +29,24 @@ entire School experience.
 | Retrieval and chat | Owns indexing, source selection, citations, authorization, and LLM accounting | May contribute UI suggestions, never bypass retrieval policy |
 | Commitments and reminders | Owns lifecycle, scheduling, completion state, and notification outbox | May submit candidates or implement an explicitly permitted delivery channel |
 | User model and long-term adaptation | Owns durable, inspectable, correctable memory | Never keeps an authoritative shadow profile |
+
+## Domain-module boundary
+
+The base is internally split between a small platform kernel, reusable capability
+modules, and bounded Life Area modules. Source extensions sit outside those domain
+modules as adapters.
+
+For consequential domains, an adapter should emit a versioned, schema-validated
+observation contract registered by the owning module. For example, a future Canvas
+adapter emits `school.work.observed.v1`; the School module validates and reconciles
+that observation into its typed `AcademicWork` facet and the shared Commitment
+lifecycle. The adapter does not write either table directly.
+
+Manifest-supplied `life_areas` are declarative activation/template hints. They do
+not grant the source extension ownership of Life Area code, schemas, extraction
+policy, UI, tools, or canonical vocabulary. Installable Life Area or capability
+packages, if introduced, require separate signed/versioned package contracts and
+must not be smuggled through source-adapter permissions.
 
 ## Capabilities
 
@@ -69,6 +93,11 @@ description paths, and confidence. The base owns revisions: when the same
 external record changes a deadline or other consequential field, LifeLog
 supersedes the old commitment, cancels stale reminders/plans, and asks the user
 to review the replacement.
+
+Direct commitment mappings remain supported for generic and legacy adapters.
+New School connectors should target School-owned academic observation contracts
+so course-section, submission, result, deletion, and partial-update invariants are
+reconciled before the shared commitment changes.
 
 ## Deterministic fact mappings
 

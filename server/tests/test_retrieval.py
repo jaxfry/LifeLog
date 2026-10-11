@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlmodel import select
 
+from app.models.auth import User
 from app.models.retrieval import ProcessingFailure, SearchDocument
 from app.services.failures import record_processing_failure
 from app.services.kernel import create_entity
@@ -64,6 +65,9 @@ async def test_recall_applies_explicit_temporal_scope(session):
 @pytest.mark.integration
 async def test_agent_recall_fails_closed_without_matching_owner(session, mock_user):
     owned_id = uuid.uuid4()
+    other = User(username=f"other-{uuid.uuid4().hex[:8]}", hashed_password="x")
+    session.add(other)
+    await session.flush()
     await upsert_search_document(
         session,
         source_type="capture",
@@ -76,7 +80,7 @@ async def test_agent_recall_fails_closed_without_matching_owner(session, mock_us
         source_type="capture",
         source_id=uuid.uuid4(),
         content="private calculus note from someone else",
-        metadata={"owner_user_id": str(uuid.uuid4())},
+        metadata={"owner_user_id": str(other.id)},
     )
     await upsert_search_document(
         session,
@@ -130,13 +134,17 @@ async def test_entity_is_indexed_on_write(session):
         data={"teacher": "Dr. Rivera"},
     )
     document = (
-        await session.execute(
-            select(SearchDocument).where(
-                SearchDocument.source_type == "entity",
-                SearchDocument.source_id == entity.id,
+        (
+            await session.execute(
+                select(SearchDocument).where(
+                    SearchDocument.source_type == "entity",
+                    SearchDocument.source_id == entity.id,
+                )
             )
         )
-    ).scalars().one()
+        .scalars()
+        .one()
+    )
     assert document.title == "Calculus 12"
     assert document.metadata_["entity_type"] == "course"
 

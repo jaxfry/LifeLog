@@ -1,6 +1,6 @@
 import { createElement, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Camera, FileUp, Loader2, Mic, NotebookPen, RefreshCw } from 'lucide-react';
+import { Camera, Download, EyeOff, FileUp, Loader2, Mic, NotebookPen, RefreshCw, Trash2 } from 'lucide-react';
 import { capturesAPI, lifeAreasAPI } from '../services/api';
 
 const statusStyle = {
@@ -41,6 +41,27 @@ export default function Captures() {
     onSuccess: () => { setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
+  const privacyMutation = useMutation({
+    mutationFn: ({ id, value }) => capturesAPI.updatePrivacy(id, value),
+    onSuccess: refresh,
+    onError: (e) => setError(e.response?.data?.detail || e.message),
+  });
+  const deleteMutation = useMutation({
+    mutationFn: capturesAPI.delete,
+    onSuccess: refresh,
+    onError: (e) => setError(e.response?.data?.detail || e.message),
+  });
+  const exportCapture = async (capture) => {
+    try {
+      const blob = await capturesAPI.export(capture.id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `lifelog-capture-${capture.id}.zip`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (cause) { setError(cause.response?.data?.detail || cause.message); }
+  };
 
   const submitNote = (event) => {
     event.preventDefault();
@@ -124,15 +145,13 @@ export default function Captures() {
         {isLoading ? <Loader2 className="animate-spin" /> : captures.length === 0 ? (
           <div className="card text-center text-gray-500">Your captures will appear here.</div>
         ) : <div className="space-y-3">{captures.map((capture) => (
-          <div key={capture.id} className="bg-white border border-gray-200 rounded-xl p-4 flex items-start justify-between gap-4">
+          <div key={capture.id} className="bg-white border border-gray-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
             <div>
               <p className="font-medium">{capture.intent || capture.classification?.label || capture.kind}</p>
               <p className="text-sm text-gray-500 mt-1">{new Date(capture.captured_at).toLocaleString()} · {capture.kind}</p>
               {capture.text_content && <p className="text-sm text-gray-700 mt-2 line-clamp-2">{capture.text_content}</p>}
             </div>
-            <span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-gray-100 text-gray-700'}`}>
-              {capture.status.replaceAll('_', ' ')}
-            </span>
+            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-gray-100 text-gray-700'}`}>{capture.status.replaceAll('_', ' ')}</span><button className="p-2 rounded-lg hover:bg-slate-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-slate-100" title="Exclude from processing and recall" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete everywhere" onClick={() => { if (window.confirm('Delete this capture, its server original, evidence, and derived memory? This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
           </div>
         ))}</div>}
       </section>

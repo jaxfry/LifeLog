@@ -38,7 +38,11 @@ async def test_source_connection_keeps_secrets_out_of_responses(
         Extension(
             id="com.lifelog.canvas",
             version="1.0.0",
-            config={"id": "com.lifelog.canvas", "version": "1.0.0"},
+            config={
+                "id": "com.lifelog.canvas",
+                "version": "1.0.0",
+                "capabilities": ["collector", "normalizer"],
+            },
         )
     )
     await session.commit()
@@ -62,9 +66,7 @@ async def test_source_connection_keeps_secrets_out_of_responses(
     assert "very-secret-token" not in response.text
     stored = (await session.execute(select(SourceSecret))).scalars().one()
     assert b"very-secret-token" not in stored.ciphertext
-    assert await get_source_secrets(session, stored.connection_id) == {
-        "access_token": "very-secret-token"
-    }
+    assert await get_source_secrets(session, stored.connection_id) == {"access_token": "very-secret-token"}
 
 
 @pytest.mark.asyncio
@@ -79,7 +81,11 @@ async def test_source_connection_rejects_credentials_in_public_config(
         Extension(
             id="com.lifelog.canvas",
             version="1.0.0",
-            config={"id": "com.lifelog.canvas", "version": "1.0.0"},
+            config={
+                "id": "com.lifelog.canvas",
+                "version": "1.0.0",
+                "capabilities": ["collector", "normalizer"],
+            },
         )
     )
     await session.commit()
@@ -93,6 +99,32 @@ async def test_source_connection_rejects_credentials_in_public_config(
     )
     assert response.status_code == 400
     assert "secrets endpoint" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_source_connection_requires_collector_capability(async_client, session, mock_user):
+    await _persist_user(session, mock_user)
+    session.add(
+        Extension(
+            id="com.lifelog.not-a-source",
+            version="1.0.0",
+            config={
+                "id": "com.lifelog.not-a-source",
+                "version": "1.0.0",
+                "capabilities": ["normalizer"],
+            },
+        )
+    )
+    await session.commit()
+
+    response = await async_client.post(
+        "/api/v1/sources",
+        json={"extension_id": "com.lifelog.not-a-source", "name": "Not a source"},
+    )
+
+    assert response.status_code == 400
+    assert "collector" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -179,9 +211,7 @@ async def test_poller_advances_checkpoint_after_durable_ingestion(session, monke
         await poll_source_connection(connection.id)
     next_runtime = next_runner.await_args.args[1]
     assert next_runtime["checkpoint"] == {}
-    assert next_runtime["checkpoints"] == {
-        "assignments": {"updated_after": "2026-09-01T10:00:00Z"}
-    }
+    assert next_runtime["checkpoints"] == {"assignments": {"updated_after": "2026-09-01T10:00:00Z"}}
 
 
 @pytest.mark.asyncio
@@ -510,9 +540,7 @@ async def test_source_deadline_revision_reconciles_commitment_plan_and_notificat
     await session.flush()
     assert await reconcile_event_commitments(session, second_event, second_log) == 1
 
-    commitments = (
-        await session.execute(select(Commitment).order_by(Commitment.created_at))
-    ).scalars().all()
+    commitments = (await session.execute(select(Commitment).order_by(Commitment.created_at))).scalars().all()
     assert len(commitments) == 2
     assert commitments[0].status == "cancelled"
     assert commitments[0].superseded_by == commitments[1].id
@@ -521,10 +549,10 @@ async def test_source_deadline_revision_reconciles_commitment_plan_and_notificat
     await session.refresh(plan)
     assert plan.status == "cancelled"
     revision = (
-        await session.execute(
-            select(Notification).where(Notification.commitment_id == commitments[1].id)
-        )
-    ).scalars().one()
+        (await session.execute(select(Notification).where(Notification.commitment_id == commitments[1].id)))
+        .scalars()
+        .one()
+    )
     assert revision.payload["type"] == "commitment_revision"
 
 
@@ -565,7 +593,7 @@ async def test_two_connections_same_extension_keep_secrets_isolated(session, moc
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_rotate_secrets_reencrypts_and_bumps_version(async_client, session, mock_user):
+async def test_rotate_secrets_reencrypts_from_retired_key(async_client, session, mock_user, monkeypatch):
 
     await _persist_user(session, mock_user)
     session.add(
@@ -584,6 +612,7 @@ async def test_rotate_secrets_reencrypts_and_bumps_version(async_client, session
     )
     session.add(connection)
     await session.flush()
+    monkeypatch.setattr("app.services.source_secrets.settings.SOURCE_SECRET_KEY", "retired-key")
     await set_source_secret(session, connection.id, "access_token", "very-secret-token")
     await session.commit()
 
@@ -591,14 +620,17 @@ async def test_rotate_secrets_reencrypts_and_bumps_version(async_client, session
     ciphertext_before = secret.ciphertext
     assert secret.key_version == 1
 
+    monkeypatch.setattr("app.services.source_secrets.settings.SOURCE_SECRET_KEY", "replacement-key")
+    monkeypatch.setattr("app.services.source_secrets.settings.SOURCE_SECRET_PREVIOUS_KEYS", "retired-key")
+
     response = await async_client.post(f"/api/v1/sources/{connection.id}/rotate-secrets")
     assert response.status_code == 204
     await session.refresh(secret)
     assert secret.key_version == 2
     assert secret.ciphertext != ciphertext_before
-    assert await get_source_secrets(session, connection.id) == {
-        "access_token": "very-secret-token"
-    }
+    assert await get_source_secrets(session, connection.id) == {"access_token": "very-secret-token"}
+    monkeypatch.setattr("app.services.source_secrets.settings.SOURCE_SECRET_PREVIOUS_KEYS", "")
+    assert await get_source_secrets(session, connection.id) == {"access_token": "very-secret-token"}
 
 
 @pytest.mark.asyncio

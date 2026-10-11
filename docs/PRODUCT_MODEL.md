@@ -79,6 +79,14 @@ A Life Area may provide vocabulary, views, cards, recognition hints, planning
 policies, suggested questions, and scoped assistant entry points. It does not
 own the records it displays.
 
+A first-party bounded module behind a Life Area may own typed domain-specific
+configuration and facets needed to enforce real invariants—for example an
+academic term, a course section, or submission state. Those facets must attach
+to the shared evidence, entity, commitment, progress, planning, and review
+records rather than copying them. The distinction is between owning narrow
+domain semantics and owning another memory silo: the former is useful; the
+latter is forbidden.
+
 The internal mechanism is **context**: entities, relationships, time, source
 lineage, and user organization determine which memories are useful in a view.
 One memory can appear in multiple areas without being copied. A conversation
@@ -216,6 +224,19 @@ must not approximate calculations from a small context window.
 
 The current extension contract is the Source layer. Future product work should
 not overload that contract with Life Area UI or base capture features.
+
+Internally, the base may contain typed first-party bounded modules for a Life
+Area when that domain has real invariants and workflows. School may therefore
+define typed terms, course sections, schoolwork facets, and submissions. Those
+models must reference the shared evidence, identity, context, commitment,
+planning, review, and assistant systems; they must not duplicate them. This is
+different from placing School inside a Canvas connector or reducing every
+academic invariant to arbitrary graph/JSON fields.
+
+For consequential source synchronization, adapters should normalize proprietary
+payloads into versioned observation contracts owned by the relevant bounded
+module. The module reconciles those observations; adapters do not write domain
+or shared-kernel tables directly.
 
 Implemented base foundations:
 

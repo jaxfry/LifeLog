@@ -14,10 +14,35 @@ from app.models.sources import SourceSecret
 _SECRET_KEY_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,199}$")
 
 
-def _cipher() -> Fernet:
-    material = settings.SOURCE_SECRET_KEY or settings.SECRET_KEY
+def _cipher_for(material: str) -> Fernet:
     key = base64.urlsafe_b64encode(hashlib.sha256(material.encode("utf-8")).digest())
     return Fernet(key)
+
+
+def _current_material() -> str:
+    return settings.SOURCE_SECRET_KEY or settings.SECRET_KEY
+
+
+def _cipher() -> Fernet:
+    return _cipher_for(_current_material())
+
+
+def _previous_ciphers() -> list[Fernet]:
+    return [
+        _cipher_for(material.strip())
+        for material in settings.SOURCE_SECRET_PREVIOUS_KEYS.split(",")
+        if material.strip() and material.strip() != _current_material()
+    ]
+
+
+def _decrypt(ciphertext: bytes) -> bytes:
+    """Decrypt with the active key, then explicitly configured retired keys."""
+    for cipher in (_cipher(), *_previous_ciphers()):
+        try:
+            return cipher.decrypt(ciphertext)
+        except InvalidToken:
+            continue
+    raise InvalidToken
 
 
 async def set_source_secret(
@@ -30,13 +55,17 @@ async def set_source_secret(
     if not _SECRET_KEY_PATTERN.fullmatch(normalized_key):
         raise ValueError("secret key must start with a letter and contain only letters, digits, ._-")
     secret = (
-        await session.execute(
-            select(SourceSecret).where(
-                SourceSecret.connection_id == connection_id,
-                SourceSecret.key == normalized_key,
+        (
+            await session.execute(
+                select(SourceSecret).where(
+                    SourceSecret.connection_id == connection_id,
+                    SourceSecret.key == normalized_key,
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     now = datetime.now(UTC).replace(tzinfo=None)
     if secret is None:
         secret = SourceSecret(connection_id=connection_id, key=normalized_key, ciphertext=b"")
@@ -52,14 +81,12 @@ async def get_source_secrets(
     connection_id: uuid.UUID,
 ) -> dict[str, str]:
     records = (
-        await session.execute(
-            select(SourceSecret).where(SourceSecret.connection_id == connection_id)
-        )
-    ).scalars().all()
+        (await session.execute(select(SourceSecret).where(SourceSecret.connection_id == connection_id))).scalars().all()
+    )
     result: dict[str, str] = {}
     for record in records:
         try:
-            result[record.key] = _cipher().decrypt(record.ciphertext).decode("utf-8")
+            result[record.key] = _decrypt(record.ciphertext).decode("utf-8")
         except InvalidToken as exc:
             raise RuntimeError(f"Unable to decrypt source secret {record.key!r}") from exc
     return result
@@ -72,11 +99,11 @@ async def list_source_secret_keys(
     return list(
         (
             await session.execute(
-                select(SourceSecret.key)
-                .where(SourceSecret.connection_id == connection_id)
-                .order_by(SourceSecret.key)
+                select(SourceSecret.key).where(SourceSecret.connection_id == connection_id).order_by(SourceSecret.key)
             )
-        ).scalars().all()
+        )
+        .scalars()
+        .all()
     )
 
 
@@ -104,12 +131,7 @@ def redact_config(config: dict) -> dict:
 
     def _walk(value: object) -> object:
         if isinstance(value, dict):
-            return {
-                key: "[REDACTED]"
-                if _is_sensitive_key(key)
-                else _walk(nested)
-                for key, nested in value.items()
-            }
+            return {key: "[REDACTED]" if _is_sensitive_key(key) else _walk(nested) for key, nested in value.items()}
         if isinstance(value, list):
             return [_walk(item) for item in value]
         return value
@@ -121,18 +143,17 @@ async def reencrypt_source_secrets(
     session: AsyncSession,
     connection_id: uuid.UUID,
 ) -> int:
-    """Re-encrypt every secret under the current key material.
+    """Migrate secrets from configured retired keys to the active key material.
 
-    Rotate the stored key_version so a later key change is auditable. Run this
-    before changing SOURCE_SECRET_KEY so old ciphertext can still be decrypted.
+    Configure the replacement as ``SOURCE_SECRET_KEY`` and list the old key in
+    ``SOURCE_SECRET_PREVIOUS_KEYS`` while this operation runs. Once every
+    connection has migrated, remove the retired key from configuration.
     """
     records = (
-        await session.execute(
-            select(SourceSecret).where(SourceSecret.connection_id == connection_id)
-        )
-    ).scalars().all()
+        (await session.execute(select(SourceSecret).where(SourceSecret.connection_id == connection_id))).scalars().all()
+    )
     for record in records:
-        plaintext = _cipher().decrypt(record.ciphertext)
+        plaintext = _decrypt(record.ciphertext)
         record.ciphertext = _cipher().encrypt(plaintext)
         record.key_version += 1
         record.updated_at = datetime.now(UTC).replace(tzinfo=None)

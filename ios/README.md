@@ -15,6 +15,13 @@ collection. The app targets iOS 18 and builds with Xcode 26.
    **Signals**. LifeLog requests each permission in context and continues
    collecting automatically afterward.
 
+For School, open the School tab, confirm recording permission, set the term and
+homework capacity, add courses/timetable entries, and use the central capture
+sheet to record a class or attach a photo, note, scan, or file. A class recording
+is segmented and encrypted locally; related artifacts keep the same capture ID
+and their audio offsets. Class and schoolwork detail screens open cited audio at
+the correct timestamp and expose preservation/processing quality separately.
+
 For a local HTTP development server, add a narrow App Transport Security
 exception for that host or use HTTPS. The committed `Info.plist` intentionally
 does not disable ATS globally.

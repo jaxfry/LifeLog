@@ -1,0 +1,150 @@
+{
+  "version": "school-v1",
+  "cases": [
+    {
+      "id": "explicit-board-deadline",
+      "modality": "whiteboard",
+      "source": "class_photo",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Limits worksheet due Friday September 18 at 3:00 PM.",
+      "expected_assignment": true,
+      "expected_title": "Limits worksheet",
+      "expected_due_at": "2026-09-18T22:00:00",
+      "model_output": {"schoolwork": [{"title": "Limits worksheet", "original_due_phrase": "due Friday September 18 at 3:00 PM", "date_precision": "exact", "evidence_quote": "Limits worksheet due Friday September 18 at 3:00 PM.", "confidence": 0.98}], "learning_objectives": []}
+    },
+    {
+      "id": "relative-audio-deadline",
+      "modality": "audio",
+      "source": "class_recording",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Hand in the vectors practice tomorrow at 4 PM.",
+      "expected_assignment": true,
+      "expected_title": "Vectors practice",
+      "expected_due_at": "2026-09-02T23:00:00",
+      "model_output": {"schoolwork": [{"title": "Vectors practice", "original_due_phrase": "tomorrow at 4 PM", "date_precision": "relative", "evidence_quote": "Hand in the vectors practice tomorrow at 4 PM.", "confidence": 0.95}], "learning_objectives": []}
+    },
+    {
+      "id": "date-only-handout",
+      "modality": "pdf",
+      "source": "handout",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Essay proposal due Monday September 7.",
+      "expected_assignment": true,
+      "expected_title": "Essay proposal",
+      "expected_due_at": "2026-09-08T06:59:00",
+      "model_output": {"schoolwork": [{"title": "Essay proposal", "original_due_phrase": "due Monday September 7", "date_precision": "date", "evidence_quote": "Essay proposal due Monday September 7.", "confidence": 0.97}], "learning_objectives": []}
+    },
+    {
+      "id": "weekday-note",
+      "modality": "note",
+      "source": "voice_note",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Remember: quiz on Wednesday at 1 PM.",
+      "expected_assignment": true,
+      "expected_title": "Quiz",
+      "expected_due_at": "2026-09-02T20:00:00",
+      "model_output": {"schoolwork": [{"title": "Quiz", "kind": "quiz", "original_due_phrase": "Wednesday at 1 PM", "date_precision": "relative", "evidence_quote": "quiz on Wednesday at 1 PM", "confidence": 0.94}], "learning_objectives": []}
+    },
+    {
+      "id": "explicit-lms-test",
+      "modality": "structured",
+      "source": "lms",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Unit test October 2 at 10 AM.",
+      "expected_assignment": true,
+      "expected_title": "Unit test",
+      "expected_due_at": "2026-10-02T17:00:00",
+      "model_output": {"schoolwork": [{"title": "Unit test", "kind": "test", "original_due_phrase": "October 2 at 10 AM", "date_precision": "exact", "evidence_quote": "Unit test October 2 at 10 AM.", "confidence": 1.0}], "learning_objectives": []}
+    },
+    {
+      "id": "conflicting-weekday",
+      "modality": "audio",
+      "source": "class_recording",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Lab questions due Thursday September 18 at 3 PM.",
+      "expected_assignment": true,
+      "expected_title": "Lab questions",
+      "expected_due_at": null,
+      "ambiguous_due": true,
+      "model_output": {"schoolwork": [{"title": "Lab questions", "original_due_phrase": "Thursday September 18 at 3 PM", "date_precision": "exact", "evidence_quote": "Lab questions due Thursday September 18 at 3 PM.", "confidence": 0.9}], "learning_objectives": []}
+    },
+    {
+      "id": "missing-deadline",
+      "modality": "photo",
+      "source": "notebook",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Complete the lab report introduction.",
+      "expected_assignment": true,
+      "expected_title": "Lab report introduction",
+      "expected_due_at": null,
+      "model_output": {"schoolwork": [{"title": "Lab report introduction", "evidence_quote": "Complete the lab report introduction.", "confidence": 0.92}], "learning_objectives": []}
+    },
+    {
+      "id": "scan-project",
+      "modality": "scan",
+      "source": "assignment_package",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Capstone research question is due tomorrow at 9 AM.",
+      "expected_assignment": true,
+      "expected_title": "Capstone research question",
+      "expected_due_at": "2026-09-02T16:00:00",
+      "model_output": {"schoolwork": [{"title": "Capstone research question", "kind": "project", "original_due_phrase": "tomorrow at 9 AM", "date_precision": "relative", "evidence_quote": "Capstone research question is due tomorrow at 9 AM.", "confidence": 0.96}], "learning_objectives": []}
+    },
+    {
+      "id": "whitespace-ocr",
+      "modality": "ocr",
+      "source": "whiteboard",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Formula   review\ndue Friday September 11.",
+      "expected_assignment": true,
+      "expected_title": "Formula review",
+      "expected_due_at": "2026-09-12T06:59:00",
+      "model_output": {"schoolwork": [{"title": "Formula review", "original_due_phrase": "Friday September 11", "date_precision": "date", "evidence_quote": "Formula review due Friday September 11.", "confidence": 0.91}], "learning_objectives": []}
+    },
+    {
+      "id": "measured-model-miss",
+      "modality": "audio_noisy",
+      "source": "class_recording",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "The worksheet questions one to six are for homework.",
+      "expected_assignment": true,
+      "expected_title": "Worksheet questions one to six",
+      "expected_due_at": null,
+      "model_output": {"schoolwork": [], "learning_objectives": []}
+    },
+    {
+      "id": "worked-example-not-homework",
+      "modality": "audio",
+      "source": "class_recording",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "For example, I could complete questions one through six on the board.",
+      "expected_assignment": false,
+      "expected_title": null,
+      "expected_due_at": null,
+      "model_output": {"schoolwork": [], "learning_objectives": []}
+    },
+    {
+      "id": "ungrounded-hallucination-rejected",
+      "modality": "pdf",
+      "source": "notes_package",
+      "observed_at": "2026-09-01T17:00:00Z",
+      "timezone": "America/Vancouver",
+      "text": "Chapter five introduces logarithms.",
+      "expected_assignment": false,
+      "expected_title": null,
+      "expected_due_at": null,
+      "model_output": {"schoolwork": [{"title": "Logarithms worksheet", "evidence_quote": "Complete the logarithms worksheet tonight.", "confidence": 0.99}], "learning_objectives": []}
+    }
+  ]
+}

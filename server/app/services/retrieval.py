@@ -2,6 +2,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 
 from sqlalchemy import and_, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,12 +13,63 @@ from app.core.logger import get_logger
 from app.models.ingest import Event
 from app.models.kernel import Entity, EntityAlias, Relation
 from app.models.processing import DailySummary, TimelineEntry
-from app.models.retrieval import SearchDocument
+from app.models.retrieval import EmbeddingRecord, SearchDocument
 from app.services.ai import embedding_with_fallback, embeddings_with_fallback
 from app.services.context import target_visible
 from app.services.model_router import ModelRole, model_router
 
 logger = get_logger(__name__)
+
+
+def _content_hash(content: str) -> str:
+    return sha256(content.encode("utf-8")).hexdigest()
+
+
+def _embedding_model_name() -> str:
+    deployment = model_router.require(ModelRole.EMBEDDING)[0]
+    return f"{deployment.provider}:{deployment.model}:truncate-{settings.EMBEDDING_DIMENSIONS}"
+
+
+async def _store_embedding(
+    session: AsyncSession,
+    document: SearchDocument,
+    embedding: list[float],
+    embedding_model: str,
+) -> EmbeddingRecord:
+    """Keep a model/version-specific vector while retaining legacy dual-write."""
+    content_hash = _content_hash(document.content)
+    existing = (
+        (
+            await session.execute(
+                select(EmbeddingRecord).where(
+                    EmbeddingRecord.search_document_id == document.id,
+                    EmbeddingRecord.embedding_model == embedding_model,
+                    EmbeddingRecord.content_hash == content_hash,
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if existing is not None:
+        existing.is_current = True
+        session.add(existing)
+        return existing
+    await session.execute(
+        EmbeddingRecord.__table__.update()
+        .where(EmbeddingRecord.search_document_id == document.id)
+        .values(is_current=False)
+    )
+    record = EmbeddingRecord(
+        owner_user_id=document.owner_user_id,
+        search_document_id=document.id,
+        embedding=embedding,
+        embedding_model=embedding_model,
+        content_hash=content_hash,
+    )
+    session.add(record)
+    await session.flush()
+    return record
 
 
 @dataclass
@@ -47,14 +99,18 @@ async def upsert_search_document(
 ) -> SearchDocument:
     """Write the rebuildable retrieval projection without owning source truth."""
     existing = (
-        await session.execute(
-            select(SearchDocument).where(
-                SearchDocument.source_type == source_type,
-                SearchDocument.source_id == source_id,
-                SearchDocument.version == version,
+        (
+            await session.execute(
+                select(SearchDocument).where(
+                    SearchDocument.source_type == source_type,
+                    SearchDocument.source_id == source_id,
+                    SearchDocument.version == version,
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     document = existing or SearchDocument(
         source_type=source_type,
         source_id=source_id,
@@ -75,13 +131,18 @@ async def upsert_search_document(
     if content_changed:
         document.embedding = None
         document.embedding_model = None
+        await session.execute(
+            EmbeddingRecord.__table__.update()
+            .where(EmbeddingRecord.search_document_id == document.id)
+            .values(is_current=False)
+        )
+    session.add(document)
+    await session.flush()
     if generate_embedding and document.embedding is None:
         try:
             document.embedding = await embedding_with_fallback(content)
-            deployment = model_router.require(ModelRole.EMBEDDING)[0]
-            document.embedding_model = (
-                f"{deployment.provider}:{deployment.model}:truncate-{settings.EMBEDDING_DIMENSIONS}"
-            )
+            document.embedding_model = _embedding_model_name()
+            await _store_embedding(session, document, document.embedding, document.embedding_model)
         except Exception as exc:
             # Semantic recall is optional infrastructure. Lexical indexing must survive.
             logger.info("Embedding unavailable for %s/%s: %s", source_type, source_id, exc)
@@ -95,31 +156,35 @@ async def embed_pending_documents(session: AsyncSession, *, limit: int = 100) ->
     if not model_router.deployments_for(ModelRole.EMBEDDING):
         return 0
     documents = (
-        await session.execute(
-            select(SearchDocument)
-            .where(
-                SearchDocument.is_superseded == False,
-                SearchDocument.embedding.is_(None),
-                col(SearchDocument.source_type).in_(
-                    (
-                        "daily_summary",
-                        "timeline",
-                        "capture",
-                        "entity",
-                        "artifact_chunk",
-                        "evidence_span",
-                        "memory_claim",
-                    )
-                ),
+        (
+            await session.execute(
+                select(SearchDocument)
+                .where(
+                    SearchDocument.is_superseded == False,
+                    SearchDocument.embedding.is_(None),
+                    col(SearchDocument.source_type).in_(
+                        (
+                            "daily_summary",
+                            "timeline",
+                            "capture",
+                            "entity",
+                            "artifact_chunk",
+                            "evidence_span",
+                            "memory_claim",
+                        )
+                    ),
+                )
+                .order_by(
+                    (SearchDocument.source_type == "daily_summary").desc(),
+                    (SearchDocument.source_type == "timeline").desc(),
+                    col(SearchDocument.created_at).asc(),
+                )
+                .limit(limit)
             )
-            .order_by(
-                (SearchDocument.source_type == "daily_summary").desc(),
-                (SearchDocument.source_type == "timeline").desc(),
-                col(SearchDocument.created_at).asc(),
-            )
-            .limit(limit)
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     if not documents:
         return 0
     try:
@@ -130,10 +195,8 @@ async def embed_pending_documents(session: AsyncSession, *, limit: int = 100) ->
     completed = 0
     for document, embedding in zip(documents, embeddings, strict=True):
         document.embedding = embedding
-        deployment = model_router.require(ModelRole.EMBEDDING)[0]
-        document.embedding_model = (
-            f"{deployment.provider}:{deployment.model}:truncate-{settings.EMBEDDING_DIMENSIONS}"
-        )
+        document.embedding_model = _embedding_model_name()
+        await _store_embedding(session, document, embedding, document.embedding_model)
         session.add(document)
         completed += 1
     await session.flush()
@@ -182,10 +245,11 @@ async def retrieve(
     ):
         try:
             query_embedding = await embedding_with_fallback(query)
-            distance = SearchDocument.embedding.cosine_distance(query_embedding)
+            distance = EmbeddingRecord.embedding.cosine_distance(query_embedding)
             statement = (
                 select(SearchDocument, distance.label("distance"))
-                .where(SearchDocument.is_superseded == False, SearchDocument.embedding.is_not(None))
+                .join(EmbeddingRecord, EmbeddingRecord.search_document_id == SearchDocument.id)
+                .where(SearchDocument.is_superseded == False, EmbeddingRecord.is_current == True)
                 .order_by(distance)
                 .limit(limit * candidate_multiplier)
             )
@@ -201,7 +265,41 @@ async def retrieve(
                 logical_until=logical_until,
             )
             rows = (await session.execute(statement)).all()
-            semantic = [(doc, max(0.0, 1.0 - float(distance_value))) for doc, distance_value in rows]
+            semantic_rows = list(rows)
+            legacy_distance = SearchDocument.embedding.cosine_distance(query_embedding)
+            legacy_statement = (
+                select(SearchDocument, legacy_distance.label("distance"))
+                .where(
+                    SearchDocument.is_superseded == False,
+                    SearchDocument.embedding.is_not(None),
+                    ~SearchDocument.id.in_(
+                        select(EmbeddingRecord.search_document_id).where(
+                            EmbeddingRecord.is_current == True
+                        )
+                    ),
+                )
+                .order_by(legacy_distance)
+                .limit(limit * candidate_multiplier)
+            )
+            if source_types:
+                legacy_statement = legacy_statement.where(
+                    col(SearchDocument.source_type).in_(source_types)
+                )
+            if user_id is not None:
+                legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id)
+            legacy_statement = _apply_temporal_filter(
+                legacy_statement,
+                occurred_from=occurred_from,
+                occurred_until=occurred_until,
+                logical_from=logical_from,
+                logical_until=logical_until,
+            )
+            semantic_rows.extend((await session.execute(legacy_statement)).all())
+            semantic_rows.sort(key=lambda row: float(row[1]))
+            semantic = [
+                (doc, max(0.0, 1.0 - float(distance_value)))
+                for doc, distance_value in semantic_rows[: limit * candidate_multiplier]
+            ]
             semantic = await _filter_scoped_documents(
                 session,
                 semantic,
@@ -236,13 +334,22 @@ async def retrieve(
     )
     ordered = []
     per_type: dict[str, int] = {}
-    event_cap = max(1, min(2, limit // 3))
+    selected_terms: set[str] = set()
+    query_terms = set(re.findall(r"[\w'-]+", query.casefold()))
+    event_cap = min(3, max(2, limit // 3))
     for candidate in candidates:
         source_type = candidate[0].source_type
         if source_type == "event" and per_type.get(source_type, 0) >= event_cap:
             continue
+        candidate_terms = set(re.findall(r"[\w'-]+", candidate[0].content.casefold()))
+        coverage = len(candidate_terms & query_terms)
+        novelty = len(candidate_terms - selected_terms) / max(len(candidate_terms), 1)
+        # Stable deterministic reranking: query coverage wins, while novelty
+        # prevents one repetitive source from consuming the whole answer.
+        candidate = (candidate[0], candidate[1] + coverage * 0.01 + novelty * 0.005, candidate[2])
         ordered.append(candidate)
         per_type[source_type] = per_type.get(source_type, 0) + 1
+        selected_terms |= candidate_terms
         if len(ordered) >= limit:
             break
     return [
@@ -268,12 +375,7 @@ async def semantic_recall_available(session: AsyncSession) -> bool:
         and session.bind.dialect.name == "postgresql"
     ):
         return False
-    count = await session.scalar(
-        select(func.count(SearchDocument.id)).where(
-            SearchDocument.is_superseded == False,
-            SearchDocument.embedding.is_not(None),
-        )
-    )
+    count = await session.scalar(select(func.count(EmbeddingRecord.id)).where(EmbeddingRecord.is_current == True))
     return bool(count)
 
 
@@ -292,31 +394,29 @@ async def graph_context(
     if not terms:
         return []
     entity_statement = (
-        select(Entity)
-        .where(Entity.is_superseded == False)
-        .where(func.lower(Entity.name).contains(max(terms, key=len)))
+        select(Entity).where(Entity.is_superseded == False).where(func.lower(Entity.name).contains(max(terms, key=len)))
     )
     if user_id is not None:
         entity_statement = entity_statement.where(Entity.owner_user_id == user_id)
     entities = (await session.execute(entity_statement.limit(8))).scalars().all()
     if not entities:
-        alias_statement = select(EntityAlias).join(
-            Entity,
-            Entity.id == EntityAlias.entity_id,
-        ).where(
-            Entity.is_superseded == False,
-            func.lower(EntityAlias.alias).contains(max(terms, key=len)),
+        alias_statement = (
+            select(EntityAlias)
+            .join(
+                Entity,
+                Entity.id == EntityAlias.entity_id,
+            )
+            .where(
+                Entity.is_superseded == False,
+                func.lower(EntityAlias.alias).contains(max(terms, key=len)),
+            )
         )
         if user_id is not None:
             alias_statement = alias_statement.where(Entity.owner_user_id == user_id)
-        aliases = (
-            await session.execute(alias_statement.limit(8))
-        ).scalars().all()
+        aliases = (await session.execute(alias_statement.limit(8))).scalars().all()
         entity_ids = [alias.entity_id for alias in aliases]
         if entity_ids:
-            alias_statement = select(Entity).where(
-                col(Entity.id).in_(entity_ids), Entity.is_superseded == False
-            )
+            alias_statement = select(Entity).where(col(Entity.id).in_(entity_ids), Entity.is_superseded == False)
             if user_id is not None:
                 alias_statement = alias_statement.where(Entity.owner_user_id == user_id)
             entities = (await session.execute(alias_statement)).scalars().all()
@@ -329,14 +429,11 @@ async def graph_context(
     for entity_id in ids:
         family_ids |= await entity_family_ids(session, entity_id)
     relation_statement = (
-            select(Relation)
-            .where(Relation.is_superseded == False, Relation.invalidated_at.is_(None))
-            .where(
-                (col(Relation.subject_id).in_(list(family_ids)))
-                | (col(Relation.object_id).in_(list(family_ids)))
-            )
-            .order_by(col(Relation.occurred_from).desc())
-            .limit(limit)
+        select(Relation)
+        .where(Relation.is_superseded == False, Relation.invalidated_at.is_(None))
+        .where((col(Relation.subject_id).in_(list(family_ids))) | (col(Relation.object_id).in_(list(family_ids))))
+        .order_by(col(Relation.occurred_from).desc())
+        .limit(limit)
     )
     if user_id is not None:
         relation_statement = relation_statement.where(Relation.owner_user_id == user_id)
@@ -377,24 +474,16 @@ async def graph_context(
             all_entity_ids.add(relation.object_id)
     names = {
         entity.id: entity
-        for entity in (
-            await session.execute(select(Entity).where(col(Entity.id).in_(list(all_entity_ids))))
-        ).scalars().all()
+        for entity in (await session.execute(select(Entity).where(col(Entity.id).in_(list(all_entity_ids)))))
+        .scalars()
+        .all()
     }
-    event_ids = {
-        relation.subject_id
-        for relation in relations
-        if relation.subject_type == "event"
-    } | {
-        relation.object_id
-        for relation in relations
-        if relation.object_type == "event"
+    event_ids = {relation.subject_id for relation in relations if relation.subject_type == "event"} | {
+        relation.object_id for relation in relations if relation.object_type == "event"
     }
     graph_events = {
         event.id: event
-        for event in (
-            await session.execute(select(Event).where(col(Event.id).in_(list(event_ids))))
-        ).scalars().all()
+        for event in (await session.execute(select(Event).where(col(Event.id).in_(list(event_ids))))).scalars().all()
     }
 
     async def display_name(entity_id: uuid.UUID) -> str:
@@ -414,11 +503,7 @@ async def graph_context(
             return str(event_id)
         data = event.data or {}
         return str(
-            data.get("title")
-            or data.get("name")
-            or data.get("app")
-            or data.get("url")
-            or event.event_type
+            data.get("title") or data.get("name") or data.get("app") or data.get("url") or event.event_type
         ).strip()
 
     return [
@@ -489,9 +574,7 @@ async def backfill_search_documents(session: AsyncSession, *, limit: int = 1000)
             content=summary.summary_text,
             logical_date=summary.logical_date,
             metadata={
-                "owner_user_id": (
-                    str(summary.owner_user_id) if summary.owner_user_id else None
-                ),
+                "owner_user_id": (str(summary.owner_user_id) if summary.owner_user_id else None),
             },
         )
         counts["daily_summary"] += 1
@@ -552,11 +635,14 @@ async def _lexical_documents(
     if not terms:
         return []
     documents = (
-        await session.execute(
-            statement.where(or_(*(SearchDocument.content.ilike(f"%{term}%") for term in terms)))
-            .limit(limit)
+        (
+            await session.execute(
+                statement.where(or_(*(SearchDocument.content.ilike(f"%{term}%") for term in terms))).limit(limit)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     scored = [
         (
             document,

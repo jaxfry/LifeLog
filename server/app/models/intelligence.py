@@ -110,7 +110,7 @@ class MemorySummary(SQLModel, table=True):
     __tablename__ = "memory_summaries"
     __table_args__ = (
         CheckConstraint(
-            "scope_type IN ('entity','topic','relationship','routine','life_area','period')",
+            "scope_type IN ('entity','topic','relationship','routine','life_area','period','class_meeting')",
             name="ck_memory_summaries_scope_type",
         ),
         UniqueConstraint("owner_user_id", "derivation_key", name="uq_memory_summary_derivation"),

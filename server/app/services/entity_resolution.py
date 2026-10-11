@@ -1,6 +1,7 @@
 import re
 import uuid
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -44,19 +45,23 @@ async def resolve_mention(
     if mention.resolution_status == "rejected":
         return None
     candidates = (
-        await session.execute(
-            select(Entity)
-            .outerjoin(EntityAlias, EntityAlias.entity_id == Entity.id)
-            .where(
-                Entity.owner_user_id == owner_user_id,
-                Entity.entity_type == mention.entity_type,
-                Entity.is_superseded == False,
-                (Entity.canonical_key == _key(mention.surface_text))
-                | (EntityAlias.canonical_key == _key(mention.surface_text)),
+        (
+            await session.execute(
+                select(Entity)
+                .outerjoin(EntityAlias, EntityAlias.entity_id == Entity.id)
+                .where(
+                    Entity.owner_user_id == owner_user_id,
+                    Entity.entity_type == mention.entity_type,
+                    Entity.is_superseded == False,
+                    (Entity.canonical_key == _key(mention.surface_text))
+                    | (EntityAlias.canonical_key == _key(mention.surface_text)),
+                )
+                .distinct()
             )
-            .distinct()
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     rejected_ids = await _rejected_candidate_ids(session, mention)
     candidates = [candidate for candidate in candidates if candidate.id not in rejected_ids]
     if len(candidates) == 1:
@@ -76,7 +81,90 @@ async def resolve_mention(
             await _record_decision(session, mention, candidate, "exact_ambiguous", 1.0, "review")
         await _upsert_review(session, mention, candidates)
         await session.flush()
+        return None
+    proposed = await _propose_similar_candidates(session, mention, rejected_ids)
+    if proposed:
+        mention.resolution_status = "ambiguous"
+        session.add(mention)
+        for candidate, score, components in proposed:
+            await _record_decision(
+                session,
+                mention,
+                candidate,
+                "semantic_candidate",
+                score,
+                "review",
+                components=components,
+                explanation="Similarity proposed this candidate; explicit user confirmation is required.",
+            )
+        await _upsert_review(session, mention, [candidate for candidate, _score, _parts in proposed])
+        await session.flush()
     return None
+
+
+async def _propose_similar_candidates(
+    session: AsyncSession,
+    mention: EntityMention,
+    rejected_ids: set[uuid.UUID],
+) -> list[tuple[Entity, float, dict[str, float]]]:
+    """Generate bounded owner/type candidates without ever resolving them automatically."""
+    from app.services.retrieval import retrieve
+
+    hits = await retrieve(
+        session,
+        mention.surface_text,
+        source_types={"entity"},
+        user_id=mention.owner_user_id,
+        require_owner_metadata=True,
+        limit=8,
+    )
+    retrieved_ids = [hit.source_id for hit in hits]
+    direct_candidates = list(
+        (
+            await session.execute(
+                select(Entity)
+                .where(
+                    Entity.owner_user_id == mention.owner_user_id,
+                    Entity.entity_type == mention.entity_type,
+                    Entity.is_superseded == False,
+                )
+                .order_by(Entity.created_at.desc())
+                .limit(100)
+            )
+        ).scalars().all()
+    )
+    candidate_by_id = {candidate.id: candidate for candidate in direct_candidates}
+    ordered_candidates = [
+        *[candidate_by_id[candidate_id] for candidate_id in retrieved_ids if candidate_id in candidate_by_id],
+        *[candidate for candidate in direct_candidates if candidate.id not in retrieved_ids],
+    ]
+    mention_tokens = set(_key(mention.surface_text).split())
+    proposals: list[tuple[Entity, float, dict[str, float]]] = []
+    seen: set[uuid.UUID] = set()
+    for entity in ordered_candidates:
+        if (
+            entity is None
+            or entity.id in seen
+            or entity.id in rejected_ids
+            or entity.owner_user_id != mention.owner_user_id
+            or entity.entity_type != mention.entity_type
+            or entity.is_superseded
+        ):
+            continue
+        seen.add(entity.id)
+        entity_tokens = set(_key(entity.name or "").split())
+        name_similarity = SequenceMatcher(None, _key(mention.surface_text), entity.canonical_key).ratio()
+        token_overlap = len(mention_tokens & entity_tokens) / max(len(mention_tokens | entity_tokens), 1)
+        score = round(0.7 * name_similarity + 0.3 * token_overlap, 4)
+        if score >= 0.72:
+            proposals.append(
+                (
+                    entity,
+                    score,
+                    {"name_similarity": name_similarity, "token_overlap": token_overlap},
+                )
+            )
+    return sorted(proposals, key=lambda item: item[1], reverse=True)[:5]
 
 
 async def _rejected_candidate_ids(
@@ -100,11 +188,7 @@ async def _rejected_candidate_ids(
     latest: dict[uuid.UUID, str] = {}
     for decision, _source_mention in rows:
         latest[decision.candidate_entity_id] = decision.outcome
-    return {
-        candidate_id
-        for candidate_id, outcome in latest.items()
-        if outcome == "rejected"
-    }
+    return {candidate_id for candidate_id, outcome in latest.items() if outcome == "rejected"}
 
 
 async def reject_candidate(
@@ -240,6 +324,9 @@ async def _record_decision(
     method: str,
     score: float,
     outcome: str,
+    *,
+    components: dict[str, float] | None = None,
+    explanation: str | None = None,
 ) -> EntityResolutionDecision:
     decision = (
         await session.execute(
@@ -256,9 +343,9 @@ async def _record_decision(
             candidate_entity_id=candidate.id,
             method=method,
             score=score,
-            components={"exact_name_or_alias": score, "owner_match": 1.0, "type_match": 1.0},
+            components=components or {"exact_name_or_alias": score, "owner_match": 1.0, "type_match": 1.0},
             outcome=outcome,
-            explanation="Exact normalized identity within the same owner and entity type.",
+            explanation=explanation or "Exact normalized identity within the same owner and entity type.",
         )
         session.add(decision)
         await session.flush()
@@ -267,13 +354,16 @@ async def _record_decision(
 
 async def _project_resolution(session: AsyncSession, mention: EntityMention) -> None:
     claims = (
-        await session.execute(
-            select(MemoryClaim).where(
-                (MemoryClaim.subject_mention_id == mention.id)
-                | (MemoryClaim.object_mention_id == mention.id)
+        (
+            await session.execute(
+                select(MemoryClaim).where(
+                    (MemoryClaim.subject_mention_id == mention.id) | (MemoryClaim.object_mention_id == mention.id)
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     for claim in claims:
         if claim.subject_mention_id == mention.id:
             claim.subject_entity_id = mention.resolved_entity_id

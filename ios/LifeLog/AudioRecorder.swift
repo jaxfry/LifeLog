@@ -32,7 +32,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
         Task { await recoverInterruptedRecordings() }
     }
 
-    func start(context: [String: String] = [:]) async {
+    func start(context: [String: String] = [:], captureID: UUID? = nil) async {
         guard !isRecording else { return }
         let allowed = await AVAudioApplication.requestRecordPermission()
         guard allowed else { lastError = "Microphone permission is required."; return }
@@ -40,7 +40,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.allowBluetoothHFP, .defaultToSpeaker])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
-            recordingSessionID = UUID()
+            recordingSessionID = captureID ?? UUID()
             segmentIndex = 0
             segmentTasks = []
             startedAt = .now
@@ -205,6 +205,9 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
         var segmentContext = context
         segmentContext["recording_session_id"] = sessionID.uuidString
         segmentContext["segment_index"] = String(index)
+        segmentContext["bundle_sequence"] = String(index)
+        segmentContext["offset_seconds"] = String(TimeInterval(index) * segmentDuration)
+        segmentContext["bundle_role"] = "audio_segment"
         segmentContext["final_segment"] = String(isFinal)
         _ = try await vault.preserveArtifact(
             sourceURL: url,
@@ -237,12 +240,20 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
             options: [.skipsHiddenFiles]
         )) ?? []
         let recoveredSessionID = UserDefaults.standard.string(forKey: "active-recording-session-id").flatMap(UUID.init)
+        let recoverySessionID = recoveredSessionID ?? UUID()
         var allRecovered = true
         for file in files where file.pathExtension == "m4a" {
             let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             guard size > 1_024 else { try? FileManager.default.removeItem(at: file); continue }
             var context = UserDefaults.standard.dictionary(forKey: "active-recording-context") as? [String: String] ?? [:]
             context["recovered_after_interruption"] = "true"
+            let index = Int(file.deletingPathExtension().lastPathComponent.split(separator: "-").last ?? "0") ?? 0
+            context["recording_session_id"] = recoverySessionID.uuidString
+            context["segment_index"] = String(index)
+            context["bundle_sequence"] = String(index)
+            context["offset_seconds"] = String(TimeInterval(index) * segmentDuration)
+            context["bundle_role"] = "audio_segment"
+            context["final_segment"] = "false"
             do {
                 _ = try await vault.preserveArtifact(
                     sourceURL: file,
@@ -250,7 +261,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
                     mimeType: "audio/mp4",
                     intent: "recovered_recording",
                     context: context,
-                    captureID: recoveredSessionID ?? UUID(),
+                    captureID: recoverySessionID,
                     createdAt: UserDefaults.standard.object(forKey: "active-recording-started-at") as? Date ?? .now
                 )
                 try? FileManager.default.removeItem(at: file)

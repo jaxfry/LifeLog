@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlmodel import select
 
+from app.models.captures import ProcessingJob
+from app.models.context import ReviewItem
 from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
 from app.models.kernel import Entity, Relation
 from app.services.artifacts import (
@@ -151,9 +153,14 @@ async def test_content_remains_searchable_when_semantic_ai_is_unavailable(sessio
 async def test_audio_uses_core_transcription_provider(session, tmp_path):
     audio_path = tmp_path / "lecture.mp3"
     audio_path.write_bytes(b"test audio")
-    with patch("app.services.artifacts.transcribe_audio", AsyncMock(return_value="Lecture transcript")):
+    with patch(
+        "app.services.artifacts.transcribe_media",
+        AsyncMock(
+            return_value=[("Lecture transcript", "transcript", {"start_seconds": 0.0, "parser": "provider_transcript"})]
+        ),
+    ):
         blocks = await extract_content(session, audio_path, "audio/mpeg", "lecture.mp3")
-    assert blocks == [("Lecture transcript", "transcript", {"start_seconds": 0})]
+    assert blocks == [("Lecture transcript", "transcript", {"start_seconds": 0.0, "parser": "provider_transcript"})]
 
 
 @pytest.mark.asyncio
@@ -169,4 +176,65 @@ async def test_scanned_pdf_pages_use_core_ocr_provider(session, tmp_path):
 
     with patch("app.services.artifacts._ocr_image", AsyncMock(return_value="Scanned assignment")):
         blocks = await extract_content(session, pdf_path, "application/pdf", "scan.pdf")
-    assert blocks == [("Scanned assignment", "ocr", {"page": 1})]
+    assert blocks == [
+        (
+            "Scanned assignment",
+            "ocr",
+            {
+                "page": 1,
+                "parser": "vision_ocr",
+                "quality_state": "unreviewed",
+                "requires_review": False,
+            },
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_unreadable_image_is_reviewed_without_semantic_enrichment(
+    session,
+    mock_user,
+    tmp_path,
+    monkeypatch,
+):
+    from app.services import artifacts
+
+    monkeypatch.setattr(artifacts, "UPLOAD_DIR", tmp_path)
+    image_path = tmp_path / "whiteboard.jpg"
+    image_path.write_bytes(b"placeholder")
+    attachment = FileAttachment(
+        owner_user_id=mock_user.id,
+        filename="whiteboard.jpg",
+        stored_path="whiteboard.jpg",
+        mime_type="image/jpeg",
+        size_bytes=image_path.stat().st_size,
+        content_hash=uuid.uuid4().hex,
+    )
+    session.add(attachment)
+    await session.commit()
+
+    with (
+        patch("app.services.artifacts._process_image", return_value="encoded"),
+        patch("app.services.artifacts._ocr_image", AsyncMock(return_value="")),
+        patch("app.services.artifacts.extract_memory", AsyncMock()) as extract_memory_mock,
+    ):
+        await process_artifact(session, attachment.id)
+        await session.commit()
+
+    await session.refresh(attachment)
+    assert attachment.processing_status == "ready"
+    assert attachment.ai_metadata["extraction_quality"] == "unusable"
+    assert "Original preserved" in attachment.processing_error
+    extract_memory_mock.assert_not_awaited()
+    chunk = (await session.execute(select(ContentChunk))).scalars().one()
+    assert chunk.content_type == "ocr_status"
+    review = (await session.execute(select(ReviewItem))).scalars().one()
+    assert review.kind == "processing_quality"
+    assert review.payload["quality_state"] == "unusable"
+    jobs = (await session.execute(select(ProcessingJob))).scalars().all()
+    assert {job.stage: job.status for job in jobs} == {
+        "content_extraction": "completed",
+        "classification": "completed",
+        "memory_enrichment": "skipped",
+    }

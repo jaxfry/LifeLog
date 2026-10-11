@@ -37,28 +37,24 @@ async def ensure_artifact_evidence(
             for chunk in ordered
         ],
     }
-    derivation_key = _hash_text(
-        json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":"), default=str)
-    )
+    derivation_key = _hash_text(json.dumps(fingerprint_payload, sort_keys=True, separators=(",", ":"), default=str))
     existing = (
-        await session.execute(
-            select(EvidenceDocument).where(
-                EvidenceDocument.owner_user_id == owner_user_id,
-                EvidenceDocument.derivation_key == derivation_key,
+        (
+            await session.execute(
+                select(EvidenceDocument).where(
+                    EvidenceDocument.owner_user_id == owner_user_id,
+                    EvidenceDocument.derivation_key == derivation_key,
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if existing is not None:
         spans = (
-            await session.execute(
-                select(EvidenceSpan).where(EvidenceSpan.document_id == existing.id)
-            )
-        ).scalars().all()
-        return existing, {
-            span.source_chunk_id: span
-            for span in spans
-            if span.source_chunk_id is not None
-        }
+            (await session.execute(select(EvidenceSpan).where(EvidenceSpan.document_id == existing.id))).scalars().all()
+        )
+        return existing, {span.source_chunk_id: span for span in spans if span.source_chunk_id is not None}
 
     full_text_parts: list[str] = []
     ranges: list[tuple[ContentChunk, int, int]] = []
@@ -128,7 +124,7 @@ async def ensure_artifact_evidence(
             bounding_box=locator.get("bounding_box"),
             start_seconds=_number(locator.get("start_seconds")),
             end_seconds=_number(locator.get("end_seconds")),
-            speaker_label=locator.get("speaker"),
+            speaker_label=locator.get("speaker_label") or locator.get("speaker"),
             structural_path=locator.get("structural_path"),
             locator=locator,
             content_hash=_hash_text(chunk.content),
@@ -174,15 +170,19 @@ async def ensure_artifact_evidence(
     await session.flush()
 
     previous = (
-        await session.execute(
-            select(EvidenceDocument).where(
-                EvidenceDocument.owner_user_id == owner_user_id,
-                EvidenceDocument.source_file_id == attachment.id,
-                EvidenceDocument.id != document.id,
-                EvidenceDocument.is_superseded == False,
+        (
+            await session.execute(
+                select(EvidenceDocument).where(
+                    EvidenceDocument.owner_user_id == owner_user_id,
+                    EvidenceDocument.source_file_id == attachment.id,
+                    EvidenceDocument.id != document.id,
+                    EvidenceDocument.is_superseded == False,
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     if previous:
         await session.execute(
             update(EvidenceDocument)

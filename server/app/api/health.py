@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import text
 
 from app.core.database import get_session
+from app.services.readiness import storage_readiness
 
 router = APIRouter()
 
@@ -39,8 +40,12 @@ async def readiness(session: AsyncSession = Depends(get_session)):
     except Exception:
         redis_ok = False
 
+    storage = storage_readiness()
+    storage_ok = storage["status"] == "ok"
+
     return {
-        "status": "ready" if db_ok and redis_ok else "degraded",
+        "status": "ready" if db_ok and redis_ok and storage_ok else "degraded",
         "database": "ok" if db_ok else "unreachable",
         "redis": "ok" if redis_ok else "unreachable",
+        "storage": storage,
     }

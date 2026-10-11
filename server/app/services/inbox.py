@@ -250,11 +250,73 @@ async def decide_review_item(
                 previous.superseded_by = None
                 previous.updated_at = _now()
                 session.add(previous)
+            source_link_id = item.payload.get("academic_source_link_id")
+            previous_work_id = item.payload.get("previous_academic_work_id")
+            if source_link_id and previous_work_id:
+                from app.models.school import AcademicSourceLink
+
+                source_link = await session.get(AcademicSourceLink, uuid.UUID(source_link_id))
+                if source_link is None or source_link.owner_user_id != item.user_id:
+                    raise ValueError("School source link no longer exists")
+                source_link.object_id = uuid.UUID(previous_work_id)
+                source_link.updated_at = _now()
+                session.add(source_link)
             item.status = "rejected"
         else:
             raise ValueError("Commitment revisions must be accepted or rejected")
         replacement.updated_at = _now()
         session.add(replacement)
+    elif item.kind == "progress_inference":
+        from app.models.files import CommitmentProgress
+
+        progress = await session.get(CommitmentProgress, item.source_id)
+        if progress is None or progress.owner_user_id != item.user_id:
+            raise ValueError("Progress observation no longer exists")
+        if decision == "accept":
+            progress.confirmation_state = "confirmed"
+            item.status = "accepted"
+        elif decision == "reject":
+            progress.confirmation_state = "rejected"
+            item.status = "rejected"
+        else:
+            raise ValueError("Progress inference must be accepted or rejected")
+        session.add(progress)
+    elif item.kind == "academic_result":
+        if decision == "accept":
+            item.status = "accepted"
+        elif decision == "reject":
+            item.status = "rejected"
+        else:
+            raise ValueError("Academic results must be accepted or rejected")
+    elif item.kind == "processing_quality":
+        if decision != "accept":
+            raise ValueError("Processing quality review must be acknowledged")
+        item.status = "accepted"
+    elif item.kind == "calendar_course_resolution":
+        from app.models.ingest import Event
+        from app.models.school import CourseSection
+        from app.services.school import create_class_meeting
+
+        try:
+            course_id = uuid.UUID(decision)
+        except ValueError as exc:
+            raise ValueError("Choose one of the suggested courses") from exc
+        course = await session.get(CourseSection, course_id)
+        event = await session.get(Event, item.source_id)
+        if course is None or course.owner_user_id != item.user_id:
+            raise ValueError("Course no longer exists")
+        if event is None or event.owner_user_id != item.user_id:
+            raise ValueError("Calendar event no longer exists")
+        await create_class_meeting(
+            session,
+            owner_user_id=item.user_id,
+            course_section_id=course.id,
+            scheduled_start_at=event.start_time,
+            scheduled_end_at=event.end_time,
+            source_event_id=event.id,
+            data={"calendar_title": (event.data or {}).get("title"), "matching_method": "user"},
+        )
+        item.status = "accepted"
     else:
         raise ValueError(f"Unsupported review kind: {item.kind}")
 
@@ -300,7 +362,56 @@ async def _reschedule_commitment(
     session.add(commitment)
 
 
+async def _create_schoolwork(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from app.services.school import create_academic_work, owned_course
+
+    course_id = uuid.UUID(str(action.get("course_section_id")))
+    course = await owned_course(session, course_id, owner_user_id)
+    if course is None:
+        raise ValueError("Course no longer exists")
+    source_file_id = action.get("source_file_id")
+    evidence_span_id = action.get("evidence_span_id")
+    data = {
+        "source": "academic_extraction",
+        "source_file_id": source_file_id,
+        "evidence_span_id": evidence_span_id,
+        "date_precision": action.get("date_precision"),
+        "original_due_phrase": action.get("original_due_phrase"),
+        "timezone_assumption": action.get("timezone_assumption"),
+        "extraction_confidence": action.get("confidence"),
+    }
+    work, commitment = await create_academic_work(
+        session,
+        owner_user_id=owner_user_id,
+        course_section_id=course.id,
+        title=str(action.get("title") or "").strip(),
+        description=action.get("description"),
+        kind=str(action.get("kind") or "assignment"),
+        due_at=_parse_action_datetime(action["due_at"]) if action.get("due_at") else None,
+        not_before=(
+            _parse_action_datetime(action["not_before"])
+            if action.get("not_before")
+            else None
+        ),
+        estimate_min_minutes=action.get("estimate_min_minutes"),
+        estimate_max_minutes=action.get("estimate_max_minutes"),
+        estimate_source="academic_extraction",
+        data=data,
+    )
+    if source_file_id:
+        commitment.source_file_id = uuid.UUID(str(source_file_id))
+    commitment.status = "planned"
+    commitment.data = {**commitment.data, "requires_review": False}
+    session.add(work)
+    session.add(commitment)
+
+
 _ACTION_HANDLERS: dict[str, object] = {
+    "create_schoolwork": _create_schoolwork,
     "reschedule_commitment": _reschedule_commitment,
 }
 

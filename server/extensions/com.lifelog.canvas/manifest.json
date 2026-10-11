@@ -1,0 +1,33 @@
+{
+  "id": "com.lifelog.canvas",
+  "name": "Canvas",
+  "version": "1.0.0",
+  "api_version": "2",
+  "capabilities": ["collector", "normalizer"],
+  "permissions": ["network"],
+  "scheduler_cron": "*/15 * * * *",
+  "event_types": [
+    "school.course_section.observed.v1",
+    "school.work.observed.v1",
+    "school.submission.observed.v1"
+  ],
+  "life_areas": [
+    {
+      "slug": "school",
+      "name": "School",
+      "description": "Classes, schoolwork, assessments, captures, and studying.",
+      "icon": "graduation-cap",
+      "color": "#6366f1",
+      "recognition_hints": ["course", "assignment", "quiz", "class", "homework"],
+      "suggested_questions": [
+        "What should I work on next?",
+        "What changed in Canvas?",
+        "Help me study what we covered in class."
+      ],
+      "policies": {
+        "consequential_revisions": "review",
+        "submission_completion": "source_authoritative"
+      }
+    }
+  ]
+}

@@ -25,6 +25,7 @@ from app.api import (
     ingest,
     kernel,
     life_areas,
+    school,
     search,
     sources,
     summaries,
@@ -69,15 +70,19 @@ async def _run_scheduled_summary():
 
         today = datetime.now(UTC).strftime("%Y-%m-%d")
         owner_ids = (
-            await session.execute(
-                select(TimelineEntry.owner_user_id)
-                .where(
-                    TimelineEntry.logical_date == today,
-                    TimelineEntry.owner_user_id.is_not(None),
+            (
+                await session.execute(
+                    select(TimelineEntry.owner_user_id)
+                    .where(
+                        TimelineEntry.logical_date == today,
+                        TimelineEntry.owner_user_id.is_not(None),
+                    )
+                    .distinct()
                 )
-                .distinct()
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         for owner_user_id in owner_ids:
             await generate_daily_summary(
                 session,
@@ -108,6 +113,44 @@ async def _run_upload_cleanup():
             logger.info("Expired %d abandoned upload sessions", count)
 
 
+async def _run_workflow_outbox() -> None:
+    """Nudge the worker to deliver work persisted during request transactions."""
+    pool = getattr(app.state, "arq_pool", None)
+    if pool is not None:
+        await pool.enqueue_job("task_dispatch_workflow_outbox", _job_id="workflow-outbox-dispatch")
+
+
+async def _run_consolidation() -> None:
+    """Resolve mature dirty scopes into inspectable deterministic summaries."""
+    async with async_session_factory() as session:
+        from app.services.consolidation import consolidate_dirty_scopes
+
+        count = await consolidate_dirty_scopes(session)
+        await session.commit()
+        if count:
+            logger.info("Consolidated %d dirty memory scope(s)", count)
+
+
+async def _run_school_notifications() -> None:
+    async with async_session_factory() as session:
+        from app.services.notifications import schedule_school_notifications
+
+        count = await schedule_school_notifications(session)
+        await session.commit()
+        if count:
+            logger.info("Scheduled %d School notification(s)", count)
+
+
+async def _run_school_timetables() -> None:
+    async with async_session_factory() as session:
+        from app.services.school import materialize_upcoming_meetings
+
+        count = await materialize_upcoming_meetings(session)
+        await session.commit()
+        if count:
+            logger.info("Materialized %d upcoming class meeting(s)", count)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting LifeLog server...")
@@ -118,6 +161,7 @@ async def lifespan(app: FastAPI):
     async with async_session_factory() as session:
         from app.core.extension_utils import sync_extensions_db
         from app.services.prompts import seed_default_prompts
+
         await sync_extensions_db(session)
         await seed_default_prompts(session)
     logger.info("Default prompts seeded")
@@ -181,7 +225,44 @@ async def lifespan(app: FastAPI):
             max_instances=1,
             coalesce=True,
         )
+        scheduler.add_job(
+            _run_workflow_outbox,
+            "interval",
+            seconds=15,
+            id="workflow_outbox",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_consolidation,
+            "interval",
+            minutes=15,
+            id="memory_consolidation",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_school_notifications,
+            "interval",
+            minutes=5,
+            id="school_notifications",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_school_timetables,
+            "interval",
+            hours=12,
+            id="school_timetables",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         from app.services.extension_runtime import configure_extension_pollers
+
         poller_count = await configure_extension_pollers(scheduler, arq_pool)
         scheduler.start()
         app.state.scheduler = scheduler
@@ -248,6 +329,7 @@ app.include_router(kernel.router, prefix="/api/v1/kernel", tags=["kernel"])
 app.include_router(life_areas.router, prefix="/api/v1", tags=["life-areas"])
 app.include_router(captures.router, prefix="/api/v1", tags=["captures"])
 app.include_router(sources.router, prefix="/api/v1", tags=["sources"])
+app.include_router(school.router, prefix="/api/v1", tags=["school"])
 
 if not settings.SECRET_KEY or settings.SECRET_KEY == "change-this-to-a-random-secret-key":
     if not settings.DEBUG:

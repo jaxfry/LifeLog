@@ -9,6 +9,7 @@ from sqlmodel import col, select
 
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
+from app.loader.contracts import ExtensionManifest
 from app.models.auth import User
 from app.models.config import Extension
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceSecret
@@ -37,9 +38,7 @@ _SENSITIVE_CONFIG_KEYS = {
 
 def _looks_sensitive(key: object) -> bool:
     normalized = str(key).strip().casefold().replace("-", "_")
-    return normalized in _SENSITIVE_CONFIG_KEYS or normalized.endswith(
-        ("_password", "_secret", "_token")
-    )
+    return normalized in _SENSITIVE_CONFIG_KEYS or normalized.endswith(("_password", "_secret", "_token"))
 
 
 def _validate_public_config(config: dict) -> None:
@@ -160,6 +159,12 @@ async def create_source_connection(
     extension = await session.get(Extension, body.extension_id)
     if extension is None or not extension.is_active:
         raise HTTPException(status_code=400, detail="Source adapter is not installed and active")
+    try:
+        manifest = ExtensionManifest.model_validate(extension.config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Source adapter manifest is invalid") from exc
+    if "collector" not in manifest.capabilities:
+        raise HTTPException(status_code=400, detail="Extension does not provide a collector source adapter")
     _validate_public_config(body.config)
     connection = SourceConnection(
         user_id=user.id,
@@ -191,12 +196,16 @@ async def list_source_connections(
     user: User = Depends(get_current_user),
 ) -> list[SourceConnectionResponse]:
     connections = (
-        await session.execute(
-            select(SourceConnection)
-            .where(SourceConnection.user_id == user.id)
-            .order_by(col(SourceConnection.created_at).desc())
+        (
+            await session.execute(
+                select(SourceConnection)
+                .where(SourceConnection.user_id == user.id)
+                .order_by(col(SourceConnection.created_at).desc())
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return [await _response(session, connection) for connection in connections]
 
 
@@ -256,13 +265,17 @@ async def delete_source_secret(
 ) -> None:
     await _owned_connection(session, connection_id, user)
     secret = (
-        await session.execute(
-            select(SourceSecret).where(
-                SourceSecret.connection_id == connection_id,
-                SourceSecret.key == key,
+        (
+            await session.execute(
+                select(SourceSecret).where(
+                    SourceSecret.connection_id == connection_id,
+                    SourceSecret.key == key,
+                )
             )
         )
-    ).scalars().first()
+        .scalars()
+        .first()
+    )
     if secret is not None:
         await session.delete(secret)
         await session.commit()
@@ -274,10 +287,7 @@ async def rotate_source_secrets(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> None:
-    """Re-encrypt all secrets under the current key material and bump key_version.
-
-    Run before changing SOURCE_SECRET_KEY so old ciphertext can still be decrypted.
-    """
+    """Migrate secrets from configured retired keys to the active key material."""
     await _owned_connection(session, connection_id, user)
     await reencrypt_source_secrets(session, connection_id)
     await session.commit()
@@ -332,9 +342,7 @@ async def list_source_checkpoints(
 ) -> list[SourceCheckpoint]:
     await _owned_connection(session, connection_id, user)
     return list(
-        (
-            await session.execute(
-                select(SourceCheckpoint).where(SourceCheckpoint.connection_id == connection_id)
-            )
-        ).scalars().all()
+        (await session.execute(select(SourceCheckpoint).where(SourceCheckpoint.connection_id == connection_id)))
+        .scalars()
+        .all()
     )

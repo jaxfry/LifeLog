@@ -143,19 +143,25 @@ class Notification(SQLModel, table=True):
             "status IN ('pending','delivered','dismissed','cancelled','failed')",
             name="ck_notifications_status",
         ),
+        UniqueConstraint("idempotency_key", name="uq_notifications_idempotency_key"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     owner_user_id: UUID | None = Field(default=None, foreign_key="users.id", index=True)
     commitment_id: UUID | None = Field(default=None, foreign_key="commitments.id", index=True)
+    kind: str = Field(default="reminder", nullable=False, index=True)
+    idempotency_key: str | None = Field(default=None, index=True)
+    throttle_key: str | None = Field(default=None, index=True)
     channel: str = Field(default="in_app", nullable=False)
     title: str = Field(nullable=False)
     body: str | None = None
     scheduled_for: datetime = Field(nullable=False, index=True)
     status: str = Field(default="pending", nullable=False, index=True)
     payload: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB))
+    deep_link: str | None = None
     attempts: int = Field(default=0)
     delivered_at: datetime | None = None
+    dismissed_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
 
 
@@ -171,6 +177,12 @@ class CommitmentProgress(SQLModel, table=True):
     owner_user_id: UUID | None = Field(default=None, foreign_key="users.id", index=True)
     commitment_id: UUID = Field(foreign_key="commitments.id", nullable=False, index=True)
     event_id: UUID | None = Field(default=None, foreign_key="events.id", index=True)
+    evidence_span_id: UUID | None = Field(default=None, foreign_key="evidence_spans.id", index=True)
+    source_type: str | None = Field(default=None, index=True)
+    source_id: UUID | None = Field(default=None, index=True)
+    origin: str = Field(default="user", nullable=False, index=True)
+    confirmation_state: str = Field(default="confirmed", nullable=False, index=True)
+    deduplication_key: str | None = Field(default=None, index=True)
     amount: float = Field(default=1.0)
     unit: str = Field(default="observation", nullable=False)
     note: str | None = None
@@ -194,6 +206,10 @@ class PlanBlock(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     owner_user_id: UUID | None = Field(default=None, foreign_key="users.id", index=True)
     commitment_id: UUID = Field(foreign_key="commitments.id", nullable=False, index=True)
+    breakdown_item_id: UUID | None = Field(default=None, foreign_key="work_breakdown_items.id", index=True)
+    planner_run_id: UUID | None = Field(default=None, foreign_key="planner_runs.id", index=True)
+    superseded_by: UUID | None = Field(default=None, foreign_key="plan_blocks.id", index=True)
+    timezone: str | None = None
     start_at: datetime = Field(nullable=False, index=True)
     end_at: datetime = Field(nullable=False, index=True)
     status: str = Field(default="suggested", nullable=False, index=True)

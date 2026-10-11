@@ -13,8 +13,12 @@ from app.core.dependencies import Pagination, get_current_user, verify_device
 from app.core.files import UPLOAD_DIR, create_attachment
 from app.core.rate_limit import limiter
 from app.models.auth import Device, User
+from app.models.captures import ProcessingJob
 from app.models.files import ContentChunk, FileAttachment, MemoryProposal
+from app.models.ingest import Event
+from app.models.processing import TimelineEntry
 from app.services.artifacts import process_artifact, review_memory_proposal
+from app.services.workflows import queue_processing_job
 
 router = APIRouter()
 
@@ -41,7 +45,57 @@ async def _owned_attachment(
 async def _enqueue_artifact(request: Request, attachment: FileAttachment) -> None:
     arq_pool = getattr(request.app.state, "arq_pool", None)
     if arq_pool is not None:
-        await arq_pool.enqueue_job("task_process_file", str(attachment.id))
+        await arq_pool.enqueue_job("task_dispatch_workflow_outbox")
+
+
+async def _add_file_jobs(session: AsyncSession, attachment: FileAttachment) -> None:
+    """Give direct file uploads the same durable DAG as universal captures."""
+    extraction = ProcessingJob(
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="content_extraction",
+        processor="core.artifact",
+        input_version=attachment.processing_version,
+    )
+    session.add(extraction)
+    await session.flush()
+    classification = ProcessingJob(
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="classification",
+        processor="core.artifact_classifier",
+        input_version=attachment.processing_version,
+        dependency_job_ids=[str(extraction.id)],
+    )
+    enrichment = ProcessingJob(
+        target_type="file_attachment",
+        target_id=attachment.id,
+        stage="memory_enrichment",
+        processor="core.artifact_memory",
+        input_version=attachment.processing_version,
+        dependency_job_ids=[str(classification.id)],
+    )
+    session.add_all([classification, enrichment])
+    await session.flush()
+    await queue_processing_job(session, extraction)
+
+
+async def _validate_owned_provenance(
+    session: AsyncSession,
+    *,
+    owner_user_id: UUID,
+    event_id: UUID | None,
+    timeline_id: UUID | None,
+) -> None:
+    """Reject links to another user's evidence before storing the attachment."""
+    if event_id is not None:
+        event = await session.get(Event, event_id)
+        if event is None or event.owner_user_id != owner_user_id:
+            raise HTTPException(status_code=404, detail="Event not found")
+    if timeline_id is not None:
+        timeline = await session.get(TimelineEntry, timeline_id)
+        if timeline is None or timeline.owner_user_id != owner_user_id:
+            raise HTTPException(status_code=404, detail="Timeline entry not found")
 
 
 @router.post("/upload", response_model=FileAttachment, status_code=status.HTTP_201_CREATED)
@@ -58,6 +112,12 @@ async def upload_file(
     current_user: User = Depends(get_current_user),
 ) -> FileAttachment:
     tag_list = [t.strip() for t in tags.split(",")] if tags else []
+    await _validate_owned_provenance(
+        db_session,
+        owner_user_id=current_user.id,
+        event_id=event_id,
+        timeline_id=timeline_id,
+    )
     try:
         attachment = await create_attachment(
             session=db_session,
@@ -70,8 +130,15 @@ async def upload_file(
             timeline_id=timeline_id,
             source_extension_id=source_extension_id,
         )
+        await _add_file_jobs(db_session, attachment)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except OSError as exc:
+        await db_session.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Capture storage is unavailable; the file was not marked preserved",
+        ) from exc
     await db_session.commit()
     await db_session.refresh(attachment)
     await _enqueue_artifact(request, attachment)
@@ -103,8 +170,15 @@ async def device_upload_file(
             description=description,
             source_extension_id=source_extension_id,
         )
+        await _add_file_jobs(db_session, attachment)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except OSError as exc:
+        await db_session.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="Capture storage is unavailable; the file was not marked preserved",
+        ) from exc
     await db_session.commit()
     await db_session.refresh(attachment)
     await _enqueue_artifact(request, attachment)
@@ -204,13 +278,17 @@ async def get_file_content(
     if await _owned_attachment(db_session, file_id, current_user.id) is None:
         raise HTTPException(status_code=404, detail="File not found")
     chunks = (
-        await db_session.execute(
-            select(ContentChunk)
-            .where(ContentChunk.file_id == file_id)
-            .where(ContentChunk.is_superseded == False)
-            .order_by(ContentChunk.sequence)
+        (
+            await db_session.execute(
+                select(ContentChunk)
+                .where(ContentChunk.file_id == file_id)
+                .where(ContentChunk.is_superseded == False)
+                .order_by(ContentChunk.sequence)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return chunks
 
 
@@ -223,12 +301,16 @@ async def get_file_memory_proposals(
     if await _owned_attachment(db_session, file_id, current_user.id) is None:
         raise HTTPException(status_code=404, detail="File not found")
     return (
-        await db_session.execute(
-            select(MemoryProposal)
-            .where(MemoryProposal.file_id == file_id)
-            .order_by(MemoryProposal.created_at.desc())
+        (
+            await db_session.execute(
+                select(MemoryProposal)
+                .where(MemoryProposal.file_id == file_id)
+                .order_by(MemoryProposal.created_at.desc())
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
 
 
 @router.post("/memory-proposals/{proposal_id}/review", response_model=MemoryProposal)
@@ -239,9 +321,7 @@ async def review_proposal(
     current_user: User = Depends(get_current_user),
 ) -> MemoryProposal:
     proposal = await db_session.get(MemoryProposal, proposal_id)
-    if proposal is None or await _owned_attachment(
-        db_session, proposal.file_id, current_user.id
-    ) is None:
+    if proposal is None or await _owned_attachment(db_session, proposal.file_id, current_user.id) is None:
         raise HTTPException(status_code=404, detail="Memory proposal not found")
     try:
         proposal = await review_memory_proposal(db_session, proposal_id, body.decision)

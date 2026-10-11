@@ -1,21 +1,23 @@
-# LifeLog Web Dashboard
+# LifeLog Web App
 
-A modern, responsive web dashboard for the LifeLog personal data aggregation platform.
+The React web client for LifeLog's evidence-backed memory and Grade 12 School
+experience.
 
 ## Features
 
-- **Timeline View**: Browse your AI-generated activity timeline with search and filtering
-- **Daily Summaries**: Review daily activities with productivity scores and mood tracking
-- **Analytics Dashboard**: Visualize your activity patterns with interactive charts
-- **Settings**: Manage devices, system configuration, and monitor health status
-- **Authentication**: Secure login with JWT token-based authentication
+- Universal captures, resumable uploads, files, timeline, summaries, and search
+- Life Areas, privacy-aware recall, one review Inbox, and connected sources
+- School setup, timetable, Today, Work, Classes, Courses, evidence detail, planning,
+  focus sessions, and capability readiness
+- Evidence-grounded assistant and operational/device settings
+- JWT authentication with automatic refresh
 
 ## Technology Stack
 
-- **Framework**: React 18 with Vite
+- **Framework**: React 19 with Vite
 - **Styling**: TailwindCSS for modern, responsive design
 - **State Management**: TanStack Query (React Query) for API state
-- **Routing**: React Router v6
+- **Routing**: React Router v7
 - **Charts**: Recharts for data visualization
 - **Icons**: Lucide React
 - **Date Handling**: date-fns
@@ -25,14 +27,14 @@ A modern, responsive web dashboard for the LifeLog personal data aggregation pla
 
 ### Prerequisites
 
-- Node.js 18+ and npm
-- LifeLog backend server running (see ../server/README.md)
+- Node.js 20+ and npm
+- LifeLog backend server running (see ../README.md)
 
 ### Installation
 
 1. Install dependencies:
    ```bash
-   npm install
+   npm ci
    ```
 
 2. Configure environment variables:
@@ -67,14 +69,6 @@ To preview the production build locally:
 npm run preview
 ```
 
-## Default Credentials
-
-Before you can log in, you need to create a user in the backend. Use the backend API to create a superuser:
-
-```bash
-# See server documentation for user creation
-```
-
 ## Project Structure
 
 ```
@@ -87,10 +81,11 @@ web/
 │   │   └── AuthContext.jsx
 │   ├── pages/          # Page components
 │   │   ├── Login.jsx
-│   │   ├── Timeline.jsx
-│   │   ├── DailySummaries.jsx
-│   │   ├── Analytics.jsx
-│   │   └── Settings.jsx
+│   │   ├── School.jsx
+│   │   ├── Captures.jsx
+│   │   ├── Inbox.jsx
+│   │   ├── Sources.jsx
+│   │   └── …
 │   ├── services/       # API services
 │   │   └── api.js
 │   ├── utils/          # Utility functions
@@ -110,34 +105,10 @@ web/
 - `npm run preview` - Preview production build
 - `npm run lint` - Run ESLint
 
-## Features in Detail
-
-### Timeline View
-- Chronological display of AI-generated activity summaries
-- Search functionality to filter timeline entries
-- Pagination for browsing historical data
-- Real-time updates with refresh button
-
-### Daily Summaries
-- Calendar-style navigation through days
-- Productivity scores and mood tracking
-- Key activities list
-- AI-generated daily summaries
-- On-demand summary generation
-
-### Analytics Dashboard
-- Activity trends over time (bar charts)
-- Session status distribution (pie charts)
-- Customizable time ranges (7, 14, 30 days)
-- Recent sessions table with detailed information
-
-### Settings
-- Device management (create, delete, rotate API keys)
-- System configuration viewing
-- Health monitoring with system status checks
-- Clean tabbed interface
-
 ## Development
+
+The dashboard currently has lint/build checks but no browser test suite. Add
+component and end-to-end coverage alongside new dashboard behavior.
 
 The dashboard uses modern React patterns:
 
@@ -151,15 +122,9 @@ The dashboard uses modern React patterns:
 
 The dashboard communicates with the LifeLog backend API. All API calls are authenticated using JWT tokens stored in localStorage.
 
-API endpoints used:
-- `/token` - Authentication
-- `/timeline` - Timeline data
-- `/sessions` - Session data
-- `/events` - Event data
-- `/devices` - Device management
-- `/config` - System configuration
-- `/health` - Health checks
-- `/admin/generate-summary/{date}` - Daily summary generation
+The client consumes the versioned `/api/v1` routes. Keep authoritative business
+rules in deterministic server services; the web app presents state and explicit
+user decisions.
 
 ## Browser Support
 

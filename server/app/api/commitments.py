@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,8 +11,14 @@ from app.core.database import get_session
 from app.core.dependencies import Pagination, get_current_user
 from app.models.auth import User
 from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
+from app.models.planning import (
+    AvailabilityWindow,
+    PlanningProfile,
+    WorkBreakdownItem,
+    WorkSession,
+)
 from app.services.commitments import reminder_time
-from app.services.planning import generate_plan
+from app.services.planning import generate_plan, regenerate_current_plan
 
 router = APIRouter()
 
@@ -64,6 +70,53 @@ class PlanBlockUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["suggested", "accepted", "completed", "skipped", "cancelled"]
+
+
+class PlanningProfileWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    timezone: str = Field(min_length=1, max_length=80)
+    daily_capacity_minutes: dict[str, int] = Field(default_factory=dict)
+    preferred_block_minutes: list[int] = Field(default_factory=lambda: [5, 15, 25])
+    buffer_days: int = Field(default=1, ge=0, le=30)
+    quiet_hours: dict[str, str] = Field(default_factory=dict)
+    data: dict = Field(default_factory=dict)
+
+
+class AvailabilityCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weekday: int = Field(ge=0, le=6)
+    starts_at: time
+    ends_at: time
+    kind: Literal["available", "blocked", "preferred"] = "available"
+    label: str | None = Field(default=None, max_length=120)
+
+
+class BreakdownCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=500)
+    parent_id: uuid.UUID | None = None
+    position: int = Field(default=0, ge=0)
+    estimated_minutes: int = Field(default=15, ge=0, le=1440)
+
+
+class FocusStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    commitment_id: uuid.UUID
+    breakdown_item_id: uuid.UUID | None = None
+    planned_minutes: int | None = Field(default=25, ge=1, le=720)
+
+
+class FocusFinish(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "blocked", "abandoned"] = "completed"
+    note: str | None = Field(default=None, max_length=4000)
+    complete_breakdown_item: bool = False
+    complete_commitment: bool = False
 
 
 @router.get("/commitments", response_model=list[Commitment])
@@ -167,7 +220,8 @@ async def record_commitment_progress(
     if body.event_id is not None:
         from app.models.ingest import Event
 
-        if await db_session.get(Event, body.event_id) is None:
+        event = await db_session.get(Event, body.event_id)
+        if event is None or event.owner_user_id != current_user.id:
             raise HTTPException(status_code=400, detail="Event not found")
     progress = CommitmentProgress(
         owner_user_id=current_user.id,
@@ -252,6 +306,9 @@ async def update_plan_block(
     block.status = body.status
     block.updated_at = _utcnow()
     db_session.add(block)
+    if body.status == "skipped":
+        await db_session.flush()
+        await regenerate_current_plan(db_session, current_user.id, changed_at=block.updated_at)
     await db_session.commit()
     await db_session.refresh(block)
     return block
@@ -293,10 +350,290 @@ async def dismiss_notification(
     if notification is None:
         raise HTTPException(status_code=404, detail="Notification not found")
     notification.status = "dismissed"
+    notification.dismissed_at = _utcnow()
     db_session.add(notification)
     await db_session.commit()
     await db_session.refresh(notification)
     return notification
+
+
+@router.post("/notifications/{notification_id}/delivered", response_model=Notification)
+async def mark_notification_delivered(
+    notification_id: uuid.UUID,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Notification:
+    notification = (
+        await db_session.execute(
+            select(Notification).where(
+                Notification.id == notification_id,
+                Notification.owner_user_id == current_user.id,
+            )
+        )
+    ).scalars().first()
+    if notification is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    if notification.status == "pending":
+        notification.status = "delivered"
+        notification.delivered_at = _utcnow()
+        db_session.add(notification)
+        await db_session.commit()
+        await db_session.refresh(notification)
+    return notification
+
+
+@router.get("/planning/profile", response_model=PlanningProfile | None)
+async def get_planning_profile(
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> PlanningProfile | None:
+    return (
+        await db_session.execute(
+            select(PlanningProfile).where(PlanningProfile.owner_user_id == current_user.id)
+        )
+    ).scalars().first()
+
+
+@router.put("/planning/profile", response_model=PlanningProfile)
+async def put_planning_profile(
+    body: PlanningProfileWrite,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> PlanningProfile:
+    from zoneinfo import ZoneInfo
+
+    try:
+        ZoneInfo(body.timezone)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid timezone") from exc
+    if any(value < 0 or value > 1440 for value in body.daily_capacity_minutes.values()):
+        raise HTTPException(status_code=400, detail="Daily capacity must be between 0 and 1440")
+    if not body.preferred_block_minutes or any(
+        value < 5 or value > 720 for value in body.preferred_block_minutes
+    ):
+        raise HTTPException(status_code=400, detail="Preferred blocks must be between 5 and 720 minutes")
+    profile = await get_planning_profile(db_session, current_user)
+    profile = profile or PlanningProfile(owner_user_id=current_user.id, timezone=body.timezone)
+    for key, value in body.model_dump().items():
+        setattr(profile, key, value)
+    profile.updated_at = _utcnow()
+    db_session.add(profile)
+    await db_session.commit()
+    await db_session.refresh(profile)
+    return profile
+
+
+@router.get("/planning/availability", response_model=list[AvailabilityWindow])
+async def list_availability(
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> list[AvailabilityWindow]:
+    return list(
+        (
+            await db_session.execute(
+                select(AvailabilityWindow)
+                .where(AvailabilityWindow.owner_user_id == current_user.id)
+                .order_by(AvailabilityWindow.weekday, AvailabilityWindow.starts_at)
+            )
+        ).scalars().all()
+    )
+
+
+@router.post("/planning/availability", response_model=AvailabilityWindow, status_code=201)
+async def create_availability(
+    body: AvailabilityCreate,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> AvailabilityWindow:
+    if body.ends_at <= body.starts_at:
+        raise HTTPException(status_code=400, detail="Availability must end after it starts")
+    window = AvailabilityWindow(owner_user_id=current_user.id, **body.model_dump())
+    db_session.add(window)
+    await db_session.commit()
+    await db_session.refresh(window)
+    return window
+
+
+@router.get("/commitments/{commitment_id}/breakdown", response_model=list[WorkBreakdownItem])
+async def list_breakdown(
+    commitment_id: uuid.UUID,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> list[WorkBreakdownItem]:
+    if await _owned_commitment(db_session, commitment_id, current_user.id) is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    return list(
+        (
+            await db_session.execute(
+                select(WorkBreakdownItem)
+                .where(
+                    WorkBreakdownItem.owner_user_id == current_user.id,
+                    WorkBreakdownItem.commitment_id == commitment_id,
+                )
+                .order_by(WorkBreakdownItem.position)
+            )
+        ).scalars().all()
+    )
+
+
+@router.post(
+    "/commitments/{commitment_id}/breakdown",
+    response_model=WorkBreakdownItem,
+    status_code=201,
+)
+async def create_breakdown(
+    commitment_id: uuid.UUID,
+    body: BreakdownCreate,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> WorkBreakdownItem:
+    if await _owned_commitment(db_session, commitment_id, current_user.id) is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    if body.parent_id is not None:
+        parent = await db_session.get(WorkBreakdownItem, body.parent_id)
+        if (
+            parent is None
+            or parent.owner_user_id != current_user.id
+            or parent.commitment_id != commitment_id
+        ):
+            raise HTTPException(status_code=400, detail="Breakdown parent not found")
+    item = WorkBreakdownItem(
+        owner_user_id=current_user.id,
+        commitment_id=commitment_id,
+        origin="user",
+        **body.model_dump(),
+    )
+    db_session.add(item)
+    await db_session.commit()
+    await db_session.refresh(item)
+    return item
+
+
+@router.post("/focus/start", response_model=WorkSession, status_code=201)
+async def start_focus(
+    body: FocusStart,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> WorkSession:
+    commitment = await _owned_commitment(db_session, body.commitment_id, current_user.id)
+    if commitment is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    running = (
+        await db_session.execute(
+            select(WorkSession).where(
+                WorkSession.owner_user_id == current_user.id,
+                WorkSession.status == "running",
+            )
+        )
+    ).scalars().first()
+    if running is not None:
+        raise HTTPException(status_code=409, detail="A focus session is already running")
+    if body.breakdown_item_id is not None:
+        item = await db_session.get(WorkBreakdownItem, body.breakdown_item_id)
+        if item is None or item.owner_user_id != current_user.id or item.commitment_id != commitment.id:
+            raise HTTPException(status_code=400, detail="Breakdown item not found")
+    work_session = WorkSession(
+        owner_user_id=current_user.id,
+        commitment_id=commitment.id,
+        breakdown_item_id=body.breakdown_item_id,
+        planned_minutes=body.planned_minutes,
+        started_at=_utcnow(),
+    )
+    linked_block = (
+        await db_session.execute(
+            select(PlanBlock)
+            .where(
+                PlanBlock.owner_user_id == current_user.id,
+                PlanBlock.commitment_id == commitment.id,
+                PlanBlock.status.in_(["suggested", "accepted"]),
+                PlanBlock.start_at <= work_session.started_at + timedelta(minutes=30),
+                PlanBlock.end_at >= work_session.started_at,
+            )
+            .order_by(PlanBlock.start_at)
+        )
+    ).scalars().first()
+    if linked_block is not None:
+        if linked_block.status == "suggested":
+            linked_block.status = "accepted"
+            linked_block.updated_at = work_session.started_at
+            db_session.add(linked_block)
+        work_session.data = {**work_session.data, "plan_block_id": str(linked_block.id)}
+    commitment.status = "in_progress"
+    commitment.updated_at = _utcnow()
+    db_session.add(work_session)
+    db_session.add(commitment)
+    await db_session.commit()
+    await db_session.refresh(work_session)
+    return work_session
+
+
+@router.post("/focus/{session_id}/finish", response_model=WorkSession)
+async def finish_focus(
+    session_id: uuid.UUID,
+    body: FocusFinish,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> WorkSession:
+    work_session = await db_session.get(WorkSession, session_id)
+    if work_session is None or work_session.owner_user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Focus session not found")
+    if work_session.status != "running":
+        raise HTTPException(status_code=409, detail="Focus session has already ended")
+    ended_at = _utcnow()
+    work_session.ended_at = ended_at
+    work_session.status = body.status
+    work_session.note = body.note
+    work_session.updated_at = ended_at
+    elapsed_minutes = max(int((ended_at - work_session.started_at).total_seconds() // 60), 0)
+    if elapsed_minutes > 0:
+        db_session.add(
+            CommitmentProgress(
+                owner_user_id=current_user.id,
+                commitment_id=work_session.commitment_id,
+                source_type="work_session",
+                source_id=work_session.id,
+                origin="timer",
+                confirmation_state="confirmed",
+                deduplication_key=f"work_session:{work_session.id}",
+                amount=elapsed_minutes,
+                unit="minutes",
+                note=body.note,
+                confidence=1.0,
+                observed_at=ended_at,
+            )
+        )
+    if body.complete_breakdown_item and work_session.breakdown_item_id is not None:
+        item = await db_session.get(WorkBreakdownItem, work_session.breakdown_item_id)
+        if item is not None and item.owner_user_id == current_user.id:
+            item.status = "completed"
+            item.updated_at = ended_at
+            db_session.add(item)
+    if body.complete_commitment:
+        if body.status != "completed":
+            raise HTTPException(status_code=400, detail="A blocked or abandoned session cannot finish the assignment")
+        commitment = await _owned_commitment(db_session, work_session.commitment_id, current_user.id)
+        if commitment is not None:
+            commitment.status = "completed"
+            commitment.completed_at = ended_at
+            commitment.updated_at = ended_at
+            db_session.add(commitment)
+            await _sync_notification(db_session, commitment)
+    linked_block_id = (work_session.data or {}).get("plan_block_id")
+    if linked_block_id:
+        try:
+            linked_block = await db_session.get(PlanBlock, uuid.UUID(str(linked_block_id)))
+        except ValueError:
+            linked_block = None
+        if linked_block is not None and linked_block.owner_user_id == current_user.id:
+            linked_block.status = "completed" if body.status == "completed" else "skipped"
+            linked_block.updated_at = ended_at
+            db_session.add(linked_block)
+    db_session.add(work_session)
+    await db_session.flush()
+    await regenerate_current_plan(db_session, current_user.id, changed_at=ended_at)
+    await db_session.commit()
+    await db_session.refresh(work_session)
+    return work_session
 
 
 async def _sync_notification(session: AsyncSession, commitment: Commitment) -> None:
@@ -310,15 +647,29 @@ async def _sync_notification(session: AsyncSession, commitment: Commitment) -> N
         scheduled_for = reminder_time(commitment)
         if scheduled_for is None:
             return
-        session.add(
-            Notification(
-                owner_user_id=commitment.owner_user_id,
-                commitment_id=commitment.id,
-                title=commitment.title,
-                body=commitment.description,
-                scheduled_for=scheduled_for,
+        idempotency_key = f"commitment:{commitment.id}:due:{commitment.due_at.isoformat()}"
+        notification = (
+            await session.execute(
+                select(Notification).where(Notification.idempotency_key == idempotency_key)
             )
+        ).scalars().first()
+        notification = notification or Notification(
+            owner_user_id=commitment.owner_user_id,
+            commitment_id=commitment.id,
+            kind="commitment_due",
+            idempotency_key=idempotency_key,
+            throttle_key=f"commitment:{commitment.id}",
+            title=commitment.title,
+            scheduled_for=scheduled_for,
+            deep_link=f"lifelog://commitments/{commitment.id}",
         )
+        notification.title = commitment.title
+        notification.body = commitment.description
+        notification.scheduled_for = scheduled_for
+        notification.status = "pending"
+        notification.delivered_at = None
+        notification.dismissed_at = None
+        session.add(notification)
         await session.flush()
 
 

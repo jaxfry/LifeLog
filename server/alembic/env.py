@@ -25,7 +25,9 @@ from app.models import (
     ingest,  # noqa
     intelligence,  # noqa
     kernel,  # noqa
+    planning,  # noqa
     processing,  # noqa
+    school,  # noqa
     sources,  # noqa
 )
 

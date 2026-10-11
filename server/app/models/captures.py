@@ -54,15 +54,19 @@ class Capture(SQLModel, table=True):
 
 class CaptureArtifact(SQLModel, table=True):
     __tablename__ = "capture_artifacts"
-    __table_args__ = (
-        UniqueConstraint("capture_id", "file_id", name="uq_capture_artifact_file"),
-    )
+    __table_args__ = (UniqueConstraint("capture_id", "file_id", name="uq_capture_artifact_file"),)
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     capture_id: uuid.UUID = Field(foreign_key="captures.id", nullable=False, index=True)
     file_id: uuid.UUID = Field(foreign_key="file_attachments.id", nullable=False, index=True)
     role: str = Field(default="original", nullable=False)
     sequence: int = Field(default=0, nullable=False)
+    occurred_at: datetime | None = Field(default=None, index=True)
+    offset_ms: int | None = Field(default=None)
+    metadata_: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column("metadata", JSONB, nullable=False),
+    )
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
 
@@ -82,6 +86,14 @@ class UploadSession(SQLModel, table=True):
     filename: str = Field(nullable=False)
     mime_type: str = Field(nullable=False)
     total_bytes: int = Field(nullable=False)
+    role: str = Field(default="original", nullable=False)
+    sequence: int | None = None
+    occurred_at: datetime | None = None
+    offset_ms: int | None = None
+    metadata_: dict[str, Any] = Field(
+        default_factory=dict,
+        sa_column=Column("metadata", JSONB, nullable=False),
+    )
     received_bytes: int = Field(default=0, nullable=False)
     temp_path: str = Field(nullable=False)
     status: str = Field(default="pending", nullable=False, index=True)
@@ -105,6 +117,7 @@ class ProcessingJob(SQLModel, table=True):
             "target_id",
             "stage",
             "input_version",
+            "work_key",
             name="uq_processing_job_stage_version",
         ),
         Index("ix_processing_jobs_target_status", "target_type", "target_id", "status"),
@@ -115,15 +128,51 @@ class ProcessingJob(SQLModel, table=True):
     target_type: str = Field(nullable=False, index=True)
     target_id: uuid.UUID = Field(nullable=False, index=True)
     stage: str = Field(nullable=False, index=True)
+    # A stage can fan out into independently retryable page, time-window, or
+    # chunk units. Existing single-unit stages use the stable ``root`` key.
+    work_key: str = Field(default="root", nullable=False, index=True)
     status: str = Field(default="pending", nullable=False, index=True)
     input_version: int = Field(default=1, nullable=False)
     processor: str = Field(nullable=False)
     processor_version: str = Field(default="1", nullable=False)
     attempts: int = Field(default=0, nullable=False)
+    max_attempts: int = Field(default=5, nullable=False)
+    dependency_job_ids: list[str] = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
+    lease_token: uuid.UUID | None = Field(default=None, index=True)
+    lease_expires_at: datetime | None = Field(default=None, index=True)
+    heartbeat_at: datetime | None = Field(default=None, index=True)
+    available_at: datetime | None = Field(default=None, index=True)
     output_refs: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     error_type: str | None = None
     error_message: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+    updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
+class WorkflowOutbox(SQLModel, table=True):
+    """Transactional bridge from committed jobs to the asynchronous worker."""
+
+    __tablename__ = "workflow_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','dispatching','dispatched','failed','cancelled')",
+            name="ck_workflow_outbox_status",
+        ),
+        UniqueConstraint("deduplication_key", name="uq_workflow_outbox_deduplication"),
+        Index("ix_workflow_outbox_dispatch", "status", "available_at", "created_at"),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    topic: str = Field(nullable=False, index=True)
+    payload: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
+    deduplication_key: str = Field(nullable=False, index=True)
+    status: str = Field(default="pending", nullable=False, index=True)
+    attempts: int = Field(default=0, nullable=False)
+    available_at: datetime = Field(default_factory=_utcnow, nullable=False, index=True)
+    lease_expires_at: datetime | None = Field(default=None, index=True)
+    dispatched_at: datetime | None = None
+    last_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
