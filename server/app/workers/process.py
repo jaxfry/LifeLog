@@ -1,3 +1,4 @@
+import math
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -11,10 +12,11 @@ from app.models.auth import Device
 from app.models.ingest import Event, RawLog
 from app.models.sources import SourceConnection
 from app.services.commitment_reconciliation import reconcile_event_commitments
-from app.services.context import copy_context
+from app.services.context import copy_context, copy_policy
 from app.services.extraction import extract_event_facts
 from app.services.failures import record_processing_failure
 from app.services.ingestion import supersede_previous_source_events
+from app.services.intake import preserve_note_event
 from app.services.jobs import complete_job, fail_job, start_job
 from app.services.progress_inference import infer_school_progress_from_event
 from app.services.retrieval import upsert_search_document
@@ -32,6 +34,14 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
         logger.error("Log %s not found", log_id)
         return []
 
+    owner_user_id = log.owner_user_id
+    if owner_user_id is None and log.source_connection_id is not None:
+        connection = await session.get(SourceConnection, log.source_connection_id)
+        owner_user_id = connection.user_id if connection is not None else None
+    if owner_user_id is None:
+        device = await session.get(Device, log.device_id)
+        owner_user_id = device.user_id if device is not None else None
+
     if log.processing_status == "done":
         existing_events = (
             await session.execute(
@@ -40,21 +50,36 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
                 .where(Event.is_superseded == False)
             )
         ).scalars().all()
+        if log.extension_id == "com.lifelog.ios":
+            all_notes = (await session.execute(select(Event).where(
+                Event.source_log_id == log.id, Event.event_type == "note",
+            ))).scalars().all()
+            known_ids = {(event.data or {}).get("external_id") for event in all_notes}
+            for normalized in run_normalization(log.extension_id, log.payload):
+                data = normalized.get("data", {})
+                if normalized.get("type") != "note" or data.get("external_id") in known_ids:
+                    continue
+                occurred_at = _parse_event_time(data.get("start_time"), log.received_at)
+                note = Event(owner_user_id=owner_user_id, source_log_id=log.id, event_type="note",
+                             start_time=occurred_at, data=data,
+                             logical_date=get_logical_date(occurred_at, log.client_timezone or "UTC"))
+                session.add(note)
+                await session.flush()
+                await copy_context(session, from_type="raw_log", from_id=log.id, to_type="event", to_id=note.id)
+                if owner_user_id:
+                    await copy_policy(session, user_id=owner_user_id, from_type="raw_log", from_id=log.id,
+                                      to_type="event", to_id=note.id)
+                existing_events.append(note)
         for event in existing_events:
+            await preserve_note_event(session, event, log)
+            if event.is_superseded:
+                continue
             await extract_event_facts(session, event)
             await infer_school_progress_from_event(session, event)
         await session.commit()
         return list(existing_events)
 
     logger.info("Processing log %s with extension %s", log_id, log.extension_id)
-
-    owner_user_id = None
-    if log.source_connection_id is not None:
-        connection = await session.get(SourceConnection, log.source_connection_id)
-        owner_user_id = connection.user_id if connection is not None else None
-    if owner_user_id is None:
-        device = await session.get(Device, log.device_id)
-        owner_user_id = device.user_id if device is not None else None
 
     job = await start_job(
         session,
@@ -72,11 +97,17 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
             start_time_iso = data.get("timestamp") or data.get("start_time")
             event_dt = _parse_event_time(start_time_iso, log.received_at)
             duration = data.get("duration")
+            explicit_end = data.get("end_time")
             end_time = (
                 event_dt + timedelta(seconds=float(duration))
-                if isinstance(duration, (int, float)) and duration > 0
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                and math.isfinite(duration) and 0 < duration <= 86_400
                 else None
             )
+            if explicit_end:
+                parsed_end = _parse_event_time(explicit_end, event_dt)
+                if parsed_end > event_dt:
+                    end_time = parsed_end
             event = Event(
                 owner_user_id=owner_user_id,
                 source_log_id=log.id,
@@ -102,8 +133,14 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
                 to_type="event",
                 to_id=event.id,
             )
+            if owner_user_id is not None:
+                await copy_policy(session, user_id=owner_user_id, from_type="raw_log", from_id=log.id,
+                                  to_type="event", to_id=event.id)
         await supersede_previous_source_events(session, log, created_events)
         for event in created_events:
+            await preserve_note_event(session, event, log)
+            if event.is_superseded:
+                continue
             await extract_event_facts(session, event)
             await reconcile_event_commitments(session, event, log)
             await reconcile_school_observation(session, event, log)

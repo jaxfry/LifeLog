@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.auth import User
@@ -22,6 +23,7 @@ from app.services.workflows import (
     claim_outbox_messages,
     claim_processing_job,
     queue_processing_job,
+    recover_interrupted_jobs,
     release_processing_job,
 )
 
@@ -92,6 +94,30 @@ async def test_expired_worker_and_outbox_leases_are_reclaimed_without_stale_comp
     assert reclaimed_job.attempts == 2
     assert await release_processing_job(session, reclaimed_job, stale_token) is False
     assert await release_processing_job(session, reclaimed_job, current_token) is True
+
+
+@pytest.mark.integration
+async def test_consumed_message_does_not_strand_interrupted_processing(session: AsyncSession) -> None:
+    from app.models.captures import WorkflowOutbox
+    from app.services.workflows import mark_outbox_dispatched
+
+    job = ProcessingJob(target_type="capture", target_id=uuid.uuid4(), stage="quick_intake", processor="test")
+    session.add(job)
+    await session.flush()
+    event = await queue_processing_job(session, job)
+    await mark_outbox_dispatched(session, event)
+    claimed = await claim_processing_job(session, job.id)
+    assert claimed is not None
+    job.lease_expires_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+    await session.commit()
+    assert await recover_interrupted_jobs(session) == 1
+    assert await recover_interrupted_jobs(session) == 0
+    pending = (await session.execute(select(WorkflowOutbox).where(WorkflowOutbox.status == "pending"))).scalars().all()
+    assert len(pending) == 1
+    assert pending[0].id != event.id
+    reclaimed = await claim_processing_job(session, job.id)
+    assert reclaimed is not None
+    assert reclaimed[1] != claimed[1]
 
 
 @pytest.mark.asyncio

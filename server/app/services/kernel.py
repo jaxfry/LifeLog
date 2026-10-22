@@ -289,10 +289,28 @@ async def get_entity_graph(
     depth: int = 1,
     include_superseded: bool = False,
     relation_limit: int = 500,
+    *,
+    area_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
 ) -> tuple[list[Entity], list[Event], list[Relation], bool]:
     """Return a bounded, evidence-preserving neighborhood around an entity."""
     requested = await session.get(Entity, entity_id)
-    if requested is None:
+    if requested is None or (user_id is not None and requested.owner_user_id != user_id):
+        return [], [], [], False
+
+    from app.services.context import scoped_target_ids
+
+    allowed = {}
+    if area_id is not None and user_id is not None:
+        for target_type in ("entity", "event", "file_attachment"):
+            allowed[target_type] = await scoped_target_ids(
+                session, area_id=area_id, user_id=user_id, target_type=target_type
+            )
+
+    async def visible(target_type: str, target_id: uuid.UUID) -> bool:
+        return area_id is None or target_id in allowed.get(target_type, set())
+
+    if not await visible("entity", requested.id):
         return [], [], [], False
 
     root = requested
@@ -343,12 +361,36 @@ async def get_entity_graph(
         )
         if not include_superseded:
             statement = statement.where(Relation.is_superseded == False)
+        if area_id is not None:
+            # Filter before the budget so excluded facts cannot hide visible ones
+            # or influence truncation/neighbor counts.
+            statement = statement.where(
+                or_(
+                    and_(Relation.subject_type == "entity", Relation.subject_id.in_(allowed.get("entity", set()))),
+                    and_(Relation.subject_type == "event", Relation.subject_id.in_(allowed.get("event", set()))),
+                ),
+                or_(
+                    and_(Relation.object_type == "entity", Relation.object_id.in_(allowed.get("entity", set()))),
+                    and_(Relation.object_type == "event", Relation.object_id.in_(allowed.get("event", set()))),
+                ),
+                or_(Relation.source_event_id.is_(None), Relation.source_event_id.in_(allowed.get("event", set()))),
+                or_(Relation.source_file_id.is_(None),
+                    Relation.source_file_id.in_(allowed.get("file_attachment", set()))),
+            )
         found = (await session.execute(statement)).scalars().all()
         if len(found) > remaining:
             truncated = True
             found = found[:remaining]
         next_frontier: set[tuple[str, uuid.UUID]] = set()
         for relation in found:
+            if not await visible(relation.subject_type, relation.subject_id) or not await visible(
+                relation.object_type, relation.object_id
+            ):
+                continue
+            if area_id is not None and relation.source_event_id is not None and not await visible(
+                "event", relation.source_event_id
+            ):
+                continue
             relations[relation.id] = relation
             next_frontier.add((relation.subject_type, relation.subject_id))
             next_frontier.add((relation.object_type, relation.object_id))
@@ -1184,7 +1226,13 @@ async def aggregate_duration(
     user_id: uuid.UUID | None = None,
     limit: int = 50_000,
 ) -> list[dict]:
-    """Valid-time rollup of relation durations, optionally scoped to an area."""
+    """Union matching valid-time intervals per entity, rather than counting corroboration twice."""
+    from app.core.utils.intervals import interval_seconds, naive_utc, union_intervals
+
+    occurred_from = naive_utc(occurred_from) if occurred_from else None
+    occurred_until = naive_utc(occurred_until) if occurred_until else None
+    if occurred_from and occurred_until and occurred_until <= occurred_from:
+        raise ValueError("occurred_until must be after occurred_from")
     statement = select(Relation).where(
         Relation.is_superseded == False,
         Relation.invalidated_at.is_(None),
@@ -1204,11 +1252,29 @@ async def aggregate_duration(
         statement = statement.where(Relation.occurred_until >= occurred_from)
     if occurred_until:
         statement = statement.where(Relation.occurred_from <= occurred_until)
-    relations = (await session.execute(statement.limit(limit))).scalars().all()
+    if area_id is not None and user_id is not None:
+        from app.services.context import scoped_target_ids
+
+        allowed_entities = await scoped_target_ids(
+            session, area_id=area_id, user_id=user_id, target_type="entity"
+        )
+        allowed_events = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="event")
+        allowed_files = await scoped_target_ids(
+            session, area_id=area_id, user_id=user_id, target_type="file_attachment"
+        )
+        statement = statement.where(
+            or_(and_(Relation.subject_type == "entity", Relation.subject_id.in_(allowed_entities)),
+                and_(Relation.object_type == "entity", Relation.object_id.in_(allowed_entities))),
+            or_(Relation.source_event_id.is_(None), Relation.source_event_id.in_(allowed_events)),
+            or_(Relation.source_file_id.is_(None), Relation.source_file_id.in_(allowed_files)),
+        )
+    relations = (await session.execute(statement.limit(limit + 1))).scalars().all()
+    if len(relations) > limit:
+        raise ValueError("This duration query exceeds its observation budget; use smaller time windows")
 
     requested = await resolve_current_entity(session, entity_id) if entity_id is not None else None
     entities: dict[uuid.UUID, Entity] = {}
-    totals: dict[uuid.UUID, float] = {}
+    intervals: dict[uuid.UUID, list[tuple[datetime, datetime]]] = {}
     for relation in relations:
         raw_target_id = (
             relation.object_id if relation.object_type == "entity" else relation.subject_id
@@ -1229,12 +1295,17 @@ async def aggregate_duration(
                 area_id=area_id,
             ):
                 continue
+            if relation.source_event_id is not None and not await target_visible(
+                session, user_id=user_id, target_type="event", target_id=relation.source_event_id, area_id=area_id
+            ):
+                continue
         target_id = entity.id
         entities[target_id] = entity
         start = max(relation.occurred_from, occurred_from) if occurred_from else relation.occurred_from
         end = min(relation.occurred_until, occurred_until) if occurred_until else relation.occurred_until
         if start is not None and end is not None and end > start:
-            totals[target_id] = totals.get(target_id, 0.0) + (end - start).total_seconds()
+            intervals.setdefault(target_id, []).append((start, end))
+    totals = {entity_id_: interval_seconds(values) for entity_id_, values in intervals.items()}
     return [
         {
             "entity_id": str(entity_id_),
@@ -1242,6 +1313,10 @@ async def aggregate_duration(
             "name": entities[entity_id_].name,
             "seconds": seconds,
             "hours": seconds / 3600,
+            "intervals": [
+                {"start_at": start.isoformat(), "end_at": end.isoformat()}
+                for start, end in union_intervals(intervals[entity_id_])
+            ],
         }
         for entity_id_, seconds in sorted(totals.items(), key=lambda item: item[1], reverse=True)
     ]

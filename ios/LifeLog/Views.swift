@@ -1027,9 +1027,8 @@ struct CaptureView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Capture").font(.system(size: 38, weight: .bold, design: .rounded))
-                        Text("Optional, deliberate moments alongside automatic collection.").foregroundStyle(.secondary)
+                        Text("Save a thought, task, reminder, or anything you want to keep.").foregroundStyle(.secondary)
                     }
-                    audioPanel
                     notePanel
                     HStack(spacing: 12) {
                         captureButton("Scan", icon: "doc.viewfinder") { showingScanner = true }
@@ -1043,6 +1042,7 @@ struct CaptureView: View {
                         }
                         captureButton("Files", icon: "folder") { showingFiles = true }
                     }
+                    audioPanel
                     Text("Nothing here requires choosing a Life Area, source, or category. Originals are encrypted locally first; classification happens later.")
                         .font(.caption).foregroundStyle(.tertiary).padding(.horizontal, 4)
                 }.padding(20)
@@ -1106,7 +1106,7 @@ struct CaptureView: View {
 
     private var notePanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Quick note", systemImage: "text.cursor").font(.headline)
+            Label("What's on your mind?", systemImage: "text.cursor").font(.headline)
             TextEditor(text: $note).focused($noteFocused).frame(minHeight: 90).scrollContentBackground(.hidden)
                 .padding(10).background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 14))
             Button("Save note") {

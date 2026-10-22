@@ -9,7 +9,7 @@ from sqlmodel import col, or_, select
 
 from app.models.captures import Capture
 from app.models.context import LifeArea
-from app.models.files import Commitment, Notification
+from app.models.files import Commitment
 from app.models.kernel import Entity
 from app.models.school import (
     AcademicSubmission,
@@ -20,7 +20,7 @@ from app.models.school import (
     CourseMeetingPattern,
     CourseSection,
 )
-from app.services.commitments import reminder_time
+from app.services.commitments import ensure_due_reminder
 from app.services.context import link_target, normalize_slug
 from app.services.kernel import create_entity, get_current_entity_by_name
 
@@ -412,6 +412,7 @@ async def create_academic_work(
     estimate_source: str | None = None,
     difficulty: str | None = None,
     data: dict[str, Any] | None = None,
+    existing_commitment_id: uuid.UUID | None = None,
 ) -> tuple[AcademicWork, Commitment]:
     course = await owned_course(session, course_section_id, owner_user_id)
     if course is None:
@@ -420,7 +421,20 @@ async def create_academic_work(
     normalized_not_before = normalize_datetime(not_before)
     if normalized_due is not None and normalized_not_before is not None and normalized_due < normalized_not_before:
         raise ValueError("Due time must be on or after the available time")
-    commitment = Commitment(
+    commitment = await session.get(Commitment, existing_commitment_id) if existing_commitment_id else None
+    if existing_commitment_id and (commitment is None or commitment.owner_user_id != owner_user_id):
+        raise ValueError("Original obligation is unavailable")
+    if commitment is not None:
+        if commitment.status in {"completed", "cancelled"}:
+            raise ValueError("Original obligation has been resolved")
+        existing_work = (await session.execute(select(AcademicWork).where(
+            AcademicWork.commitment_id == commitment.id,
+        ))).scalars().first()
+        if existing_work is not None:
+            if existing_work.course_section_id != course.id:
+                raise ValueError("Obligation already belongs to another course")
+            return existing_work, commitment
+    commitment = commitment or Commitment(
         owner_user_id=owner_user_id,
         title=title.strip(),
         description=description,
@@ -435,6 +449,10 @@ async def create_academic_work(
             **(data or {}),
         },
     )
+    commitment.status = "planned"
+    commitment.due_at, commitment.not_before = normalized_due, normalized_not_before
+    commitment.data = {**commitment.data, "course_section_id": str(course.id), "life_area": "school",
+                       "work_kind": kind, **(data or {})}
     session.add(commitment)
     await session.flush()
     work = AcademicWork(
@@ -452,26 +470,11 @@ async def create_academic_work(
     )
     session.add(work)
     await session.flush()
-    reminder_at = reminder_time(commitment)
-    if reminder_at is not None:
-        session.add(
-            Notification(
-                owner_user_id=owner_user_id,
-                commitment_id=commitment.id,
-                kind="schoolwork_due",
-                idempotency_key=f"schoolwork:{commitment.id}:due:{commitment.due_at.isoformat()}",
-                throttle_key=f"schoolwork:{commitment.id}",
-                title=commitment.title,
-                body=commitment.description,
-                scheduled_for=reminder_at,
-                deep_link=f"lifelog://school/work/{work.id}",
-                payload={
-                    "type": "schoolwork_reminder",
-                    "academic_work_id": str(work.id),
-                    "course_section_id": str(course.id),
-                },
-            )
-        )
+    await ensure_due_reminder(
+        session, commitment, kind="schoolwork_due", deep_link=f"lifelog://school/work/{work.id}",
+        payload={"type": "schoolwork_reminder", "academic_work_id": str(work.id),
+                 "course_section_id": str(course.id)},
+    )
     term = await owned_term(session, course.term_id, owner_user_id)
     if term is not None:
         await link_target(session, term.life_area_id, "commitment", commitment.id, source="school")
@@ -558,8 +561,20 @@ async def dashboard(
     owner_user_id: uuid.UUID,
     *,
     now: datetime | None = None,
+    area_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     current = normalize_datetime(now) or _utcnow()
+    visible_work = None
+    visible_meetings = None
+    if area_id is not None:
+        from app.services.context import scoped_target_ids
+
+        visible_work = await scoped_target_ids(
+            session, area_id=area_id, user_id=owner_user_id, target_type="commitment"
+        )
+        visible_meetings = await scoped_target_ids(
+            session, area_id=area_id, user_id=owner_user_id, target_type="class_meeting"
+        )
     meetings = list(
         (
             await session.execute(
@@ -571,6 +586,7 @@ async def dashboard(
                         ClassMeeting.scheduled_end_at.is_(None),
                         ClassMeeting.scheduled_end_at >= current,
                     ),
+                    ClassMeeting.id.in_(visible_meetings) if visible_meetings is not None else True,
                 )
                 .order_by(col(ClassMeeting.scheduled_start_at).asc())
                 .limit(10)
@@ -582,9 +598,13 @@ async def dashboard(
             select(AcademicWork, Commitment, CourseSection)
             .join(Commitment, Commitment.id == AcademicWork.commitment_id)
             .join(CourseSection, CourseSection.id == AcademicWork.course_section_id)
+            .join(AcademicTerm, AcademicTerm.id == CourseSection.term_id)
             .where(
                 AcademicWork.owner_user_id == owner_user_id,
                 Commitment.status.notin_(["completed", "cancelled"]),
+                CourseSection.is_active == True, AcademicTerm.is_active == True,
+                AcademicTerm.ends_on >= current.date(),
+                Commitment.id.in_(visible_work) if visible_work is not None else True,
             )
             .order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).desc())
         )

@@ -4,6 +4,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 from pydantic_ai.exceptions import AgentRunError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
 from app.core.logger import get_logger
+from app.models.assistant_context import ConversationTurn
 from app.models.auth import User
+from app.services.assistant_context import begin_turn, conversation_history, finish_turn
 from app.services.context import get_owned_area
 from app.services.intelligence import run_interactive_assistant
 from app.services.model_router import ModelRole, model_router
@@ -29,6 +32,8 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
     life_area_id: uuid.UUID | None = None
+    conversation_id: uuid.UUID | None = None
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
     timezone: str = Field(default="UTC", min_length=1, max_length=100)
     # Compatibility only. The assistant deliberately has no fixed context window.
@@ -40,6 +45,7 @@ class ChatResponse(BaseModel):
     context_used: bool
     citations: list[dict] = Field(default_factory=list)
     retrieval: dict = Field(default_factory=dict)
+    conversation_id: uuid.UUID | None = None
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -55,21 +61,48 @@ async def chat_with_ai(
             if area is None:
                 raise HTTPException(status_code=404, detail="Life Area not found")
 
-        result = await run_interactive_assistant(
-            session=db_session,
-            user_id=current_user.id,
-            area_id=request.life_area_id,
-            scope_name=area.name if area else "Whole life",
-            timezone=request.timezone,
-            history=[(item.role, item.content) for item in request.history],
-            message=request.message,
-        )
-        semantic_enabled = await semantic_recall_available(db_session)
+        try:
+            conversation, turn, cached = await begin_turn(
+                db_session, owner_user_id=current_user.id, area_id=request.life_area_id,
+                conversation_id=request.conversation_id, request_id=request.request_id or uuid.uuid4().hex,
+                message=request.message,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if cached is not None:
+            return ChatResponse(**cached)
+        stored_history = await conversation_history(db_session, conversation)
+        history = [(item.role, item.content) for item in stored_history] if request.conversation_id else [
+            (item.role, item.content) for item in request.history
+        ]
+        turn_id, conversation_id = turn.id, conversation.id
+        attempt_token = turn.result.get("attempt_token")
         await db_session.commit()
-        return ChatResponse(
+        try:
+            result = await run_interactive_assistant(
+                session=db_session,
+                user_id=current_user.id,
+                area_id=request.life_area_id,
+                scope_name=area.name if area else "Whole life",
+                timezone=request.timezone,
+                history=history,
+                message=request.message,
+            )
+        except Exception as exc:
+            await db_session.rollback()
+            stored_turn = await db_session.get(ConversationTurn, turn_id)
+            if stored_turn is not None and stored_turn.result.get("attempt_token") == attempt_token:
+                stored_turn.status = "failed"
+                stored_turn.result = {"error_type": type(exc).__name__}
+                db_session.add(stored_turn)
+                await db_session.commit()
+            raise
+        semantic_enabled = await semantic_recall_available(db_session)
+        response = ChatResponse(
             response=result.response,
             context_used=bool(result.citations),
             citations=result.citations,
+            conversation_id=conversation_id,
             retrieval={
                 "scope": area.name if area else "Whole life",
                 "time_scope": "chosen by assistant from the question",
@@ -79,8 +112,18 @@ async def chat_with_ai(
                 "usage": result.usage,
             },
         )
+        try:
+            await finish_turn(db_session, conversation, turn, jsonable_encoder(response), attempt_token=attempt_token)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await db_session.commit()
+        return response
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503, detail="The assistant timed out; your question is saved and can retry"
+        ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=f"AI service unavailable: {exc}") from exc
     except AgentRunError as exc:

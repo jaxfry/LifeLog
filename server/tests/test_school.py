@@ -638,7 +638,7 @@ async def test_academic_extraction_requires_exact_grounding_and_inbox_acceptance
 ):
     from app.models.context import ReviewItem
     from app.models.evidence import EvidenceDocument, EvidenceSpan
-    from app.models.files import ContentChunk, FileAttachment
+    from app.models.files import ContentChunk, FileAttachment, MemoryProposal, Notification
     from app.services.academic_extraction import extract_academic_memory
     from app.services.inbox import decide_review_item
     from app.services.school import create_course_section, create_term
@@ -703,6 +703,19 @@ async def test_academic_extraction_requires_exact_grounding_and_inbox_acceptance
     session.add(span)
     await session.flush()
 
+    generic = Commitment(owner_user_id=mock_user.id, title="Essay outline", due_at=datetime(2026, 9, 18, 22),
+                         source_file_id=attachment.id, source_chunk_id=chunk.id)
+    session.add(generic)
+    proposal = MemoryProposal(file_id=attachment.id, chunk_id=chunk.id, kind="commitment",
+                              payload={"title": "Essay outline"}, evidence_quote=text, confidence=0.8,
+                              extractor="core.artifact_memory")
+    session.add(proposal)
+    await session.flush()
+    old_notice = Notification(owner_user_id=mock_user.id, commitment_id=generic.id,
+                              title=generic.title, scheduled_for=datetime(2026, 9, 17, 22))
+    session.add(old_notice)
+    await session.flush()
+
     async def fake_llm(**_kwargs):
         return json.dumps(
             {
@@ -741,14 +754,28 @@ async def test_academic_extraction_requires_exact_grounding_and_inbox_acceptance
     assert created == 2
     review = (await session.execute(select(ReviewItem))).scalars().one()
     assert review.status == "pending"
+    assert proposal.status == "rejected"
+    assert proposal.payload["resolution"] == "delegated_to_school_review"
+    assert old_notice.status == "cancelled"
     await decide_review_item(session, review, "accept")
     work = (await session.execute(select(AcademicWork))).scalars().one()
     commitment = await session.get(Commitment, work.commitment_id)
     assert commitment is not None and commitment.status == "planned"
+    assert commitment.id == generic.id
+    assert len((await session.execute(select(Commitment))).scalars().all()) == 1
     assert commitment.data["evidence_span_id"] == str(span.id)
     objective = (await session.execute(select(LearningObjective))).scalars().one()
     assert objective.description == "Use three quotations as evidence"
     assert objective.evidence_span_id == span.id
+    # The same grounded assignment in another extraction corroborates its
+    # existing obligation without another Inbox chore or duplicate work.
+    repeated = await extract_academic_memory(
+        session, owner_user_id=mock_user.id, attachment=attachment, course=course, chunks=[chunk],
+        evidence_spans={chunk.id: span}, timezone=term.timezone,
+    )
+    assert repeated == 0
+    assert len((await session.execute(select(AcademicWork))).scalars().all()) == 1
+    assert str(span.id) in commitment.data["corroborating_evidence_span_ids"]
 
 
 @pytest.mark.asyncio
@@ -903,7 +930,7 @@ async def test_school_notifications_are_quiet_idempotent_and_acknowledged(
             owner_user_id=mock_user.id,
             timezone="America/Vancouver",
             quiet_hours={"start": "22:00", "end": "07:00"},
-            data={"daily_preview_time": "07:00"},
+            data={"daily_preview_time": "07:00", "class_capture_reminders": True},
         )
     )
     await create_class_meeting(
@@ -915,11 +942,12 @@ async def test_school_notifications_are_quiet_idempotent_and_acknowledged(
     )
     await session.commit()
     now = datetime(2026, 9, 10, 15)
-    assert await schedule_school_notifications(session, now=now) == 2
+    assert await schedule_school_notifications(session, now=now) == 1
     await session.commit()
     assert await schedule_school_notifications(session, now=now) == 0
     await session.commit()
     notifications = (await session.execute(select(Notification))).scalars().all()
+    assert all(item.kind != "school_daily_preview" for item in notifications)
     class_notice = next(item for item in notifications if item.kind == "class_recording_suggestion")
     assert class_notice.scheduled_for == datetime(2026, 9, 10, 16, 50)
     assert class_notice.deep_link.startswith("lifelog://school/classes/")
@@ -947,7 +975,7 @@ async def test_school_notifications_are_quiet_idempotent_and_acknowledged(
     )
     session.add(block)
     await session.commit()
-    assert await schedule_school_notifications(session, now=now) == 1
+    assert await schedule_school_notifications(session, now=now) == 2
     study_notice = (
         await session.execute(select(Notification).where(Notification.kind == "school_study_window"))
     ).scalars().one()

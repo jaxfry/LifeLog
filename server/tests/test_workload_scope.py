@@ -1,0 +1,50 @@
+from datetime import date, datetime, timedelta
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from app.models.auth import User
+from app.models.files import PlanBlock
+from app.models.planning import PlanningProfile
+from app.services.context import set_policy
+from app.services.school import create_academic_work, create_course_section, create_term
+from app.services.tools import execute_tool
+
+
+@pytest.mark.integration
+async def test_school_tools_and_simulated_plan_respect_scope_and_current_block_preference(
+    session: AsyncSession, mock_user: User, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 9, 3, 15)
+    monkeypatch.setattr("app.services.tools._now", lambda: now)
+    owner_id = mock_user.id
+    term = await create_term(session, owner_user_id=owner_id, name="Current term",
+                             starts_on=date(2026, 9, 1), ends_on=date(2027, 6, 30), timezone="UTC")
+    area_id = term.life_area_id
+    course = await create_course_section(session, owner_user_id=owner_id, term_id=term.id,
+                                         display_name="English 12")
+    for title in ("Public reading", "Private school item"):
+        _, commitment = await create_academic_work(
+            session, owner_user_id=owner_id, course_section_id=course.id, title=title,
+            due_at=now + timedelta(days=2), estimate_min_minutes=30,
+        )
+        if title.startswith("Private"):
+            await set_policy(session, owner_id, "commitment", commitment.id, visibility="private")
+    session.add(PlanningProfile(owner_user_id=owner_id, timezone="UTC", preferred_block_minutes=[15], buffer_days=0))
+    await session.commit()
+    for name, arguments in (
+        ("school_today", {"now": now.isoformat()}),
+        ("inspect_schoolwork", {}),
+        ("calculate_school_workload", {}),
+        ("simulate_school_plan", {"horizon_days": 3}),
+    ):
+        result = await execute_tool(session, user_id=owner_id, area_id=area_id, name=name, arguments=arguments)
+        assert "error" not in result, result
+        assert "Private school item" not in str(result)
+        assert "Public reading" in str(result)
+        if name == "simulate_school_plan":
+            assert len(result["blocks"]) == 2
+            assert all(datetime.fromisoformat(block["end_at"]) - datetime.fromisoformat(block["start_at"])
+                       == timedelta(minutes=15) for block in result["blocks"])
+    assert not (await session.execute(select(PlanBlock))).scalars().all()

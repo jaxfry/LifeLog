@@ -2,7 +2,13 @@
 
 import shutil
 import tempfile
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
+
+from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from app.core.files import UPLOAD_DIR
 
@@ -34,3 +40,41 @@ def ai_provider_configured() -> bool:
             settings.GEMINI_API_KEY,
         )
     )
+
+
+async def personal_readiness(session: AsyncSession, owner_user_id: uuid.UUID) -> dict:
+    """Report usable core paths and partial processing without asserting complete life coverage."""
+    from app.models.captures import Capture, ProcessingJob
+    from app.models.sources import SourceConnection
+    from app.services.model_router import model_router
+
+    storage = storage_readiness()
+    jobs = dict((await session.execute(select(ProcessingJob.status, func.count(ProcessingJob.id)).join(
+        Capture, Capture.id == ProcessingJob.capture_id
+    ).where(Capture.user_id == owner_user_id).group_by(ProcessingJob.status))).all())
+    sources = (await session.execute(select(SourceConnection).where(
+        SourceConnection.user_id == owner_user_id, SourceConnection.is_active == True,
+    ).order_by(SourceConnection.created_at).limit(100))).scalars().all()
+    pending = sum(jobs.get(status, 0) for status in ("pending", "running"))
+    return {
+        "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+        "status": "attention" if storage["status"] != "ok" or jobs.get("failed", 0) else (
+            "processing" if pending else "ready"
+        ),
+        "capabilities": {
+            "typed_input": {"status": "ready", "requires_ai_provider": False,
+                            "requires_course_selection": False, "endpoint": "/api/v1/input"},
+            "rewind": {"status": "ready", "endpoint": "/api/v1/history"},
+            "current_work": {"status": "ready", "endpoint": "/api/v1/workload"},
+            "multimodal_storage": storage,
+            "models": model_router.readiness(),
+        },
+        "processing_jobs_by_status": jobs,
+        "sources": [{"id": str(source.id), "name": source.name, "status": source.status,
+                     "last_success_at": source.last_sync_completed_at.isoformat()
+                     if source.last_sync_completed_at else None,
+                     "has_sync_error": bool(source.last_sync_error)} for source in sources],
+        "complete_coverage": False, "lesson_recording_required": False,
+        "device_notification_permission": "requires_device_check",
+        "coverage_warning": "Saved and connected observations only; uncaptured announcements remain unknown",
+    }

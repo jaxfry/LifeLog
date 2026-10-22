@@ -1,8 +1,37 @@
 # LifeLog — Current Implementation Report
 
-**Updated:** 2026-08-31
-**Branch:** `prod-refactor`
-**Product state:** Grade 12 School release candidate; real-device and real-school pilot gates remain
+**Updated:** 2026-10-11
+**Product state:** Text-first reliability core implemented; deployment and real-week validation remain
+
+The current direction is lifetime memory with a shared workload, with School as
+the first use case. The user will not record lessons. The grand plan is
+[RELIABILITY_PLAN.md](docs/RELIABILITY_PLAN.md), and the current rollout procedure
+is [QUICK_CAPTURE_RUNBOOK.md](docs/QUICK_CAPTURE_RUNBOOK.md).
+
+The new core adds save-first text intake, task/deadline/completion receipts,
+duplicate reconciliation, occurrence-time rewind and overlap-safe recorded-time
+measurement, durable conversations and explicit versioned context, current shared
+workload, quieter reminders and interruption recovery. iPhone quick notes now send
+directly to input, and the old normalizer's dropped-note path is repaired. Migration
+`028` adds four persistence tables. No web code changed after checkpoint `2ff8397`.
+
+Current validation: **307 backend tests passed, 2 PostgreSQL-specific tests skipped
+on SQLite; Ruff clean; Swift syntax passed; recorded School corpus passed**. This
+corpus scores recorded outputs, not live provider quality. Migration `028` passed
+native PostgreSQL upgrade/downgrade/re-upgrade. A separate native core smoke check
+passed concurrent deduplication, JSONB privacy, workload, rewind pagination and
+activity union; it used scratch JSONB placeholders for unavailable vector columns
+and is not a full PostgreSQL/pgvector suite pass.
+
+The remaining gates are the full deployment-shaped PostgreSQL/pgvector suite,
+signed-phone offline/retry drills, real media extraction and a real school week.
+Arbitrary natural-language extraction and unlimited lifetime-total queries are
+not promised by the bounded core. Inspect capture receipts and coverage flags.
+
+## Historical checkpoint record (2026-08-31)
+
+The remainder describes the previous Grade 12 checkpoint. Recording-first priorities
+and its test counts do not describe the new primary workflow or current validation.
 
 ## What is implemented
 

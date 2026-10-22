@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -22,8 +23,9 @@ from app.core.config import settings
 from app.core.database import get_session
 from app.core.dependencies import CaptureActor, get_capture_actor
 from app.core.files import UPLOAD_DIR, create_attachment
+from app.core.logger import get_logger
 from app.models.auth import User
-from app.models.captures import Capture, CaptureArtifact, ProcessingJob, UploadSession
+from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession
 from app.models.context import ReviewItem
 from app.models.files import ContentChunk, FileAttachment
 from app.models.retrieval import SearchDocument
@@ -32,9 +34,10 @@ from app.models.sources import SourceConnection
 from app.services.context import copy_context, copy_policy, get_owned_area, link_target, recognize_areas, set_policy
 from app.services.jobs import complete_job, refresh_capture_status, start_job
 from app.services.retrieval import upsert_search_document
-from app.services.workflows import queue_processing_job
+from app.services.workflows import claim_processing_job, queue_processing_job, retry_processing_job
 
 router = APIRouter()
+logger = get_logger(__name__)
 UPLOAD_SESSION_DIR = Path("storage/upload_sessions")
 
 
@@ -268,6 +271,13 @@ async def _new_capture(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="School context IDs must be UUIDs") from exc
     if idempotency_key:
+        await session.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
+        tombstone = (await session.execute(select(CaptureTombstone.id).where(
+            CaptureTombstone.user_id == user.id,
+            CaptureTombstone.key_hash == hashlib.sha256(idempotency_key.encode()).hexdigest(),
+        ))).scalars().first()
+        if tombstone:
+            raise HTTPException(status_code=410, detail="This capture was erased; discard its queued retry")
         existing = (
             (
                 await session.execute(
@@ -281,6 +291,8 @@ async def _new_capture(
             .first()
         )
         if existing is not None:
+            if text_content is not None and existing.text_content != text_content:
+                raise HTTPException(status_code=409, detail="Idempotency key belongs to different original text")
             return existing, False
     capture = Capture(
         user_id=user.id,
@@ -348,6 +360,7 @@ async def _new_capture(
     return capture, True
 
 
+@router.post("/input", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
 @router.post("/captures/notes", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
 async def create_note_capture(
     body: NoteCaptureCreate,
@@ -369,6 +382,13 @@ async def create_note_capture(
         life_area_ids=body.life_area_ids,
         text_content=body.text,
     )
+    if created and (
+        (capture.privacy or {}).get("excluded") or (capture.privacy or {}).get("process") is False
+    ):
+        capture.status = "cancelled" if (capture.privacy or {}).get("excluded") else "preserved"
+        session.add(capture)
+        await session.commit()
+        return await _detail(session, capture)
     if created:
         job = await start_job(
             session,
@@ -395,6 +415,31 @@ async def create_note_capture(
         capture.status = "ready"
         capture.updated_at = _now()
         session.add(capture)
+        intake_job = await start_job(
+            session, target_type="capture", target_id=capture.id, capture_id=capture.id,
+            stage="quick_intake", processor="core.quick_intake",
+        )
+        intake_job.status, intake_job.attempts = "pending", 0
+        await queue_processing_job(session, intake_job)
+        claimed = await claim_processing_job(session, intake_job.id)
+        # The original, retry request and lease commit together. A crash at any
+        # later point leaves recoverable work without requiring another input.
+        await session.commit()
+        from app.services.intake import interpret_quick_note
+
+        if claimed is None:
+            return await _detail(session, capture)
+        intake_job, lease_token = claimed
+        try:
+            async with session.begin_nested():
+                results = await interpret_quick_note(session, capture)
+            await complete_job(session, intake_job, output_refs={"interpretations": results})
+        except Exception:
+            logger.exception("Quick-note interpretation failed for preserved capture %s", capture.id)
+            await retry_processing_job(session, intake_job, lease_token,
+                                       RuntimeError("Note saved; interpretation will retry"))
+            await session.refresh(capture)
+        await refresh_capture_status(session, capture.id)
         await session.commit()
     return await _detail(session, capture)
 
@@ -623,6 +668,9 @@ async def update_capture_privacy(
             .values(status="cancelled", completed_at=_now(), updated_at=_now())
         )
     if body.excluded is True:
+        from app.services.capture_privacy import exclude_capture_intake
+
+        await exclude_capture_intake(session, capture)
         capture.status = "cancelled"
         file_ids = list(
             (

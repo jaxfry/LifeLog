@@ -321,15 +321,18 @@ async def aggregate_duration(
     current_user: User = Depends(get_current_user),
 ) -> list[dict]:
     """Generic valid-time rollup, e.g. hours per course/project/application."""
-    return await kernel_service.aggregate_duration(
-        db_session,
-        entity_id=entity_id,
-        entity_type=entity_type,
-        predicate=predicate,
-        occurred_from=_normalize_dt(occurred_from) if occurred_from else None,
-        occurred_until=_normalize_dt(occurred_until) if occurred_until else None,
-        user_id=current_user.id,
-    )
+    try:
+        return await kernel_service.aggregate_duration(
+            db_session,
+            entity_id=entity_id,
+            entity_type=entity_type,
+            predicate=predicate,
+            occurred_from=_normalize_dt(occurred_from) if occurred_from else None,
+            occurred_until=_normalize_dt(occurred_until) if occurred_until else None,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/relations", response_model=Relation, status_code=201)

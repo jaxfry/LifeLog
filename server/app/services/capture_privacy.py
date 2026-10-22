@@ -1,15 +1,17 @@
 """Owner-scoped capture erasure across originals, evidence, and derived projections."""
 
+import hashlib
 import json
 import uuid
 from pathlib import Path
 
-from sqlalchemy import delete, or_
+from sqlalchemy import delete, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.accounting import AIUsage
-from app.models.captures import Capture, CaptureArtifact, ProcessingJob, UploadSession, WorkflowOutbox
+from app.models.assistant_context import UserContext
+from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import ClaimEvidence, EntityMention, EntityResolutionDecision, FactEvidence, MemoryClaim
 from app.models.context import ContextLink, MemoryPolicy, ReviewDecision, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
@@ -22,6 +24,7 @@ from app.models.files import (
     Notification,
     PlanBlock,
 )
+from app.models.ingest import Event, RawLog
 from app.models.intelligence import DerivationAttempt, DerivationRun, DirtyScope, MemorySummary
 from app.models.kernel import Measurement, Relation
 from app.models.planning import WorkBreakdownItem, WorkSession
@@ -37,6 +40,84 @@ from app.models.school import (
 )
 
 
+async def suppress_note_source(session: AsyncSession, capture: Capture, *, erase: bool = False) -> set[uuid.UUID]:
+    """Suppress the compatibility Event too, so replay cannot resurrect a deleted note."""
+    value = (capture.context_hints or {}).get("source_event_id")
+    if not value:
+        return set()
+    try:
+        event = await session.get(Event, uuid.UUID(str(value)))
+    except ValueError:
+        return set()
+    if event is None or event.owner_user_id != capture.user_id or event.event_type != "note":
+        return set()
+    return await suppress_note_event(session, event, erase=erase)
+
+
+async def suppress_note_event(session: AsyncSession, event: Event, *, erase: bool = False) -> set[uuid.UUID]:
+    """Remove a note from normalization and its source batch without discarding other signals."""
+    external_id = (event.data or {}).get("external_id")
+    event.is_superseded = True
+    await session.execute(update(Relation).where(Relation.source_event_id == event.id).values(is_superseded=True))
+    if erase:
+        event.data = {"capture_erased": True}
+    session.add(event)
+    raw = await session.get(RawLog, event.source_log_id)
+    if raw is not None and raw.extension_id == "com.lifelog.ios":
+        payload = dict(raw.payload or {})
+        records = payload.get("events", [])
+        rewritten = []
+        for record in records:
+            if isinstance(record, dict) and record.get("id") == external_id and record.get("type") == "note":
+                record = {**record, "data": {
+                    **({} if erase else record.get("data", {})), "_lifelog_excluded": True,
+                }}
+            rewritten.append(record)
+        raw.payload = {**payload, "events": rewritten}
+        session.add(raw)
+    return {event.id}
+
+
+async def capture_commitments(session: AsyncSession, capture: Capture) -> list[Commitment]:
+    """Exact source ids only; similarity is never sufficient for erasure."""
+    records = (await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == capture.user_id,
+    ))).scalars().all()
+    return [record for record in records if str(capture.id) in (
+        (record.data or {}).get("capture_ids", []) + (record.data or {}).get("excluded_capture_ids", [])
+    )]
+
+
+async def exclude_capture_intake(session: AsyncSession, capture: Capture) -> None:
+    from app.services.assistant_context import retire_user_context
+
+    for record in (await session.execute(select(UserContext).where(
+        UserContext.source_capture_id == capture.id, UserContext.owner_user_id == capture.user_id,
+        UserContext.is_current == True,
+    ))).scalars():
+        await retire_user_context(session, record)
+    event_ids = await suppress_note_source(session, capture)
+    if event_ids:
+        for document in (await session.execute(select(SearchDocument).where(
+            SearchDocument.owner_user_id == capture.user_id, SearchDocument.source_id.in_(event_ids),
+        ))).scalars():
+            document.is_superseded = True
+            session.add(document)
+    for record in await capture_commitments(session, capture):
+        remaining = [value for value in record.data.get("capture_ids", []) if value != str(capture.id)]
+        record.data = {**record.data, "capture_ids": remaining, "excluded_capture_ids": sorted(
+            set(record.data.get("excluded_capture_ids", [])) | {str(capture.id)}
+        )}
+        if not remaining:
+            record.status = "cancelled"
+            for model in (Notification, PlanBlock):
+                for child in (await session.execute(select(model).where(model.commitment_id == record.id))).scalars():
+                    if child.status in {"pending", "suggested", "accepted"}:
+                        child.status = "cancelled"
+                        session.add(child)
+        session.add(record)
+
+
 async def erase_capture(
     session: AsyncSession,
     *,
@@ -45,6 +126,25 @@ async def erase_capture(
 ) -> list[Path]:
     if capture.user_id != owner_user_id:
         raise ValueError("Capture not found")
+    if capture.idempotency_key:
+        key_hash = hashlib.sha256(capture.idempotency_key.encode()).hexdigest()
+        existing = (await session.execute(select(CaptureTombstone).where(
+            CaptureTombstone.user_id == owner_user_id, CaptureTombstone.key_hash == key_hash,
+        ))).scalars().first()
+        if existing is None:
+            session.add(CaptureTombstone(user_id=owner_user_id, key_hash=key_hash))
+    event_ids = await suppress_note_source(session, capture, erase=True)
+    intake_commitments = await capture_commitments(session, capture)
+    sole_intake_ids = []
+    for record in intake_commitments:
+        remaining = [value for value in record.data.get("capture_ids", []) if value != str(capture.id)]
+        if remaining:
+            excluded = [value for value in record.data.get("excluded_capture_ids", []) if value != str(capture.id)]
+            record.data = {**record.data, "capture_ids": remaining, "excluded_capture_ids": excluded,
+                           "evidence_span_id": None}
+            session.add(record)
+        else:
+            sole_intake_ids.append(record.id)
     file_ids = list(
         (
             await session.execute(
@@ -122,6 +222,7 @@ async def erase_capture(
             )
         ).scalars().all()
     )
+    commitment_ids = list(set(commitment_ids) | set(sole_intake_ids))
     work_ids = list(
         (
             await session.execute(select(AcademicWork.id).where(AcademicWork.commitment_id.in_(commitment_ids)))
@@ -180,7 +281,9 @@ async def erase_capture(
             await session.execute(select(MemoryProposal.id).where(MemoryProposal.file_id.in_(file_ids)))
         ).scalars().all()
     ) if file_ids else []
-    all_source_ids = {capture.id, *file_ids, *chunk_ids, *document_ids, *span_ids, *summary_ids, *proposal_ids}
+    all_source_ids = {
+        capture.id, *event_ids, *file_ids, *chunk_ids, *document_ids, *span_ids, *summary_ids, *proposal_ids,
+    }
     review_ids = list(
         (
             await session.execute(
@@ -270,6 +373,9 @@ async def erase_capture(
         await session.execute(delete(Relation).where(Relation.source_file_id.in_(file_ids)))
         await session.execute(delete(Measurement).where(Measurement.source_file_id.in_(file_ids)))
         await session.execute(delete(MemoryProposal).where(MemoryProposal.file_id.in_(file_ids)))
+    if event_ids:
+        await session.execute(delete(Relation).where(Relation.source_event_id.in_(event_ids)))
+        await session.execute(delete(Measurement).where(Measurement.source_event_id.in_(event_ids)))
     if span_ids:
         await session.execute(delete(ClaimEvidence).where(ClaimEvidence.span_id.in_(span_ids)))
         await session.execute(delete(EvidenceSpan).where(EvidenceSpan.id.in_(span_ids)))
@@ -339,6 +445,15 @@ async def erase_capture(
     scope_ids = [item.id for item in scopes if any(value in json.dumps(item.source_refs) for value in needles)]
     if scope_ids:
         await session.execute(delete(DirtyScope).where(DirtyScope.id.in_(scope_ids)))
+    from app.services.assistant_context import reset_context_projection
+
+    for record in (await session.execute(select(UserContext).where(
+        UserContext.source_capture_id == capture.id, UserContext.owner_user_id == owner_user_id,
+    ))).scalars():
+        await reset_context_projection(session, record)
+    await session.execute(delete(UserContext).where(
+        UserContext.owner_user_id == owner_user_id, UserContext.source_capture_id == capture.id,
+    ))
     await session.delete(capture)
     await session.flush()
     return [Path(item.stored_path) for item in attachments] + [Path(item.temp_path) for item in uploads]

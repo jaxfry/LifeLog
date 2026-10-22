@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048
     ASSISTANT_MAX_TOTAL_TOKENS: int = 32_000
     AI_REQUEST_TIMEOUT_SECONDS: float = 90.0
+    ASSISTANT_RUN_TIMEOUT_SECONDS: float = Field(default=180.0, gt=0, le=900)
     AI_DAILY_BUDGET_USD: float | None = None
 
     @field_validator(

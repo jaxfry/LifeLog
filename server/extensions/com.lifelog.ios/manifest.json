@@ -1,10 +1,11 @@
 {
   "id": "com.lifelog.ios",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api_version": "1",
   "capabilities": ["normalizer"],
   "permissions": [],
   "event_types": [
+    "note",
     "location",
     "visit",
     "motion",

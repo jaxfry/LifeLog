@@ -370,6 +370,7 @@ async def process_artifact(
                         chunks=chunks,
                         evidence_spans=evidence_spans,
                         timezone=term.timezone if term is not None else capture.timezone or "UTC",
+                        observed_at=capture.captured_at,
                     )
                     await complete_job(
                         session,

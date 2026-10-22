@@ -197,7 +197,7 @@ final class AppModel: ObservableObject {
             } else {
                 try await vault.append(
                     kind: .note,
-                    payload: ["text": trimmed, "source": "ios_quick_note"],
+                    payload: ["text": trimmed, "source": "ios_quick_note", "timezone": TimeZone.current.identifier],
                     origin: "lifelog-note",
                     privacyRules: configurationStore.privacyRules
                 )

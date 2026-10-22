@@ -29,7 +29,7 @@ from app.models.school import (
     MasteryObservation,
 )
 from app.models.sources import SourceConnection, SourceRecord
-from app.services.context import target_visible
+from app.services.context import scoped_target_ids, target_visible
 from app.services.inbox import upsert_review_item
 from app.services.kernel import aggregate_duration, get_current_entity_by_name, get_entity_graph
 from app.services.measurements import aggregate_measurements
@@ -94,7 +94,7 @@ class FindConflictsArgs(BaseModel):
 class GeneratePlanArgs(BaseModel):
     horizon_days: int = Field(default=7, ge=1, le=90)
     daily_capacity_minutes: int = Field(default=120, ge=15, le=1440)
-    block_minutes: int = Field(default=45, ge=5, le=1440)
+    block_minutes: int | None = Field(default=None, ge=5, le=1440)
 
 
 class CompareTimePeriodsArgs(BaseModel):
@@ -138,6 +138,21 @@ class InspectClaimHistoryArgs(BaseModel):
 class InspectCoverageArgs(BaseModel):
     occurred_from: datetime
     occurred_until: datetime
+
+
+class UserContextArgs(BaseModel):
+    kind: str | None = None
+    key: str | None = None
+
+
+class ConversationSearchArgs(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
+    limit: int = Field(default=10, ge=1, le=20)
+
+
+class CurrentWorkArgs(BaseModel):
+    now: datetime | None = None
+    available_minutes: int = Field(default=15, ge=1, le=240)
 
 
 class SchoolTodayArgs(BaseModel):
@@ -200,6 +215,9 @@ TOOL_ARGS: dict[str, type[BaseModel]] = {
     "inspect_evidence": InspectEvidenceArgs,
     "inspect_claim_history": InspectClaimHistoryArgs,
     "inspect_coverage": InspectCoverageArgs,
+    "inspect_user_context": UserContextArgs,
+    "search_conversations": ConversationSearchArgs,
+    "current_workload": CurrentWorkArgs,
     "school_today": SchoolTodayArgs,
     "inspect_course_evidence": InspectCourseEvidenceArgs,
     "inspect_schoolwork": InspectSchoolworkArgs,
@@ -250,6 +268,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "inspect_evidence": "Inspect exact spans and locators for one owner-scoped source.",
     "inspect_claim_history": "Inspect grounded accepted, conflicting, and historical claims.",
     "inspect_coverage": "Measure which owner-scoped sources have data in a period.",
+    "inspect_user_context": "Inspect explicit current goals, preferences and decisions with revision lineage.",
+    "search_conversations": "Recall scoped past conversations; assistant text is continuity, not proof of life facts.",
+    "current_workload": "Current shared obligations and a bounded feasible start; uncaptured work stays unknown.",
     "school_today": "Exact current School dashboard: next class, open work, and overdue count.",
     "inspect_course_evidence": (
         "Retrieve exact owner-scoped evidence spans for a course, suitable for grounded "
@@ -333,12 +354,12 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
     }
 
 
-async def _traverse_graph(session, args: TraverseGraphArgs, *, user_id, **_) -> dict:
+async def _traverse_graph(session, args: TraverseGraphArgs, *, user_id, area_id) -> dict:
     entity = await _resolve_entity(session, args.entity_name, args.entity_type, user_id)
     if entity is None:
         return {"error": f"no current entity named {args.entity_name!r}"}
     entities, events, relations, truncated = await get_entity_graph(
-        session, entity.id, depth=args.depth, relation_limit=args.limit
+        session, entity.id, depth=args.depth, relation_limit=args.limit, user_id=user_id, area_id=area_id
     )
     names = {item.id: item.name for item in [entity, *entities]}
     return {
@@ -374,7 +395,20 @@ async def _calculate_duration(session, args: CalculateDurationArgs, *, user_id, 
         area_id=area_id,
         user_id=user_id,
     )
-    return {"total_seconds": round(sum(row["seconds"] for row in rows), 3), "per_entity": rows}
+    from app.core.utils.intervals import interval_seconds
+
+    intervals = [
+        (datetime.fromisoformat(value["start_at"]), datetime.fromisoformat(value["end_at"]))
+        for row in rows for value in row["intervals"]
+    ]
+    return {
+        "total_seconds": round(interval_seconds(intervals), 3),
+        "per_entity": rows,
+        "metric": "union of recorded matching intervals",
+        "interpretation": (
+            "Overlaps count once in the total. Categories may overlap; recorded time is not proof of attention."
+        ),
+    }
 
 
 async def _aggregate_measurements(session, args: AggregateMeasurementsArgs, *, user_id, area_id) -> dict:
@@ -506,7 +540,7 @@ async def _find_conflicts(session, args: FindConflictsArgs, *, user_id, **_) -> 
     return {"conflicts": conflicts}
 
 
-async def _generate_plan(session, args: GeneratePlanArgs, *, user_id, **_) -> dict:
+async def _generate_plan(session, args: GeneratePlanArgs, *, user_id, area_id=None) -> dict:
     start_at = _now()
     end_at = start_at + timedelta(days=args.horizon_days)
     savepoint = await session.begin_nested()
@@ -518,6 +552,7 @@ async def _generate_plan(session, args: GeneratePlanArgs, *, user_id, **_) -> di
             owner_user_id=user_id,
             daily_capacity_minutes=args.daily_capacity_minutes,
             block_minutes=args.block_minutes,
+            area_id=area_id,
         )
         commitment_ids = {block.commitment_id for block in blocks}
         titles = {
@@ -820,15 +855,23 @@ async def _inspect_claim_history(
 
 
 async def _inspect_coverage(
-    session, args: InspectCoverageArgs, *, user_id, **_
+    session, args: InspectCoverageArgs, *, user_id, area_id
 ) -> dict:
     if args.occurred_until <= args.occurred_from:
         return {"error": "occurred_until must be after occurred_from"}
+    from app.services.context import scoped_target_ids
+
+    capture_ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="capture")
+    event_ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="event")
+    evidence_ids = await scoped_target_ids(
+        session, area_id=area_id, user_id=user_id, target_type="evidence_document"
+    )
     capture_rows = (
         await session.execute(
             select(Capture.kind, func.count(Capture.id))
             .where(
                 Capture.user_id == user_id,
+                Capture.id.in_(capture_ids) if area_id is not None else True,
                 Capture.captured_at >= args.occurred_from,
                 Capture.captured_at < args.occurred_until,
             )
@@ -840,6 +883,7 @@ async def _inspect_coverage(
             select(Event.event_type, func.count(Event.id))
             .where(
                 Event.owner_user_id == user_id,
+                Event.id.in_(event_ids) if area_id is not None else True,
                 Event.start_time >= args.occurred_from,
                 Event.start_time < args.occurred_until,
                 Event.is_superseded == False,
@@ -850,6 +894,7 @@ async def _inspect_coverage(
     evidence_count = await session.scalar(
         select(func.count(EvidenceDocument.id)).where(
             EvidenceDocument.owner_user_id == user_id,
+            EvidenceDocument.id.in_(evidence_ids) if area_id is not None else True,
             EvidenceDocument.created_at >= args.occurred_from,
             EvidenceDocument.created_at < args.occurred_until,
             EvidenceDocument.is_superseded == False,
@@ -862,8 +907,10 @@ async def _inspect_coverage(
         "events_by_type": {event_type: count for event_type, count in event_rows},
         "evidence_documents_learned": int(evidence_count or 0),
         "has_any_data": bool(capture_rows or event_rows or evidence_count),
+        "complete_coverage": False,
         "interpretation": (
-            "No matching rows means LifeLog lacks coverage; it does not prove no activity occurred."
+            "These are visible observation counts, not continuous source coverage. "
+            "Missing rows do not prove inactivity."
         ),
     }
 
@@ -894,10 +941,10 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, **_kwarg
     }
 
 
-async def _school_today(session, args: SchoolTodayArgs, *, user_id, **_) -> dict:
+async def _school_today(session, args: SchoolTodayArgs, *, user_id, area_id=None) -> dict:
     from app.services.school import dashboard
 
-    value = await dashboard(session, user_id, now=args.now)
+    value = await dashboard(session, user_id, now=args.now, area_id=area_id)
     return {
         "generated_at": _iso(value["generated_at"]),
         "next_meeting": (
@@ -1016,7 +1063,7 @@ async def _inspect_course_evidence(
 
 
 async def _inspect_schoolwork(
-    session, args: InspectSchoolworkArgs, *, user_id, **_
+    session, args: InspectSchoolworkArgs, *, user_id, area_id=None
 ) -> dict:
     statement = (
         select(AcademicWork, Commitment, CourseSection)
@@ -1026,6 +1073,9 @@ async def _inspect_schoolwork(
     )
     if args.course_name:
         statement = statement.where(CourseSection.display_name.ilike(f"%{args.course_name}%"))
+    if area_id is not None:
+        ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="commitment")
+        statement = statement.where(Commitment.id.in_(ids))
     if not args.include_completed:
         statement = statement.where(Commitment.status.notin_(["completed", "cancelled"]))
     rows = (
@@ -1052,7 +1102,7 @@ async def _inspect_schoolwork(
     }
 
 
-async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, **_) -> dict:
+async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, area_id=None) -> dict:
     course = await _owned_course_by_name(
         session,
         user_id=user_id,
@@ -1060,6 +1110,10 @@ async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, **_) -
     )
     if course is None:
         return {"error": f"No current course matching {args.course_name!r}."}
+    if area_id is not None and not await target_visible(
+        session, user_id=user_id, target_type="course_section", target_id=course.id, area_id=area_id,
+    ):
+        return {"error": "Course is not visible in this context"}
     objectives = (
         await session.execute(
             select(LearningObjective)
@@ -1071,6 +1125,11 @@ async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, **_) -
             .limit(args.limit)
         )
     ).scalars().all()
+    if area_id is not None:
+        ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="learning_objective")
+        spans = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="evidence_span")
+        objectives = [item for item in objectives if item.id in ids
+                      and (item.evidence_span_id is None or item.evidence_span_id in spans)]
     observations = (
         await session.execute(
             select(MasteryObservation)
@@ -1081,6 +1140,9 @@ async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, **_) -
             .order_by(MasteryObservation.observed_at.desc())
         )
     ).scalars().all() if objectives else []
+    if area_id is not None:
+        observations = [item for item in observations
+                        if item.evidence_span_id is None or item.evidence_span_id in spans]
     by_objective: dict[uuid.UUID, list[MasteryObservation]] = {}
     for observation in observations:
         by_objective.setdefault(observation.learning_objective_id, []).append(observation)
@@ -1112,8 +1174,11 @@ async def _inspect_mastery(session, args: InspectMasteryArgs, *, user_id, **_) -
     }
 
 
-async def _list_courses(session, args: ListCoursesArgs, *, user_id, **_) -> dict:
+async def _list_courses(session, args: ListCoursesArgs, *, user_id, area_id=None) -> dict:
     statement = select(CourseSection).where(CourseSection.owner_user_id == user_id)
+    if area_id is not None:
+        ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="course_section")
+        statement = statement.where(CourseSection.id.in_(ids))
     if not args.include_inactive:
         statement = statement.where(CourseSection.is_active == True)
     courses = (
@@ -1198,7 +1263,7 @@ async def _inspect_class_meeting(
 
 
 async def _calculate_school_workload(
-    session, args: CalculateSchoolWorkloadArgs, *, user_id, **_
+    session, args: CalculateSchoolWorkloadArgs, *, user_id, area_id=None
 ) -> dict:
     statement = (
         select(AcademicWork, Commitment, CourseSection)
@@ -1211,6 +1276,9 @@ async def _calculate_school_workload(
     )
     if args.due_until is not None:
         statement = statement.where(Commitment.due_at <= args.due_until)
+    if area_id is not None:
+        ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="commitment")
+        statement = statement.where(Commitment.id.in_(ids))
     rows = (await session.execute(statement)).all()
     items = []
     total_remaining = 0
@@ -1251,7 +1319,7 @@ async def _calculate_school_workload(
 
 
 async def _inspect_progress_candidates(
-    session, args: InspectProgressCandidatesArgs, *, user_id, **_
+    session, args: InspectProgressCandidatesArgs, *, user_id, area_id=None
 ) -> dict:
     statement = (
         select(CommitmentProgress, Commitment)
@@ -1264,6 +1332,9 @@ async def _inspect_progress_candidates(
     )
     if args.commitment_title:
         statement = statement.where(Commitment.title.ilike(f"%{args.commitment_title}%"))
+    if area_id is not None:
+        ids = await scoped_target_ids(session, area_id=area_id, user_id=user_id, target_type="commitment")
+        statement = statement.where(Commitment.id.in_(ids))
     rows = (await session.execute(statement.limit(args.limit))).all()
     return {
         "candidates": [
@@ -1314,6 +1385,44 @@ async def _generate_grounded_practice(
     }
 
 
+async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area_id) -> dict:
+    from app.services.assistant_context import current_user_context
+
+    records = await current_user_context(session, user_id, area_id=area_id, limit=100)
+    records = [record for record in records if (args.kind is None or record.kind == args.kind)
+               and (args.key is None or record.key == args.key)]
+    return {"declarations": [{"id": str(record.id), "kind": record.kind, "key": record.key,
+        "content": record.content[:2000], "content_truncated": len(record.content) > 2000,
+        "revision": record.revision, "source_capture_id": str(record.source_capture_id),
+        "declared_at": record.observed_at.isoformat(), "learned_at": record.created_at.isoformat()}
+        for record in records],
+        "interpretation": "Explicit user declarations; preferences can change and do not establish external facts."}
+
+
+async def _search_conversations(session, args: ConversationSearchArgs, *, user_id, area_id) -> dict:
+    from app.models.assistant_context import Conversation, ConversationTurn
+
+    query = args.query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    statement = select(ConversationTurn).join(Conversation).where(
+        Conversation.owner_user_id == user_id, ConversationTurn.status == "completed",
+        ConversationTurn.content.ilike(f"%{query}%", escape="\\"),
+    )
+    if area_id is not None:
+        statement = statement.where(Conversation.area_id == area_id)
+    rows = (await session.execute(statement.order_by(ConversationTurn.created_at.desc()).limit(args.limit))).scalars()
+    return {"turns": [{"conversation_id": str(row.conversation_id), "role": row.role,
+        "content": row.content[:4000], "content_truncated": len(row.content) > 4000,
+        "created_at": row.created_at.isoformat()} for row in rows],
+        "interpretation": "Conversation continuity. Assistant text is not source evidence about the user's life."}
+
+
+async def _current_workload(session, args: CurrentWorkArgs, *, user_id, area_id) -> dict:
+    from app.services.workload import current_workload
+
+    return await current_workload(session, owner_user_id=user_id, area_id=area_id,
+                                  now=args.now, available_minutes=args.available_minutes)
+
+
 _HANDLERS: dict[str, object] = {
     "search_memories": _search_memories,
     "traverse_graph": _traverse_graph,
@@ -1330,6 +1439,9 @@ _HANDLERS: dict[str, object] = {
     "inspect_evidence": _inspect_evidence,
     "inspect_claim_history": _inspect_claim_history,
     "inspect_coverage": _inspect_coverage,
+    "inspect_user_context": _inspect_user_context,
+    "search_conversations": _search_conversations,
+    "current_workload": _current_workload,
     "school_today": _school_today,
     "inspect_course_evidence": _inspect_course_evidence,
     "inspect_schoolwork": _inspect_schoolwork,
@@ -1360,6 +1472,11 @@ async def execute_tool(
         args = args_model.model_validate(arguments or {})
     except ValidationError as exc:
         return {"error": f"invalid arguments: {exc.errors()}"}
+    from app.core.utils.intervals import naive_utc
+
+    args = args.model_copy(update={
+        key: naive_utc(value) for key, value in args.__dict__.items() if isinstance(value, datetime)
+    })
     try:
         return await handler(session, args, user_id=user_id, area_id=area_id)
     except Exception as exc:

@@ -19,6 +19,19 @@ private struct SignalBatchPayload: Encodable {
     let events: [SignalPayload]
 }
 
+private struct QuickInputBody: Encodable {
+    let text: String
+    let capturedAt: Date
+    let timezone: String
+    let idempotencyKey: String
+
+    enum CodingKeys: String, CodingKey {
+        case text, timezone
+        case capturedAt = "captured_at"
+        case idempotencyKey = "idempotency_key"
+    }
+}
+
 private struct SignalPayload: Encodable {
     let id: String
     let type: String
@@ -102,8 +115,26 @@ struct LifeLogAPI: Sendable {
     }
 
     func send(_ signals: [BufferedSignal]) async throws {
-        guard let earliest = signals.map(\.occurredAt).min(), !signals.isEmpty else { return }
-        let events = signals.map {
+        // Notes use the save-first path directly. They become searchable and
+        // interpretable even when background normalization is unavailable.
+        for note in signals where note.kind == .note {
+            guard let text = note.payload["text"], !text.isEmpty else { continue }
+            let body = QuickInputBody(
+                text: text,
+                capturedAt: note.occurredAt,
+                timezone: note.payload["timezone"] ?? TimeZone.current.identifier,
+                idempotencyKey: "ios-note:\(note.id.uuidString)"
+            )
+            do {
+                _ = try await perform(request(path: "/api/v1/input", method: "POST", body: body))
+            } catch APIError.erasedCapture {
+                // A response-lost retry must not resurrect a server-erased note.
+                continue
+            }
+        }
+        let observations = signals.filter { $0.kind != .note }
+        guard let earliest = observations.map(\.occurredAt).min() else { return }
+        let events = observations.map {
             SignalPayload(
                 id: $0.id.uuidString,
                 type: $0.kind.rawValue,
@@ -585,6 +616,9 @@ struct LifeLogAPI: Sendable {
 
     private func perform(_ request: URLRequest) async throws -> Data {
         let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 410 {
+            throw APIError.erasedCapture
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let message = String(data: data, encoding: .utf8) ?? "Server rejected the request."
             throw APIError.message(message)
@@ -605,12 +639,14 @@ struct LifeLogAPI: Sendable {
 enum APIError: LocalizedError {
     case invalidServerURL
     case integrityMismatch
+    case erasedCapture
     case message(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidServerURL: "The LifeLog server URL is invalid."
         case .integrityMismatch: "The server copy did not match the encrypted local original. Upload stopped safely."
+        case .erasedCapture: "This capture was deleted on the server."
         case .message(let value): value
         }
     }

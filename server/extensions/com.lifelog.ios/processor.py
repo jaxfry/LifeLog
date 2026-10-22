@@ -1,6 +1,7 @@
 from typing import Any
 
 ALLOWED_TYPES = {
+    "note",
     "location",
     "visit",
     "motion",
@@ -31,6 +32,8 @@ def normalize(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, 
         if event_type not in ALLOWED_TYPES:
             continue
         data = record.get("data") if isinstance(record.get("data"), dict) else {}
+        if data.get("_lifelog_excluded"):
+            continue
         normalized.append(
             {
                 "type": event_type,
@@ -40,7 +43,7 @@ def normalize(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, 
                     "start_time": record.get("start_time"),
                     "end_time": record.get("end_time"),
                     "source": data.get("source", "lifelog_ios"),
-                    "observation_kind": "direct",
+                    "observation_kind": "user_authored" if event_type == "note" else "direct",
                 },
             }
         )

@@ -1,0 +1,100 @@
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from app.core.database import get_session
+from app.core.dependencies import get_current_user
+from app.models.assistant_context import Conversation, ConversationTurn, UserContext
+from app.models.auth import User
+from app.services.assistant_context import (
+    conversation_history,
+    current_user_context,
+    declare_user_context,
+    delete_conversation,
+    owned_conversation,
+    retire_user_context,
+)
+
+router = APIRouter()
+
+
+class ContextDeclaration(BaseModel):
+    kind: Literal["goal", "preference", "decision"]
+    key: str = Field(min_length=1, max_length=100)
+    content: str = Field(min_length=1, max_length=8000)
+    area_id: uuid.UUID | None = None
+    visibility: Literal["global", "private"] = "global"
+    source_capture_id: uuid.UUID | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+@router.get("/assistant/context", response_model=list[UserContext])
+async def list_context(
+    area_id: uuid.UUID | None = None, include_history: bool = False,
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> list[UserContext]:
+    try:
+        return await current_user_context(session, user.id, area_id=area_id, include_history=include_history)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/assistant/context", response_model=UserContext, status_code=201)
+async def save_context(
+    body: ContextDeclaration, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> UserContext:
+    try:
+        record = await declare_user_context(session, owner_user_id=user.id, **body.model_dump())
+        await session.commit()
+        return record
+    except ValueError as exc:
+        raise HTTPException(status_code=409 if "revision" in str(exc) else 400, detail=str(exc)) from exc
+
+
+@router.delete("/assistant/context/{context_id}", status_code=204)
+async def remove_context(
+    context_id: uuid.UUID, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> Response:
+    record = await session.get(UserContext, context_id)
+    if record is None or record.owner_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Context not found")
+    await retire_user_context(session, record)
+    await session.commit()
+    return Response(status_code=204)
+
+
+@router.get("/assistant/conversations", response_model=list[Conversation])
+async def list_conversations(
+    limit: int = Query(default=30, ge=1, le=100), session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> list[Conversation]:
+    return list((await session.execute(select(Conversation).where(
+        Conversation.owner_user_id == user.id,
+    ).order_by(Conversation.updated_at.desc(), Conversation.id).limit(limit))).scalars())
+
+
+@router.get("/assistant/conversations/{conversation_id}", response_model=list[ConversationTurn])
+async def read_conversation(
+    conversation_id: uuid.UUID, limit: int = Query(default=100, ge=1, le=100),
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> list[ConversationTurn]:
+    record = await owned_conversation(session, conversation_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return await conversation_history(session, record, limit=limit)
+
+
+@router.delete("/assistant/conversations/{conversation_id}", status_code=204)
+async def remove_conversation(
+    conversation_id: uuid.UUID, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> Response:
+    record = await owned_conversation(session, conversation_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    await delete_conversation(session, record)
+    await session.commit()
+    return Response(status_code=204)

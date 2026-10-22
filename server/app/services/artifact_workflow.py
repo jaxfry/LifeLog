@@ -21,7 +21,7 @@ from app.services.artifacts import (
     extract_memory,
     record_extraction_quality,
 )
-from app.services.context import copy_context, copy_policy
+from app.services.context import copy_context, copy_policy, link_target
 from app.services.derivations import complete_derivation, start_derivation
 from app.services.evidence import ensure_artifact_evidence
 from app.services.inbox import upsert_review_item
@@ -32,7 +32,16 @@ from app.services.workflows import queue_processing_job
 
 async def run_artifact_workflow_job(session: AsyncSession, job: ProcessingJob) -> None:
     """Execute exactly one durable unit; downstream work is committed to outbox."""
-    if job.stage == "content_extraction" and job.target_type == "file_attachment":
+    if job.stage == "quick_intake" and job.target_type == "capture":
+        from app.services.intake import interpret_quick_note
+
+        capture = await session.get(Capture, job.target_id)
+        if capture is None:
+            raise ValueError("Capture no longer exists")
+        results = await interpret_quick_note(session, capture)
+        await complete_job(session, job, output_refs={"interpretations": results})
+        await refresh_capture_status(session, capture.id)
+    elif job.stage == "content_extraction" and job.target_type == "file_attachment":
         await _extract_content_stage(session, job)
     elif job.stage == "classification" and job.target_type == "file_attachment":
         await _classify_stage(session, job)
@@ -372,7 +381,19 @@ async def _run_academic_stage(
         return
     course_id_value = (capture.context_hints or {}).get("course_section_id")
     if not course_id_value:
-        return
+        from app.services.intake import infer_capture_course
+
+        extracted = (await session.execute(select(ContentChunk).where(
+            ContentChunk.file_id == attachment.id, ContentChunk.is_superseded == False,
+        ).order_by(ContentChunk.sequence))).scalars().all()
+        course = await infer_capture_course(
+            session, capture, attachment.filename + "\n" + "\n".join(chunk.content for chunk in extracted)[:20000]
+        )
+        if course is None:
+            return
+        course_id_value = str(course.id)
+        capture.context_hints = {**(capture.context_hints or {}), "course_section_id": course_id_value}
+        session.add(capture)
     existing = (
         (
             await session.execute(
@@ -407,6 +428,9 @@ async def _run_academic_stage(
         if course is None or course.owner_user_id != capture.user_id:
             raise ValueError("Capture references an unavailable course")
         term = await session.get(AcademicTerm, course.term_id)
+        if term:
+            for target_type, target_id in (("capture", capture.id), ("file_attachment", attachment.id)):
+                await link_target(session, term.life_area_id, target_type, target_id, source="course_recognition")
         chunks = (
             (
                 await session.execute(
@@ -429,6 +453,16 @@ async def _run_academic_stage(
             .scalars()
             .all()
         )
+        if term:
+            for chunk in chunks:
+                await copy_context(session, from_type="file_attachment", from_id=attachment.id,
+                                   to_type="content_chunk", to_id=chunk.id)
+            for document_id in {span.document_id for span in spans}:
+                await copy_context(session, from_type="file_attachment", from_id=attachment.id,
+                                   to_type="evidence_document", to_id=document_id)
+            for span in spans:
+                await copy_context(session, from_type="evidence_document", from_id=span.document_id,
+                                   to_type="evidence_span", to_id=span.id)
         created = await extract_academic_memory(
             session,
             owner_user_id=capture.user_id,
@@ -437,6 +471,7 @@ async def _run_academic_stage(
             chunks=list(chunks),
             evidence_spans={span.source_chunk_id: span for span in spans if span.source_chunk_id is not None},
             timezone=term.timezone if term is not None else capture.timezone or "UTC",
+            observed_at=capture.captured_at,
         )
         await complete_job(session, job, output_refs={"school_items_created": created})
     except (RuntimeError, ValueError) as exc:

@@ -5,9 +5,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import text
 
 from app.core.database import get_session
-from app.services.readiness import storage_readiness
+from app.core.dependencies import get_current_user
+from app.models.auth import User
+from app.services.readiness import personal_readiness, storage_readiness
 
 router = APIRouter()
+
+
+@router.get("/readiness")
+async def personal_capabilities(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    return await personal_readiness(session, user.id)
 
 
 @router.get("/health")

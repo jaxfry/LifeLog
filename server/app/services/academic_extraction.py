@@ -1,13 +1,15 @@
 import json
 import uuid
+from datetime import UTC, datetime
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from app.models.context import ReviewItem
 from app.models.evidence import EvidenceSpan
-from app.models.files import ContentChunk, FileAttachment
-from app.models.school import AcademicTerm, CourseSection, LearningObjective
+from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
+from app.models.school import AcademicTerm, AcademicWork, CourseSection, LearningObjective
 from app.services.academic_contracts import AcademicExtraction
 from app.services.academic_dates import resolve_academic_date_phrase
 from app.services.ai import call_llm
@@ -28,6 +30,7 @@ async def extract_academic_memory(
     chunks: list[ContentChunk],
     evidence_spans: dict[uuid.UUID, EvidenceSpan],
     timezone: str,
+    observed_at: datetime | None = None,
 ) -> int:
     """Propose typed School state grounded in exact immutable spans."""
     text = "\n\n".join(
@@ -63,20 +66,71 @@ async def extract_academic_memory(
     except ValidationError as exc:
         raise RuntimeError(f"AI returned invalid academic extraction: {exc}") from exc
     created = 0
-    for index, candidate in enumerate(extraction.schoolwork):
+    term = await session.get(AcademicTerm, course.term_id)
+    await session.execute(select(CourseSection.id).where(CourseSection.id == course.id).with_for_update(key_share=True))
+    existing_work = (await session.execute(select(AcademicWork, Commitment).join(
+        Commitment, Commitment.id == AcademicWork.commitment_id
+    ).where(AcademicWork.owner_user_id == owner_user_id, AcademicWork.course_section_id == course.id))).all()
+    generic = (await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_user_id, Commitment.source_file_id == attachment.id,
+        Commitment.id.notin_(select(AcademicWork.commitment_id)),
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
+    ))).scalars().all()
+    for candidate in extraction.schoolwork:
         span = _grounded_span(candidate.evidence_quote, chunks, evidence_spans)
         if span is None:
             continue
         resolved_due_at, resolved_precision = resolve_academic_date_phrase(
             candidate.original_due_phrase,
-            observed_at=attachment.created_at,
+            observed_at=observed_at or attachment.created_at,
             timezone_name=timezone,
         )
+        identity = " ".join(candidate.title.casefold().split())
+        matches = [(work, commitment) for work, commitment in existing_work
+                   if " ".join(commitment.title.casefold().split()) == identity]
+        existing = matches[0][1] if len(matches) == 1 else None
+        if existing is not None and resolved_due_at is not None and existing.due_at == resolved_due_at:
+            duplicates = [record for record in generic
+                          if " ".join(record.title.casefold().split()) == identity and record.due_at == resolved_due_at]
+            for duplicate in duplicates:
+                duplicate.status = "cancelled"
+                duplicate.data = {**duplicate.data, "duplicate_of_commitment_id": str(existing.id)}
+                session.add(duplicate)
+                for notice in (await session.execute(select(Notification).where(
+                    Notification.commitment_id == duplicate.id, Notification.status == "pending",
+                ))).scalars():
+                    notice.status = "cancelled"
+                    session.add(notice)
+            for proposal in (await session.execute(select(MemoryProposal).where(
+                MemoryProposal.file_id == attachment.id, MemoryProposal.kind == "commitment",
+            ))).scalars():
+                if " ".join(str(proposal.payload.get("title", "")).casefold().split()) == identity:
+                    proposal.status = "rejected"
+                    proposal.decided_at = datetime.now(UTC).replace(tzinfo=None)
+                    proposal.payload = {**proposal.payload, "canonical_commitment_id": str(existing.id),
+                                        "resolution": "duplicate_proposal"}
+                    session.add(proposal)
+                    for card in (await session.execute(select(ReviewItem).where(
+                        ReviewItem.user_id == owner_user_id, ReviewItem.source_type == "memory_proposal",
+                        ReviewItem.source_id == proposal.id, ReviewItem.status == "pending",
+                    ))).scalars():
+                        card.status = "dismissed"
+                        session.add(card)
+            existing.data = {**existing.data, "corroborating_evidence_span_ids": sorted(
+                set(existing.data.get("corroborating_evidence_span_ids", [])) | {str(span.id)}
+            )}
+            session.add(existing)
+            continue
+        if existing is not None and existing.status in {"completed", "cancelled"}:
+            existing = None
+        revision = resolved_due_at.isoformat() if resolved_due_at else candidate.original_due_phrase
         source_id = uuid.uuid5(
             uuid.NAMESPACE_URL,
-            f"lifelog:academic:{attachment.id}:{attachment.processing_version}:{index}",
+            f"lifelog:academic:{owner_user_id}:{course.id}:{identity}:{revision}",
         )
-        await upsert_review_item(
+        matching_generic = [record for record in generic if " ".join(record.title.casefold().split()) == identity]
+        reuse = matching_generic[0] if len(matching_generic) == 1 and existing is None else None
+        review = await upsert_review_item(
             session,
             user_id=owner_user_id,
             kind="proposed_action",
@@ -87,6 +141,8 @@ async def extract_academic_memory(
             payload={
                 "action": {
                     "type": "create_schoolwork",
+                    "existing_commitment_id": str(existing.id) if existing else None,
+                    "reuse_commitment_id": str(reuse.id) if reuse else None,
                     "course_section_id": str(course.id),
                     "title": candidate.title,
                     "description": candidate.description,
@@ -105,14 +161,42 @@ async def extract_academic_memory(
             },
             consequential=True,
             confidence=candidate.confidence,
+            life_area_id=term.life_area_id if term else None,
             priority="high" if candidate.due_at else "normal",
             choices=[
                 {"id": "accept", "label": "Add to School"},
                 {"id": "reject", "label": "Not schoolwork"},
             ],
         )
+        # Shared extraction and the School lens describe one obligation. Keep
+        # its exact source/claim lineage while delegating only the redundant card.
+        proposals = (await session.execute(select(MemoryProposal).where(
+            MemoryProposal.file_id == attachment.id, MemoryProposal.kind == "commitment",
+        ))).scalars().all()
+        for proposal in proposals:
+            if " ".join(str(proposal.payload.get("title", "")).casefold().split()) != identity:
+                continue
+            if proposal.status == "pending":
+                proposal.status = "rejected"
+                proposal.decided_at = datetime.now(UTC).replace(tzinfo=None)
+                proposal.payload = {**proposal.payload, "delegated_to_review_id": str(review.id),
+                                    "resolution": "delegated_to_school_review"}
+                session.add(proposal)
+            cards = (await session.execute(select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id, ReviewItem.source_type == "memory_proposal",
+                ReviewItem.source_id == proposal.id, ReviewItem.status == "pending",
+            ))).scalars().all()
+            for card in cards:
+                card.status = "dismissed"
+                card.payload = {**card.payload, "delegated_to_review_id": str(review.id)}
+                session.add(card)
+        if reuse is not None:
+            for notice in (await session.execute(select(Notification).where(
+                Notification.commitment_id == reuse.id, Notification.status == "pending",
+            ))).scalars():
+                notice.status = "cancelled"
+                session.add(notice)
         created += 1
-    term = await session.get(AcademicTerm, course.term_id)
     existing_objectives = (
         (
             await session.execute(

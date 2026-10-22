@@ -1,5 +1,10 @@
 # LifeLog School System — Finish Plan
 
+> Historical August checkpoint plan. The current user's text-first priorities,
+> implementation and rollout are in [RELIABILITY_PLAN.md](RELIABILITY_PLAN.md) and
+> [QUICK_CAPTURE_RUNBOOK.md](QUICK_CAPTURE_RUNBOOK.md). Lesson recording and its
+> permission/full-length-recording gates are not requirements for this user.
+
 **Status:** Implemented release candidate; deployment and real-device pilot gates remain  
 **Audience:** Product, server, iOS, web, operations, and evaluation work  
 **Primary target:** A dependable Grade 12 school assistant that reduces capture,

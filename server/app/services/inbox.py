@@ -207,10 +207,15 @@ async def decide_review_item(
         action = item.payload.get("action") or {}
         action_type = action.get("type")
         if decision == "accept":
-            handler = _ACTION_HANDLERS.get(action_type)
-            if handler is None:
-                raise ValueError(f"unsupported proposed action: {action_type!r}")
-            await handler(session, action, item.user_id)
+            if item.source_type == "quick_intake":
+                from app.services.intake import resolve_intake_review
+
+                await resolve_intake_review(session, item, value)
+            else:
+                handler = _ACTION_HANDLERS.get(action_type)
+                if handler is None:
+                    raise ValueError(f"unsupported proposed action: {action_type!r}")
+                await handler(session, action, item.user_id)
             item.status = "accepted"
         elif decision == "reject":
             item.status = "rejected"
@@ -367,6 +372,10 @@ async def _create_schoolwork(
     action: dict,
     owner_user_id: uuid.UUID,
 ) -> None:
+    from app.models.files import Commitment, Notification, PlanBlock
+    from app.models.school import AcademicWork
+    from app.services.commitments import ensure_due_reminder
+    from app.services.context import copy_context, copy_policy
     from app.services.school import create_academic_work, owned_course
 
     course_id = uuid.UUID(str(action.get("course_section_id")))
@@ -384,6 +393,38 @@ async def _create_schoolwork(
         "timezone_assumption": action.get("timezone_assumption"),
         "extraction_confidence": action.get("confidence"),
     }
+    due_at = _parse_action_datetime(action["due_at"]) if action.get("due_at") else None
+    existing_id = action.get("existing_commitment_id")
+    if existing_id:
+        commitment = await session.get(Commitment, uuid.UUID(str(existing_id)))
+        work = (await session.execute(select(AcademicWork).where(
+            AcademicWork.commitment_id == uuid.UUID(str(existing_id)), AcademicWork.course_section_id == course.id,
+            AcademicWork.owner_user_id == owner_user_id,
+        ))).scalars().first()
+        if commitment is None or commitment.owner_user_id != owner_user_id or work is None:
+            raise ValueError("Original schoolwork is unavailable")
+        if commitment.status in {"completed", "cancelled"}:
+            raise ValueError("This obligation has already been resolved")
+        if commitment.due_at != due_at:
+            history = list(commitment.data.get("due_history", []))
+            history.append({"due_at": commitment.due_at.isoformat() if commitment.due_at else None,
+                            "changed_at": _now().isoformat(), "source_file_id": source_file_id})
+            data["due_history"] = history
+            for model in (Notification, PlanBlock):
+                children = (await session.execute(select(model).where(model.commitment_id == commitment.id))).scalars()
+                for child in children:
+                    if child.status in {"pending", "suggested", "accepted"}:
+                        child.status = "cancelled"
+                        session.add(child)
+        commitment.due_at, commitment.updated_at = due_at, _now()
+        commitment.data = {**commitment.data, **data, "requires_review": False}
+        session.add(commitment)
+        if source_file_id:
+            for target_type, target_id in (("commitment", commitment.id), ("academic_work", work.id)):
+                await copy_policy(session, user_id=owner_user_id, from_type="file_attachment",
+                                  from_id=uuid.UUID(str(source_file_id)), to_type=target_type, to_id=target_id)
+        await ensure_due_reminder(session, commitment)
+        return
     work, commitment = await create_academic_work(
         session,
         owner_user_id=owner_user_id,
@@ -391,7 +432,7 @@ async def _create_schoolwork(
         title=str(action.get("title") or "").strip(),
         description=action.get("description"),
         kind=str(action.get("kind") or "assignment"),
-        due_at=_parse_action_datetime(action["due_at"]) if action.get("due_at") else None,
+        due_at=due_at,
         not_before=(
             _parse_action_datetime(action["not_before"])
             if action.get("not_before")
@@ -401,6 +442,9 @@ async def _create_schoolwork(
         estimate_max_minutes=action.get("estimate_max_minutes"),
         estimate_source="academic_extraction",
         data=data,
+        existing_commitment_id=(
+            uuid.UUID(str(action["reuse_commitment_id"])) if action.get("reuse_commitment_id") else None
+        ),
     )
     if source_file_id:
         commitment.source_file_id = uuid.UUID(str(source_file_id))
@@ -408,6 +452,12 @@ async def _create_schoolwork(
     commitment.data = {**commitment.data, "requires_review": False}
     session.add(work)
     session.add(commitment)
+    if source_file_id:
+        for target_type, target_id in (("commitment", commitment.id), ("academic_work", work.id)):
+            await copy_context(session, from_type="file_attachment", from_id=uuid.UUID(str(source_file_id)),
+                               to_type=target_type, to_id=target_id)
+            await copy_policy(session, user_id=owner_user_id, from_type="file_attachment",
+                              from_id=uuid.UUID(str(source_file_id)), to_type=target_type, to_id=target_id)
 
 
 _ACTION_HANDLERS: dict[str, object] = {

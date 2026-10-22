@@ -52,6 +52,18 @@ class Capture(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
 
+class CaptureTombstone(SQLModel, table=True):
+    """Content-free suppression of an erased offline request's idempotency key."""
+
+    __tablename__ = "capture_tombstones"
+    __table_args__ = (UniqueConstraint("user_id", "key_hash", name="uq_capture_tombstone_key"),)
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False, index=True)
+    key_hash: str = Field(nullable=False, max_length=64)
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
 class CaptureArtifact(SQLModel, table=True):
     __tablename__ = "capture_artifacts"
     __table_args__ = (UniqueConstraint("capture_id", "file_id", name="uq_capture_artifact_file"),)

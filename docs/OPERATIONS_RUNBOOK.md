@@ -1,7 +1,9 @@
 # LifeLog Operations Runbook
 
-This runbook is the release procedure for the Grade 12 School deployment. A green
-unit-test suite is not a substitute for these drills.
+Use [QUICK_CAPTURE_RUNBOOK.md](QUICK_CAPTURE_RUNBOOK.md) for the current text-first
+rollout and [RELIABILITY_PLAN.md](RELIABILITY_PLAN.md) for its priorities. Lesson
+recording is not required. This runbook retains the shared deployment/backup drills;
+a green unit-test suite is not a substitute for deployment evidence.
 
 Run all safe local release gates together:
 
@@ -13,8 +15,8 @@ uv run python -m scripts.verify_school_release
 For the destructive isolated-PostgreSQL test pass, set `TEST_DATABASE_URL` to a
 database whose name contains `test`, add `--postgres`, then recreate it from
 Alembic migrations afterward. Add `--signed-ios` only on a Mac with the Xcode
-license accepted and an available simulator; a real signed-device recording drill
-is still required separately.
+license accepted and an available simulator; a real signed-device quick-capture
+offline/interruption drill is still required separately.
 
 ## Backup and restore
 
@@ -52,7 +54,7 @@ Today, one cited class transcript, and one capture export.
 
 ## Worker crash and queue recovery
 
-1. Upload a multi-page document and a segmented mock class.
+1. Save a quick note and upload a multi-page document; segmented personal audio is optional.
 2. Stop one worker after a job acquires a lease.
 3. Wait past the lease expiry and start a worker.
 4. Confirm the same job is reclaimed, attempts increment, no duplicate evidence or
@@ -85,8 +87,7 @@ Never reuse the same material while merely incrementing `key_version`.
 
 ## Signed iPhone release gate
 
-On the actual signed build, run at least three full timetable-length recordings,
-one offline, one interrupted by a call/audio route change, and one backgrounded.
-Include photos, a scan, bookmarks, and a note in every bundle. Compare all local and
-server SHA-256 hashes, verify recovery after force quit, and open transcript timestamp
-and image/page citations. Zero lost finalized segments is required.
+Use the offline text/retry/deletion matrix in the quick-capture runbook on the actual
+signed build. Include photos/scans if used and compare local/server hashes. Personal
+dictation should recover after interruption and force quit with exact transcript
+citations. Timetable-length classroom recordings are not a gate for this user.

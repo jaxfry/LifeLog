@@ -18,10 +18,14 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-async def queue_processing_job(session: AsyncSession, job: ProcessingJob) -> WorkflowOutbox:
+async def queue_processing_job(
+    session: AsyncSession, job: ProcessingJob, *, reason_key: str | None = None,
+) -> WorkflowOutbox:
     """Record a dispatch request in the same transaction as the job state."""
     generation = job.attempts + 1
     key = f"processing-job:{job.id}:{generation}"
+    if reason_key:
+        key += f":{reason_key}"
     event = (
         await session.execute(select(WorkflowOutbox).where(WorkflowOutbox.deduplication_key == key))
     ).scalar_one_or_none()
@@ -34,6 +38,36 @@ async def queue_processing_job(session: AsyncSession, job: ProcessingJob) -> Wor
         session.add(event)
         await session.flush()
     return event
+
+
+async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) -> int:
+    """Re-dispatch expired workers even when their original queue message was consumed."""
+    now = _now()
+    jobs = (await session.execute(select(ProcessingJob).where(
+        ProcessingJob.status == "running", ProcessingJob.lease_expires_at <= now,
+    ).order_by(ProcessingJob.lease_expires_at).limit(limit).with_for_update(skip_locked=True))).scalars().all()
+    recovered = 0
+    for job in jobs:
+        token = job.lease_token
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.updated_at = now
+        job.error_type, job.error_message = "WorkerInterrupted", "Worker lease expired; preserved input can retry"
+        if job.attempts >= job.max_attempts:
+            job.status = "failed"
+            job.completed_at = now
+        else:
+            job.status = "pending"
+            job.available_at = now
+            await queue_processing_job(session, job, reason_key=f"recover:{token}")
+            recovered += 1
+        session.add(job)
+        if job.capture_id:
+            from app.services.jobs import refresh_capture_status
+
+            await refresh_capture_status(session, job.capture_id)
+    await session.flush()
+    return recovered
 
 
 async def claim_processing_job(

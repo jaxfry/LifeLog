@@ -2,6 +2,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import String, and_, cast, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -43,23 +44,25 @@ async def scoped_target_ids(
         return set()
     links = (
         await session.execute(
-            select(ContextLink).where(
+            select(ContextLink.target_id).outerjoin(
+                MemoryPolicy,
+                and_(MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
+                     MemoryPolicy.target_id == ContextLink.target_id),
+            ).where(
                 ContextLink.life_area_id == area_id,
                 ContextLink.target_type == target_type,
+                or_(
+                    MemoryPolicy.id.is_(None), MemoryPolicy.visibility == "global",
+                    and_(MemoryPolicy.visibility == "selected_areas",
+                         cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')),
+                ),
             )
         )
     ).scalars().all()
-    return {
-        link.target_id
-        for link in links
-        if await target_visible(
-            session,
-            user_id=user_id,
-            target_type=target_type,
-            target_id=link.target_id,
-            area_id=area_id,
-        )
-    }
+    # Canonical UUID strings are quoted in JSON on both supported dialects.
+    # Filter in SQL rather than performing multiple queries for every lifetime
+    # observation before each scoped recall/aggregate.
+    return set(links)
 
 
 async def link_target(

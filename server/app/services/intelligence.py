@@ -1,5 +1,6 @@
 """Interactive, evidence-grounded LifeLog assistant harness."""
 
+import asyncio
 import json
 import re
 import time
@@ -83,6 +84,8 @@ Rules:
 - Cite every calculated or structural claim with the exact [T#] marker returned
   by a deterministic tool.
 - Conversation history is continuity, never evidence.
+- For advice about the user's priorities or preferences, inspect their current
+  explicit context. Do not assume old declarations are still current.
 - Clearly distinguish evidence, inference, advice, and uncertainty.
 - If evidence is missing or conflicting, say so and explain what is missing.
 - Never claim to have changed state. This assistant currently has read-only tools.
@@ -104,7 +107,7 @@ async def runtime_context(ctx: RunContext[IntelligenceDeps]) -> str:
         now = datetime.now(UTC).astimezone(ZoneInfo(ctx.deps.timezone)).isoformat()
     except ZoneInfoNotFoundError:
         now = datetime.now(UTC).isoformat()
-    history = "\n".join(f"{role.title()}: {content}" for role, content in ctx.deps.history)
+    history = "\n".join(f"{role.title()}: {content[:4000]}" for role, content in ctx.deps.history)[-20000:]
     return (
         f"Current local datetime supplied by the server: {now}. User timezone: "
         f"{ctx.deps.timezone}. Active privacy/relevance scope: {ctx.deps.scope_name}.\n"
@@ -395,7 +398,7 @@ async def simulate_school_plan(
     ctx: RunContext[IntelligenceDeps],
     horizon_days: int = 7,
     daily_capacity_minutes: int = 120,
-    block_minutes: int = 25,
+    block_minutes: int | None = None,
 ) -> dict[str, Any]:
     """Simulate a deterministic plan without changing saved planning state."""
     return await _run_read_tool(
@@ -488,6 +491,58 @@ async def inspect_data_coverage(
         "inspect_coverage",
         {"occurred_from": occurred_from, "occurred_until": occurred_until},
     )
+
+
+@assistant_agent.tool
+async def inspect_declared_context(
+    ctx: RunContext[IntelligenceDeps], kind: str | None = None, key: str | None = None,
+) -> dict[str, Any]:
+    """Inspect current user-declared goals, preferences and decisions rather than guessing a personality."""
+    return await _run_fact_tool(ctx, "inspect_user_context", {"kind": kind, "key": key})
+
+
+@assistant_agent.tool
+async def inspect_current_work(
+    ctx: RunContext[IntelligenceDeps], available_minutes: int = 15, now: datetime | None = None,
+) -> dict[str, Any]:
+    """Inspect all accepted work and a feasible small start, including uncategorized quick captures."""
+    return await _run_read_tool(ctx, "current_workload", {"available_minutes": available_minutes, "now": now})
+
+
+@assistant_agent.tool
+async def recall_conversations(
+    ctx: RunContext[IntelligenceDeps], query: str, limit: int = 10,
+) -> dict[str, Any]:
+    """Recover discussion continuity; generated statements still need primary evidence."""
+    return await _run_read_tool(ctx, "search_conversations", {"query": query, "limit": limit})
+
+
+@assistant_agent.tool
+async def rewind_recorded_history(
+    ctx: RunContext[IntelligenceDeps], start_at: datetime, end_at: datetime, limit: int = 100,
+    cursor: str | None = None,
+) -> dict[str, Any]:
+    """Rewind observations by when they happened, including late uploads."""
+    from app.services.history import recorded_history
+
+    result = await recorded_history(ctx.deps.session, owner_user_id=ctx.deps.user_id,
+                                    area_id=ctx.deps.area_id, start_at=start_at, end_at=end_at,
+                                    limit=limit, cursor=cursor)
+    marker = ctx.deps.ledger.add_tool("rewind_history", {"start_at": start_at, "end_at": end_at}, result)
+    return {"citation": f"[{marker}]", **result}
+
+
+@assistant_agent.tool
+async def measure_recorded_activity(
+    ctx: RunContext[IntelligenceDeps], start_at: datetime, end_at: datetime, group_by: str = "app",
+) -> dict[str, Any]:
+    """Measure foreground activity without double counting overlaps or claiming complete-life coverage."""
+    from app.services.history import recorded_time
+
+    result = await recorded_time(ctx.deps.session, owner_user_id=ctx.deps.user_id,
+                                 area_id=ctx.deps.area_id, start_at=start_at, end_at=end_at, group_by=group_by)
+    marker = ctx.deps.ledger.add_tool("recorded_time", {"start_at": start_at, "end_at": end_at}, result)
+    return {"citation": f"[{marker}]", **result}
 
 
 @assistant_agent.output_validator
@@ -608,17 +663,18 @@ async def run_interactive_assistant(
     await ensure_ai_budget(session, owner_user_id=user_id)
     model, provider, model_name = _configured_model()
     started = time.monotonic()
-    result = await assistant_agent.run(
-        message,
-        model=model,
-        deps=deps,
-        model_settings={"max_tokens": settings.ASSISTANT_MAX_OUTPUT_TOKENS},
-        usage_limits=UsageLimits(
-            request_limit=settings.ASSISTANT_MAX_REQUESTS,
-            tool_calls_limit=settings.ASSISTANT_MAX_TOOL_CALLS,
-            total_tokens_limit=settings.ASSISTANT_MAX_TOTAL_TOKENS,
-        ),
-    )
+    async with asyncio.timeout(settings.ASSISTANT_RUN_TIMEOUT_SECONDS):
+        result = await assistant_agent.run(
+            message,
+            model=model,
+            deps=deps,
+            model_settings={"max_tokens": settings.ASSISTANT_MAX_OUTPUT_TOKENS},
+            usage_limits=UsageLimits(
+                request_limit=settings.ASSISTANT_MAX_REQUESTS,
+                tool_calls_limit=settings.ASSISTANT_MAX_TOOL_CALLS,
+                total_tokens_limit=settings.ASSISTANT_MAX_TOTAL_TOKENS,
+            ),
+        )
     usage = result.usage
     session.add(
         AIUsage(

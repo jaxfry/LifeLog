@@ -2,6 +2,8 @@ import re
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from app.core.utils.intervals import naive_utc
+
 MONTHS = {
     name: index
     for index, name in enumerate(
@@ -44,9 +46,31 @@ def resolve_academic_date_phrase(
     if not phrase or not phrase.strip():
         return None, "unknown"
     timezone = ZoneInfo(timezone_name)
-    anchor = observed_at.replace(tzinfo=UTC).astimezone(timezone)
+    anchor = naive_utc(observed_at).replace(tzinfo=UTC).astimezone(timezone)
     value = " ".join(phrase.casefold().replace(",", " ").split())
+    abbreviations = {name[:3]: name for name in WEEKDAYS}
+    value = re.sub(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", lambda match: abbreviations[match.group()], value)
     clock = _clock(value)
+    if clock is None and re.search(r"\bat\s+\d|\b\d{1,2}:\d{2}\b|\b\d+\s*(?:am|pm)\b", value):
+        return None, "unknown"
+
+    offset = re.search(r"\bin\s+(\d+)\s+(day|week|hour|minute)s?\b", value)
+    if offset:
+        count, unit = int(offset.group(1)), offset.group(2)
+        if count > 3650:
+            return None, "unknown"
+        shifted = anchor + timedelta(**{f"{unit}s": count})
+        if unit in {"hour", "minute"}:
+            return shifted.astimezone(UTC).replace(tzinfo=None), "exact"
+        return _to_utc(shifted.date(), clock or time(23, 59), timezone), "exact" if clock else "date"
+
+    iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", value)
+    if iso_match:
+        try:
+            day = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            return None, "unknown"
+        return _to_utc(day, clock or time(23, 59), timezone), "exact" if clock else "date"
 
     relative = re.search(r"\b(today|tomorrow)\b", value)
     if relative:
@@ -70,7 +94,10 @@ def resolve_academic_date_phrase(
         except ValueError:
             return None, "unknown"
         if month_match.group(3) is None and day < anchor.date() - timedelta(days=120):
-            day = day.replace(year=day.year + 1)
+            try:
+                day = day.replace(year=day.year + 1)
+            except ValueError:
+                return None, "unknown"
         if weekday_match and day.weekday() != WEEKDAYS[weekday_match.group(2)]:
             return None, "unknown"
         return _to_utc(day, clock or time(23, 59), timezone), "exact" if clock else "date"
@@ -78,7 +105,7 @@ def resolve_academic_date_phrase(
     if weekday_match:
         target = WEEKDAYS[weekday_match.group(2)]
         days_ahead = (target - anchor.weekday()) % 7
-        if weekday_match.group(1) or days_ahead == 0:
+        if weekday_match.group(1):
             days_ahead = days_ahead or 7
         day = anchor.date() + timedelta(days=days_ahead)
         return _to_utc(day, clock or time(23, 59), timezone), "relative"
@@ -88,6 +115,9 @@ def resolve_academic_date_phrase(
 def _clock(value: str) -> time | None:
     match = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", value)
     if not match:
+        clock24 = re.search(r"\b(\d{1,2}):(\d{2})\b", value)
+        if clock24 and int(clock24.group(1)) <= 23 and int(clock24.group(2)) <= 59:
+            return time(int(clock24.group(1)), int(clock24.group(2)))
         return None
     hour = int(match.group(1))
     minute = int(match.group(2) or 0)

@@ -63,7 +63,7 @@ class PlanGenerate(BaseModel):
     start_at: datetime
     end_at: datetime
     daily_capacity_minutes: int = Field(default=120, ge=15, le=1440)
-    block_minutes: int = Field(default=45, ge=5, le=720)
+    block_minutes: int | None = Field(default=None, ge=5, le=720)
 
 
 class PlanBlockUpdate(BaseModel):

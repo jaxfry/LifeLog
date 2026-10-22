@@ -10,9 +10,9 @@ from sqlmodel import col, select
 
 from app.models.files import Commitment, CommitmentProgress, PlanBlock
 from app.models.planning import AvailabilityWindow, PlannerRun, PlanningProfile, WorkBreakdownItem
-from app.models.school import AcademicWork, ClassMeeting
+from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
 
-PLANNER_VERSION = 3
+PLANNER_VERSION = 4
 WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -23,21 +23,37 @@ async def generate_plan(
     *,
     owner_user_id: uuid.UUID,
     daily_capacity_minutes: int = 120,
-    block_minutes: int = 45,
+    block_minutes: int | None = None,
+    area_id: uuid.UUID | None = None,
 ) -> list[PlanBlock]:
     """Create deterministic suggested blocks from due dates, effort, and progress."""
     if end_at <= start_at:
         raise ValueError("end_at must be after start_at")
     if not 15 <= daily_capacity_minutes <= 1440:
         raise ValueError("daily_capacity_minutes must be between 15 and 1440")
-    if not 5 <= block_minutes <= daily_capacity_minutes:
-        raise ValueError("block_minutes must be between 5 and daily capacity")
-
     profile = (
         await session.execute(
             select(PlanningProfile).where(PlanningProfile.owner_user_id == owner_user_id)
         )
     ).scalars().first()
+    if block_minutes is None:
+        block_minutes = max((value for value in profile.preferred_block_minutes
+                             if 5 <= value <= daily_capacity_minutes), default=5) if profile else min(
+            45, daily_capacity_minutes
+        )
+    if not 5 <= block_minutes <= daily_capacity_minutes:
+        raise ValueError("block_minutes must be between 5 and daily capacity")
+    visible = None
+    meeting_ids = None
+    if area_id is not None:
+        from app.services.context import get_owned_area, scoped_target_ids
+
+        if await get_owned_area(session, area_id, owner_user_id) is None:
+            raise ValueError("Unknown Life Area")
+        visible = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="commitment")
+        meeting_ids = await scoped_target_ids(
+            session, area_id=area_id, user_id=owner_user_id, target_type="class_meeting"
+        )
     timezone_name = profile.timezone if profile is not None else "UTC"
     try:
         timezone = ZoneInfo(timezone_name)
@@ -63,6 +79,7 @@ async def generate_plan(
         "end_at": end_at.isoformat(),
         "daily_capacity_minutes": daily_capacity_minutes,
         "block_minutes": block_minutes,
+        "area_id": str(area_id) if area_id else None,
         "timezone": timezone_name,
         "profile_updated_at": profile.updated_at.isoformat() if profile else None,
         "availability": availability_values,
@@ -163,6 +180,8 @@ async def generate_plan(
         )
     ).scalars().all()
     for block in old_suggestions:
+        if visible is not None and block.commitment_id not in visible:
+            continue
         block.status = "cancelled"
         block.updated_at = _utcnow()
         session.add(block)
@@ -175,6 +194,15 @@ async def generate_plan(
             .order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).asc())
         )
     ).scalars().all())
+    archived = set((await session.execute(select(AcademicWork.commitment_id).join(
+        CourseSection, CourseSection.id == AcademicWork.course_section_id,
+    ).join(AcademicTerm, AcademicTerm.id == CourseSection.term_id).where(
+        AcademicWork.owner_user_id == owner_user_id,
+        (CourseSection.is_active == False) | (AcademicTerm.is_active == False)
+        | (AcademicTerm.ends_on < start_at.date()),
+    ))).scalars())
+    commitments = [record for record in commitments if record.id not in archived
+                   and (visible is None or record.id in visible)]
     commitments, dependency_cycle_ids = _dependency_order(commitments)
     accepted_blocks = (
         await session.execute(
@@ -185,6 +213,8 @@ async def generate_plan(
             .where(PlanBlock.end_at > start_at)
         )
     ).scalars().all()
+    if visible is not None:
+        accepted_blocks = [block for block in accepted_blocks if block.commitment_id in visible]
     class_meetings = (
         await session.execute(
             select(ClassMeeting).where(
@@ -196,6 +226,8 @@ async def generate_plan(
             )
         )
     ).scalars().all()
+    if meeting_ids is not None:
+        class_meetings = [meeting for meeting in class_meetings if meeting.id in meeting_ids]
     academic_estimates = {
         item.commitment_id: item.estimate_max_minutes or item.estimate_min_minutes
         for item in (
@@ -395,6 +427,7 @@ async def regenerate_current_plan(
         owner_user_id=owner_user_id,
         daily_capacity_minutes=int(latest.inputs.get("daily_capacity_minutes", 120)),
         block_minutes=int(latest.inputs.get("block_minutes", 45)),
+        area_id=uuid.UUID(latest.inputs["area_id"]) if latest.inputs.get("area_id") else None,
     )
 
 

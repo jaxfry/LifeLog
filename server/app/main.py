@@ -12,6 +12,7 @@ from app.api import (
     admin,
     ai_chat,
     analytics,
+    assistant_context,
     auth,
     captures,
     client,
@@ -21,6 +22,7 @@ from app.api import (
     extensions,
     files,
     health,
+    history,
     inbox,
     ingest,
     kernel,
@@ -30,6 +32,7 @@ from app.api import (
     sources,
     summaries,
     timeline,
+    workload,
 )
 from app.core.config import settings
 from app.core.database import async_session_factory, close_db, init_db
@@ -318,6 +321,9 @@ app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])
 app.include_router(summaries.router, prefix="/api/v1", tags=["summaries"])
 app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
 app.include_router(data.router, prefix="/api/v1", tags=["data"])
+app.include_router(assistant_context.router, prefix="/api/v1", tags=["assistant context"])
+app.include_router(history.router, prefix="/api/v1", tags=["history"])
+app.include_router(workload.router, prefix="/api/v1", tags=["workload"])
 app.include_router(search.router, prefix="/api/v1/search", tags=["search"])
 app.include_router(ai_chat.router, prefix="/api/v1/ai", tags=["ai"])
 app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["analytics"])

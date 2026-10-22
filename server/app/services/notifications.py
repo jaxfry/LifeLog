@@ -130,6 +130,8 @@ async def schedule_school_notifications(
             )
         ).all()
         for meeting, course in meetings:
+            if not profile or not (profile.data or {}).get("class_capture_reminders", False):
+                continue
             scheduled = max(meeting.scheduled_start_at - timedelta(minutes=10), current)
             scheduled = _after_quiet_hours(
                 scheduled,
@@ -170,18 +172,29 @@ async def schedule_school_notifications(
                 Commitment.status.notin_(["completed", "cancelled"]),
             )
         )
-        _, was_created = await _put_notification(
-            session,
-            owner_user_id=owner_id,
-            idempotency_key=f"school-daily-preview:{owner_id}:{preview_local.date().isoformat()}",
-            kind="school_daily_preview",
-            title="Your school day, ready when you are",
-            body=f"{int(open_count or 0)} open school item(s). Tap for the calm next step.",
-            scheduled_for=preview_utc,
-            deep_link="lifelog://school/today",
-            throttle_key=f"school-daily-preview:{owner_id}",
-        )
-        created += int(was_created)
+        if open_count:
+            _, was_created = await _put_notification(
+                session,
+                owner_user_id=owner_id,
+                idempotency_key=f"school-daily-preview:{owner_id}:{preview_local.date().isoformat()}",
+                kind="school_daily_preview",
+                title="Your school day, ready when you are",
+                body=f"{int(open_count)} open school item(s). Tap for the next step.",
+                scheduled_for=_after_quiet_hours(
+                    preview_utc, timezone_name=timezone_name, quiet_hours=quiet_hours,
+                ),
+                deep_link="lifelog://school/today",
+                throttle_key=f"school-daily-preview:{owner_id}",
+            )
+            created += int(was_created)
+        else:
+            notices = (await session.execute(select(Notification).where(
+                Notification.owner_user_id == owner_id, Notification.kind == "school_daily_preview",
+                Notification.status == "pending",
+            ))).scalars().all()
+            for notice in notices:
+                notice.status = "cancelled"
+                session.add(notice)
 
         next_block = (
             await session.execute(

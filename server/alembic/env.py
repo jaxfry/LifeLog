@@ -15,6 +15,7 @@ from alembic import context
 # Import all models so SQLModel.metadata is populated
 from app.models import (
     accounting,  # noqa
+    assistant_context,  # noqa
     auth,  # noqa
     captures,  # noqa
     claims,  # noqa

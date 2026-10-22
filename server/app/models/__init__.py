@@ -1,6 +1,7 @@
 from app.models.accounting import AIUsage
+from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import Device, User
-from app.models.captures import Capture, CaptureArtifact, ProcessingJob, UploadSession, WorkflowOutbox
+from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import (
     ClaimEvidence,
     EntityMention,
@@ -56,12 +57,15 @@ __all__ = [
     "AvailabilityWindow",
     "Capture",
     "CaptureArtifact",
+    "CaptureTombstone",
     "ClaimEvidence",
     "ClassMeeting",
     "Commitment",
     "CommitmentProgress",
     "ContentChunk",
     "ContextLink",
+    "Conversation",
+    "ConversationTurn",
     "CourseMeetingPattern",
     "CourseSection",
     "DailySummary",
@@ -110,6 +114,7 @@ __all__ = [
     "TimelineEntry",
     "UploadSession",
     "User",
+    "UserContext",
     "WorkBreakdownItem",
     "WorkSession",
     "WorkflowOutbox",

@@ -42,8 +42,13 @@ async def test_note_capture_is_immediately_searchable(async_client, session, moc
         "/api/v1/captures/notes",
         json={"text": "Ignored duplicate", "idempotency_key": "note-1"},
     )
-    assert duplicate.status_code == 201
-    assert duplicate.json()["capture"]["id"] == detail["capture"]["id"]
+    assert duplicate.status_code == 409
+    replay = await async_client.post(
+        "/api/v1/captures/notes",
+        json={"text": "Remember the chain rule practice problems", "idempotency_key": "note-1"},
+    )
+    assert replay.status_code == 201
+    assert replay.json()["capture"]["id"] == detail["capture"]["id"]
     assert len((await session.execute(select(Capture))).scalars().all()) == 1
 
 

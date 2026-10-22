@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
@@ -16,6 +17,7 @@ from app.services.workflows import (
     claim_processing_job,
     mark_outbox_dispatched,
     mark_outbox_failed,
+    recover_interrupted_jobs,
     retry_processing_job,
 )
 
@@ -31,13 +33,22 @@ async def task_dispatch_workflow_outbox(ctx: dict | None) -> int:
         return 0
     async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with async_session() as session:
+        await recover_interrupted_jobs(session)
         events = await claim_outbox_messages(session)
         await session.commit()
         dispatched = 0
         for event in events:
             try:
                 if event.topic == "processing_job":
-                    await pool.enqueue_job("task_process_file", event.payload["job_id"])
+                    job = await session.get(ProcessingJob, uuid.UUID(event.payload["job_id"]))
+                    if job is not None and job.status not in {"completed", "cancelled", "skipped", "failed"}:
+                        ready_at = job.available_at
+                        if job.status == "running" and job.lease_expires_at:
+                            ready_at = max(ready_at or job.lease_expires_at, job.lease_expires_at)
+                        delay = ready_at.replace(tzinfo=UTC) if ready_at else None
+                        if delay and delay <= datetime.now(UTC):
+                            delay = None
+                        await pool.enqueue_job("task_process_file", event.payload["job_id"], _defer_until=delay)
                 else:
                     raise ValueError(f"Unsupported workflow outbox topic: {event.topic}")
                 await mark_outbox_dispatched(session, event)

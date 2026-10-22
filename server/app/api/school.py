@@ -214,9 +214,9 @@ async def get_school_readiness(
         },
         {
             "key": "recording_privacy",
-            "label": "Recording permission",
-            "status": "ready" if recording_acknowledged else "needs_setup",
-            "detail": "Acknowledged" if recording_acknowledged else "Confirm recording is permitted at school",
+            "label": "Optional recording permission",
+            "status": "ready" if recording_acknowledged else "optional",
+            "detail": "Acknowledged" if recording_acknowledged else "Only needed if you choose to record others",
         },
         {
             "key": "transcription",
@@ -257,11 +257,12 @@ async def get_school_readiness(
             ),
         },
     ]
-    blocking = {"server_preservation", "school_context", "planning", "recording_privacy"}
+    blocking = {"server_preservation", "school_context", "planning"}
     overall = "ready" if all(
         item["status"] == "ready" for item in capabilities if item["key"] in blocking
     ) else "needs_setup"
-    return {"status": overall, "capabilities": capabilities}
+    return {"status": overall, "capabilities": capabilities, "primary_input": "quick_capture",
+            "lesson_recording_required": False, "text_capture_requires_school_setup": False}
 
 
 @router.post("/setup", status_code=status.HTTP_201_CREATED)
