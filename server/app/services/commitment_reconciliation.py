@@ -8,7 +8,7 @@ from app.models.config import Extension
 from app.models.files import Commitment, Notification, PlanBlock
 from app.models.ingest import Event, RawLog
 from app.models.sources import SourceConnection
-from app.services.commitments import reminder_time
+from app.services.commitments import ensure_due_reminder
 from app.services.context import copy_context
 from app.services.inbox import upsert_review_item
 
@@ -120,18 +120,8 @@ async def reconcile_event_commitments(session: AsyncSession, event: Event, raw_l
         )
 
         if current is None:
-            scheduled_for = reminder_time(commitment)
-            if scheduled_for is not None:
-                session.add(
-                    Notification(
-                        owner_user_id=connection.user_id,
-                        commitment_id=commitment.id,
-                        title=commitment.title,
-                        body=commitment.description,
-                        scheduled_for=scheduled_for,
-                        payload={"type": "commitment_reminder", "source": "manifest"},
-                    )
-                )
+            await ensure_due_reminder(session, commitment,
+                                      payload={"type": "commitment_reminder", "source": "manifest"})
         else:
             previous_status = current.status
             current.superseded_by = commitment.id

@@ -189,7 +189,9 @@ async def test_finished_terms_leave_current_work_without_erasing_history(
 ) -> None:
     from datetime import date
 
-    from app.services.school import create_academic_work, create_course_section, create_term
+    from app.services.notifications import schedule_school_notifications
+    from app.services.planning import generate_plan
+    from app.services.school import create_academic_work, create_course_section, create_term, dashboard
 
     term = await create_term(session, owner_user_id=mock_user.id, name="Past semester",
                              starts_on=date(2025, 9, 1), ends_on=date(2026, 6, 30), timezone="America/Vancouver")
@@ -202,6 +204,17 @@ async def test_finished_terms_leave_current_work_without_erasing_history(
     assert workload["items"] == []
     assert workload["next_action"] is None
     assert await session.get(Commitment, commitment.id) is not None
+    assert await schedule_school_notifications(session, now=datetime(2026, 9, 1)) == 0
+    _, future = await create_academic_work(session, owner_user_id=mock_user.id, course_section_id=course.id,
+                                          title="Carried forward project", due_at=datetime(2026, 9, 5),
+                                          data={"estimated_minutes": 30})
+    workload = await current_workload(session, owner_user_id=mock_user.id, now=datetime(2026, 9, 1))
+    assert [item["id"] for item in workload["items"]] == [str(future.id)]
+    today = await dashboard(session, owner_user_id=mock_user.id, now=datetime(2026, 9, 1))
+    assert [item["commitment"].id for item in today["open_work"]] == [future.id]
+    blocks = await generate_plan(session, datetime(2026, 9, 1, 9), datetime(2026, 9, 2, 18),
+                                 owner_user_id=mock_user.id)
+    assert blocks and all(block.commitment_id == future.id for block in blocks)
 
 
 @pytest.mark.integration
@@ -230,3 +243,22 @@ async def test_interrupted_chat_can_retry_but_old_attempt_cannot_overwrite_new_o
     await session.commit()
     assistants = (await session.execute(select(ConversationTurn).where(ConversationTurn.role == "assistant"))).scalars()
     assert [record.content for record in assistants] == ["Recovered"]
+
+
+@pytest.mark.integration
+async def test_a_still_current_preference_is_found_after_more_than_a_prompt_window_of_new_goals(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    owner_id = mock_user.id
+    original = await declare_user_context(session, owner_user_id=owner_id, kind="preference",
+                                          key="study", content="I prefer 15-minute study blocks")
+    for index in range(105):
+        await declare_user_context(session, owner_user_id=owner_id, kind="goal",
+                                   key=f"goal-{index}", content=f"My explicit goal number {index}")
+    await session.commit()
+    result = await execute_tool(session, user_id=owner_id, area_id=None,
+                                name="inspect_user_context", arguments={"kind": "preference", "key": "study"})
+    assert [record["id"] for record in result["declarations"]] == [str(original.id)]
+    response = await async_client.get("/api/v1/assistant/context", params={"kind": "preference", "key": "study"})
+    assert response.status_code == 200, response.text
+    assert [record["content"] for record in response.json()] == ["I prefer 15-minute study blocks"]

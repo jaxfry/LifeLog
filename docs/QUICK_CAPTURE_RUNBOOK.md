@@ -10,7 +10,8 @@ Back up database/storage using the operations runbook. Install existing requirem
 with `uv`, run `uv run alembic upgrade head` from `server/`, then restart API, worker
 and scheduler together. Migration `028` adds conversations, turns, explicit context
 and content-free erased-request tombstones. It does not alter vector types or remove
-existing memories. Retain tombstones: otherwise old offline requests can resurrect.
+existing memories. Migration `029` adds owner/occurrence indices for history queries.
+Retain tombstones: otherwise old offline requests can resurrect.
 
 Use `/api/v1/health/ready` for infrastructure and authenticated `/api/v1/readiness`
 for capabilities, pending/failed jobs, model roles and source sync status. Ready
@@ -27,7 +28,7 @@ uv run python -m scripts.backfill_quick_notes --owner OWNER_UUID --apply
 The first command is a count-only dry run. Default scan limit: 1,000 batches;
 set `--limit` explicitly for a larger migration. The operation is idempotent,
 preserves occurrence time, uses exact stored ownership, and respects erased requests.
-Notes older than 90 days stay historical.
+Notes older than 90 days stay historical, except explicitly future-dated obligations.
 
 ## Contracts for a future MCP
 
@@ -41,7 +42,7 @@ capture actor. Shared services remain authoritative.
 | Photos/files/personal dictation | Existing draft/artifact/resumable upload contracts |
 | Current work | `GET /api/v1/workload`, optional area_id and available_minutes |
 | Rewind | `GET /api/v1/history` with time bounds and returned cursor |
-| Recorded time | `GET /api/v1/history/time`; inspect coverage/truncation |
+| Recorded time | `GET /api/v1/history/time`; streams matching observations; inspect coverage and unknown durations |
 | Resolve ambiguity | Existing `POST /api/v1/inbox/{id}/decision`; override proposed details |
 | Goals/preferences/decisions | `/api/v1/assistant/context`: explicit POST, GET, DELETE |
 | Continue chat | `/api/v1/ai/chat`: stable request_id and returned conversation_id |
@@ -58,6 +59,14 @@ unique active task match; unmatched reports change nothing and say why. Completi
 does not prove submission. Ordinary ideas stay memories. `saved_memory` means no
 task was recognized, not that every obligation in prose was understood. The first
 50 lines are interpreted; larger notes retain their original and report intake_truncated.
+Late notes preserve chronology: an older completion cannot finish newer work, and
+an older deadline observation cannot undo a newer accepted correction. A future
+deadline stays current after its term ends unless the course/term is deactivated.
+
+Reminder edits preserve delivery/dismissal receipts for the same deadline. Changed
+deadlines cancel stale pending requests. Configured quiet hours apply through the
+same service for quick notes, document extraction, School and direct task edits.
+Disabling class prompts also suppresses prompts already queued.
 
 The assistant reads bounded tools and cites results. Conversation continuity is
 not evidence, and chat does not silently execute task changes. MCP can expose

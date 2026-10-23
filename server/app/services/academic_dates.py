@@ -1,6 +1,6 @@
 import re
 from datetime import UTC, datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core.utils.intervals import naive_utc
 
@@ -45,11 +45,31 @@ def resolve_academic_date_phrase(
     """
     if not phrase or not phrase.strip():
         return None, "unknown"
-    timezone = ZoneInfo(timezone_name)
+    try:
+        timezone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None, "unknown"
     anchor = naive_utc(observed_at).replace(tzinfo=UTC).astimezone(timezone)
     value = " ".join(phrase.casefold().replace(",", " ").split())
     abbreviations = {name[:3]: name for name in WEEKDAYS}
     value = re.sub(r"\b(mon|tue|wed|thu|fri|sat|sun)\b", lambda match: abbreviations[match.group()], value)
+    if re.search(r"\b(?:or|either|between|around)\b", value):
+        return None, "unknown"
+    if len(set(re.findall(r"\b(?:today|tomorrow)\b", value))) > 1 or len(set(re.findall(
+        r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", value
+    ))) > 1:
+        return None, "unknown"
+    # Exact literal timestamps are common in documents and source payloads.
+    # Preserve their offset; an unqualified literal uses the source timezone.
+    timestamp = re.search(r"\b\d{4}-\d{2}-\d{2}t\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:\d{2})?", value)
+    if timestamp:
+        try:
+            parsed = datetime.fromisoformat(timestamp.group().replace("z", "+00:00"))
+        except ValueError:
+            return None, "unknown"
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone)
+        return parsed.astimezone(UTC).replace(tzinfo=None), "exact"
     clock = _clock(value)
     if clock is None and re.search(r"\bat\s+\d|\b\d{1,2}:\d{2}\b|\b\d+\s*(?:am|pm)\b", value):
         return None, "unknown"

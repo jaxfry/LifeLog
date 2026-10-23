@@ -1,8 +1,11 @@
 """Bounded owner/policy-scoped rewind of observations, independent of an AI model."""
 
 import base64
+import heapq
 import json
 import uuid
+from bisect import bisect_right
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, literal, or_, union_all
@@ -10,12 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 from sqlmodel import select
 
-from app.core.utils.intervals import interval_seconds, naive_utc, subtract_intervals
+from app.core.utils.intervals import Interval, OrderedIntervalTotal, naive_utc
 from app.models.captures import Capture
+from app.models.context import MemoryPolicy
 from app.models.ingest import Event, RawLog
-from app.services.context import scoped_target_ids
+from app.services.context import scoped_targets_query
 
-MAX_HISTORY_ROWS = 20_000
+HISTORY_BATCH_SIZE = 1_000
 
 
 async def recorded_history(
@@ -57,8 +61,9 @@ async def recorded_history(
     if event_types is not None:
         captures = captures.where(Capture.kind.in_(event_types))
     if area_id is not None:
-        ids = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="capture")
-        captures = captures.where(Capture.id.in_(ids))
+        captures = captures.where(Capture.id.in_(scoped_targets_query(
+            area_id=area_id, user_id=owner_user_id, target_type="capture"
+        )))
     observations = union_all(events, captures).subquery()
     statement = select(observations)
     if cursor:
@@ -79,8 +84,7 @@ async def recorded_history(
     items = []
     for row in rows:
         scheduled = row["event_type"] in {"calendar", "calendar_event"}
-        interval = _interval(Event(start_time=row["occurred_at"], end_time=row["ended_at"], data=row["data"]),
-                             start_at, end_at)
+        interval = _clip_interval(row["occurred_at"], row["ended_at"], row["data"], start_at, end_at)
         if row["occurred_at"] < start_at and interval is None:
             continue
         items.append({
@@ -122,44 +126,97 @@ async def recorded_time(
     if set(event_types) & {"calendar", "calendar_event"}:
         raise ValueError("Calendar plans are not observed activity; inspect them in history instead")
     statement = await _statement(session, owner_user_id, start_at, end_at, area_id, event_types)
-    rows = (await session.execute(statement.order_by(Event.start_time, Event.id).limit(MAX_HISTORY_ROWS + 1))).all()
     idle_statement = await _statement(
-        session, owner_user_id, start_at, end_at, area_id, ["device_status"]
+        session, owner_user_id, start_at, end_at, None, ["device_status"]
     )
-    idle_rows = (await session.execute(idle_statement.limit(MAX_HISTORY_ROWS + 1))).all()
-    idle_by_device: dict[str, list[tuple[datetime, datetime]]] = {}
-    for event, raw in idle_rows[:MAX_HISTORY_ROWS]:
-        if (event.data or {}).get("status") == "afk":
-            interval = _interval(event, start_at, end_at)
-            if interval is not None:
-                idle_by_device.setdefault(raw.device_id, []).append(interval)
-    truncated = len(rows) > MAX_HISTORY_ROWS or len(idle_rows) > MAX_HISTORY_ROWS
-    intervals = []
-    groups: dict[str, list[tuple[datetime, datetime]]] = {}
-    unknown = 0
-    for event, raw in rows[:MAX_HISTORY_ROWS]:
-        interval = _interval(event, start_at, end_at)
-        if interval is None:
-            unknown += int(event.start_time >= start_at)
-            continue
-        active = subtract_intervals([interval], idle_by_device.get(raw.device_id, []))
-        intervals.extend(active)
-        label = str((event.data or {}).get("app") or "Unknown app") if group_by == "app" else (
-            event.event_type if group_by == "event_type" else raw.device_id
+    if area_id is not None:
+        # Neutral device availability applies to every activity lens without
+        # needing an artificial School/Work classification on each AFK sample.
+        # Explicitly restricted observations still require scoped permission.
+        restricted = select(MemoryPolicy.target_id).where(
+            MemoryPolicy.user_id == owner_user_id, MemoryPolicy.target_type == "event",
+            MemoryPolicy.visibility != "global",
         )
-        groups.setdefault(label, []).extend(active)
-    seconds = interval_seconds(intervals)
+        idle_statement = idle_statement.where(or_(
+            Event.id.notin_(restricted), Event.id.in_(scoped_targets_query(
+                area_id=area_id, user_id=owner_user_id, target_type="event",
+            )),
+        ))
+    # Read only normalized interval fields, never the potentially large raw
+    # payload repeated on every joined event. No row cap may turn a year total
+    # into the first few days while still calling it a total.
+    fields = (Event.start_time, Event.end_time, Event.data, Event.event_type, RawLog.device_id)
+    idle_result = await session.stream(idle_statement.with_only_columns(*fields).order_by(
+        Event.start_time, Event.id
+    ).execution_options(yield_per=HISTORY_BATCH_SIZE))
+    idle_by_device: dict[str, list[Interval]] = {}
+    try:
+        async for started, ended, data, _, device_id in idle_result:
+            if (data or {}).get("status") != "afk":
+                continue
+            interval = _clip_interval(started, ended, data, start_at, end_at)
+            if interval is not None:
+                ranges = idle_by_device.setdefault(device_id, [])
+                if ranges and interval[0] <= ranges[-1][1]:
+                    ranges[-1] = (ranges[-1][0], max(ranges[-1][1], interval[1]))
+                else:
+                    ranges.append(interval)
+    finally:
+        await idle_result.close()
+    idle_ends = {device: [end for _, end in ranges] for device, ranges in idle_by_device.items()}
+    total = OrderedIntervalTotal()
+    groups: dict[str, OrderedIntervalTotal] = {}
+    pending: list[tuple[datetime, datetime, str]] = []
+    unknown = observations = 0
+    idle_subtracted = False
+    result = await session.stream(statement.with_only_columns(*fields).order_by(
+        Event.start_time, Event.id
+    ).execution_options(yield_per=HISTORY_BATCH_SIZE))
+    try:
+        async for started, ended, data, event_type, device_id in result:
+            interval = _clip_interval(started, ended, data, start_at, end_at)
+            if interval is None:
+                if started >= start_at:
+                    unknown += 1
+                    observations += 1
+            else:
+                observations += 1
+                label = str((data or {}).get("app") or "Unknown app") if group_by == "app" else (
+                    event_type if group_by == "event_type" else device_id
+                )
+                groups.setdefault(label, OrderedIntervalTotal())
+                active_seconds = 0.0
+                for left, right in _active_fragments(
+                    interval, idle_by_device.get(device_id, []), idle_ends.get(device_id, [])
+                ):
+                    active_seconds += (right - left).total_seconds()
+                    heapq.heappush(pending, (left, right, label))
+                idle_subtracted |= active_seconds < (interval[1] - interval[0]).total_seconds()
+                # AFK subtraction can move a fragment beyond the next event's
+                # start. Sweep actual fragment starts across devices/apps so
+                # overlap union stays correct even in that case.
+            boundary = max(started, start_at)
+            while pending and pending[0][0] <= boundary:
+                left, right, label = heapq.heappop(pending)
+                total.add(left, right)
+                groups[label].add(left, right)
+        while pending:
+            left, right, label = heapq.heappop(pending)
+            total.add(left, right)
+            groups[label].add(left, right)
+    finally:
+        await result.close()
+    seconds = total.seconds
     return {
         "start_at": start_at.isoformat(), "end_at": end_at.isoformat(),
         "metric": "union of recorded activity intervals", "total_seconds": seconds,
         "groups": sorted([
-            {"label": label, "seconds": interval_seconds(values)} for label, values in groups.items()
+            {"label": label, "seconds": value.seconds} for label, value in groups.items()
         ], key=lambda item: (-item["seconds"], item["label"])),
         "group_by": group_by, "event_types": event_types,
-        "observation_count": min(len(rows), MAX_HISTORY_ROWS), "unknown_duration_count": unknown,
-        "truncated": truncated, "complete_coverage": False,
-        "idle_coverage_truncated": len(idle_rows) > MAX_HISTORY_ROWS,
-        "known_idle_subtracted": bool(idle_by_device),
+        "observation_count": observations, "unknown_duration_count": unknown,
+        "truncated": False, "complete_coverage": False, "recorded_observations_complete": True,
+        "idle_coverage_truncated": False, "known_idle_subtracted": idle_subtracted,
         "seconds_without_matching_observations": max((end_at - start_at).total_seconds() - seconds, 0),
         "interpretation": (
             "Recorded observations are not proof of attention or task completion. "
@@ -190,18 +247,37 @@ async def _statement(
     if event_types is not None:
         statement = statement.where(Event.event_type.in_(event_types))
     if area_id is not None:
-        ids = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="event")
-        statement = statement.where(Event.id.in_(ids))
+        statement = statement.where(Event.id.in_(scoped_targets_query(
+            area_id=area_id, user_id=owner_user_id, target_type="event"
+        )))
     return statement
 
 
-def _interval(event: Event, start_at: datetime, end_at: datetime) -> tuple[datetime, datetime] | None:
-    ended_at = event.end_time
+def _clip_interval(
+    started_at: datetime, ended_at: datetime | None, data: dict | None,
+    start_at: datetime, end_at: datetime,
+) -> Interval | None:
     if ended_at is None:
-        duration = (event.data or {}).get("duration")
+        duration = (data or {}).get("duration")
         if isinstance(duration, (int, float)) and not isinstance(duration, bool) and 0 < duration <= 86_400:
-            ended_at = event.start_time + timedelta(seconds=duration)
+            ended_at = started_at + timedelta(seconds=duration)
     if ended_at is None:
         return None
-    start, end = max(event.start_time, start_at), min(ended_at, end_at)
+    start, end = max(started_at, start_at), min(ended_at, end_at)
     return (start, end) if end > start else None
+
+
+def _active_fragments(interval: Interval, idle: list[Interval], idle_ends: list[datetime]) -> Iterator[Interval]:
+    """Subtract indexed disjoint idle windows without rescanning a lifetime for each event."""
+    cursor, end = interval
+    index = bisect_right(idle_ends, cursor)
+    while index < len(idle) and idle[index][0] < end:
+        left, right = idle[index]
+        if left > cursor:
+            yield cursor, min(left, end)
+        cursor = max(cursor, right)
+        if cursor >= end:
+            return
+        index += 1
+    if cursor < end:
+        yield cursor, end

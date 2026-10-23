@@ -3,12 +3,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.utils.intervals import interval_seconds
+from app.core.utils.intervals import OrderedIntervalTotal, interval_seconds
 from app.models.auth import User
 from app.models.captures import Capture
-from app.models.context import LifeArea
+from app.models.context import ContextLink, LifeArea
 from app.models.ingest import Event, RawLog
 from app.services.context import link_target, set_policy
 from app.services.history import recorded_history, recorded_time
@@ -185,3 +186,91 @@ async def test_rewind_includes_universal_captures_and_respects_exclusion(
     assert note["text"] == "A lifetime memory"
     assert note["recorded_seconds"] is None
     assert await session.get(Capture, uuid.UUID(ids[1])) is not None
+
+
+@pytest.mark.integration
+async def test_time_totals_stream_every_observation_beyond_the_old_scan_cap(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    raw = RawLog(owner_user_id=mock_user.id, device_id="desktop", extension_id="com.lifelog.aw",
+                 payload={"unused_raw_payload": "x" * 10000}, payload_hash=uuid.uuid4().hex)
+    session.add(raw)
+    await session.flush()
+    area = LifeArea(user_id=mock_user.id, name="Large history", slug="large-history")
+    session.add(area)
+    await session.flush()
+    count = 33_005  # Also exceeds asyncpg's bind limit if scope UUIDs are expanded.
+    event_ids = [uuid.uuid4() for _ in range(count)]
+    await session.execute(insert(Event), [{
+        "id": event_ids[index],
+        "owner_user_id": mock_user.id, "source_log_id": raw.id, "event_type": "app_usage",
+        "start_time": T0 + timedelta(seconds=index), "end_time": T0 + timedelta(seconds=index + 1),
+        "data": {"app": "Editor"},
+    } for index in range(count)])
+    idle = Event(owner_user_id=mock_user.id, source_log_id=raw.id, event_type="device_status",
+                 start_time=T0 + timedelta(seconds=count - 2), end_time=T0 + timedelta(seconds=count),
+                 data={"status": "afk"})
+    session.add(idle)
+    await session.flush()
+    await session.execute(insert(ContextLink), [{
+        "life_area_id": area.id, "target_type": "event", "target_id": event_id, "data": {},
+    } for event_id in [*event_ids, idle.id]])
+    await session.commit()
+    measured = await recorded_time(session, owner_user_id=mock_user.id,
+                                   area_id=area.id, start_at=T0, end_at=T0 + timedelta(seconds=count))
+    assert measured["total_seconds"] == count - 2
+    assert measured["groups"] == [{"label": "Editor", "seconds": count - 2}]
+    assert measured["observation_count"] == count
+    assert measured["truncated"] is False
+    assert measured["recorded_observations_complete"] is True
+    assert measured["complete_coverage"] is False
+
+
+@pytest.mark.integration
+async def test_afk_fragment_sweep_preserves_overlapping_activity_on_another_device(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    await _event(session, mock_user, T0, T0 + timedelta(seconds=10), "Editor")
+    idle = await _event(session, mock_user, T0 + timedelta(seconds=2), T0 + timedelta(seconds=8), "Idle")
+    idle.event_type, idle.data = "device_status", {"status": "afk"}
+    second = await _event(session, mock_user, T0 + timedelta(seconds=1), T0 + timedelta(seconds=6), "Editor")
+    raw = await session.get(RawLog, second.source_log_id)
+    raw.device_id = "laptop"
+    await session.commit()
+    measured = await recorded_time(session, owner_user_id=mock_user.id,
+                                   start_at=T0, end_at=T0 + timedelta(seconds=10))
+    assert measured["total_seconds"] == 8
+    assert measured["groups"] == [{"label": "Editor", "seconds": 8}]
+
+
+@pytest.mark.integration
+async def test_scoped_activity_uses_neutral_idle_without_disclosing_private_idle(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    area = LifeArea(user_id=mock_user.id, name="School activity", slug="school-activity")
+    session.add(area)
+    await session.flush()
+    event = await _event(session, mock_user, T0, T0 + timedelta(minutes=30), "Editor")
+    await link_target(session, area.id, "event", event.id)
+    idle = await _event(session, mock_user, T0 + timedelta(minutes=10), T0 + timedelta(minutes=20), "Idle")
+    idle.event_type, idle.data = "device_status", {"status": "afk"}
+    await session.commit()
+    measured = await recorded_time(session, owner_user_id=mock_user.id, area_id=area.id,
+                                   start_at=T0, end_at=T0 + timedelta(hours=1))
+    assert measured["total_seconds"] == 1200 and measured["known_idle_subtracted"]
+    await set_policy(session, mock_user.id, "event", idle.id, visibility="private")
+    measured = await recorded_time(session, owner_user_id=mock_user.id, area_id=area.id,
+                                   start_at=T0, end_at=T0 + timedelta(hours=1))
+    assert measured["total_seconds"] == 1800 and not measured["known_idle_subtracted"]
+    assert measured["complete_coverage"] is False
+
+
+@pytest.mark.unit
+def test_streaming_union_rejects_unordered_input_instead_of_silently_undercounting() -> None:
+    total = OrderedIntervalTotal()
+    total.add(T0, T0 + timedelta(seconds=2))
+    total.add(T0 + timedelta(seconds=1), T0 + timedelta(seconds=4))
+    total.add(T0 + timedelta(seconds=6), T0 + timedelta(seconds=8))
+    assert total.seconds == 6
+    with pytest.raises(ValueError, match="ordered"):
+        total.add(T0 + timedelta(seconds=2), T0 + timedelta(seconds=6))

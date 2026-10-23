@@ -1,6 +1,6 @@
 # LifeLog — Current Implementation Report
 
-**Updated:** 2026-10-11
+**Updated:** 2026-10-22
 **Product state:** Text-first reliability core implemented; deployment and real-week validation remain
 
 The current direction is lifetime memory with a shared workload, with School as
@@ -13,20 +13,23 @@ duplicate reconciliation, occurrence-time rewind and overlap-safe recorded-time
 measurement, durable conversations and explicit versioned context, current shared
 workload, quieter reminders and interruption recovery. iPhone quick notes now send
 directly to input, and the old normalizer's dropped-note path is repaired. Migration
-`028` adds four persistence tables. No web code changed after checkpoint `2ff8397`.
+`028` adds four persistence tables; `029` adds occurrence-query indices. No web code
+changed after checkpoint `2ff8397`.
 
-Current validation: **307 backend tests passed, 2 PostgreSQL-specific tests skipped
-on SQLite; Ruff clean; Swift syntax passed; recorded School corpus passed**. This
-corpus scores recorded outputs, not live provider quality. Migration `028` passed
-native PostgreSQL upgrade/downgrade/re-upgrade. A separate native core smoke check
-passed concurrent deduplication, JSONB privacy, workload, rewind pagination and
-activity union; it used scratch JSONB placeholders for unavailable vector columns
-and is not a full PostgreSQL/pgvector suite pass.
+Current validation: **325 passed with PostgreSQL/pgvector, zero skipped; 323 passed
+and 2 database-specific skips on SQLite; Ruff clean; changed Swift syntax passed;
+recorded School corpus passed**.
+The complete PostgreSQL/pgvector suite, actual migration chain through `029` and
+cold database restore are covered in [RELIABILITY_VERIFICATION.md](docs/RELIABILITY_VERIFICATION.md).
+The corpus scores recorded outputs, not live provider quality.
 
-The remaining gates are the full deployment-shaped PostgreSQL/pgvector suite,
+The final hardening also streams history totals beyond the old observation limit,
+preserves reminder receipts through edits, grounds extracted dates in original-time
+quotes, rejects stale completion/deadline observations, and carries future deadlines
+past term boundaries. The remaining rollout gates are deployed storage/restore,
 signed-phone offline/retry drills, real media extraction and a real school week.
-Arbitrary natural-language extraction and unlimited lifetime-total queries are
-not promised by the bounded core. Inspect capture receipts and coverage flags.
+Arbitrary natural-language extraction and a performance guarantee for lifetime-sized
+queries are not established. Inspect capture receipts and coverage flags.
 
 ## Historical checkpoint record (2026-08-31)
 

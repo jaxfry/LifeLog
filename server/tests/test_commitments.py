@@ -1,12 +1,96 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from httpx import AsyncClient
 from sqlmodel import select
 
-from app.models.files import Commitment, CommitmentProgress, PlanBlock
+from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
 from app.models.planning import PlannerRun, WorkSession
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("receipt_status", ["delivered", "dismissed"])
+async def test_task_edits_preserve_reminder_receipts_and_shared_identity(
+    session, mock_user, async_client: AsyncClient, receipt_status: str,
+) -> None:
+    response = await async_client.post("/api/v1/input", json={"text": "Renew passport due tomorrow"})
+    assert response.status_code == 201, response.text
+    record = (await session.execute(select(Commitment))).scalars().one()
+    notification = (await session.execute(select(Notification))).scalars().one()
+    response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={"description": "Bring photo"})
+    assert response.status_code == 200, response.text
+    assert len((await session.execute(select(Notification))).scalars().all()) == 1
+    endpoint = "delivered" if receipt_status == "delivered" else "dismiss"
+    response = await async_client.post(f"/api/v1/notifications/{notification.id}/{endpoint}")
+    assert response.status_code == 200, response.text
+    response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={"title": "Renew my passport"})
+    assert response.status_code == 200, response.text
+    await session.refresh(notification)
+    assert notification.status == receipt_status
+    assert (await async_client.get("/api/v1/notifications")).json() == []
+    block = PlanBlock(owner_user_id=mock_user.id, commitment_id=record.id, status="accepted",
+                      start_at=datetime(2027, 3, 1), end_at=datetime(2027, 3, 1, 0, 15))
+    session.add(block)
+    await session.commit()
+    # A genuinely different deadline can have one new reminder.
+    response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={
+        "due_at": (record.due_at + timedelta(days=1)).isoformat(),
+    })
+    assert response.status_code == 200, response.text
+    assert len((await async_client.get("/api/v1/notifications")).json()) == 1
+    await session.refresh(block)
+    assert block.status == "cancelled"
+
+
+@pytest.mark.integration
+async def test_generic_task_uses_quiet_hours_and_completion_cancels_future_block(
+    session, mock_user, async_client: AsyncClient,
+) -> None:
+    response = await async_client.put("/api/v1/planning/profile", json={
+        "timezone": "America/Vancouver", "quiet_hours": {"start": "22:00", "end": "07:00"},
+    })
+    assert response.status_code == 200, response.text
+    response = await async_client.post("/api/v1/commitments", json={
+        "title": "Renew passport", "due_at": "2027-03-02T06:00:00Z",
+    })
+    assert response.status_code == 201, response.text
+    record_id = uuid.UUID(response.json()["id"])
+    notice = (await session.execute(select(Notification))).scalars().one()
+    local = notice.scheduled_for.replace(tzinfo=UTC).astimezone(ZoneInfo("America/Vancouver"))
+    assert local.strftime("%H:%M") == "21:59"
+    assert notice.scheduled_for < datetime(2027, 3, 1, 6)
+    block = PlanBlock(owner_user_id=mock_user.id, commitment_id=record_id, status="accepted",
+                      start_at=datetime(2027, 3, 1), end_at=datetime(2027, 3, 1, 0, 15))
+    session.add(block)
+    await session.commit()
+    response = await async_client.patch(f"/api/v1/commitments/{record_id}", json={"status": "completed"})
+    assert response.status_code == 200, response.text
+    await session.refresh(block)
+    assert block.status == "cancelled"
+
+
+@pytest.mark.integration
+async def test_disabling_class_prompts_cancels_existing_queue(
+    session, mock_user, async_client: AsyncClient,
+) -> None:
+    response = await async_client.put("/api/v1/planning/profile", json={
+        "timezone": "UTC", "data": {"class_capture_reminders": True},
+    })
+    assert response.status_code == 200, response.text
+    notice = Notification(owner_user_id=mock_user.id, kind="class_recording_suggestion",
+                          title="Class starts soon", scheduled_for=datetime(2027, 1, 1))
+    session.add(notice)
+    await session.commit()
+    assert len((await async_client.get("/api/v1/notifications")).json()) == 1
+    response = await async_client.put("/api/v1/planning/profile", json={
+        "timezone": "UTC", "data": {"class_capture_reminders": False},
+    })
+    assert response.status_code == 200, response.text
+    assert (await async_client.get("/api/v1/notifications")).json() == []
+    await session.refresh(notice)
+    assert notice.status == "cancelled"
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import String, and_, cast, or_
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Select
 from sqlmodel import select
 
 from app.models.context import ContextLink, LifeArea, MemoryPolicy
@@ -39,30 +40,25 @@ async def scoped_target_ids(
     """Current target ids linked to an owned area; empty set when unscoped."""
     if area_id is None:
         return set()
-    area = await get_owned_area(session, area_id, user_id)
-    if area is None or not area.is_active:
-        return set()
-    links = (
-        await session.execute(
-            select(ContextLink.target_id).outerjoin(
-                MemoryPolicy,
-                and_(MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
-                     MemoryPolicy.target_id == ContextLink.target_id),
-            ).where(
-                ContextLink.life_area_id == area_id,
-                ContextLink.target_type == target_type,
-                or_(
-                    MemoryPolicy.id.is_(None), MemoryPolicy.visibility == "global",
-                    and_(MemoryPolicy.visibility == "selected_areas",
-                         cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')),
-                ),
-            )
-        )
-    ).scalars().all()
-    # Canonical UUID strings are quoted in JSON on both supported dialects.
-    # Filter in SQL rather than performing multiple queries for every lifetime
-    # observation before each scoped recall/aggregate.
-    return set(links)
+    rows = await session.execute(scoped_targets_query(area_id=area_id, user_id=user_id, target_type=target_type))
+    return set(rows.scalars())
+
+
+def scoped_targets_query(*, area_id: uuid.UUID, user_id: uuid.UUID, target_type: str) -> Select:
+    """Keep lifetime scope/policy filtering in SQL instead of expanding every UUID into bind parameters."""
+    return select(ContextLink.target_id).join(LifeArea, LifeArea.id == ContextLink.life_area_id).outerjoin(
+        MemoryPolicy,
+        and_(MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
+             MemoryPolicy.target_id == ContextLink.target_id),
+    ).where(
+        LifeArea.id == area_id, LifeArea.user_id == user_id, LifeArea.is_active == True,
+        ContextLink.target_type == target_type,
+        or_(
+            MemoryPolicy.id.is_(None), MemoryPolicy.visibility == "global",
+            and_(MemoryPolicy.visibility == "selected_areas",
+                 cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')),
+        ),
+    )
 
 
 async def link_target(

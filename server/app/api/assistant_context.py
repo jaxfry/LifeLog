@@ -35,10 +35,13 @@ class ContextDeclaration(BaseModel):
 @router.get("/assistant/context", response_model=list[UserContext])
 async def list_context(
     area_id: uuid.UUID | None = None, include_history: bool = False,
+    kind: Literal["goal", "preference", "decision"] | None = None, key: str | None = None,
     session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
 ) -> list[UserContext]:
     try:
-        return await current_user_context(session, user.id, area_id=area_id, include_history=include_history)
+        return await current_user_context(
+            session, user.id, area_id=area_id, include_history=include_history, kind=kind, key=key
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

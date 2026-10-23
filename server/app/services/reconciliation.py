@@ -271,9 +271,9 @@ async def _project_accepted_claim(
 ) -> None:
     if claim.canonical_target_type is not None and claim.canonical_target_id is not None:
         return
-    from app.models.files import Commitment, Notification
+    from app.models.files import Commitment
     from app.services.claims import link_claim_projection
-    from app.services.commitments import reminder_time
+    from app.services.commitments import ensure_due_reminder
     from app.services.kernel import create_relation
     from app.services.measurements import create_measurement
 
@@ -325,18 +325,9 @@ async def _project_accepted_claim(
             target_type="commitment",
             target_id=commitment.id,
         )
-        scheduled_for = reminder_time(commitment)
-        if scheduled_for is not None:
-            session.add(
-                Notification(
-                    owner_user_id=claim.owner_user_id,
-                    commitment_id=commitment.id,
-                    title=commitment.title,
-                    body=commitment.description,
-                    scheduled_for=scheduled_for,
-                    payload={"memory_claim_id": str(claim.id), "user_confirmed": True},
-                )
-            )
+        commitment.status = "planned"
+        await ensure_due_reminder(session, commitment,
+                                  payload={"memory_claim_id": str(claim.id), "user_confirmed": True})
     elif claim.kind == "measurement" and claim.subject_entity_id is not None:
         value = claim.value or {}
         measurement = await create_measurement(

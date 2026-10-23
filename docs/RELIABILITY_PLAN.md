@@ -37,8 +37,10 @@ provide current intent with a history of revisions.
    adding School metadata. These are lenses over one workload.
 5. **Truthful rewind.** Mixed capture/Event history uses occurrence time, stable
    pagination and source lineage. Recorded time clips windows, unions overlaps,
-   and subtracts observed AFK on the matching device. Calendar plans do not count
-   as observed activity. Missing coverage and query limits are explicit.
+   and subtracts permitted observed AFK on the matching device, including neutral
+   device observations without an area tag. Calendar plans do not count as observed
+   activity. Activity totals stream the entire requested window rather than silently
+   stopping at a row limit. Missing coverage remains explicit.
 6. **Lasting context.** Owner-scoped conversations, failed questions and
    idempotent retries persist. Interrupted requests can recover; obsolete attempts
    cannot overwrite their replacements. Explicit goals/preferences/decisions have
@@ -47,25 +49,50 @@ provide current intent with a history of revisions.
 7. **A calm current view.** `/api/v1/workload` covers accepted shared commitments,
    decisions, dependencies, availability and a bounded next start. A start window
    is not a completion estimate. Past terms leave current views while memories
-   remain stored. Scoped School tools and plan simulations enforce policy.
+   remain stored. Explicit future deadlines carry forward after a term ends;
+   manually deactivated courses/terms remain archived. Scoped School tools and
+   plan simulations enforce policy.
 8. **Quiet delivery.** Deadline requests are idempotent and respect configured
-   quiet hours. Completion/correction cancels stale requests. Empty daily digests
-   are suppressed. Class-recording nudges require opt-in; recording permission
-   does not block text intake/readiness.
+   quiet hours across all task creation/edit paths. Delivered/dismissed reminders
+   retain their receipts through ordinary edits. Completion/correction cancels stale
+   requests. Empty daily digests are suppressed. Class-recording nudges require
+   opt-in, including already queued requests; recording permission does not block
+   text intake/readiness.
 9. **The actual iPhone path.** Quick text comes first in Capture and sends directly
    to input. The older iOS normalizer now accepts notes and can recover dropped,
    owner-attributed notes. Erased compatibility notes cannot resurrect on replay.
-10. **Verification and operations.** Regression scenarios, personal readiness,
-    migration `028` and the text-first runbook accompany the change. Native
-    PostgreSQL checking found and fixed a foreign-key lock upgrade deadlock: five
-    concurrent captures now produce one task with five source references.
+10. **Ground dates and preserve chronology.** Photo/document extraction resolves
+    quoted date phrases from the original capture clock. Model timestamps alone
+    cannot establish a deadline. One review can correct consequential details
+    without altering source evidence. Delayed completion notes cannot complete
+    work first announced later, and older deadline observations cannot override
+    a newer accepted correction.
+11. **Verification and operations.** Migrations `028` (durable personal core) and
+    `029` (owner/occurrence indices), regression scenarios, personal readiness and
+    the text-first runbook accompany the change. PostgreSQL checking found and
+    fixed a foreign-key lock upgrade deadlock: five concurrent captures now produce
+    one task with five source references. See [verification](RELIABILITY_VERIFICATION.md)
+    for the actual checks and their limits.
+
+## Repository verification completed
+
+- Full SQLite suite, with only the two database-specific scenarios skipped;
+  complete PostgreSQL 16/pgvector suite without skips.
+- Empty PostgreSQL database migrated through `029`; `029` downgrade/upgrade and
+  metadata comparison pass. These used actual vector columns.
+- A real `pg_dump`/`pg_restore` into a separate disposable database preserved an
+  original note, task, explicit goal, conversation and exactly 3,600 recorded seconds.
+- Scoped aggregation across 33,005 observations covers the previous row cap and
+  asyncpg parameter limit. Quiet reminder receipts, late notes, original-clock
+  extraction, term transitions and worker ingestion have regression coverage.
+- Ruff, changed Swift source parsing and the recorded School corpus pass. No
+  `web/` changes after the checkpoint.
 
 ## Remaining rollout, in order
 
-- Run the complete **PostgreSQL/pgvector suite** and a full migration-chain restore
-  in the deployment-shaped environment. This session verified `028` natively and
-  separately tested core UUID/JSONB/locking queries. The latter smoke check used
-  scratch JSONB placeholders for unavailable vector columns; it is not a pgvector pass.
+- Deploy with migrations, durable original storage, provider configuration and
+  backups. Repeat the operations restore drill against that deployment: the
+  disposable database check does not establish deployed storage durability.
 - Sign/install the iPhone build. Exercise offline typing, retries, force quit,
   response loss, photos and optional personal dictation. Confirm notification
   permission and receipts. Lesson recording is not a release requirement.
@@ -80,14 +107,15 @@ provide current intent with a history of revisions.
   Email ingestion is not a substitute for the classroom-announcement path.
 - Expose capture, rewind, activity, workload, evidence, context and explicit
   corrections through MCP. Keep scoped reads and deliberate writes distinct.
-- Load-test long periods and add rebuildable deterministic rollups if needed.
-  Activity queries cap at 20,000 observations and report truncation; relation
-  duration queries reject over-budget scans. Neither is an unbounded lifetime-total
-  calculation. AI summaries cannot substitute for missing measurements.
+- Load-test genuinely large personal histories and add rebuildable deterministic
+  rollups if needed. Activity totals scan all matching observations in batches;
+  latency still grows with the requested history. Relation-duration queries retain
+  an explicit budget. AI summaries cannot substitute for missing measurements.
 
 Inputs older than 90 days remain historical without creating today's tasks or
-preferences automatically. A user can explicitly create a current obligation from
-an old memory when it remains relevant. Originals are preserved either way.
+preferences automatically, except an explicitly future-dated obligation. A user
+can explicitly create a current obligation from another old memory when it remains
+relevant. Originals are preserved either way.
 
 ## Evidence boundaries
 

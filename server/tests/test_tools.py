@@ -8,7 +8,7 @@ from sqlmodel import select
 
 from app.models.config import Extension
 from app.models.context import ReviewItem
-from app.models.files import Commitment, CommitmentProgress, PlanBlock
+from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
 from app.models.ingest import Event, RawLog
 from app.models.sources import SourceConnection, SourceRecord
 from app.services.kernel import create_entity, link_event
@@ -382,6 +382,7 @@ async def test_unknown_tool_and_bad_args_are_errors(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_proposed_action_accept_reschedules_commitment(async_client, session, mock_user):
+    from app.services.commitments import ensure_due_reminder
     from app.services.inbox import upsert_review_item
 
     await _persist_user(session, mock_user)
@@ -393,6 +394,7 @@ async def test_proposed_action_accept_reschedules_commitment(async_client, sessi
         data={},
     )
     session.add(commitment)
+    old_notice = await ensure_due_reminder(session, commitment)
     await session.commit()
 
     item = await upsert_review_item(
@@ -421,6 +423,23 @@ async def test_proposed_action_accept_reschedules_commitment(async_client, sessi
     await session.refresh(commitment)
     assert commitment.due_at == datetime(2024, 1, 4, 18, 0, 0)
     assert commitment.data["rescheduled_by"] == "proposed_action"
+    await session.refresh(old_notice)
+    assert old_notice.status == "cancelled"
+    notices = (await session.execute(select(Notification).where(Notification.status == "pending"))).scalars().all()
+    assert len(notices) == 1 and notices[0].commitment_id == commitment.id
+    # A vague title shared by two active tasks must never pick the newest one.
+    session.add(Commitment(owner_user_id=mock_user.id, title="Essay final", status="planned", due_at=_dt(12)))
+    ambiguous = await upsert_review_item(
+        session, user_id=mock_user.id, kind="proposed_action", source_type="proposed_action",
+        source_id=uuid.uuid4(), title="Move essay", payload={"action": {
+            "type": "reschedule_commitment", "commitment_title": "Essay", "new_due_at": "2027-01-01T18:00:00",
+        }}, choices=[{"id": "accept"}, {"id": "reject"}],
+    )
+    await session.commit()
+    response = await async_client.post(f"/api/v1/inbox/{ambiguous.id}/decision", json={"decision": "accept"})
+    assert response.status_code == 409, response.text
+    await session.refresh(commitment)
+    assert commitment.due_at == datetime(2024, 1, 4, 18)
 
 
 @pytest.mark.asyncio

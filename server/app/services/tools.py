@@ -1388,9 +1388,7 @@ async def _generate_grounded_practice(
 async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area_id) -> dict:
     from app.services.assistant_context import current_user_context
 
-    records = await current_user_context(session, user_id, area_id=area_id, limit=100)
-    records = [record for record in records if (args.kind is None or record.kind == args.kind)
-               and (args.key is None or record.key == args.key)]
+    records = await current_user_context(session, user_id, area_id=area_id, limit=100, kind=args.kind, key=args.key)
     return {"declarations": [{"id": str(record.id), "kind": record.kind, "key": record.key,
         "content": record.content[:2000], "content_truncated": len(record.content) > 2000,
         "revision": record.revision, "source_capture_id": str(record.source_capture_id),

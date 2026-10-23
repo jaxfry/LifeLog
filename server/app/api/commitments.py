@@ -5,7 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select, update
+from sqlmodel import col, select
 
 from app.core.database import get_session
 from app.core.dependencies import Pagination, get_current_user
@@ -17,7 +17,7 @@ from app.models.planning import (
     WorkBreakdownItem,
     WorkSession,
 )
-from app.services.commitments import reminder_time
+from app.services.commitments import ensure_due_reminder, record_schedule_change
 from app.services.planning import generate_plan, regenerate_current_plan
 
 router = APIRouter()
@@ -173,6 +173,7 @@ async def update_commitment(
     if commitment is None:
         raise HTTPException(status_code=404, detail="Commitment not found")
     updates = body.model_dump(exclude_unset=True)
+    previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
     for key, value in updates.items():
         if key in {"due_at", "not_before"}:
             value = _normalize_dt(value)
@@ -183,6 +184,7 @@ async def update_commitment(
         commitment.completed_at = None
     commitment.updated_at = _utcnow()
     _validate_window(commitment)
+    await record_schedule_change(db_session, commitment, previous_due_at, previous_not_before)
     db_session.add(commitment)
     await _sync_notification(db_session, commitment)
     await db_session.commit()
@@ -321,6 +323,10 @@ async def list_notifications(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> list[Notification]:
+    from app.services.notifications import cancel_suppressed_class_reminders
+
+    await cancel_suppressed_class_reminders(db_session, owner_user_id=current_user.id)
+    await db_session.commit()
     statement = select(Notification).where(
         Notification.owner_user_id == current_user.id,
         Notification.status == "pending",
@@ -637,40 +643,7 @@ async def finish_focus(
 
 
 async def _sync_notification(session: AsyncSession, commitment: Commitment) -> None:
-    await session.execute(
-        update(Notification)
-        .where(Notification.commitment_id == commitment.id)
-        .where(Notification.status == "pending")
-        .values(status="cancelled")
-    )
-    if commitment.due_at is not None and commitment.status in {"suggested", "planned", "in_progress"}:
-        scheduled_for = reminder_time(commitment)
-        if scheduled_for is None:
-            return
-        idempotency_key = f"commitment:{commitment.id}:due:{commitment.due_at.isoformat()}"
-        notification = (
-            await session.execute(
-                select(Notification).where(Notification.idempotency_key == idempotency_key)
-            )
-        ).scalars().first()
-        notification = notification or Notification(
-            owner_user_id=commitment.owner_user_id,
-            commitment_id=commitment.id,
-            kind="commitment_due",
-            idempotency_key=idempotency_key,
-            throttle_key=f"commitment:{commitment.id}",
-            title=commitment.title,
-            scheduled_for=scheduled_for,
-            deep_link=f"lifelog://commitments/{commitment.id}",
-        )
-        notification.title = commitment.title
-        notification.body = commitment.description
-        notification.scheduled_for = scheduled_for
-        notification.status = "pending"
-        notification.delivered_at = None
-        notification.dismissed_at = None
-        session.add(notification)
-        await session.flush()
+    await ensure_due_reminder(session, commitment, deep_link=f"lifelog://commitments/{commitment.id}")
 
 
 async def _owned_commitment(

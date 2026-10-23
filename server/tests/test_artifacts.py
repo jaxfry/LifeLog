@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlmodel import select
 
-from app.models.captures import ProcessingJob
+from app.models.captures import Capture, CaptureArtifact, ProcessingJob
 from app.models.context import ReviewItem
 from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
 from app.models.kernel import Entity, Relation
@@ -37,6 +37,52 @@ async def _make_text_attachment(session, tmp_path, monkeypatch, text: str) -> Fi
     session.add(attachment)
     await session.commit()
     return attachment
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("grounded_phrase", [True, False])
+async def test_artifact_deadline_requires_quoted_phrase_and_original_capture_clock(
+    session, mock_user, tmp_path, monkeypatch, grounded_phrase: bool,
+) -> None:
+    text = "Submit the lab report due tomorrow." if grounded_phrase else "Submit the lab report."
+    attachment = await _make_text_attachment(session, tmp_path, monkeypatch, text)
+    session.add(mock_user)
+    attachment.owner_user_id = mock_user.id
+    session.add(attachment)
+    capture = Capture(user_id=mock_user.id, kind="photo", captured_at=datetime(2026, 9, 3, 15, 30),
+                      timezone="America/Vancouver")
+    session.add(capture)
+    await session.flush()
+    session.add(CaptureArtifact(capture_id=capture.id, file_id=attachment.id))
+    await session.commit()
+    monkeypatch.setattr("app.services.artifacts._utcnow", lambda: datetime(2026, 9, 5))
+    memory = ExtractedMemory(commitments=[ExtractedCommitment(
+        title="Submit the lab report", due_at="2050-01-01T00:00:00", original_due_phrase="tomorrow",
+        evidence_quote=text, confidence=0.99,
+    )])
+    with patch("app.services.artifacts.extract_memory", AsyncMock(return_value=memory)):
+        await process_artifact(session, attachment.id)
+    proposal = (await session.execute(select(MemoryProposal).where(
+        MemoryProposal.kind == "commitment",
+    ))).scalars().one()
+    if grounded_phrase:
+        assert proposal.payload["due_at"] == "2026-09-05T06:59:00"
+        record = (await session.execute(select(Commitment))).scalars().one()
+        assert record.status == "planned"
+        assert record.due_at == datetime(2026, 9, 5, 6, 59)
+    else:
+        assert proposal.payload["due_at"] is None
+        assert proposal.status == "pending"
+        assert not (await session.execute(select(Commitment))).scalars().all()
+        # Correction is one decision, with immutable source evidence retained.
+        await review_memory_proposal(session, proposal.id, "accept", overrides={
+            "due_at": "2026-09-06T17:00:00Z", "title": "Submit lab report",
+            "evidence_quote": "forged source", "owner_user_id": str(uuid.uuid4()),
+        })
+        record = (await session.execute(select(Commitment))).scalars().one()
+        assert record.status == "planned" and record.owner_user_id == mock_user.id
+        assert record.due_at == datetime(2026, 9, 6, 17)
+        assert record.data["evidence_quote"] == text
 
 
 @pytest.mark.asyncio

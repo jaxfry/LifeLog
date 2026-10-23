@@ -2,7 +2,7 @@ import base64
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,13 +20,15 @@ from app.models.context import ReviewItem
 from app.models.evidence import EvidenceSpan
 from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
 from app.models.kernel import Entity, Relation
+from app.models.planning import PlanningProfile
+from app.services.academic_dates import resolve_academic_date_phrase
 from app.services.ai import call_llm
 from app.services.claims import (
     link_claim_projection,
     mark_mention_resolved,
     persist_artifact_claims,
 )
-from app.services.commitments import reminder_time
+from app.services.commitments import ensure_due_reminder
 from app.services.context import copy_context, copy_policies, copy_policy, target_visible
 from app.services.derivations import complete_derivation, start_derivation
 from app.services.entity_resolution import resolve_mention
@@ -66,6 +68,8 @@ class ExtractedCommitment(BaseModel):
     description: str | None = None
     due_at: str | None = None
     not_before: str | None = None
+    original_due_phrase: str | None = Field(default=None, max_length=2000)
+    date_precision: str | None = None
     confidence: float = Field(ge=0, le=1)
     evidence_quote: str = Field(min_length=1)
 
@@ -715,6 +719,53 @@ async def extract_memory(
         raise RuntimeError(f"AI returned invalid memory extraction: {exc}") from exc
 
 
+async def _normalize_commitment_dates(
+    session: AsyncSession, attachment: FileAttachment, memory: ExtractedMemory, owner_user_id: uuid.UUID | None,
+) -> tuple[ExtractedMemory, list[bool], datetime]:
+    """Dates come from the quoted source and its original clock, never a model's guessed timestamp."""
+    memory = memory.model_copy(deep=True)
+    if not memory.commitments:
+        return memory, [], attachment.created_at
+    capture = (await session.execute(select(Capture).join(
+        CaptureArtifact, CaptureArtifact.capture_id == Capture.id,
+    ).where(CaptureArtifact.file_id == attachment.id, Capture.user_id == owner_user_id))).scalars().first()
+    observed_at = capture.captured_at if capture else attachment.created_at
+    timezone_name = capture.timezone if capture else None
+    if not timezone_name and owner_user_id is not None:
+        profile = (await session.execute(select(PlanningProfile).where(
+            PlanningProfile.owner_user_id == owner_user_id,
+        ))).scalars().first()
+        timezone_name = profile.timezone if profile else None
+    safe = []
+    for candidate in memory.commitments:
+        quote = " ".join(candidate.evidence_quote.casefold().split())
+        phrase = candidate.original_due_phrase
+        if not phrase:
+            marker = re.search(r"\b(?:due|by)\s*:?\s+(.+)", candidate.evidence_quote, re.I)
+            phrase = marker.group(1).strip() if marker else None
+        if not phrase and candidate.due_at and candidate.due_at.casefold() in quote:
+            phrase = candidate.due_at
+        date_safe = phrase is None and candidate.due_at is None
+        due_at, precision = None, "unknown"
+        if phrase and " ".join(phrase.casefold().split()) in quote:
+            due_at, precision = resolve_academic_date_phrase(
+                phrase, observed_at=observed_at, timezone_name=timezone_name or "UTC",
+            )
+            date_safe = due_at is not None
+        candidate.original_due_phrase, candidate.date_precision = phrase, precision
+        candidate.due_at = due_at.isoformat() if due_at else None
+        if candidate.not_before:
+            before = None
+            if candidate.not_before.casefold() in quote:
+                before, _ = resolve_academic_date_phrase(
+                    candidate.not_before, observed_at=observed_at, timezone_name=timezone_name or "UTC",
+                )
+            candidate.not_before = before.isoformat() if before else None
+            date_safe &= before is not None and (due_at is None or before <= due_at)
+        safe.append(date_safe)
+    return memory, safe, observed_at
+
+
 async def _persist_and_promote_memory(
     session: AsyncSession,
     attachment: FileAttachment,
@@ -724,6 +775,7 @@ async def _persist_and_promote_memory(
     owner_user_id: uuid.UUID | None,
     evidence_span: EvidenceSpan | None = None,
 ) -> None:
+    memory, safe_dates, observed_at = await _normalize_commitment_dates(session, attachment, memory, owner_user_id)
     promoted_entities: dict[str, Entity] = {}
     threshold = settings.MEMORY_AUTO_ACCEPT_CONFIDENCE
     claim_bundle = None
@@ -847,10 +899,19 @@ async def _persist_and_promote_memory(
 
     for item_index, item in enumerate(memory.commitments):
         proposal = _proposal(attachment, chunk, "commitment", item.model_dump(), item.evidence_quote, item.confidence)
+        proposal.payload = {**proposal.payload, "observed_at": observed_at.isoformat()}
         session.add(proposal)
+        if observed_at < _utcnow() - timedelta(days=90) and (
+            item.due_at is None or _parse_datetime(item.due_at) < _utcnow()
+        ):
+            proposal.status = "rejected"
+            proposal.decided_at = _utcnow()
+            proposal.payload = {**proposal.payload, "resolution": "historical_memory_only"}
+            continue
         claim = claim_bundle.commitment_claims.get(item_index) if claim_bundle else None
         if (
             item.confidence >= threshold
+            and safe_dates[item_index]
             and (
                 claim_bundle is None
                 or (
@@ -874,7 +935,9 @@ async def _persist_and_promote_memory(
                 confidence=item.confidence,
                 source_file_id=attachment.id,
                 source_chunk_id=chunk.id,
-                data={"evidence_quote": item.evidence_quote},
+                status="planned",
+                data={"evidence_quote": item.evidence_quote, "observed_at": observed_at.isoformat(),
+                      "date_precision": item.date_precision},
             )
             session.add(commitment)
             await session.flush()
@@ -902,20 +965,7 @@ async def _persist_and_promote_memory(
                     target_type="commitment",
                     target_id=commitment.id,
                 )
-            if commitment.due_at is not None:
-                scheduled_for = reminder_time(commitment)
-                if scheduled_for is None:
-                    continue
-                session.add(
-                    Notification(
-                        owner_user_id=owner_user_id,
-                        commitment_id=commitment.id,
-                        title=commitment.title,
-                        body=commitment.description,
-                        scheduled_for=scheduled_for,
-                        payload={"source_file_id": str(attachment.id)},
-                    )
-                )
+            await ensure_due_reminder(session, commitment, payload={"source_file_id": str(attachment.id)})
     await session.flush()
 
 
@@ -1040,6 +1090,8 @@ async def review_memory_proposal(
     session: AsyncSession,
     proposal_id: uuid.UUID,
     decision: str,
+    *,
+    overrides: dict | None = None,
 ) -> MemoryProposal:
     """Apply a human decision to an AI proposal without discarding its evidence."""
     proposal = await session.get(MemoryProposal, proposal_id)
@@ -1085,6 +1137,16 @@ async def review_memory_proposal(
     if chunk is None or not _quote_is_grounded(proposal.evidence_quote, chunk.content):
         raise ValueError("proposal evidence is no longer grounded in its source chunk")
     payload = proposal.payload
+    if overrides and proposal.kind == "commitment":
+        corrected = {key: value for key, value in overrides.items()
+                     if key in {"title", "description", "due_at", "not_before"}}
+        validated = ExtractedCommitment.model_validate({
+            **payload, **corrected, "evidence_quote": proposal.evidence_quote, "confidence": proposal.confidence,
+        })
+        if not validated.title.strip():
+            raise ValueError("A task title is required")
+        payload = {**payload, **validated.model_dump(), "user_corrected_fields": sorted(corrected)}
+        proposal.payload = payload
     capture_link = (
         (await session.execute(select(CaptureArtifact).where(CaptureArtifact.file_id == proposal.file_id).limit(1)))
         .scalars()
@@ -1139,7 +1201,9 @@ async def review_memory_proposal(
             confidence=proposal.confidence,
             source_file_id=proposal.file_id,
             source_chunk_id=proposal.chunk_id,
-            data={"evidence_quote": proposal.evidence_quote},
+            data={"evidence_quote": proposal.evidence_quote, "observed_at": payload.get("observed_at"),
+                  "date_precision": payload.get("date_precision"), "user_confirmed": True,
+                  "memory_proposal_id": str(proposal.id)},
         )
         session.add(commitment)
         await session.flush()
@@ -1158,18 +1222,8 @@ async def review_memory_proposal(
             to_id=commitment.id,
         )
         promoted_id = commitment.id
-        scheduled_for = reminder_time(commitment)
-        if scheduled_for is not None:
-            session.add(
-                Notification(
-                    owner_user_id=owner_user_id,
-                    commitment_id=commitment.id,
-                    title=commitment.title,
-                    body=commitment.description,
-                    scheduled_for=scheduled_for,
-                    payload={"source_file_id": str(proposal.file_id)},
-                )
-            )
+        commitment.status = "planned"
+        await ensure_due_reminder(session, commitment, payload={"source_file_id": str(proposal.file_id)})
     else:
         entity_proposals = (
             (

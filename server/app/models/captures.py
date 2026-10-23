@@ -27,6 +27,7 @@ class Capture(SQLModel, table=True):
         ),
         UniqueConstraint("user_id", "idempotency_key", name="uq_capture_user_idempotency"),
         Index("ix_captures_user_created", "user_id", "created_at"),
+        Index("ix_captures_user_captured_id", "user_id", "captured_at", "id"),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)

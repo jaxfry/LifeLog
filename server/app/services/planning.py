@@ -11,6 +11,7 @@ from sqlmodel import col, select
 from app.models.files import Commitment, CommitmentProgress, PlanBlock
 from app.models.planning import AvailabilityWindow, PlannerRun, PlanningProfile, WorkBreakdownItem
 from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
+from app.services.school import current_schoolwork_clause
 
 PLANNER_VERSION = 4
 WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -195,11 +196,12 @@ async def generate_plan(
         )
     ).scalars().all())
     archived = set((await session.execute(select(AcademicWork.commitment_id).join(
+        Commitment, Commitment.id == AcademicWork.commitment_id,
+    ).join(
         CourseSection, CourseSection.id == AcademicWork.course_section_id,
     ).join(AcademicTerm, AcademicTerm.id == CourseSection.term_id).where(
         AcademicWork.owner_user_id == owner_user_id,
-        (CourseSection.is_active == False) | (AcademicTerm.is_active == False)
-        | (AcademicTerm.ends_on < start_at.date()),
+        ~current_schoolwork_clause(start_at),
     ))).scalars())
     commitments = [record for record in commitments if record.id not in archived
                    and (visible is None or record.id in visible)]

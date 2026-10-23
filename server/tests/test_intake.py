@@ -145,6 +145,7 @@ async def test_changed_deadlines_repeat_reviews_and_completion_cancel_stale_acti
     assert receipt["capture"]["classification"]["intake"][0]["submission_verified"] is False
     await session.refresh(record)
     assert record.status == "completed"
+    assert record.completed_at == datetime(2026, 9, 3, 15, 30)
     assert not (await session.execute(select(Notification).where(Notification.status == "pending"))).scalars().all()
 
 
@@ -199,6 +200,45 @@ async def test_importing_old_notes_does_not_create_a_lifetime_of_overdue_chores(
     assert response.json()["capture"]["classification"]["intake"][0]["status"] == "saved_historical_memory"
     assert not (await session.execute(select(Commitment))).scalars().all()
     assert not (await session.execute(select(Notification))).scalars().all()
+
+
+@pytest.mark.integration
+async def test_old_announcement_with_an_explicit_future_deadline_is_still_tracked(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    response = await async_client.post("/api/v1/input", json={
+        "text": "Research assignment due 2027-03-01", "captured_at": "2020-09-02T15:30:00Z", "timezone": "UTC",
+    })
+    assert response.status_code == 201, response.text
+    assert response.json()["capture"]["classification"]["intake"][0]["status"] == "tracked"
+    record = (await session.execute(select(Commitment))).scalars().one()
+    assert record.due_at == datetime(2027, 3, 1, 23, 59)
+
+
+@pytest.mark.integration
+async def test_late_notes_cannot_finish_new_work_or_reopen_old_deadline_decisions(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    async def capture(text: str, at: str) -> dict:
+        response = await async_client.post("/api/v1/input", json={
+            "text": text, "captured_at": at, "timezone": "UTC",
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["capture"]["classification"]["intake"][0]
+
+    await capture("Math worksheet due Friday", "2026-10-22T15:00:00Z")
+    receipt = await capture("Finished Math worksheet", "2026-10-21T15:00:00Z")
+    assert receipt["status"] == "completion_unmatched"
+    record = (await session.execute(select(Commitment))).scalars().one()
+    assert record.status == "planned"
+    receipt = await capture("Math worksheet due Monday", "2026-10-23T15:00:00Z")
+    review = await async_client.post(f"/api/v1/inbox/{receipt['review_id']}/decision", json={"decision": "accept"})
+    assert review.status_code == 200, review.text
+    receipt = await capture("Math worksheet due Thursday", "2026-10-20T15:00:00Z")
+    assert receipt["status"] == "saved_older_task_observation"
+    assert len((await session.execute(select(ReviewItem))).scalars().all()) == 1
+    await session.refresh(record)
+    assert record.due_at == datetime(2026, 10, 26, 23, 59)
 
 
 @pytest.mark.integration

@@ -1,9 +1,32 @@
 """Naive-UTC interval arithmetic shared by history and deterministic tools."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 Interval = tuple[datetime, datetime]
+
+
+@dataclass
+class OrderedIntervalTotal:
+    """Exact union total for a stream ordered by interval start, using constant space."""
+
+    seconds: float = 0.0
+    last_start: datetime | None = None
+    end: datetime | None = None
+
+    def add(self, start: datetime, end: datetime) -> None:
+        start, end = naive_utc(start), naive_utc(end)
+        if end <= start:
+            return
+        if self.last_start is not None and start < self.last_start:
+            raise ValueError("Intervals must be ordered by start")
+        self.last_start = start
+        if self.end is None or start > self.end:
+            self.seconds += (end - start).total_seconds()
+        elif end > self.end:
+            self.seconds += (end - self.end).total_seconds()
+        self.end = max(self.end, end) if self.end is not None else end
 
 
 def naive_utc(value: datetime) -> datetime:

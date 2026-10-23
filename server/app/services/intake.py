@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from app.core.utils.intervals import naive_utc
 from app.models.auth import User
 from app.models.captures import Capture, CaptureTombstone
 from app.models.context import MemoryPolicy, ReviewItem
@@ -47,6 +48,15 @@ def _utcnow() -> datetime:
 
 def _key(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+
+
+def _observation_time(record: Commitment, *, deadline: bool = False) -> datetime:
+    data = record.data or {}
+    value = (data.get("deadline_observed_at") if deadline else None) or data.get("observed_at")
+    try:
+        return naive_utc(datetime.fromisoformat(str(value))) if value else record.created_at
+    except ValueError:
+        return record.created_at
 
 
 async def infer_capture_course(session: AsyncSession, capture: Capture, text: str) -> CourseSection | None:
@@ -121,15 +131,8 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
     # locks acquired by concurrent capture/evidence foreign-key inserts.
     await session.execute(select(User.id).where(User.id == capture.user_id).with_for_update(key_share=True))
     span = await ensure_capture_text_evidence(session, capture, text)
-    if capture.captured_at < _utcnow() - timedelta(days=90):
-        # Importing a lifetime of notes is not permission to turn ancient
-        # homework or preferences into today's unfinished obligations.
-        receipt = [{"status": "saved_historical_memory",
-                    "reason": "Historical original preserved; no present-day actions inferred"}]
-        capture.classification = {**capture.classification, "intake": receipt}
-        session.add(capture)
-        await session.flush()
-        return receipt
+    now = _utcnow()
+    historical = capture.captured_at < now - timedelta(days=90)
     results = []
     inferred_courses = set()
     for line in text.splitlines()[:50]:
@@ -138,16 +141,19 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
         if completion is None:
             completion = re.match(r"^(.+?)\s+(?:is|are)\s+(?:finished|completed|done)[.!]?$", line, re.I)
         if completion:
+            if historical:
+                continue
             target = _key(completion.group(1))
             active = list((await session.execute(select(Commitment).where(
                 Commitment.owner_user_id == capture.user_id, Commitment.status.in_(["planned", "in_progress"]),
             ))).scalars())
-            matched = [record for record in active if _key(record.title) == target or (
+            matched = [record for record in active if (_key(record.title) == target or (
                 len(target.split()) >= 2 and _key(record.title).startswith(target + " ")
-            )]
+            )) and _observation_time(record) <= capture.captured_at]
             if len(matched) == 1:
                 record = matched[0]
                 record.status = "completed"
+                record.completed_at = capture.captured_at
                 record.updated_at = _utcnow()
                 record.data = {**record.data, "completion_capture_id": str(capture.id),
                                "completion_evidence_span_id": str(span.id), "completion_origin": "user_report"}
@@ -176,6 +182,8 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             line, re.I,
         )
         if declared:
+            if historical:
+                continue
             from app.models.planning import PlanningProfile
             from app.services.assistant_context import declare_user_context
 
@@ -266,15 +274,22 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
         due_at, precision = resolve_academic_date_phrase(
             due_phrase, observed_at=capture.captured_at, timezone_name=timezone_name,
         )
+        # Old imports do not establish today's outstanding work, but an explicit
+        # future obligation still matters even if its announcement arrived late.
+        if historical and (due_at is None or due_at < now):
+            continue
         title = (line[:due_match.start()] if due_match else line).strip(" :,-.")
         title = re.sub(r"\s+on$", "", title, flags=re.I)
         title = re.sub(r"^(?:remind me to|remember to|need to|todo)\s*:?\s*", "", title, flags=re.I)
+        if not title:
+            continue
         identity_text = f"{capture.user_id}:{course.id if course else 'general'}:{_key(title)}"
         identity = hashlib.sha256(identity_text.encode()).hexdigest()
         existing = (await session.execute(select(Commitment).where(
             Commitment.owner_user_id == capture.user_id,
             Commitment.data["intake_identity"].as_string() == identity,
-        ).order_by(Commitment.created_at.desc(), Commitment.id.desc()))).scalars().first()
+        ).order_by((Commitment.due_at == due_at).desc().nulls_last(),
+                   Commitment.created_at.desc(), Commitment.id.desc()))).scalars().first()
         if existing is not None and existing.status in {"completed", "cancelled"}:
             if due_at and existing.due_at and due_at > existing.due_at and due_at >= capture.captured_at:
                 # A later explicitly dated occurrence can be new recurring work.
@@ -284,6 +299,12 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
                                 "commitment_id": str(existing.id)})
                 continue
         ambiguous = bool(_UNCERTAIN.search(line)) or (due_phrase is not None and due_at is None)
+        if existing is not None and existing.due_at != due_at and (
+            capture.captured_at < _observation_time(existing, deadline=True)
+        ):
+            results.append({"title": existing.title, "status": "saved_older_task_observation",
+                            "commitment_id": str(existing.id)})
+            continue
         if existing is not None and existing.due_at != due_at:
             ambiguous = True
         if ambiguous:
@@ -311,7 +332,8 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             continue
         data = {"intake_identity": identity, "capture_ids": [str(capture.id)],
                 "evidence_span_id": str(span.id), "original_due_phrase": due_phrase,
-                "date_precision": precision, "observed_at": capture.captured_at.isoformat(), "source": "user_capture"}
+                "date_precision": precision, "observed_at": capture.captured_at.isoformat(),
+                "deadline_observed_at": capture.captured_at.isoformat(), "source": "user_capture"}
         if course is not None:
             kind = "quiz" if re.search(r"\bquiz\b", line, re.I) else (
                 "test" if re.search(r"\b(?:test|exam)\b", line, re.I) else (
@@ -346,7 +368,10 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
                               to_type="academic_work", to_id=work.id)
         results.append({"title": title, "status": "tracked", "commitment_id": str(commitment.id)})
     if not results:
-        results = [{"status": "saved_memory", "reason": "No explicit task or declaration recognized"}]
+        results = [{"status": "saved_historical_memory" if historical else "saved_memory", "reason": (
+            "Historical original preserved; no current obligation identified" if historical
+            else "No explicit task or declaration recognized"
+        )}]
     capture.classification = {**(capture.classification or {}), "intake": results}
     if len(text.splitlines()) > 50:
         capture.classification = {**capture.classification, "intake_truncated": True}
@@ -377,6 +402,8 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
 
     due_at = naive_utc(datetime.fromisoformat(str(due_value).replace("Z", "+00:00"))) if due_value else None
     data = {"intake_identity": item.payload["intake_identity"], "capture_ids": [str(capture.id)],
+            "observed_at": capture.captured_at.isoformat(),
+            "deadline_observed_at": capture.captured_at.isoformat(),
             "evidence_span_id": item.payload["evidence_span_id"], "confirmed_via": str(item.id)}
     commitment_id = item.payload.get("existing_commitment_id")
     if commitment_id:
@@ -403,6 +430,7 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
                 block.status = "cancelled"
                 session.add(block)
         data["due_history"] = history
+        data["observed_at"] = (commitment.data or {}).get("observed_at") or commitment.created_at.isoformat()
         data["capture_ids"] = sorted(set((commitment.data or {}).get("capture_ids", [])) | {str(capture.id)})
         commitment.title, commitment.due_at = title, due_at
         commitment.data = {**commitment.data, **data}

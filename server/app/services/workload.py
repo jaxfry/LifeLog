@@ -13,6 +13,7 @@ from app.models.files import Commitment, PlanBlock
 from app.models.planning import AvailabilityWindow, PlanningProfile
 from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
 from app.services.context import get_owned_area, scoped_target_ids
+from app.services.school import current_schoolwork_clause
 
 
 async def current_workload(
@@ -25,12 +26,11 @@ async def current_workload(
         raise ValueError("available_minutes must be between 1 and 240")
     statement = select(Commitment).where(Commitment.owner_user_id == owner_user_id,
                                         Commitment.status.in_(["planned", "in_progress"]))
-    archived = select(AcademicWork.commitment_id).join(
+    archived = select(AcademicWork.commitment_id).join(Commitment, Commitment.id == AcademicWork.commitment_id).join(
         CourseSection, CourseSection.id == AcademicWork.course_section_id
     ).join(AcademicTerm, AcademicTerm.id == CourseSection.term_id).where(
         AcademicWork.owner_user_id == owner_user_id,
-        (CourseSection.is_active == False) | (AcademicTerm.is_active == False)
-        | (AcademicTerm.ends_on < current.date()),
+        ~current_schoolwork_clause(current),
     )
     statement = statement.where(Commitment.id.notin_(archived))
     if area_id is not None:

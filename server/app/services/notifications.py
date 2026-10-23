@@ -2,17 +2,34 @@ import uuid
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.files import Commitment, Notification, PlanBlock
 from app.models.planning import PlannerRun, PlanningProfile
 from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
+from app.services.school import current_schoolwork_clause
 
 
 def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def cancel_suppressed_class_reminders(
+    session: AsyncSession, *, owner_user_id: uuid.UUID | None = None,
+) -> None:
+    """Opt-out applies to already queued prompts as well as future scheduling."""
+    opted_in = select(PlanningProfile.owner_user_id).where(
+        PlanningProfile.data["class_capture_reminders"].as_boolean() == True,
+    )
+    statement = update(Notification).where(
+        Notification.kind == "class_recording_suggestion", Notification.status == "pending",
+        Notification.owner_user_id.notin_(opted_in),
+    )
+    if owner_user_id is not None:
+        statement = statement.where(Notification.owner_user_id == owner_user_id)
+    await session.execute(statement.values(status="cancelled"))
 
 
 async def _put_notification(
@@ -91,6 +108,7 @@ async def schedule_school_notifications(
 ) -> int:
     """Create quiet, idempotent local-delivery requests from canonical School state."""
     current = now or _utcnow()
+    await cancel_suppressed_class_reminders(session)
     owner_ids = list(
         (
             await session.execute(
@@ -130,7 +148,7 @@ async def schedule_school_notifications(
             )
         ).all()
         for meeting, course in meetings:
-            if not profile or not (profile.data or {}).get("class_capture_reminders", False):
+            if not profile or (profile.data or {}).get("class_capture_reminders") is not True:
                 continue
             scheduled = max(meeting.scheduled_start_at - timedelta(minutes=10), current)
             scheduled = _after_quiet_hours(
@@ -167,9 +185,12 @@ async def schedule_school_notifications(
         open_count = await session.scalar(
             select(func.count(AcademicWork.id))
             .join(Commitment, Commitment.id == AcademicWork.commitment_id)
+            .join(CourseSection, CourseSection.id == AcademicWork.course_section_id)
+            .join(AcademicTerm, AcademicTerm.id == CourseSection.term_id)
             .where(
                 AcademicWork.owner_user_id == owner_id,
                 Commitment.status.notin_(["completed", "cancelled"]),
+                current_schoolwork_clause(current),
             )
         )
         if open_count:

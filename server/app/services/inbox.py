@@ -127,7 +127,7 @@ async def decide_review_item(
 
         if decision not in ("accept", "reject"):
             raise ValueError("Memory proposals must be accepted or rejected")
-        await review_memory_proposal(session, item.source_id, decision)
+        await review_memory_proposal(session, item.source_id, decision, overrides=value)
         item.status = "accepted" if decision == "accept" else "rejected"
     elif item.kind == "entity_merge":
         from app.services.kernel import merge_entities
@@ -215,15 +215,20 @@ async def decide_review_item(
                 handler = _ACTION_HANDLERS.get(action_type)
                 if handler is None:
                     raise ValueError(f"unsupported proposed action: {action_type!r}")
-                await handler(session, action, item.user_id)
+                corrected = {key: field for key, field in value.items() if key in {
+                    "title", "description", "due_at", "not_before", "kind", "course_section_id",
+                    "estimate_min_minutes", "estimate_max_minutes",
+                    "new_due_at", "commitment_title",
+                }}
+                await handler(session, {**action, **corrected}, item.user_id)
             item.status = "accepted"
         elif decision == "reject":
             item.status = "rejected"
         else:
             item.status = "dismissed"
     elif item.kind == "commitment_revision":
-        from app.models.files import Commitment, Notification
-        from app.services.commitments import reminder_time
+        from app.models.files import Commitment
+        from app.services.commitments import ensure_due_reminder
 
         replacement = await session.get(Commitment, item.source_id)
         previous_id = item.payload.get("previous_commitment_id")
@@ -235,18 +240,8 @@ async def decide_review_item(
         if decision == "accept":
             replacement.status = item.payload.get("previous_status") or "planned"
             replacement.data = {**replacement.data, "requires_review": False}
-            scheduled_for = reminder_time(replacement)
-            if scheduled_for is not None:
-                session.add(
-                    Notification(
-                        owner_user_id=replacement.owner_user_id,
-                        commitment_id=replacement.id,
-                        title=replacement.title,
-                        body=replacement.description,
-                        scheduled_for=scheduled_for,
-                        payload={"type": "commitment_reminder", "revision_reviewed": True},
-                    )
-                )
+            await ensure_due_reminder(session, replacement,
+                                      payload={"type": "commitment_reminder", "revision_reviewed": True})
             item.status = "accepted"
         elif decision == "reject":
             replacement.status = "cancelled"
@@ -345,26 +340,36 @@ async def _reschedule_commitment(
     owner_user_id: uuid.UUID,
 ) -> None:
     from app.models.files import Commitment
+    from app.services.commitments import ensure_due_reminder, record_schedule_change
 
     title = str(action.get("commitment_title") or "").strip()
     new_due_at = action.get("new_due_at")
     if not title or not new_due_at:
         raise ValueError("reschedule_commitment requires commitment_title and new_due_at")
-    commitment = (
+    matches = (
         await session.execute(
             select(Commitment)
             .where(Commitment.owner_user_id == owner_user_id)
+            .where(Commitment.status.in_(["planned", "in_progress"]))
             .where(Commitment.title.ilike(f"%{title}%"))
             .order_by(col(Commitment.created_at).desc())
-            .limit(1)
+            .limit(2)
         )
-    ).scalars().first()
-    if commitment is None:
+    ).scalars().all()
+    if not matches:
         raise ValueError(f"no commitment matching {title!r}")
+    if len(matches) != 1:
+        raise ValueError("More than one active task matches; choose an exact task before rescheduling")
+    commitment = matches[0]
+    previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
     commitment.due_at = _parse_action_datetime(new_due_at)
+    if commitment.not_before and commitment.due_at < commitment.not_before:
+        raise ValueError("Due time must be on or after the available time")
     commitment.data = {**commitment.data, "requires_review": False, "rescheduled_by": "proposed_action"}
     commitment.updated_at = _now()
     session.add(commitment)
+    await record_schedule_change(session, commitment, previous_due_at, previous_not_before)
+    await ensure_due_reminder(session, commitment)
 
 
 async def _create_schoolwork(
@@ -392,6 +397,7 @@ async def _create_schoolwork(
         "original_due_phrase": action.get("original_due_phrase"),
         "timezone_assumption": action.get("timezone_assumption"),
         "extraction_confidence": action.get("confidence"),
+        "observed_at": action.get("observed_at"),
     }
     due_at = _parse_action_datetime(action["due_at"]) if action.get("due_at") else None
     existing_id = action.get("existing_commitment_id")

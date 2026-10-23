@@ -1,25 +1,31 @@
 import os
 import shutil
+import sys
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ingest import Event, RawLog
 
 # Configuration
 EXTENSIONS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../extensions"))
 
-# Skip these tests when using a separate test database since the worker
-# uses its own database connection that won't point to the test DB
-pytestmark = pytest.mark.skipif(
-    os.environ.get("TEST_DATABASE_URL") is not None,
-    reason="Pipeline integrity tests require worker to share the same database connection. "
-           "Run without TEST_DATABASE_URL for full integration testing."
-)
-
-# Import only when not skipped
 from app.workers.main import task_normalize_log
+
+
+@pytest.fixture(autouse=True)
+def bind_worker_to_test_database(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The worker must use an independent session against this exact test engine.
+    # PostgreSQL fixtures use NullPool to avoid reusing a connection from another
+    # test's event loop. Never let this integration path open the application DB.
+    monkeypatch.setattr("app.workers.main.engine", session.bind)
+    monkeypatch.setattr(sys.modules[__name__], "EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.setattr("app.loader.runner.EXTENSIONS_DIR", str(tmp_path))
 
 
 def create_extension(name, code):

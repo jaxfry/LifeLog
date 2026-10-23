@@ -80,8 +80,11 @@ async def extract_academic_memory(
         span = _grounded_span(candidate.evidence_quote, chunks, evidence_spans)
         if span is None:
             continue
+        phrase = candidate.original_due_phrase
+        if phrase and " ".join(phrase.casefold().split()) not in " ".join(candidate.evidence_quote.casefold().split()):
+            phrase = None
         resolved_due_at, resolved_precision = resolve_academic_date_phrase(
-            candidate.original_due_phrase,
+            phrase,
             observed_at=observed_at or attachment.created_at,
             timezone_name=timezone,
         )
@@ -156,6 +159,7 @@ async def extract_academic_memory(
                     "date_precision": resolved_precision,
                     "original_due_phrase": candidate.original_due_phrase,
                     "timezone_assumption": timezone,
+                    "observed_at": (observed_at or attachment.created_at).isoformat(),
                     "confidence": candidate.confidence,
                 }
             },

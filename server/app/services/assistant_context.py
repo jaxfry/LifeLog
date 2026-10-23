@@ -24,6 +24,7 @@ def _now() -> datetime:
 async def current_user_context(
     session: AsyncSession, owner_user_id: uuid.UUID, *, area_id: uuid.UUID | None = None,
     include_history: bool = False, limit: int = 50,
+    kind: str | None = None, key: str | None = None,
 ) -> list[UserContext]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
@@ -34,6 +35,10 @@ async def current_user_context(
     )
     if not include_history:
         statement = statement.where(UserContext.is_current == True)
+    if kind is not None:
+        statement = statement.where(UserContext.kind == kind)
+    if key is not None:
+        statement = statement.where(UserContext.key == key)
     if area_id is not None:
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Unknown Life Area")

@@ -5,6 +5,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col, or_, select
 
 from app.models.captures import Capture
@@ -35,6 +36,15 @@ def normalize_datetime(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value
     return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def current_schoolwork_clause(current: datetime) -> ColumnElement[bool]:
+    """A term ending archives old work; an explicit future deadline carries forward."""
+    return (
+        (CourseSection.is_active == True) & (AcademicTerm.is_active == True)
+        & ((AcademicTerm.ends_on >= current.date())
+           | (Commitment.due_at.is_not(None) & (Commitment.due_at >= current)))
+    )
 
 
 def school_slug(value: str) -> str:
@@ -602,8 +612,7 @@ async def dashboard(
             .where(
                 AcademicWork.owner_user_id == owner_user_id,
                 Commitment.status.notin_(["completed", "cancelled"]),
-                CourseSection.is_active == True, AcademicTerm.is_active == True,
-                AcademicTerm.ends_on >= current.date(),
+                current_schoolwork_clause(current),
                 Commitment.id.in_(visible_work) if visible_work is not None else True,
             )
             .order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).desc())

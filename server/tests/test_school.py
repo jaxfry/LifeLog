@@ -23,6 +23,19 @@ async def _persist_user(session, user) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("phrase, zone", [
+    ("Friday or Monday", "UTC"), ("today or tomorrow", "UTC"),
+    ("tomorrow", "Imaginary/Timezone"),
+])
+def test_ambiguous_dates_and_invalid_timezone_stay_unknown(phrase: str, zone: str) -> None:
+    from app.services.academic_dates import resolve_academic_date_phrase
+
+    assert resolve_academic_date_phrase(
+        phrase, observed_at=datetime(2026, 9, 3), timezone_name=zone,
+    ) == (None, "unknown")
+
+
+@pytest.mark.unit
 def test_academic_date_resolution_is_deterministic_and_rejects_conflicts():
     from app.services.academic_dates import resolve_academic_date_phrase
 

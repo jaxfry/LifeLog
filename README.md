@@ -5,12 +5,13 @@ PostgreSQL/pgvector on the server, a React/Vite web app, a Python collector,
 and an iOS capture client. It preserves source evidence first, then derives
 owner-scoped timelines, claims, retrieval projections, and inspectable AI help.
 
-The current release candidate includes a first-party Grade 12 School experience:
-offline-first class bundles, recording/photo/scan/note capture, exact transcript
-and page citations, reviewed assignment extraction, one authoritative workload,
-constraint-based daily planning, focus sessions, conservative progress, local
-notifications, and a bounded School-aware assistant. Canvas and Google Classroom
-are narrow sources; School remains shared, typed LifeLog state.
+The current direction is lifetime memory with one shared workload. School is the
+first daily use case: quickly type an announcement, preserve the original, inspect
+the task/deadline receipt, see current work and report completion. Photos, files and
+optional personal dictation use the same capture capability. Lesson recording is
+not required. Original-time rewind, deterministic recorded-time totals, durable
+conversations, explicit user context and quiet reminder policies support life
+outside School as well. Canvas and Google Classroom remain narrow sources.
 
 ## Current shape
 
@@ -20,8 +21,11 @@ are narrow sources; School remains shared, typed LifeLog state.
 - `ios/` — native SwiftUI offline-first capture and School client.
 - `docs/` — product model, architecture, assistant constraints, extension contract, and intelligence upgrade plan.
 
-The authoritative School implementation and remaining real-world release gates
-are in [the School system plan](docs/SCHOOL_SYSTEM_PLAN.md).
+The current implementation and rollout are in [the reliability plan](docs/RELIABILITY_PLAN.md),
+[quick capture runbook](docs/QUICK_CAPTURE_RUNBOOK.md) and
+[verification audit](docs/RELIABILITY_VERIFICATION.md). The
+[School system plan](docs/SCHOOL_SYSTEM_PLAN.md) describes the earlier module
+checkpoint; its recording-first priorities do not define the current daily loop.
 
 ## Local development
 
@@ -65,8 +69,11 @@ cd server
 uv run python -m scripts.verify_school_release
 ```
 
-The signed-device recording matrix, actual school provider sync, and controlled
-real-week pilot remain deployment gates; see the [operations runbook](docs/OPERATIONS_RUNBOOK.md).
+Signed-phone offline/retry checks, real photo/dictation extraction, deployed
+backup/restore and a controlled school-week pilot remain rollout gates. Validate
+source accounts actually used; lesson recording is not a gate for text-first use.
+See the [quick capture runbook](docs/QUICK_CAPTURE_RUNBOOK.md) and
+[operations runbook](docs/OPERATIONS_RUNBOOK.md).
 
 ## Security and data boundaries
 
@@ -76,4 +83,8 @@ real-week pilot remain deployment gates; see the [operations runbook](docs/OPERA
 - During key rotation, set `SOURCE_SECRET_KEY` to the replacement, retain old material temporarily in `SOURCE_SECRET_PREVIOUS_KEYS`, invoke source-secret rotation, then remove retired keys.
 - The interactive assistant is read-only and must ground personal claims in inspectable evidence.
 
-For product boundaries, see [PRODUCT_MODEL.md](docs/PRODUCT_MODEL.md), [INTELLIGENCE_LAYER.md](docs/INTELLIGENCE_LAYER.md), and [architecture.md](docs/architecture.md). The finished Grade 12 experience and its implementation/release sequence are defined in [SCHOOL_SYSTEM_PLAN.md](docs/SCHOOL_SYSTEM_PLAN.md).
+For product boundaries, see [PRODUCT_MODEL.md](docs/PRODUCT_MODEL.md),
+[INTELLIGENCE_LAYER.md](docs/INTELLIGENCE_LAYER.md) and [architecture.md](docs/architecture.md).
+The [reliability plan](docs/RELIABILITY_PLAN.md) defines the current work and
+remaining real-use checks. A future MCP interface will use the shared services;
+the web UI has not been changed in this reliability work.
