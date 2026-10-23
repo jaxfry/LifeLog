@@ -23,6 +23,13 @@ The complete PostgreSQL/pgvector suite, actual migration chain through `029` and
 cold database restore are covered in [RELIABILITY_VERIFICATION.md](docs/RELIABILITY_VERIFICATION.md).
 The corpus scores recorded outputs, not live provider quality.
 
+The subsequent [lifelong architecture audit](docs/LIFELONG_CORE_AUDIT.md) found
+an unmet requirement: personal intake, workload and planning still fail when
+School tables are absent. Term-end filtering can also hide unfinished work. The
+next milestone is limited domain separation followed by the complete
+assignment-to-outcome workflow, rather than more memory infrastructure. The
+passing scenario tests do not establish School independence or useful follow-through.
+
 The final hardening also streams history totals beyond the old observation limit,
 preserves reminder receipts through edits, grounds extracted dates in original-time
 quotes, rejects stale completion/deadline observations, and carries future deadlines

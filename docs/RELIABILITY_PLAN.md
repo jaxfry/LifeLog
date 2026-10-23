@@ -1,5 +1,11 @@
 # LifeLog: lifetime memory and dependable daily work
 
+The next implementation priority is the
+[lifelong boundary gate and complete School workflow](LIFELONG_CORE_AUDIT.md).
+Its runtime audit found that School independence does not currently pass. Complete
+the limited boundary work, then prove the full assignment-to-outcome loop before
+expanding memory infrastructure or additional life areas.
+
 ## User contract and judgment
 
 Preserve a rewindable history, measure recorded activity accurately, and maintain

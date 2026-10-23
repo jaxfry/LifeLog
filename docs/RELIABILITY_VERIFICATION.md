@@ -6,6 +6,11 @@ on the user's phone has been observed. The implementation plan is
 [RELIABILITY_PLAN.md](RELIABILITY_PLAN.md); deployment and the daily loop are in
 [QUICK_CAPTURE_RUNBOOK.md](QUICK_CAPTURE_RUNBOOK.md).
 
+The later [lifelong architecture audit](LIFELONG_CORE_AUDIT.md) adds a separate
+acceptance check: School must be optional. That check currently fails for generic
+intake, workload and planning, despite the scenario tests below passing. The
+assignment-to-outcome loop and real-use usefulness also remain separate gates.
+
 ## Outcome audit
 
 | Outcome | Implemented contract | Evidence |

@@ -233,6 +233,16 @@ planning, review, and assistant systems; they must not duplicate them. This is
 different from placing School inside a Canvas connector or reducing every
 academic invariant to arbitrary graph/JSON fields.
 
+Domain modules must be optional execution dependencies. Shared capture, memory,
+commitment, scheduling and planning capabilities must operate with School absent
+or disabled. Domain modules contribute owner/policy-scoped context, constraints
+and semantics through explicit composition boundaries; adding another domain must
+not require adding its table queries to the core commitment or planning engine.
+Disabling a domain preserves its history and does not implicitly complete, cancel
+or remove accepted open commitments from the global workload. Archiving irrelevant
+work is a separate, inspectable decision. The current implementation's gaps against
+these requirements are recorded in [LIFELONG_CORE_AUDIT.md](LIFELONG_CORE_AUDIT.md).
+
 For consequential source synchronization, adapters should normalize proprietary
 payloads into versioned observation contracts owned by the relevant bounded
 module. The module reconciles those observations; adapters do not write domain
