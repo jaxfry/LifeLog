@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import AsyncClient
 
+from app.models.auth import User
 from app.services.intelligence import IntelligenceResult
 
 
@@ -77,7 +78,7 @@ async def test_ai_chat_returns_grounded_citations(mock_user, async_client: Async
     citation = {
         "id": "S1",
         "source_type": "artifact_chunk",
-        "source_id": "evidence-id",
+        "source_id": "a0000000-0000-0000-0000-000000000001",
         "title": "lecture.txt",
         "content": "Photosynthesis converts light energy.",
     }
@@ -94,3 +95,17 @@ async def test_ai_chat_returns_grounded_citations(mock_user, async_client: Async
     data = response.json()
     assert data["citations"][0]["title"] == "lecture.txt"
     assert data["citations"][0]["id"] == "S1"
+
+
+@pytest.mark.asyncio
+async def test_budget_limited_answer_is_returned_as_explicitly_partial(
+    mock_user: User, async_client: AsyncClient,
+) -> None:
+    partial = _result('I reached the search limit. This is a partial result.')
+    partial.incomplete = True
+    partial.limitation = 'usage_limit'
+    with patch('app.api.ai_chat.run_interactive_assistant', AsyncMock(return_value=partial)):
+        response = await async_client.post('/api/v1/ai/chat', json={'message': 'What do I need to do for school?'})
+    assert response.status_code == 200
+    assert response.json()['retrieval']['incomplete'] is True
+    assert response.json()['retrieval']['limitation'] == 'usage_limit'

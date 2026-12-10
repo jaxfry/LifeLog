@@ -21,6 +21,14 @@ from app.services.artifacts import (
 )
 
 
+@pytest.fixture(autouse=True)
+def legacy_extractor_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the explicit compatibility mode; default document runs have separate coverage."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "INCREMENTAL_INTELLIGENCE_ENABLED", False)
+
+
 async def _make_text_attachment(session, tmp_path, monkeypatch, text: str) -> FileAttachment:
     from app.services import artifacts
 
@@ -284,3 +292,88 @@ async def test_unreadable_image_is_reviewed_without_semantic_enrichment(
         "classification": "completed",
         "memory_enrichment": "skipped",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_capture_status_ignores_superseded_job_versions(
+    session, mock_user
+) -> None:
+    from app.models.captures import ProcessingJob
+    from app.services.jobs import refresh_capture_status
+
+    capture = Capture(
+        user_id=mock_user.id,
+        kind="photo",
+        status="processing",
+        captured_at=datetime(2026, 10, 25, 18, 0),
+    )
+    session.add(capture)
+    await session.flush()
+    file_id = uuid.uuid4()
+    session.add(
+        ProcessingJob(
+            target_type="file_attachment",
+            target_id=file_id,
+            stage="content_extraction",
+            processor="core.artifact",
+            status="failed",
+            input_version=1,
+            capture_id=capture.id,
+        )
+    )
+    session.add(
+        ProcessingJob(
+            target_type="file_attachment",
+            target_id=file_id,
+            stage="content_extraction",
+            processor="core.artifact",
+            status="completed",
+            input_version=2,
+            capture_id=capture.id,
+        )
+    )
+    await session.flush()
+
+    refreshed = await refresh_capture_status(session, capture.id)
+
+    assert refreshed is not None
+    assert refreshed.status == "ready"
+
+
+@pytest.mark.unit
+def test_document_instructions_are_not_promoted_to_commitments() -> None:
+    from app.services.artifacts import _sanitize_memory
+
+    memory = ExtractedMemory(
+        commitments=[
+            ExtractedCommitment(
+                title="Label three tubes",
+                confidence=0.98,
+                evidence_quote="Label 3 tubes.",
+            ),
+            ExtractedCommitment(
+                title="Wash and clean up",
+                confidence=0.98,
+                evidence_quote="Wash and clean up!",
+            ),
+            ExtractedCommitment(
+                title="Email the TA about lab safety",
+                confidence=0.97,
+                evidence_quote="I need to email the TA about lab safety.",
+            ),
+            ExtractedCommitment(
+                title="Submit the lab report",
+                due_at="2026-10-30T17:00:00",
+                confidence=0.97,
+                evidence_quote="Submit the lab report by 2026-10-30T17:00:00",
+            ),
+        ]
+    )
+
+    sanitized = _sanitize_memory(memory)
+
+    assert [item.title for item in sanitized.commitments] == [
+        "Email the TA about lab safety",
+        "Submit the lab report",
+    ]

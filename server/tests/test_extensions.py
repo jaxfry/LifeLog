@@ -71,18 +71,12 @@ def test_activitywatch_server_normalizer_accepts_raw_batch_envelope():
         },
     )
 
-    assert events == [
-        {
-            "type": "app_usage",
-            "data": {
-                "start_time": "2026-08-12T16:00:00Z",
-                "duration": 16.5,
-                "source": "activitywatch",
-                "app": "Goodnotes",
-                "title": "Calculus 12",
-            },
-        }
-    ]
+    assert len(events) == 2
+    assert [item["data"]["duration"] for item in events] == [16.5, 2.0]
+    assert events[0]["data"]["app"] == "Goodnotes"
+    assert events[1]["data"]["app"] == "NotificationCenter"
+    assert all(item["data"]["source_bucket_id"] == "aw-watcher-window_demo" for item in events)
+
 
 
 @pytest.mark.asyncio
@@ -137,7 +131,8 @@ async def test_sync_extensions_db_defaults_api_version(tmp_path, session, monkey
 
 
 @pytest.mark.asyncio
-async def test_configure_extension_pollers_registers_manifest_cron(session, monkeypatch):
+@pytest.mark.parametrize(("api_version", "expected_count"), [("1", 1), ("2", 0)])
+async def test_configure_extension_pollers_registers_manifest_cron(session, monkeypatch, api_version, expected_count):
     from app.services import extension_runtime
 
     session.add(
@@ -148,6 +143,7 @@ async def test_configure_extension_pollers_registers_manifest_cron(session, monk
             config={
                 "id": "com.lifelog.school",
                 "version": "1.0.0",
+                "api_version": api_version,
                 "capabilities": ["collector", "normalizer"],
                 "scheduler_cron": "*/15 * * * *",
             },
@@ -162,7 +158,10 @@ async def test_configure_extension_pollers_registers_manifest_cron(session, monk
     monkeypatch.setattr(extension_runtime, "async_session_factory", session_factory)
     scheduler = MagicMock()
     pool = MagicMock()
-    assert await configure_extension_pollers(scheduler, pool) == 1
+    assert await configure_extension_pollers(scheduler, pool) == expected_count
+    if not expected_count:
+        scheduler.add_job.assert_not_called()
+        return
     kwargs = scheduler.add_job.call_args.kwargs
     assert kwargs["id"] == "extension-poller:com.lifelog.school"
     assert kwargs["max_instances"] == 1

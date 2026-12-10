@@ -1,210 +1,49 @@
 import { useQuery } from '@tanstack/react-query';
-import { analyticsAPI, summariesAPI } from '../services/api';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
-import { Activity, Database, Cpu, HardDrive, TrendingUp, Calendar, Sparkles } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { ArrowUpRight, Search } from 'lucide-react';
+import { useState } from 'react';
+import WorkItems from '../components/WorkItems';
+import CaptureComposer from '../components/CaptureComposer';
+import LifeStream from '../components/LifeStream';
+import DayStory from '../components/DayStory';
+import { ThreadCard } from '../components/MemoryCards';
+import { experienceAPI, personalAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
 
-const Dashboard = () => {
-  const { data: metrics, isLoading: metricsLoading } = useQuery({
-    queryKey: ['dashboard-metrics'],
-    queryFn: () => analyticsAPI.getDashboardMetrics(),
-    refetchInterval: 30000, // Refresh every 30 seconds
-  });
-
-  const { data: summaries = [], isLoading: summariesLoading } = useQuery({
-    queryKey: ['recent-summaries'],
-    queryFn: () => summariesAPI.getSummaries({ limit: 1 }),
-  });
-
-  const isLoading = metricsLoading || summariesLoading;
-
-  // Format chart data
-  const chartData = metrics?.activity_volume?.map(item => ({
-    date: new Date(item.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
-    activities: item.count,
-  })) || [];
-
-  const latestSummary = summaries[0];
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-96">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+export default function Dashboard({ workOnly = false }) {
+  const [search, setSearch] = useState('');
+  const navigate = useNavigate();
+  const workload = useQuery({ queryKey: ['current-work'], queryFn: personalAPI.workload, refetchInterval: 15000 });
+  const threads = useQuery({ queryKey: ['threads', 'home'], queryFn: () => experienceAPI.threads(), enabled: !workOnly, refetchInterval: 15000 });
+  const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(), enabled: !workOnly });
+  const next = workload.data?.next_action;
+  const today = formatDate(new Date(), 'yyyy-MM-dd');
+  const work = <section className="space-y-4">
+    <div className="flex justify-between items-center gap-3"><h2 className="section-title">Things to move forward</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
+    {next && <article className="rounded-2xl bg-teal-900 text-white p-6"><p className="text-xs font-medium text-teal-200 uppercase tracking-widest">A possible next step · {next.start_minutes} min</p><h3 className="font-semibold text-xl mt-3">{next.step?.title || next.title}</h3><p className="text-sm text-teal-100 mt-3">{next.step?.uncertainty || next.reason}</p><Link className="inline-flex items-center gap-2 mt-5 text-sm font-medium" to={`/work/${next.commitment_id}`}>Pick this up <ArrowUpRight size={16} /></Link></article>}
+    {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={(workOnly ? workload.data?.items : workload.data?.items?.slice(0, 3)) || []} />}
+    {workload.isSuccess && !workload.data.items?.length && <p className="text-sm text-stone-500">No open commitments recorded. Ideas and moments can stay memories without becoming work.</p>}
+    {!!workload.data?.pending_decisions && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision(s) to review →</Link>}
+  </section>;
+  if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
+  return <div className="max-w-6xl mx-auto space-y-10">
+    <header className="flex justify-between items-end gap-5 flex-wrap"><div><p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p><h1 className="page-title mt-2">Your life, connected.</h1><p className="page-description">Keep the moments. Follow the threads. Find your way forward.</p></div><Link className="quiet-button" to="/sources">Connect your sources <ArrowUpRight size={16} /></Link></header>
+    <form onSubmit={event => { event.preventDefault(); if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`); }} className="flex gap-3 items-center rounded-2xl border border-stone-200 bg-white px-5 py-3"><Search size={19} className="text-stone-400 shrink-0" /><input className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life" placeholder="Find something from your life…" value={search} onChange={event => setSearch(event.target.value)} /><button className="text-sm text-teal-800 font-medium" disabled={!search.trim()}>Search</button></form>
+    <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-8 xl:gap-12">
+      <div className="space-y-8">
+        <section><div className="flex items-center justify-between mb-5"><h2 className="section-title">Today’s story</h2><Link className="text-sm text-teal-800" to="/timeline">Your timeline →</Link></div><DayStory day={today} compact /><LifeStream day={today} compact /></section>
+        <CaptureComposer />
       </div>
-    );
-  }
-
-  return (
-    <div className="max-w-7xl mx-auto">
-      {/* Header */}
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold text-gray-900 mb-2">Dashboard</h1>
-        <p className="text-gray-600">Your LifeLog overview and insights</p>
-      </div>
-
-      {/* Metrics Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-        <div className="card hover:shadow-lg transition-shadow">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-12 h-12 bg-blue-100 rounded-lg flex items-center justify-center">
-              <Activity className="text-blue-600" size={24} />
-            </div>
-            <div>
-              <p className="text-sm text-gray-600">Total Events</p>
-              <p className="text-2xl font-bold text-gray-900">{metrics?.total_events?.toLocaleString() || 0}</p>
-            </div>
-          </div>
-        </div>
-
-        <div className="card hover:shadow-lg transition-shadow">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-12 h-12 bg-green-100 rounded-lg flex items-center justify-center">
-              <Database className="text-green-600" size={24} />
-            </div>
-            <div>
-              <p className="text-sm text-gray-600">Active Collectors</p>
-              <p className="text-2xl font-bold text-gray-900">{metrics?.active_collectors || 0}</p>
-            </div>
-          </div>
-        </div>
-
-        <div className="card hover:shadow-lg transition-shadow">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-12 h-12 bg-purple-100 rounded-lg flex items-center justify-center">
-              <Cpu className="text-purple-600" size={24} />
-            </div>
-            <div>
-              <p className="text-sm text-gray-600">AI Processing</p>
-              <p className="text-2xl font-bold text-gray-900">{metrics?.ai_processing?.toLocaleString() || 0}</p>
-            </div>
-          </div>
-        </div>
-
-        <div className="card hover:shadow-lg transition-shadow">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-12 h-12 bg-orange-100 rounded-lg flex items-center justify-center">
-              <HardDrive className="text-orange-600" size={24} />
-            </div>
-            <div>
-              <p className="text-sm text-gray-600">Storage Used</p>
-              <p className="text-2xl font-bold text-gray-900">{metrics?.storage_used_mb?.toFixed(1) || 0} MB</p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Activity Volume Chart */}
-      <div className="card mb-8">
-        <div className="flex items-center gap-3 mb-6">
-          <TrendingUp className="text-blue-600" size={24} />
-          <h2 className="text-xl font-semibold text-gray-900">Activity Volume (Last 7 Days)</h2>
-        </div>
-        {chartData.length > 0 ? (
-          <ResponsiveContainer width="100%" height={300}>
-            <LineChart data={chartData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="date" />
-              <YAxis />
-              <Tooltip />
-              <Legend />
-              <Line 
-                type="monotone" 
-                dataKey="activities" 
-                name="Activities" 
-                stroke="#3B82F6" 
-                strokeWidth={2}
-                dot={{ fill: '#3B82F6', r: 4 }}
-                activeDot={{ r: 6 }}
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        ) : (
-          <div className="flex items-center justify-center h-64 text-gray-500">
-            No activity data available
-          </div>
-        )}
-      </div>
-
-      {/* Daily Brief */}
-      <div className="card">
-        <div className="flex items-center gap-3 mb-4">
-          <div className="w-10 h-10 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center">
-            <Sparkles className="text-white" size={20} />
-          </div>
-          <div>
-            <h2 className="text-xl font-semibold text-gray-900">Daily Brief</h2>
-            <p className="text-sm text-gray-500">AI-generated insights from your latest day</p>
-          </div>
-        </div>
-
-        {latestSummary ? (
-          <div className="mt-4">
-            <div className="flex items-center gap-2 mb-3">
-              <Calendar className="text-gray-400" size={16} />
-              <span className="text-sm font-medium text-gray-700">
-                {formatDate(
-                  latestSummary.logical_date || latestSummary.date,
-                  'EEEE, MMMM d, yyyy',
-                ) || 'Date unavailable'}
-              </span>
-            </div>
-            
-            <div className="prose prose-sm max-w-none">
-              <p className="text-gray-700 whitespace-pre-wrap">{latestSummary.summary_text}</p>
-            </div>
-
-            {latestSummary.key_activities && latestSummary.key_activities.length > 0 && (
-              <div className="mt-4 pt-4 border-t border-gray-200">
-                <h3 className="text-sm font-semibold text-gray-900 mb-2">Key Activities</h3>
-                <div className="flex flex-wrap gap-2">
-                  {latestSummary.key_activities.map((activity, idx) => (
-                    <span 
-                      key={idx}
-                      className="px-3 py-1 bg-blue-50 text-blue-700 rounded-full text-sm"
-                    >
-                      {activity}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {latestSummary.open_loops && latestSummary.open_loops.length > 0 && (
-              <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3">
-                <h3 className="text-sm font-semibold text-amber-900 mb-2">Still open</h3>
-                <ul className="list-disc pl-5 space-y-1 text-sm text-amber-900">
-                  {latestSummary.open_loops.map((item, idx) => <li key={idx}>{item}</li>)}
-                </ul>
-              </div>
-            )}
-
-            {(latestSummary.productivity_score !== null || latestSummary.mood) && (
-              <div className="mt-4 pt-4 border-t border-gray-200 flex gap-6">
-                {latestSummary.productivity_score !== null && (
-                  <div>
-                    <span className="text-sm text-gray-600">Productivity Score: </span>
-                    <span className="text-lg font-semibold text-gray-900">{latestSummary.productivity_score}/10</span>
-                  </div>
-                )}
-                {latestSummary.mood && (
-                  <div>
-                    <span className="text-sm text-gray-600">Mood: </span>
-                    <span className="text-lg font-semibold text-gray-900 capitalize">{latestSummary.mood}</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="text-center py-8 text-gray-500">
-            <Sparkles className="mx-auto mb-3 text-gray-400" size={32} />
-            <p>No daily brief available yet</p>
-            <p className="text-sm mt-1">Daily summaries are generated automatically</p>
-          </div>
-        )}
-      </div>
+      <aside className="space-y-8">
+        {work}
+        <section className="memory-card"><h2 className="section-title">A conversation that continues</h2><p className="text-sm text-stone-600 mt-3">Ask about a moment, make sense of a change, or think through what comes next.</p><Link className="btn-primary inline-block mt-4" to="/ai-insights">Talk with LifeLog</Link>{conversations.data?.items.slice(0, 2).map(item => <Link className="block border-t border-stone-100 mt-4 pt-3 text-sm text-stone-600 hover:text-teal-800 line-clamp-2" to={`/ai-insights?conversation=${item.id}`} key={item.id}>{item.title}</Link>)}</section>
+      </aside>
     </div>
-  );
-};
-
-export default Dashboard;
+    <section className="space-y-5"><div className="flex justify-between items-center gap-3"><div><h2 className="section-title">Pick up a thread</h2><p className="text-sm text-stone-500 mt-1">The people, projects, interests and questions taking shape in your memory.</p></div><Link className="text-sm text-teal-800 shrink-0" to="/memory">Explore all →</Link></div>
+      {threads.isLoading && <p className="text-sm text-stone-500">Loading your subjects…</p>}
+      {threads.isError && <p className="text-sm text-stone-500">Subjects are temporarily unavailable. <button className="underline" onClick={() => threads.refetch()}>Try again</button></p>}
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">{threads.data?.items.slice(0, 6).map(item => <ThreadCard item={item} key={item.thread_id} />)}</div>
+      {threads.isSuccess && !threads.data.items.length && <p className="memory-card text-stone-600">As your sources contribute and LifeLog understands them, ongoing subjects will appear here. Your original history is already available in the timeline.</p>}
+    </section>
+  </div>;
+}

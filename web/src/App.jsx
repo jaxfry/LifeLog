@@ -20,7 +20,12 @@ const Captures = lazy(() => import('./pages/Captures'));
 const Sources = lazy(() => import('./pages/Sources'));
 const LifeAreas = lazy(() => import('./pages/LifeAreas'));
 const Inbox = lazy(() => import('./pages/Inbox'));
+const WorkDetail = lazy(() => import('./pages/WorkDetail'));
 const School = lazy(() => import('./pages/School'));
+const Memory = lazy(() => import('./pages/Memory'));
+const MemoryDetail = lazy(() => import('./pages/MemoryDetail'));
+const MemorySearch = lazy(() => import('./pages/MemorySearch'));
+const CaptureDetail = lazy(() => import('./pages/CaptureDetail'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -94,10 +99,16 @@ function App() {
               path="/captures"
               element={<ProtectedRoute><Layout><Captures /></Layout></ProtectedRoute>}
             />
+            <Route path="/captures/:id" element={<ProtectedRoute><Layout><CaptureDetail /></Layout></ProtectedRoute>} />
+            <Route path="/memory" element={<ProtectedRoute><Layout><Memory /></Layout></ProtectedRoute>} />
+            <Route path="/memory/:id" element={<ProtectedRoute><Layout><MemoryDetail /></Layout></ProtectedRoute>} />
+            <Route path="/search" element={<ProtectedRoute><Layout><MemorySearch /></Layout></ProtectedRoute>} />
             <Route
               path="/sources"
               element={<ProtectedRoute><Layout><Sources /></Layout></ProtectedRoute>}
             />
+            <Route path="/work/:id" element={<ProtectedRoute><Layout><WorkDetail /></Layout></ProtectedRoute>} />
+            <Route path="/work" element={<ProtectedRoute><Layout><Dashboard workOnly /></Layout></ProtectedRoute>} />
             <Route path="/life-areas" element={<ProtectedRoute><Layout><LifeAreas /></Layout></ProtectedRoute>} />
             <Route path="/inbox" element={<ProtectedRoute><Layout><Inbox /></Layout></ProtectedRoute>} />
             <Route path="/school/*" element={<ProtectedRoute><Layout><School /></Layout></ProtectedRoute>} />

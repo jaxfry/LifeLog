@@ -1,5 +1,9 @@
 # LifeLog
 
+**Local web pilot:** open http://127.0.0.1:18080 and follow the
+[pilot quick start](docs/PILOT_QUICKSTART.md) for login, manual Teams assignments,
+start/stop commands, and backups.
+
 LifeLog is a self-hosted, evidence-first personal memory platform: FastAPI and
 PostgreSQL/pgvector on the server, a React/Vite web app, a Python collector,
 and an iOS capture client. It preserves source evidence first, then derives

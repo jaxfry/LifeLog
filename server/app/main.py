@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,12 +13,14 @@ from app.api import (
     ai_chat,
     analytics,
     assistant_context,
+    attention,
     auth,
     captures,
     client,
     commitments,
     data,
     devices,
+    experience,
     extensions,
     files,
     health,
@@ -27,17 +29,19 @@ from app.api import (
     ingest,
     kernel,
     life_areas,
-    school,
     search,
     sources,
     summaries,
     timeline,
     workload,
 )
+from app.composition import configure_life_areas
 from app.core.config import settings
 from app.core.database import async_session_factory, close_db, init_db
 from app.core.logger import get_logger, setup_logging
 from app.core.rate_limit import limiter
+
+configure_life_areas()
 
 setup_logging(log_level=settings.LOG_LEVEL, log_file=settings.LOG_FILE)
 logger = get_logger(__name__)
@@ -55,6 +59,10 @@ async def _run_scheduled_sessionizer():
 
 async def _run_scheduled_timeline():
     """APScheduler job: generate timeline entries for pending sessions."""
+    if settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+        # The incremental agent owns semantic activities in this mode. Recorded
+        # history and mechanical sessions remain usable independently of AI.
+        return
     async with async_session_factory() as session:
         from app.services.timeline import process_pending_sessions
 
@@ -68,31 +76,49 @@ async def _run_scheduled_summary():
     async with async_session_factory() as session:
         from sqlmodel import select
 
-        from app.models.processing import TimelineEntry
-        from app.services.summarizer import generate_daily_summary
+        from app.models.processing import DailySummary, TimelineEntry
+        from app.models.captures import Capture
+        from app.services.summarizer import _capture_logical_date, generate_daily_summary
 
         today = datetime.now(UTC).strftime("%Y-%m-%d")
-        owner_ids = (
-            (
-                await session.execute(
-                    select(TimelineEntry.owner_user_id)
-                    .where(
-                        TimelineEntry.logical_date == today,
-                        TimelineEntry.owner_user_id.is_not(None),
-                    )
-                    .distinct()
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for owner_user_id in owner_ids:
+        days = set((await session.execute(select(TimelineEntry.owner_user_id, TimelineEntry.logical_date).where(
+            TimelineEntry.owner_user_id.is_not(None), TimelineEntry.logical_date.is_not(None),
+            TimelineEntry.is_summarized == False,
+        ).distinct().limit(100))).all())
+        # Include note/photo/audio days without activity entries, and local dates
+        # outside UTC today. Late ingestion uses capture time, not arrival time.
+        captures = (await session.execute(select(Capture).where(
+            Capture.updated_at >= datetime.now(UTC).replace(tzinfo=None) - timedelta(days=2),
+            Capture.status.in_(["ready", "partially_ready", "awaiting_review"]),
+        ).order_by(Capture.updated_at.desc()).limit(500))).scalars().all()
+        days.update((capture.user_id, _capture_logical_date(capture)) for capture in captures)
+        for owner_user_id, day in sorted(days, key=lambda pair: (pair[1], str(pair[0])))[:20]:
             await generate_daily_summary(
                 session,
-                today,
+                day,
                 owner_user_id=owner_user_id,
             )
-        logger.info("Daily summaries generated for %s (%d owners)", today, len(owner_ids))
+        pending = list((await session.execute(select(DailySummary).where(
+            DailySummary.status.in_(["ready", "failed"]), DailySummary.owner_user_id.is_not(None),
+        ).order_by(DailySummary.logical_date).limit(20))).scalars())
+        for summary in pending:
+            await generate_daily_summary(session, summary.logical_date, owner_user_id=summary.owner_user_id)
+        logger.info("Daily summary sweep for %s (%d candidate days)", today, len(days))
+
+
+async def _run_pending_day_stories() -> None:
+    from sqlmodel import select
+
+    from app.models.processing import DailySummary
+    from app.services.summarizer import generate_daily_summary
+
+    async with async_session_factory() as session:
+        pending = (await session.execute(select(DailySummary).where(
+            DailySummary.status.in_(["ready", "failed"]), DailySummary.owner_user_id.is_not(None),
+            DailySummary.last_touched_at <= datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=5),
+        ).order_by(DailySummary.last_touched_at).limit(10))).scalars().all()
+        for summary in pending:
+            await generate_daily_summary(session, summary.logical_date, owner_user_id=summary.owner_user_id)
 
 
 async def _run_scheduled_embeddings():
@@ -130,6 +156,9 @@ async def _run_consolidation() -> None:
 
         count = await consolidate_dirty_scopes(session)
         await session.commit()
+        from app.services.investigation import investigate_pending_gaps
+
+        await investigate_pending_gaps(session)
         if count:
             logger.info("Consolidated %d dirty memory scope(s)", count)
 
@@ -211,6 +240,15 @@ async def lifespan(app: FastAPI):
             replace_existing=True,
         )
         scheduler.add_job(
+            _run_pending_day_stories,
+            "interval",
+            minutes=15,
+            id="pending_day_stories",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
             _run_scheduled_embeddings,
             "interval",
             minutes=5,
@@ -246,24 +284,25 @@ async def lifespan(app: FastAPI):
             max_instances=1,
             coalesce=True,
         )
-        scheduler.add_job(
-            _run_school_notifications,
-            "interval",
-            minutes=5,
-            id="school_notifications",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        scheduler.add_job(
-            _run_school_timetables,
-            "interval",
-            hours=12,
-            id="school_timetables",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
+        if settings.SCHOOL_ENABLED:
+            scheduler.add_job(
+                _run_school_notifications,
+                "interval",
+                minutes=5,
+                id="school_notifications",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
+            scheduler.add_job(
+                _run_school_timetables,
+                "interval",
+                hours=12,
+                id="school_timetables",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+            )
         from app.services.extension_runtime import configure_extension_pollers
 
         poller_count = await configure_extension_pollers(scheduler, arq_pool)
@@ -314,6 +353,7 @@ app.add_middleware(
 
 app.include_router(health.router, prefix="/api/v1", tags=["health"])
 app.include_router(inbox.router, prefix="/api/v1", tags=["inbox"])
+app.include_router(attention.router, prefix="/api/v1", tags=["attention"])
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["ingestion"])
@@ -322,6 +362,7 @@ app.include_router(summaries.router, prefix="/api/v1", tags=["summaries"])
 app.include_router(admin.router, prefix="/api/v1", tags=["admin"])
 app.include_router(data.router, prefix="/api/v1", tags=["data"])
 app.include_router(assistant_context.router, prefix="/api/v1", tags=["assistant context"])
+app.include_router(experience.router, prefix="/api/v1", tags=["experience"])
 app.include_router(history.router, prefix="/api/v1", tags=["history"])
 app.include_router(workload.router, prefix="/api/v1", tags=["workload"])
 app.include_router(search.router, prefix="/api/v1/search", tags=["search"])
@@ -335,7 +376,10 @@ app.include_router(kernel.router, prefix="/api/v1/kernel", tags=["kernel"])
 app.include_router(life_areas.router, prefix="/api/v1", tags=["life-areas"])
 app.include_router(captures.router, prefix="/api/v1", tags=["captures"])
 app.include_router(sources.router, prefix="/api/v1", tags=["sources"])
-app.include_router(school.router, prefix="/api/v1", tags=["school"])
+if settings.SCHOOL_ENABLED:
+    from app.api import school
+
+    app.include_router(school.router, prefix="/api/v1", tags=["school"])
 
 if not settings.SECRET_KEY or settings.SECRET_KEY == "change-this-to-a-random-secret-key":
     if not settings.DEBUG:

@@ -146,7 +146,7 @@ async def test_ingest_enqueues_normalization(async_client, mock_device_auth):
 
     assert response.status_code == 201
     pool.enqueue_job.assert_awaited_once_with(
-        "task_normalize_log", response.json()["id"]
+        "task_dispatch_workflow_outbox"
     )
 
 

@@ -142,6 +142,22 @@ async def fail_derivation(
     await session.flush()
 
 
+async def fail_target_derivations(
+    session: AsyncSession, *, target_type: str, target_id: uuid.UUID, error: Exception,
+) -> None:
+    """Close durable attempts left open by a failed or interrupted worker."""
+    runs = (await session.execute(select(DerivationRun).where(
+        DerivationRun.target_type == target_type, DerivationRun.target_id == target_id,
+        DerivationRun.status == "running",
+    ))).scalars().all()
+    for run in runs:
+        attempts = (await session.execute(select(DerivationAttempt).where(
+            DerivationAttempt.derivation_run_id == run.id, DerivationAttempt.status == "running",
+        ))).scalars().all()
+        for attempt in attempts:
+            await fail_derivation(session, run, attempt, error)
+
+
 def _safe_error(error: Exception) -> str:
     message = str(error)
     if len(message) > 1000:

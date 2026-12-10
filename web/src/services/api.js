@@ -353,6 +353,8 @@ export const schoolAPI = {
   work: async (params = {}) => (await api.get('/school/work', { params })).data,
   workDetail: async (id) => (await api.get(`/school/work/${id}`)).data,
   createWork: async (work) => (await api.post('/school/work', work)).data,
+  workload: async (areaId = null) => (await api.get('/workload', { params: areaId ? { area_id: areaId } : {} })).data,
+  outcome: async (workId, value) => (await api.post(`/school/work/${workId}/outcome`, value)).data,
   submissionState: async (workId, state) => (
     await api.post(`/school/work/${workId}/submission-state`, state)
   ).data,
@@ -376,14 +378,38 @@ export const schoolAPI = {
   ).data,
 };
 
+// Attention policy API
+export const attentionAPI = {
+  getPolicy: async () => (await api.get('/attention/policy')).data,
+  savePolicy: async (value) => (await api.put('/attention/policy', value)).data,
+};
+
 // AI Chat API
 export const aiChatAPI = {
-  sendMessage: async ({ message, history = [], lifeAreaId = null, timezone = 'UTC' }) => {
+  sendMessage: async ({
+    message,
+    history = [],
+    lifeAreaId = null,
+    timezone = 'UTC',
+    conversationId = null,
+    memoryMode = 'contribute',
+    requestId = null,
+  }) => {
     const response = await api.post('/ai/chat', {
       message,
       life_area_id: lifeAreaId,
       history,
       timezone,
+      conversation_id: conversationId,
+      memory_mode: memoryMode,
+      request_id: requestId,
+    });
+    return response.data;
+  },
+
+  setMemoryMode: async (conversationId, mode) => {
+    const response = await api.patch(`/assistant/conversations/${conversationId}/memory`, {
+      mode,
     });
     return response.data;
   },
@@ -404,6 +430,7 @@ export const schedulerAPI = {
 
 // Files API
 export const filesAPI = {
+  download: async (id) => (await api.get(`/files/${id}/download`, { responseType: 'blob' })).data,
   uploadFile: async (file, metadata = {}) => {
     const formData = new FormData();
     formData.append('file', file);
@@ -431,3 +458,40 @@ export const filesAPI = {
 };
 
 export default api;
+
+// Shared personal workflows; no Life Area setup is required.
+export const personalAPI = {
+  activeFocus: async () => (await api.get('/focus/active')).data,
+  startFocus: async (value) => (await api.post('/focus/start', value)).data,
+  finishFocus: async (id, value) => (await api.post(`/focus/${id}/finish`, value)).data,
+
+  commitment: async (id) => (await api.get(`/commitments/${id}`)).data,
+  breakdown: async (id) => (await api.get(`/commitments/${id}/breakdown`)).data,
+  progress: async (id, value) => (await api.post(`/commitments/${id}/progress`, value)).data,
+  outcome: async (id, state) => (await api.post(`/commitments/${id}/outcome`, { state })).data,
+  actionPolicy: async () => (await api.get('/commitments/action-policy')).data,
+  saveActionPolicy: async (mode) => (await api.put('/commitments/action-policy', { mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })).data,
+
+  features: async () => (await api.get('/features')).data,
+  workload: async () => (await api.get('/workload')).data,
+};
+
+export const historyAPI = {
+  list: async (params) => (await api.get('/history', { params })).data,
+  day: async (params) => (await api.get('/intelligence/day', { params })).data,
+};
+
+export const experienceAPI = {
+  threads: async (params = {}) => (await api.get('/experience/threads', { params })).data,
+  thread: async (id, areaId = null) => (await api.get(`/experience/threads/${id}`, { params: { area_id: areaId } })).data,
+  understanding: async (id, areaId = null) => (
+    await api.get(`/experience/captures/${id}/understanding`, { params: { area_id: areaId } })
+  ).data,
+  conversations: async (offset = 0) => (await api.get('/experience/conversations', { params: { offset } })).data,
+  conversation: async (id, before = null) => (
+    await api.get(`/experience/conversations/${id}`, { params: { before } })
+  ).data,
+  search: async (query, areaId = null) => (
+    await api.get('/search', { params: { q: query, life_area_id: areaId, include_graph: false, limit: 40 } })
+  ).data,
+};

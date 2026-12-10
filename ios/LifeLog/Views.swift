@@ -8,53 +8,6 @@ private let lifeLogPurple = Color(red: 0.52, green: 0.38, blue: 1.0)
 private let lifeLogPink = Color(red: 0.95, green: 0.35, blue: 0.55)
 private let lifeLogGreen = Color(red: 0.35, green: 0.87, blue: 0.56)
 
-struct RootView: View {
-    @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        TabView(selection: $model.selectedTab) {
-            TodayView().tag(AppTab.today).tabItem { Label("Today", systemImage: "circle.grid.cross") }
-            SchoolMobileView().tag(AppTab.school).tabItem { Label("School", systemImage: "graduationcap.fill") }
-            CaptureView().tag(AppTab.capture).tabItem { Label("Capture", systemImage: "plus.circle.fill") }
-            AssistantView().tag(AppTab.assistant).tabItem { Label("Ask", systemImage: "sparkles") }
-            SourcesView().tag(AppTab.sources).tabItem { Label("Signals", systemImage: "wave.3.right") }
-            SettingsView().tag(AppTab.settings).tabItem { Label("You", systemImage: "person.crop.circle") }
-        }
-        .tint(lifeLogPurple)
-        .onOpenURL { model.openDeepLink($0) }
-        .onReceive(NotificationCenter.default.publisher(for: .lifeLogDeepLink)) { notification in
-            guard let url = notification.object as? URL else { return }
-            model.openDeepLink(url)
-        }
-        .sheet(isPresented: $model.showingQueue) { QueueView() }
-        .sheet(isPresented: $model.showingPrivacy) { PrivacyView() }
-        .sheet(item: $model.exportedCapture) { exported in
-            NavigationStack {
-                VStack(spacing: 22) {
-                    Image(systemName: "archivebox.fill").font(.system(size: 48)).foregroundStyle(lifeLogPurple)
-                    Text("Capture export ready").font(.title2.bold())
-                    Text("This ZIP contains the original files and a manifest of processing and evidence metadata.")
-                        .multilineTextAlignment(.center).foregroundStyle(.secondary)
-                    ShareLink(item: exported.url) { Label("Share export", systemImage: "square.and.arrow.up") }
-                        .buttonStyle(.borderedProminent).tint(lifeLogPurple)
-                }.padding(28)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.exportedCapture = nil } } }
-            }
-        }
-        .alert(
-            "LifeLog needs attention",
-            isPresented: Binding(
-                get: { model.lastCaptureError != nil },
-                set: { if !$0 { model.lastCaptureError = nil } }
-            )
-        ) {
-            Button("OK") { model.lastCaptureError = nil }
-        } message: {
-            Text(model.lastCaptureError ?? "The capture remains available to try again.")
-        }
-    }
-}
-
 struct SchoolWorkDetailView: View {
     @EnvironmentObject private var model: AppModel
     let workID: UUID
@@ -149,6 +102,7 @@ struct SchoolWorkDetailView: View {
             }
         }
         .navigationTitle("Schoolwork").navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .task { await load() }.refreshable { await load() }
     }
 
@@ -247,6 +201,7 @@ struct SchoolClassDetailView: View {
             }
         }
         .navigationTitle("Class").navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .task { await load() }.refreshable { await load() }
     }
 
@@ -313,11 +268,13 @@ struct SchoolCourseDetailView: View {
                 }
             }
         }.navigationTitle(course.displayName)
+            .toolbar(.visible, for: .navigationBar)
     }
 }
 
 struct SchoolMobileView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     @State private var composer: SchoolComposer?
 
     var body: some View {
@@ -439,6 +396,7 @@ struct SchoolMobileView: View {
             }
             .background(Color.black)
             .toolbar(.hidden, for: .navigationBar)
+            .safeAreaInset(edge: .top, spacing: 0) { schoolHeader }
             .navigationDestination(for: SchoolWorkItem.self) { item in
                 SchoolWorkDetailView(workID: item.id)
             }
@@ -448,7 +406,6 @@ struct SchoolMobileView: View {
             .navigationDestination(for: SchoolCourse.self) { course in
                 SchoolCourseDetailView(course: course)
             }
-            .refreshable { await model.refreshSchool() }
             .task { await model.refreshSchool() }
             .sheet(item: $composer) { value in
                 switch value {
@@ -459,6 +416,37 @@ struct SchoolMobileView: View {
                 }
             }
         }
+    }
+
+    /// The School surface hides the system navigation bar for its dark, edge-to-edge
+    /// look, so it must provide its own always-visible way out. A refresh control is
+    /// also offered here instead of pull-to-refresh, because a refresh gesture at the
+    /// top of the scroll view competes with the sheet's swipe-down dismissal.
+    private var schoolHeader: some View {
+        HStack(spacing: 12) {
+            Text("School").font(.headline)
+            Spacer(minLength: 8)
+            if model.schoolLoading { ProgressView().controlSize(.small) }
+            Button {
+                Task { await model.refreshSchool() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel("Refresh School")
+            .disabled(model.schoolLoading)
+            Button {
+                dismiss()
+            } label: {
+                Text("Done").font(.subheadline.bold())
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(.white.opacity(0.12), in: Capsule())
+            }
+            .accessibilityLabel("Close School")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(.bar)
     }
 
     private func nextClass(_ meeting: SchoolClassMeeting, course: SchoolCourse) -> some View {
@@ -613,10 +601,6 @@ private struct SchoolTimetableForm: View {
     @State private var startsAt = Date.now
     @State private var endsAt = Date.now.addingTimeInterval(80 * 60)
     @State private var saving = false
-    @State private var capacityMinutes = 90
-    @State private var quietStart = "21:30"
-    @State private var quietEnd = "07:00"
-    @State private var recordingPermissionAcknowledged = false
     private let weekdayNames = Calendar.current.weekdaySymbols
 
     var body: some View {
@@ -666,6 +650,10 @@ private struct SchoolSetupForm: View {
     @State private var startsOn = Date.now
     @State private var endsOn = Calendar.current.date(byAdding: .day, value: 300, to: .now) ?? .now
     @State private var saving = false
+    @State private var capacityMinutes = 90
+    @State private var quietStart = "21:30"
+    @State private var quietEnd = "07:00"
+    @State private var recordingPermissionAcknowledged = false
 
     var body: some View {
         NavigationStack {
@@ -821,312 +809,6 @@ private func schoolTime(_ value: Date) -> String {
     return formatter.string(from: value)
 }
 
-struct TodayView: View {
-    @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var store: ConfigurationStore
-
-    private var recent: [BufferedSignal] { Array(model.snapshot.signals.prefix(25)) }
-    private var collectingCount: Int { model.capabilities.filter { $0.state == .collecting }.count }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    header
-                    ambientStatus
-                    if model.audio.isRecording { activeRecording }
-                    timeline
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 28)
-            }
-            .background(Color.black)
-            .toolbar(.hidden, for: .navigationBar)
-            .refreshable {
-                await model.refreshSnapshot()
-                await model.syncEngine.syncNow()
-            }
-        }
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(Date.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
-                        .font(.caption.weight(.bold)).foregroundStyle(.secondary).textCase(.uppercase)
-                    Text("Life, captured\nautomatically.")
-                        .font(.system(size: 38, weight: .bold, design: .rounded)).tracking(-1.2)
-                }
-                Spacer()
-                Button { model.showingPrivacy = true } label: {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 42, height: 42)
-                        .background(.thinMaterial, in: Circle())
-                }
-                .accessibilityLabel("Privacy controls")
-            }
-            Button { model.showingQueue = true } label: {
-                HStack(spacing: 8) {
-                    Circle().fill(syncIndicatorColor).frame(width: 7, height: 7)
-                    Text(queueLabel).font(.caption.weight(.semibold))
-                    Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                }
-                .foregroundStyle(syncIndicatorColor)
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(syncIndicatorColor.opacity(0.12), in: Capsule())
-            }
-        }
-        .padding(.top, 12)
-    }
-
-    private var queueLabel: String {
-        if store.configuration.deviceAPIKey.isEmpty { return "Not paired · captures stay on this iPhone" }
-        if !model.syncEngine.isOnline { return "Offline · everything safe on iPhone" }
-        if model.snapshot.pendingCount > 0 { return "Safe · \(model.snapshot.pendingCount) syncing" }
-        return "Everything safe and synced"
-    }
-
-    private var syncIndicatorColor: Color {
-        store.configuration.deviceAPIKey.isEmpty || !model.syncEngine.isOnline ? .orange : lifeLogGreen
-    }
-
-    private var ambientStatus: some View {
-        HStack(spacing: 18) {
-            ZStack {
-                Circle().stroke(.white.opacity(0.08), lineWidth: 8)
-                Circle().trim(from: 0, to: min(Double(collectingCount) / Double(max(model.capabilities.count, 1)), 1))
-                    .stroke(
-                        AngularGradient(colors: [lifeLogPurple, lifeLogPink, lifeLogGreen], center: .center),
-                        style: StrokeStyle(lineWidth: 8, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                Image(systemName: "wave.3.right").font(.title2.weight(.semibold))
-            }
-            .frame(width: 78, height: 78)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(store.configuration.automaticCollectionEnabled ? "Ambient collection is on" : "Automatic collection is ready").font(.headline)
-                Text(store.configuration.automaticCollectionEnabled ? "\(collectingCount) automatic signals active" : "Enable once, then LifeLog keeps collecting")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if store.configuration.automaticCollectionEnabled {
-                    Text("Tap Signals to control each source").font(.caption).foregroundStyle(.tertiary)
-                } else {
-                    Button("Turn on LifeLog") { Task { await model.enableAutomaticCollection() } }
-                        .font(.caption.weight(.bold)).foregroundStyle(lifeLogGreen)
-                }
-            }
-            Spacer()
-        }
-        .padding(17)
-        .background(
-            LinearGradient(colors: [lifeLogPurple.opacity(0.2), Color.white.opacity(0.04)], startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-        )
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.09)))
-    }
-
-    private var activeRecording: some View {
-        Button { model.selectedTab = .capture } label: {
-            HStack(spacing: 13) {
-                Image(systemName: "waveform.circle.fill").font(.largeTitle).foregroundStyle(lifeLogPink)
-                VStack(alignment: .leading) {
-                    Text("Audio recording").font(.headline)
-                    Text("\(model.audio.duration.formattedDuration) · continues with screen locked")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-            }
-            .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20))
-        }.buttonStyle(.plain)
-    }
-
-    private var timeline: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack { Text("Today").font(.title2.bold()); Spacer(); Text("Observed locally").font(.caption).foregroundStyle(.secondary) }
-                .padding(.bottom, 12)
-            if recent.isEmpty {
-                ContentUnavailableView(
-                    "Your timeline is warming up",
-                    systemImage: "sparkles",
-                    description: Text("Enable signals once. LifeLog will quietly reconstruct the day as observations arrive.")
-                ).frame(height: 260).frame(maxWidth: .infinity)
-            } else {
-                ForEach(recent) { signal in TimelineRow(signal: signal) }
-            }
-        }
-    }
-}
-
-private struct TimelineRow: View {
-    let signal: BufferedSignal
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(signal.occurredAt.formatted(date: .omitted, time: .shortened))
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 48, alignment: .leading)
-            VStack(spacing: 0) {
-                Circle().fill(color).frame(width: 10, height: 10)
-                Rectangle().fill(.white.opacity(0.1)).frame(width: 1, height: 54)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                Label("Observed · \(signal.kind.rawValue)", systemImage: "circle.fill")
-                    .font(.caption2).foregroundStyle(color)
-            }
-            Spacer()
-        }
-        .padding(.vertical, 5)
-    }
-
-    private var title: String {
-        switch signal.kind {
-        case .location: "Location changed"
-        case .visit: "Visit detected"
-        case .motion: (signal.payload["activity"] ?? "Motion").capitalized
-        case .steps: "Movement summary"
-        case .health: signal.payload["sample_type"]?.components(separatedBy: ".").last ?? "Health update"
-        case .calendar: signal.payload["title"] ?? "Calendar event"
-        case .reminder: signal.payload["title"] ?? "Reminder"
-        case .connectivity: "Connectivity changed"
-        case .battery: "Device state"
-        case .audio: "Audio recording"
-        case .note: "Quick note"
-        case .photo: "Photo"
-        case .photoLibrary: "New photo-library item"
-        case .contact: "Contact updated"
-        case .bluetooth: "Accessory nearby"
-        case .file: "Imported file"
-        case .power: "Power state"
-        }
-    }
-
-    private var detail: String {
-        if signal.kind == .note { return signal.payload["text"] ?? "Saved note" }
-        if signal.kind == .calendar { return signal.payload["location"].flatMap { $0.isEmpty ? nil : $0 } ?? signal.payload["calendar"] ?? "" }
-        return signal.payload.filter { $0.key != "source" }.prefix(3).map { "\($0.key.replacingOccurrences(of: "_", with: " ")): \($0.value)" }.joined(separator: " · ")
-    }
-
-    private var color: Color {
-        signal.state == .excluded ? .secondary : (signal.redactionAudit.isEmpty ? lifeLogGreen : .orange)
-    }
-}
-
-struct CaptureView: View {
-    @EnvironmentObject private var model: AppModel
-    @State private var note = ""
-    @State private var photoItem: PhotosPickerItem?
-    @State private var showingFiles = false
-    @State private var showingScanner = false
-    @FocusState private var noteFocused: Bool
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Capture").font(.system(size: 38, weight: .bold, design: .rounded))
-                        Text("Save a thought, task, reminder, or anything you want to keep.").foregroundStyle(.secondary)
-                    }
-                    notePanel
-                    HStack(spacing: 12) {
-                        captureButton("Scan", icon: "doc.viewfinder") { showingScanner = true }
-                        PhotosPicker(selection: $photoItem, matching: .images) {
-                            VStack(spacing: 10) {
-                                Image(systemName: "photo").font(.title2)
-                                Text("Photo").font(.caption.weight(.semibold))
-                            }
-                            .frame(maxWidth: .infinity).padding(.vertical, 20)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
-                        }
-                        captureButton("Files", icon: "folder") { showingFiles = true }
-                    }
-                    audioPanel
-                    Text("Nothing here requires choosing a Life Area, source, or category. Originals are encrypted locally first; classification happens later.")
-                        .font(.caption).foregroundStyle(.tertiary).padding(.horizontal, 4)
-                }.padding(20)
-            }.background(Color.black).toolbar(.hidden, for: .navigationBar)
-        }
-        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result {
-                Task { await model.preserveImportedFile(url, kind: .file, mimeType: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream") }
-            }
-        }
-        .sheet(isPresented: $showingScanner) { DocumentScanner { urls in
-            for url in urls { Task { await model.preserveImportedFile(url, kind: .photo, mimeType: "image/jpeg") } }
-        }}
-        .onChange(of: photoItem) { _, item in
-            Task {
-                guard let data = try? await item?.loadTransferable(type: Data.self) else {
-                    model.reportCaptureError("The selected photo could not be read.")
-                    return
-                }
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("photo-\(UUID().uuidString).jpg")
-                do { try data.write(to: url, options: .atomic) }
-                catch { model.reportCaptureError("The selected photo could not be staged safely."); return }
-                await model.preserveImportedFile(url, kind: .photo, mimeType: "image/jpeg")
-            }
-        }
-    }
-
-    private var audioPanel: some View {
-        VStack(spacing: 20) {
-            ZStack {
-                Circle().fill(LinearGradient(colors: [lifeLogPurple, lifeLogPink], startPoint: .topLeading, endPoint: .bottomTrailing)).frame(width: 94, height: 94)
-                Image(systemName: model.audio.isRecording ? "stop.fill" : "waveform").font(.system(size: 34, weight: .semibold))
-            }
-            Text(model.audio.isRecording ? model.audio.duration.formattedDuration : "Record audio")
-                .font(.title2.bold()).monospacedDigit()
-            if let active = model.activeClassCapture {
-                Label(active.courseName, systemImage: "graduationcap.fill")
-                    .font(.headline).foregroundStyle(lifeLogPurple)
-            }
-            Text(model.audio.isRecording ? "Safe on this iPhone · photos and notes here stay aligned to this recording" : "For a class, meeting, voice note, or anything worth hearing again")
-                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if let error = model.audio.lastError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
-            }
-            if model.audio.isRecording {
-                HStack(spacing: 12) {
-                    Button { model.audio.addBookmark() } label: { Label("Bookmark", systemImage: "bookmark.fill").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
-                    Button { Task {
-                        if model.activeClassCapture != nil { await model.finishClassCapture() }
-                        else { await model.audio.stop(); await model.refreshSnapshot() }
-                    } } label: { Text("Finish").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(lifeLogPink)
-                }
-            } else {
-                Button { Task { await model.audio.start() } } label: { Text("Record").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).tint(lifeLogPurple)
-            }
-        }
-        .padding(22).frame(maxWidth: .infinity)
-        .background(LinearGradient(colors: [lifeLogPurple.opacity(0.2), .white.opacity(0.04)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 28))
-    }
-
-    private var notePanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("What's on your mind?", systemImage: "text.cursor").font(.headline)
-            TextEditor(text: $note).focused($noteFocused).frame(minHeight: 90).scrollContentBackground(.hidden)
-                .padding(10).background(.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 14))
-            Button("Save note") {
-                let value = note
-                noteFocused = false
-                Task { if await model.saveNote(value) { note = "" } }
-            }
-                .buttonStyle(.borderedProminent).tint(lifeLogPurple).disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }.padding(18).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
-    }
-
-    private func captureButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { captureButtonLabel(title, icon: icon) }
-    }
-    private func captureButtonLabel(_ title: String, icon: String) -> some View {
-        VStack(spacing: 10) { Image(systemName: icon).font(.title2); Text(title).font(.caption.weight(.semibold)) }
-            .frame(maxWidth: .infinity).padding(.vertical, 20).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
-    }
-}
-
 struct QueueView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -1153,18 +835,21 @@ struct QueueView: View {
 
 
     private var connectionLabel: String {
-        if model.configurationStore.configuration.deviceAPIKey.isEmpty { return "Server not paired" }
-        return model.syncEngine.isOnline ? "Connected" : "Offline"
+        if model.configurationStore.configuration.deviceAPIKey.isEmpty && model.configurationStore.configuration.bearerToken.isEmpty {
+            return "Not connected · saved on this iPhone"
+        }
+        if model.syncEngine.lastError != nil { return "Upload needs attention" }
+        return model.syncEngine.isOnline ? "Network available" : "Offline"
     }
 
     private var connectionSymbol: String {
-        model.configurationStore.configuration.deviceAPIKey.isEmpty
-            ? "iphone.slash" : (model.syncEngine.isOnline ? "checkmark.icloud.fill" : "icloud.slash.fill")
+        model.syncEngine.lastError != nil ? "exclamationmark.icloud" : (model.syncEngine.isOnline ? "icloud" : "icloud.slash")
     }
 
     private var connectionColor: Color {
-        model.configurationStore.configuration.deviceAPIKey.isEmpty || !model.syncEngine.isOnline ? .orange : lifeLogGreen
+        model.syncEngine.lastError != nil || !model.syncEngine.isOnline ? .orange : .teal
     }
+
 }
 
 private struct QueueSignalRow: View {
@@ -1256,108 +941,6 @@ struct PrivacyView: View {
     }
 }
 
-struct SourcesView: View {
-    @EnvironmentObject private var model: AppModel
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button { Task { await model.enableAutomaticCollection() } } label: {
-                        HStack { VStack(alignment: .leading) { Text("Turn on LifeLog").font(.headline); Text("Then enable each signal you want once; collection remains automatic").font(.caption).foregroundStyle(.secondary) }; Spacer(); Image(systemName: "arrow.right.circle.fill").font(.title2).foregroundStyle(lifeLogPurple) }
-                    }
-                }
-                Section("Automatic signals") {
-                    ForEach(model.capabilities) { capability in
-                        let enabled = model.isCapabilityEnabled(capability.id)
-                        Button { Task { await model.toggleCapability(capability.id) } } label: { HStack(spacing: 13) {
-                            Image(systemName: capability.symbol).frame(width: 30).foregroundStyle(capability.state == .collecting ? lifeLogGreen : lifeLogPurple)
-                            VStack(alignment: .leading, spacing: 3) { Text(capability.name); Text(capability.detail).font(.caption).foregroundStyle(.secondary) }
-                            Spacer(); Text(enabled ? "On" : capability.state.rawValue).font(.caption2.weight(.semibold)).foregroundStyle(enabled ? lifeLogGreen : .secondary)
-                        }.padding(.vertical, 5) }
-                        .buttonStyle(.plain)
-                        .disabled(!model.canToggleCapability(capability.id))
-                    }
-                }
-                Section("Operating-system boundary") {
-                    Text("Sideloading removes App Store review, not iOS sandboxing. Background delivery is system-scheduled. Audio continues in the background only after an explicit recording begins. Screen Time data still requires Apple's Family Controls entitlement.").font(.caption).foregroundStyle(.secondary)
-                }
-            }.navigationTitle("Signals")
-        }
-    }
-}
-
-struct AssistantView: View {
-    @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var store: ConfigurationStore
-    @State private var input = ""
-    @State private var turns: [(role: String, content: String)] = []
-    @State private var thinking = false
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        if turns.isEmpty {
-                            ContentUnavailableView("Ask across your life", systemImage: "sparkles", description: Text("LifeLog retrieves relevant memories automatically and cites its evidence."))
-                                .padding(.top, 90)
-                        }
-                        ForEach(Array(turns.enumerated()), id: \.offset) { _, turn in
-                            HStack { if turn.role == "user" { Spacer(minLength: 40) }; Text(turn.content).textSelection(.enabled).padding(14).background(turn.role == "user" ? lifeLogPurple : .white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18)); if turn.role != "user" { Spacer(minLength: 25) } }
-                        }
-                        if thinking { ProgressView().padding() }
-                    }.padding()
-                }
-                HStack(spacing: 10) {
-                    TextField("Ask LifeLog anything…", text: $input, axis: .vertical).lineLimit(1...5).padding(12).background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
-                    Button { send() } label: { Image(systemName: "arrow.up").font(.headline).frame(width: 42, height: 42).background(lifeLogPurple, in: RoundedRectangle(cornerRadius: 15)) }.disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || thinking)
-                }.padding()
-            }.navigationTitle("Ask")
-        }
-    }
-
-    private func send() {
-        let question = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let history = turns.suffix(12).map { ["role": $0.role, "content": $0.content] }
-        turns.append(("user", question)); input = ""; thinking = true
-        Task {
-            do { turns.append(("assistant", try await LifeLogAPI(configuration: store.configuration).chat(message: question, history: history))) }
-            catch { turns.append(("assistant", error.localizedDescription)) }
-            thinking = false
-        }
-    }
-}
-
-struct SettingsView: View {
-    @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var store: ConfigurationStore
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("LifeLog server") {
-                    TextField("https://lifelog.example.com", text: $store.configuration.serverURL).textInputAutocapitalization(.never).keyboardType(.URL)
-                    SecureField("Device API key", text: $store.configuration.deviceAPIKey)
-                    SecureField("Account token for Assistant", text: $store.configuration.bearerToken)
-                    Toggle("Upload on cellular", isOn: $store.configuration.uploadOnCellular)
-                    Button("Test & sync") { Task { await model.syncEngine.syncNow(); await model.refreshSnapshot() } }
-                }
-                Section("Location detail") {
-                    Toggle("Precise background trails", isOn: $store.configuration.preciseLocationMode)
-                    Text("Off uses low-power visits and significant changes. On adds frequent GPS while iOS permits it and uses substantially more battery.").font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Storage") {
-                    LabeledContent("Signals", value: model.snapshot.totalSignalCount.formatted())
-                    LabeledContent("Files", value: model.snapshot.totalArtifactCount.formatted())
-                    LabeledContent("Waiting", value: model.snapshot.pendingCount.formatted())
-                }
-                Section { Button("Privacy & exclusions") { model.showingPrivacy = true }; Button("Upload queue") { model.showingQueue = true } }
-            }.navigationTitle("You")
-            .onChange(of: store.configuration.preciseLocationMode) { _, precise in
-                model.location.start(precise: precise)
-            }
-        }
-    }
-}
-
 struct DocumentScanner: UIViewControllerRepresentable {
     let completion: ([URL]) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1421,7 +1004,7 @@ private extension QueueState {
     }
 }
 
-private extension TimeInterval {
+extension TimeInterval {
     var formattedDuration: String {
         let total = Int(self)
         return String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)

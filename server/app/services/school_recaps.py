@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from app.core.config import settings
 from app.models.captures import Capture, CaptureArtifact, ProcessingJob
 from app.models.evidence import EvidenceSpan
 from app.models.files import ContentChunk, FileAttachment
@@ -58,6 +59,8 @@ async def maybe_generate_class_recap(session: AsyncSession, capture: Capture | N
     )
     if not attachments or any(item.processing_status != "ready" for item in attachments):
         return False
+    if settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+        return await project_shared_class_recap(session, capture=capture, meeting=meeting)
     input_version = len(attachments) * 100_000 + sum(
         (index + 1) * item.processing_version for index, item in enumerate(attachments)
     )
@@ -295,3 +298,72 @@ async def generate_class_recap(
         output_refs={"memory_summary_id": str(summary.id), "point_count": len(observations)},
     )
     return summary
+
+
+async def project_shared_class_recap(
+    session: AsyncSession, *, capture: Capture, meeting: ClassMeeting,
+) -> bool:
+    """Render existing grounded memory as a School view; perform no second AI pass."""
+    from app.models.intelligence import MemoryReading
+    from app.services.context import copy_context, copy_policy, lineage_permits
+    from app.services.derivations import fingerprint
+    from app.services.memory_dependencies import depend
+
+    readings = (await session.execute(select(MemoryReading).where(
+        MemoryReading.owner_user_id == capture.user_id, MemoryReading.capture_id == capture.id,
+        MemoryReading.status == "completed", MemoryReading.is_superseded == False,
+    ).order_by(MemoryReading.created_at))).scalars().all()
+    points, refs, retained = [], [], []
+    for reading in readings:
+        if not await lineage_permits(session, capture.user_id, "memory_reading", reading.id, None, processing=True):
+            continue
+        span = await session.get(EvidenceSpan, reading.evidence_span_id) if reading.evidence_span_id else None
+        if span is None:
+            continue
+        for observation in reading.observations:
+            quote = observation.get("quote") or ""
+            if not observation.get("grounding_exact") or quote not in span.text:
+                continue
+            points.append({"statement": observation["statement"], "evidence_span_id": str(span.id),
+                           "evidence_quote": quote, "reading_id": str(reading.id)})
+            refs.append({"evidence_span_id": str(span.id), "page_number": span.page_number,
+                         "start_seconds": span.start_seconds, "end_seconds": span.end_seconds,
+                         "speaker_label": span.speaker_label, "locator": span.locator})
+        retained.append(reading)
+    if not points:
+        return False  # Interpretation may still be pending; its completion calls this again.
+    key = fingerprint({"processor": "school.shared_recap.v1", "meeting": str(meeting.id), "points": points})
+    summary = await session.scalar(select(MemorySummary).where(
+        MemorySummary.owner_user_id == capture.user_id, MemorySummary.derivation_key == key,
+    ))
+    if summary is None:
+        summary = MemorySummary(owner_user_id=capture.user_id, scope_type="class_meeting", scope_id=meeting.id,
+            period_from=meeting.actual_start_at or meeting.scheduled_start_at,
+            period_until=meeting.actual_end_at or meeting.scheduled_end_at,
+            summary_text="\n".join(f"• {point['statement']}" for point in points[:100]),
+            observations=points[:100], evidence_refs=refs[:100], dependency_hash=key, derivation_key=key,
+            coverage={"point_count": min(100, len(points)), "available_points": len(points),
+                      "basis": "shared_grounded_memory", "semantic_completeness": "unverified"})
+        session.add(summary)
+        await session.flush()
+        previous = (await session.execute(select(MemorySummary).where(
+            MemorySummary.owner_user_id == capture.user_id, MemorySummary.scope_type == "class_meeting",
+            MemorySummary.scope_id == meeting.id, MemorySummary.id != summary.id,
+            MemorySummary.is_superseded == False,
+        ))).scalars().all()
+        for prior in previous:
+            prior.is_superseded, prior.superseded_by = True, summary.id
+            session.add(prior)
+        for reading in retained:
+            await depend(session, capture.user_id, "memory_reading", reading.id, "memory_summary", summary.id)
+        await copy_context(session, from_type="capture", from_id=capture.id,
+                           to_type="memory_summary", to_id=summary.id)
+        await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
+                          to_type="memory_summary", to_id=summary.id)
+        await upsert_search_document(session, source_type="memory_summary", source_id=summary.id,
+            title="Class recap", content=summary.summary_text, occurred_at=summary.period_from,
+            metadata={"owner_user_id": str(capture.user_id), "basis": "shared_grounded_memory"})
+    meeting.summary_id = summary.id
+    session.add(meeting)
+    await session.flush()
+    return True

@@ -109,9 +109,11 @@ private struct UploadSessionResponse: Decodable {
 
 struct LifeLogAPI: Sendable {
     let configuration: ClientConfiguration
+    let session: URLSession
 
-    private var baseURL: URL? {
-        URL(string: configuration.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    init(configuration: ClientConfiguration, session: URLSession = .shared) {
+        self.configuration = configuration
+        self.session = session
     }
 
     func send(_ signals: [BufferedSignal]) async throws {
@@ -583,24 +585,25 @@ struct LifeLogAPI: Sendable {
         return value
     }
 
-    private var decoder: JSONDecoder {
-        let value = JSONDecoder()
-        value.dateDecodingStrategy = .iso8601
-        return value
-    }
+    private var decoder: JSONDecoder { LifeLogDates.decoder }
 
     private func request(path: String, method: String) throws -> URLRequest {
-        guard let url = baseURL?.appending(path: path) else { throw APIError.invalidServerURL }
+        let url = try LifeLogEndpoints.url(base: configuration.serverURL, path: path)
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 60
-        request.setValue(configuration.deviceAPIKey, forHTTPHeaderField: "X-API-Key")
+        if !configuration.deviceAPIKey.isEmpty {
+            request.setValue(configuration.deviceAPIKey, forHTTPHeaderField: "X-API-Key")
+        }
+        if !configuration.bearerToken.isEmpty {
+            request.setValue("Bearer \(configuration.bearerToken)", forHTTPHeaderField: "Authorization")
+        }
         return request
     }
 
     private func authenticatedRequest(path: String, method: String) throws -> URLRequest {
         guard !configuration.bearerToken.isEmpty else {
-            throw APIError.message("Add an account token in Settings to use School.")
+            throw APIError.message("Sign in to your LifeLog account to continue.")
         }
         var value = try request(path: path, method: method)
         value.setValue("Bearer \(configuration.bearerToken)", forHTTPHeaderField: "Authorization")
@@ -615,13 +618,15 @@ struct LifeLogAPI: Sendable {
     }
 
     private func perform(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 410 {
             throw APIError.erasedCapture
         }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "Server rejected the request."
-            throw APIError.message(message)
+        guard let http = response as? HTTPURLResponse else { throw APIError.message("LifeLog did not return a response.") }
+        if http.statusCode == 401 { throw APIError.unauthenticated }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+            throw APIError.message(detail ?? "LifeLog couldn't complete this request (\(http.statusCode)). Try again.")
         }
         return data
     }
@@ -638,12 +643,14 @@ struct LifeLogAPI: Sendable {
 
 enum APIError: LocalizedError {
     case invalidServerURL
+    case unauthenticated
     case integrityMismatch
     case erasedCapture
     case message(String)
 
     var errorDescription: String? {
         switch self {
+        case .unauthenticated: "Your session has expired. Sign in again; your captures remain saved on this iPhone."
         case .invalidServerURL: "The LifeLog server URL is invalid."
         case .integrityMismatch: "The server copy did not match the encrypted local original. Upload stopped safely."
         case .erasedCapture: "This capture was deleted on the server."
@@ -656,4 +663,140 @@ struct UploadState: Sendable {
     let receivedBytes: Int64
     let status: String
     let contentHash: String?
+}
+
+/// Construct paths and query items separately; '?' must never become part of a path.
+enum LifeLogEndpoints {
+    static func url(base: String, path: String, query: [URLQueryItem] = []) throws -> URL {
+        guard var components = URLComponents(string: base.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+              components.host?.isEmpty == false, components.user == nil, components.password == nil,
+              let relative = URLComponents(string: path), relative.host == nil else { throw APIError.invalidServerURL }
+        components.path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .split(separator: "/").map(String.init).reduce("") { $0 + "/" + $1 }
+            + "/" + relative.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.queryItems = (relative.queryItems ?? []) + query
+        if components.queryItems?.isEmpty == true { components.queryItems = nil }
+        components.fragment = nil
+        guard let result = components.url else { throw APIError.invalidServerURL }
+        return result
+    }
+}
+
+extension LifeLogAPI {
+    func read<T: Decodable>(_ path: String, query: [URLQueryItem] = [], account: Bool = true) async throws -> T {
+        let url = try LifeLogEndpoints.url(base: configuration.serverURL, path: path, query: query)
+        var value = try account ? authenticatedRequest(path: path, method: "GET") : request(path: path, method: "GET")
+        value.url = url
+        return try decoder.decode(T.self, from: try await perform(value))
+    }
+
+    func signIn(username: String, password: String) async throws -> AccountTokens {
+        var value = try request(path: "/api/v1/token", method: "POST")
+        value.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        var form = URLComponents()
+        form.queryItems = [URLQueryItem(name: "username", value: username), URLQueryItem(name: "password", value: password)]
+        // '+' in form encoding means a space, including inside passwords.
+        value.httpBody = form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B").data(using: .utf8)
+        return try decoder.decode(AccountTokens.self, from: try await perform(value))
+    }
+
+    func renewSession() async throws -> AccountTokens {
+        struct Body: Encodable { let refresh_token: String }
+        return try decoder.decode(AccountTokens.self, from: try await perform(
+            request(path: "/api/v1/token/refresh", method: "POST", body: Body(refresh_token: configuration.refreshToken))))
+    }
+
+    func account() async throws -> LifeLogAccount { try await read("/api/v1/me") }
+    func savedCaptures() async throws -> [SavedCapture] {
+        try await read("/api/v1/captures", query: [.init(name: "limit", value: "100")], account: false)
+    }
+    func savedCapture(_ id: UUID) async throws -> SavedCaptureDetail {
+        var detail: SavedCaptureDetail = try await read("/api/v1/captures/\(id)", account: false)
+        detail.capture.processing = detail.processing
+        return detail
+    }
+    func workOverview() async throws -> WorkOverview { try await read("/api/v1/workload") }
+    func lifeAreas() async throws -> [LifeAreaLens] { try await read("/api/v1/life-areas") }
+    func dayUsage(_ day: Date) async throws -> ProcessingDay {
+        try await read("/api/v1/intelligence/day", query: [.init(name: "day", value: LifeLogDates.localDay(day)),
+                                                      .init(name: "timezone", value: TimeZone.current.identifier)])
+    }
+    func recordedDay(_ day: Date, cursor: String? = nil, area: UUID? = nil) async throws -> RecordedPage {
+        let start = Calendar.current.startOfDay(for: day)
+        let end = Calendar.current.date(byAdding: .day, value: 1, to: start)!
+        let formatter = ISO8601DateFormatter()
+        var query = [URLQueryItem(name: "start_at", value: formatter.string(from: start)),
+                     URLQueryItem(name: "end_at", value: formatter.string(from: end)), .init(name: "limit", value: "100")]
+        if let cursor { query.append(.init(name: "cursor", value: cursor)) }
+        if let area { query.append(.init(name: "area_id", value: area.uuidString)) }
+        return try await read("/api/v1/history", query: query)
+    }
+    func interpretedDay(_ day: Date, area: UUID? = nil, offset: Int = 0) async throws -> [InterpretedMoment] {
+        var query = [URLQueryItem(name: "logical_date", value: LifeLogDates.localDay(day)),
+                     .init(name: "limit", value: "50"), .init(name: "offset", value: String(offset))]
+        if let area { query.append(.init(name: "area_id", value: area.uuidString)) }
+        return try await read("/api/v1/timeline", query: query)
+    }
+    func recall(_ query: String, area: UUID? = nil) async throws -> RecallResult {
+        var items = [URLQueryItem(name: "q", value: query), .init(name: "limit", value: "30"),
+                     .init(name: "include_graph", value: "false")]
+        if let area { items.append(.init(name: "life_area_id", value: area.uuidString)) }
+        return try await read("/api/v1/search", query: items)
+    }
+    func conversations() async throws -> [SavedConversation] { try await read("/api/v1/assistant/conversations") }
+    func conversation(_ id: UUID) async throws -> [ConversationMessage] {
+        try await read("/api/v1/assistant/conversations/\(id)")
+    }
+    func ask(_ message: String, conversation: UUID?, area: UUID?, requestID: String, memoryMode: String) async throws -> AssistantReply {
+        struct Body: Encodable {
+            let message: String
+            let conversation_id: UUID?
+            let life_area_id: UUID?
+            let request_id: String
+            let memory_mode: String
+            let timezone: String
+        }
+        var value = try authenticatedRequest(path: "/api/v1/ai/chat", method: "POST")
+        value.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        value.timeoutInterval = 120
+        value.httpBody = try encoder.encode(Body(message: message, conversation_id: conversation, life_area_id: area,
+                                               request_id: requestID, memory_mode: memoryMode, timezone: TimeZone.current.identifier))
+        return try decoder.decode(AssistantReply.self, from: try await perform(value))
+    }
+    func filePassages(_ id: UUID) async throws -> [ExtractedPassage] { try await read("/api/v1/files/\(id)/content") }
+    func fileDownload(_ id: UUID, filename: String) async throws -> URL {
+        let value = try authenticatedRequest(path: "/api/v1/files/\(id)/download", method: "GET")
+        let (temporary, response) = try await session.download(for: value)
+        guard let http = response as? HTTPURLResponse else { throw APIError.message("Original file is unavailable.") }
+        if http.statusCode == 401 { throw APIError.unauthenticated }
+        guard (200..<300).contains(http.statusCode) else { throw APIError.message("The original couldn't be downloaded. Try again.") }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = URL(fileURLWithPath: filename).lastPathComponent
+        let url = folder.appendingPathComponent(["", ".", ".."].contains(name) ? "original" : name)
+        do {
+            try FileManager.default.moveItem(at: temporary, to: url)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+            return url
+        } catch { try? FileManager.default.removeItem(at: folder); throw error }
+    }
+    func recordOutcome(_ id: UUID, state: String) async throws {
+        struct Body: Encodable { let state: String }
+        _ = try await perform(request(path: "/api/v1/commitments/\(id)/outcome", method: "POST", body: Body(state: state)))
+    }
+}
+
+
+extension LifeLogAPI {
+    func createLifeArea(_ name: String) async throws {
+        struct Body: Encodable { let name: String }
+        var value = try authenticatedRequest(path: "/api/v1/life-areas", method: "POST")
+        value.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        value.httpBody = try encoder.encode(Body(name: name))
+        _ = try await perform(value)
+    }
+    func validateDeviceKey() async throws {
+        let _: WireValue = try await read("/api/v1/client/identity")
+    }
 }

@@ -30,7 +30,10 @@ def plan_query(question: str) -> QueryPlan:
     intents: list[QueryIntent] = []
     if re.search(r"\b(how much|total|average|compare|trend|change|over the past)\b", text):
         intents.append(QueryIntent.AGGREGATE)
-    if re.search(r"\b(deadline|due|assignment|plan|schedule|conflict|what should i do)\b", text):
+    current_work = bool(re.search(
+        r"\bwhat (?:do i (?:still )?(?:need|have) to do|should i (?:do|work on))\b", text,
+    ))
+    if current_work or re.search(r"\b(deadline|due|assignment|plan|schedule|conflict|what should i do)\b", text):
         intents.append(QueryIntent.COMMITMENT)
     if re.search(r"\b(last|yesterday|today|week|month|when|between|during|on monday|on tuesday)\b", text):
         intents.append(QueryIntent.TEMPORAL)
@@ -46,6 +49,8 @@ def plan_query(question: str) -> QueryPlan:
         intents.append(QueryIntent.DIRECT_EVIDENCE)
     intents = list(dict.fromkeys(intents))
     steps = ["hybrid_recall"]
+    if current_work and set(intents) <= {QueryIntent.COMMITMENT, QueryIntent.TEMPORAL, QueryIntent.REFLECTIVE}:
+        steps.append("current_work")
     if QueryIntent.TEMPORAL in intents:
         steps.append("time_filtered_evidence")
     if QueryIntent.ENTITY_GRAPH in intents:

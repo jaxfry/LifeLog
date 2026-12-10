@@ -104,6 +104,9 @@ async def ingest_log(
         device_id=device_id,
         source_connection_id=source_connection_id,
     )
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, owner_user_id)
 
     statement = select(RawLog).where(RawLog.ingest_key == ingest_key)
     result = await session.execute(statement)
@@ -144,6 +147,8 @@ async def ingest_log(
             await session.commit()
 
     if existing:
+        await ensure_normalization_intent(session, existing)
+        await session.commit()
         return existing, False
 
     source_record = None
@@ -185,6 +190,20 @@ async def ingest_log(
     session.add(raw_log)
 
     try:
+        await session.flush()
+        if source_connection_id is not None and owner_user_id is not None:
+            from app.services.context import copy_context, copy_policy
+            from app.services.memory_dependencies import depend
+
+            await copy_context(session, from_type="source_connection", from_id=source_connection_id,
+                               to_type="raw_log", to_id=raw_log.id)
+            await copy_policy(session, user_id=owner_user_id, from_type="source_connection",
+                              from_id=source_connection_id, to_type="raw_log", to_id=raw_log.id)
+            if source_record is not None:
+                await copy_policy(session, user_id=owner_user_id, from_type="source_connection",
+                    from_id=source_connection_id, to_type="source_record", to_id=source_record.id)
+                await depend(session, owner_user_id, "source_record", source_record.id, "raw_log", raw_log.id)
+        await ensure_normalization_intent(session, raw_log)
         await session.commit()
         await session.refresh(raw_log)
         if source_record is not None:
@@ -201,8 +220,28 @@ async def ingest_log(
         result = await session.execute(statement)
         existing = result.scalars().first()
         if existing:
+            await ensure_normalization_intent(session, existing)
+            await session.commit()
             return existing, False
         raise
+
+
+async def ensure_normalization_intent(session: AsyncSession, raw_log: RawLog) -> None:
+    from app.models.captures import ProcessingJob
+    from app.services.workflows import queue_processing_job
+
+    if raw_log.processing_status == "done":
+        return
+    job = (await session.execute(select(ProcessingJob).where(
+        ProcessingJob.target_type == "raw_log", ProcessingJob.target_id == raw_log.id,
+        ProcessingJob.stage == "normalization",
+    ))).scalars().first()
+    if job is None:
+        job = ProcessingJob(target_type="raw_log", target_id=raw_log.id, stage="normalization",
+                            processor=f"extension:{raw_log.extension_id}")
+        session.add(job)
+        await session.flush()
+    await queue_processing_job(session, job)
 
 
 async def _resolve_owner(

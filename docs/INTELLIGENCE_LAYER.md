@@ -2,13 +2,26 @@
 
 ## Status
 
-This document is the normative design for LifeLog intelligence. The first
-implementation phase covers the interactive assistant only. Autonomous or
-scheduled background intelligence is deliberately deferred until the
-interactive harness, evaluation suite, cost controls, and reconciliation
-semantics have proved reliable.
+This document is the normative design for LifeLog intelligence. The interactive
+assistant remains read-only apart from its explicitly authorized investigation
+capability. A bounded background interpretation mode now uses Pydantic AI with
+Core's evidence, claim, timeline, commitment and review services. It is enabled
+by `INCREMENTAL_INTELLIGENCE_ENABLED`; disabling it retains the legacy reader and
+session-timeline paths. See [INCREMENTAL_INTELLIGENCE.md](INCREMENTAL_INTELLIGENCE.md)
+for the tested contract, cost measurements, and remaining limitations.
 
 ## Governing principles
+
+The concrete product contract for rambling capture, unfinished subjects, useful
+unknowns, and contextual investigation is [SITUATIONAL_MEMORY.md](SITUATIONAL_MEMORY.md).
+It distinguishes the implemented reading/inspection foundation from the remaining
+identity, temporal-state, and external-research milestones.
+
+The subsequent [connected intelligence increment](CONNECTED_INTELLIGENCE.md)
+adds bounded longitudinal synthesis, reviewable contextual identity, cross-batch
+day episodes and quoted text investigation. Source research can run in bounded
+scheduled sweeps only when a connection explicitly opts into background lookup.
+It still cannot execute external actions or infer permission from source text.
 
 1. LifeLog's evidence stores and deterministic services are authoritative. A
    model may interpret evidence and propose changes; it is never a shadow
@@ -25,6 +38,14 @@ semantics have proved reliable.
    Interactive investigation is read-only by default.
 
 ## Interactive assistant
+
+The bounded contextual-investigation increment is recorded in
+[CONTINUITY_MILESTONE.md](CONTINUITY_MILESTONE.md). The explicitly authorized
+`investigate_information_gap` tool may retain retrieved evidence through Core's
+validated evidence/claim services. It cannot mutate commitments, plans, source
+systems, or permissions. Other assistant tools remain read-only. This narrow
+evidence-write boundary permits only the separately opted-in bounded source
+lookups described in the connected intelligence contract, not general autonomy.
 
 The assistant uses a bounded iterative tool loop rather than a fixed context
 dump or one-shot tool planner:
@@ -84,42 +105,36 @@ general. Preservation and lexical indexing do not depend on model readiness.
 Fallbacks, timeouts, short circuit breaking, owner-scoped usage, cache-version
 keys, and an optional daily owner budget bound interactive and enrichment work.
 
-## Deferred background intelligence
+## Incremental background interpretation
 
-There is no free-running agent that browses the user's life or invents work.
-Future background intelligence, if enabled, will be a sparse layer on top of a
-deterministic reconciliation engine.
+Authorized source events, preserved notes and extracted artifact evidence record
+coalesced `DirtyScope` intents in their existing database transactions. Redis is
+only transport. The outbox dispatcher queues mature scopes as leased processing
+jobs; no source arrival synchronously waits for an agent. Batches are bounded by
+owner, privacy scope and event-time hour. Repeated mechanically equivalent watcher
+signals can reuse the latest interpretation gate within that window. Original
+samples and occurrence times remain available independently of model processing.
 
-LifeLog assumes permanently asynchronous arrival. Records distinguish when an
-observation occurred, when a source observed it, and when the server received
-it. Late evidence marks bounded time/entity windows dirty. It does not trigger
-an immediate model call.
+A Pydantic AI run receives bounded evidence and relevant authorized prior readings.
+It may search shared memory, inspect situations, inspect a previous reading, or
+retrieve an exact span. Its typed output proposes grounded observations and
+provisional activities. Core validates ownership, current disclosure policy,
+quotes, references, authority and task transitions. Explicit user obligations use
+the existing action policy; obligations from third-party sources require Inbox
+confirmation. Advertisements do not authorize attendance tasks. No tool grants
+SQL, shell access, credentials, arbitrary source mutation or external research.
 
-Immediate work remains deterministic: preservation, hashing, deduplication,
-normalization, indexing, explicit-context propagation, structured mappings,
-coverage tracking, dependency invalidation, and batching. Dirty windows
-accumulate until a quiet period, user request, consequential change, or other
-materiality rule justifies synthesis.
+Long inputs are fragmented into reusable exact evidence spans. Work outside a
+run's context budget is explicitly retained and scheduled. Monthly optional
+ceilings defer preserved work; exhausted run limits leave inspectable failed jobs
+with pending sources rather than repeating unbounded investigations. Traces are
+dependency-linked and withdrawn when their source evidence is excluded or erased.
 
-Derived episodes and summaries are versioned projections with evidence
-dependency fingerprints. Late data can supersede them without mutating source
-truth. An information-delta gate compares new evidence, changed structured
-fields, affected identities, temporal coverage, and the prior dependency hash.
-Equivalent inputs reuse the existing result.
-
-An AI background run will require all of the following:
-
-- a typed trigger and concrete purpose;
-- an owner, privacy scope, and idempotency key;
-- material new information;
-- a permitted tool set and read/write policy;
-- request, token, cost, concurrency, and time budgets;
-- an inspectable evidence set and stopping condition.
-
-Likely future run types include capture assimilation, episode reconciliation,
-commitment revision review, progress investigation, replanning, and daily or
-weekly consolidation. These are event-driven or scheduled bounded workflows,
-not continuous autonomous thought.
+Immediate interpretation, targeted consolidation and reflection use the same
+runtime and evidence contract. Consolidation/reflection can be explicitly requested
+through `/api/v1/intelligence/reconsider`. Automatic long-term semantic reflection
+is not scheduled. Existing periodic consolidation remains deterministic and does
+not recursively invoke the agent on its own output.
 
 ## Cost hierarchy
 
@@ -145,7 +160,7 @@ generic harness capabilities where they are useful. LifeLog owns the domain
 run contract, tools, memory, policy, evidence ledger, and evaluations. Generic
 agent memory must never replace the provenance-backed LifeLog memory graph.
 
-Durable background execution is intentionally not selected or installed in the
-interactive phase. A Postgres-backed workflow system such as DBOS may be
-evaluated later behind the LifeLog run contract; adopting it must not authorize
-background autonomy.
+Durability currently uses LifeLog's PostgreSQL jobs, transactional outbox and
+ARQ leases. A crash retries a bounded invocation; model calls do not yet have
+step-level durable replay. Pydantic AI's DBOS integration is a possible later
+addition for long-running investigations, not a prerequisite for this loop.

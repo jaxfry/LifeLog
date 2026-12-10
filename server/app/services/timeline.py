@@ -26,6 +26,12 @@ async def generate_timeline_for_session(
     db_session: AsyncSession,
     session_obj: Session,
 ) -> TimelineEntry | None:
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.context import target_visible
+    from app.services.memory_dependencies import depend, invalidate, reset_inputs
+
+    owner = session_obj.owner_user_id
+    await lock_memory(db_session, owner)
     claimed = (
         await db_session.execute(
             update(Session)
@@ -42,6 +48,7 @@ async def generate_timeline_for_session(
         await db_session.rollback()
         return None
     await db_session.commit()
+    await lock_memory(db_session, owner)
     session_obj = await db_session.get(Session, session_obj.id)
     if session_obj is None:
         return None
@@ -56,6 +63,10 @@ async def generate_timeline_for_session(
     result = await db_session.execute(events_stmt)
     event_rows = result.all()
     events = [event for event, _timezone in event_rows]
+    if owner is not None:
+        events = [event for event in events if await target_visible(
+            db_session, user_id=owner, target_type="event", target_id=event.id, area_id=None,
+        )]
     event_timezones = {
         event.id: timezone or "UTC" for event, timezone in event_rows
     }
@@ -69,6 +80,10 @@ async def generate_timeline_for_session(
     timeline_timezone = Counter(event_timezones.values()).most_common(1)[0][0]
 
     events_text, evidence_map = _build_evidence_bundle(events, event_timezones)
+    from app.services.memory_dependencies import invalidate_day
+
+    if session_obj.logical_date:
+        await invalidate_day(db_session, owner, session_obj.logical_date)
     template = await get_prompt(db_session, "timeline_generation")
     if not template:
         logger.error("No timeline_generation prompt found")
@@ -155,7 +170,12 @@ only in evidence_refs, never in title or summary. Return JSON only.
         if row.get("owner_user_id") is not None
     }
     owner_user_id = owners.pop() if len(owners) == 1 else None
-    entry = TimelineEntry(
+    entry = (await db_session.execute(select(TimelineEntry).where(
+        TimelineEntry.session_id == session_obj.id,
+    ))).scalar_one_or_none()
+    if entry is not None and owner is not None:
+        await invalidate(db_session, owner, {("timeline", entry.id)})
+    replacement = TimelineEntry(
         owner_user_id=session_obj.owner_user_id,
         session_id=session_obj.id,
         start_time=session_obj.start_time,
@@ -170,8 +190,14 @@ only in evidence_refs, never in title or summary. Return JSON only.
         logical_date=session_obj.logical_date,
         timezone=timeline_timezone,
     )
+    if entry is None:
+        entry = replacement
+    else:
+        for key, value in replacement.model_dump(exclude={"id", "created_at"}).items():
+            setattr(entry, key, value)
     db_session.add(entry)
     await db_session.flush()
+    await reset_inputs(db_session, owner, "timeline", entry.id)
     await upsert_search_document(
         db_session,
         source_type="timeline",
@@ -185,6 +211,7 @@ only in evidence_refs, never in title or summary. Return JSON only.
             "tags": entry.tags or [],
             "evidence_event_ids": evidence_ids,
             "confidence": entry.confidence,
+            "input_fingerprint": event_fingerprint([event for event, _ in event_rows]),
             "owner_user_id": (
                 str(session_obj.owner_user_id)
                 if session_obj.owner_user_id is not None
@@ -192,6 +219,8 @@ only in evidence_refs, never in title or summary. Return JSON only.
             ),
         },
     )
+    for event in events:
+        await depend(db_session, owner, "event", event.id, "timeline", entry.id)
 
     await _persist_concepts(
         db_session,
@@ -211,6 +240,12 @@ only in evidence_refs, never in title or summary. Return JSON only.
         session_obj.id,
     )
     return entry
+
+
+def event_fingerprint(events: list[Event]) -> str:
+    return hashlib.sha256(json.dumps(sorted(
+        (str(event.id), event.processing_version, event.is_superseded) for event in events
+    )).encode()).hexdigest()
 
 
 async def process_pending_sessions(

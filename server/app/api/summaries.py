@@ -8,6 +8,8 @@ from app.core.database import get_session
 from app.core.dependencies import Pagination, get_current_user
 from app.models.auth import User
 from app.models.processing import DailySummary
+from app.models.retrieval import SearchDocument
+from app.services.context import disclosure_clause, target_visible
 
 router = APIRouter()
 
@@ -27,7 +29,9 @@ async def list_chapters(
     are not a separate source of truth or table.
     """
     statement = select(DailySummary).where(
-        DailySummary.owner_user_id == current_user.id
+        DailySummary.owner_user_id == current_user.id,
+        DailySummary.status == "completed",
+        disclosure_clause(current_user.id, "daily_summary", DailySummary.id, None),
     )
     if start_date:
         statement = statement.where(DailySummary.logical_date >= start_date[:10])
@@ -74,9 +78,17 @@ async def get_daily_summary(
             )
         )
     ).scalar_one_or_none()
-    if not summary:
+    if not summary or summary.status != "completed" or not await target_visible(
+        db_session, user_id=current_user.id, target_type="daily_summary", target_id=summary.id, area_id=None,
+    ):
         raise HTTPException(status_code=404, detail="Daily summary not found")
-    return summary
+    indexed = (await db_session.execute(select(SearchDocument).where(
+        SearchDocument.source_type == "daily_summary", SearchDocument.source_id == summary.id,
+        SearchDocument.is_superseded == False,
+    ))).scalars().first()
+    metadata = indexed.metadata_ if indexed else {}
+    return {**summary.model_dump(), "episodes": metadata.get("episodes", []),
+            "coverage": metadata.get("coverage", {})}
 
 
 @router.get("/summaries")
@@ -88,7 +100,9 @@ async def list_daily_summaries(
     db_session: AsyncSession = Depends(get_session),
 ):
     statement = select(DailySummary).where(
-        DailySummary.owner_user_id == current_user.id
+        DailySummary.owner_user_id == current_user.id,
+        DailySummary.status == "completed",
+        disclosure_clause(current_user.id, "daily_summary", DailySummary.id, None),
     )
 
     if start_date:

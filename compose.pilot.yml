@@ -1,0 +1,78 @@
+name: lifelog-pilot
+
+x-app: &app
+  build: ./server
+  image: lifelog-pilot-app:local
+  env_file: ./.pilot/config.env
+  volumes:
+    - ./.pilot/storage:/app/storage
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: lifelog
+      POSTGRES_PASSWORD: ${PILOT_DB_PASSWORD:?Pilot configuration required}
+      POSTGRES_DB: lifelog_pilot
+    volumes:
+      - pilot_postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U lifelog -d lifelog_pilot"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7
+    command: [redis-server, --appendonly, "yes", --appendfsync, everysec]
+    volumes:
+      - pilot_redis:/data
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *app
+    restart: "no"
+    command: [uv, run, --no-project, alembic, upgrade, head]
+    depends_on:
+      db: {condition: service_healthy}
+  server:
+    <<: *app
+    command: [uv, run, --no-project, uvicorn, app.main:app, --host, 0.0.0.0, --port, "8000"]
+    # Published on the LAN so the iPhone (and any browser on the network) can
+    # reach the API directly. Keep this pilot off untrusted networks.
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, uv, run, --no-project, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  worker:
+    <<: *app
+    command: [uv, run, --no-project, arq, app.workers.main.WorkerSettings]
+    depends_on:
+      server: {condition: service_healthy}
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile.pilot
+    ports:
+      - "18080:80"
+    depends_on:
+      server: {condition: service_healthy}
+    restart: unless-stopped
+
+volumes:
+  pilot_postgres:
+  pilot_redis:

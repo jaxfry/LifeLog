@@ -77,8 +77,12 @@ final class SyncEngine: ObservableObject {
             return
         }
         let configuration = configurationStore.configuration
-        guard !configuration.deviceAPIKey.isEmpty else { return }
+        guard !configuration.deviceAPIKey.isEmpty || !configuration.bearerToken.isEmpty else { return }
         guard configuration.uploadOnCellular || !isExpensiveNetwork else { return }
+        guard await vault.permitsAccount(configuration.accountScope) else {
+            lastError = VaultError.differentAccount.localizedDescription
+            return
+        }
         isSyncing = true
         defer {
             isSyncing = false
@@ -88,8 +92,13 @@ final class SyncEngine: ObservableObject {
             }
         }
         let api = LifeLogAPI(configuration: configuration)
+        if !configuration.deviceAPIKey.isEmpty && !configuration.bearerToken.isEmpty {
+            do { try await api.validateDeviceKey() }
+            catch { lastError = error.localizedDescription; return }
+        }
 
-        let signals = await vault.pendingSignals(limit: 100)
+        let pending = await vault.pendingSignals(limit: 100)
+        let signals = pending.filter { !configuration.deviceAPIKey.isEmpty || $0.kind == .note }
         guard !Task.isCancelled else { return }
         if !signals.isEmpty {
             do {

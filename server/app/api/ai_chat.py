@@ -36,6 +36,7 @@ class ChatRequest(BaseModel):
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
     timezone: str = Field(default="UTC", min_length=1, max_length=100)
+    memory_mode: Literal["contribute", "private"] = "contribute"
     # Compatibility only. The assistant deliberately has no fixed context window.
     context_days: int | None = Field(default=None, ge=1, le=3650, deprecated=True)
 
@@ -46,6 +47,7 @@ class ChatResponse(BaseModel):
     citations: list[dict] = Field(default_factory=list)
     retrieval: dict = Field(default_factory=dict)
     conversation_id: uuid.UUID | None = None
+    conversation_memory_mode: Literal["contribute", "private"] | None = None
 
 
 @router.post("/chat", response_model=ChatResponse)
@@ -65,7 +67,7 @@ async def chat_with_ai(
             conversation, turn, cached = await begin_turn(
                 db_session, owner_user_id=current_user.id, area_id=request.life_area_id,
                 conversation_id=request.conversation_id, request_id=request.request_id or uuid.uuid4().hex,
-                message=request.message,
+                message=request.message, timezone=request.timezone, memory_mode=request.memory_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -78,18 +80,23 @@ async def chat_with_ai(
         turn_id, conversation_id = turn.id, conversation.id
         attempt_token = turn.result.get("attempt_token")
         await db_session.commit()
+        from app.services.usage_accounting import capture_usage, restore_usage
+
+        usage_records = []
         try:
-            result = await run_interactive_assistant(
-                session=db_session,
-                user_id=current_user.id,
-                area_id=request.life_area_id,
-                scope_name=area.name if area else "Whole life",
-                timezone=request.timezone,
-                history=history,
-                message=request.message,
-            )
+            with capture_usage() as usage_records:
+                result = await run_interactive_assistant(
+                    session=db_session,
+                    user_id=current_user.id,
+                    area_id=request.life_area_id,
+                    scope_name=area.name if area else "Whole life",
+                    timezone=request.timezone,
+                    history=history,
+                    message=request.message,
+                )
         except Exception as exc:
             await db_session.rollback()
+            await restore_usage(db_session, usage_records)
             stored_turn = await db_session.get(ConversationTurn, turn_id)
             if stored_turn is not None and stored_turn.result.get("attempt_token") == attempt_token:
                 stored_turn.status = "failed"
@@ -103,11 +110,14 @@ async def chat_with_ai(
             context_used=bool(result.citations),
             citations=result.citations,
             conversation_id=conversation_id,
+            conversation_memory_mode=conversation.memory_mode,
             retrieval={
                 "scope": area.name if area else "Whole life",
                 "time_scope": "chosen by assistant from the question",
                 "mode": "agentic hybrid" if semantic_enabled else "agentic lexical",
                 "evidence_count": len(result.citations),
+                "incomplete": result.incomplete,
+                "limitation": result.limitation,
                 "tools_used": result.tools_used,
                 "usage": result.usage,
             },

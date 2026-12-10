@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "LifeLog Browser Companion",
+  "version": "0.2.0",
+  "description": "Connect active browsing context to your local LifeLog menu bar client.",
+  "permissions": ["tabs", "storage", "webNavigation", "alarms"],
+  "host_permissions": ["http://127.0.0.1:47831/*"],
+  "background": {"service_worker": "background.js"},
+  "options_ui": {"page": "options.html", "open_in_tab": true},
+  "action": {"default_title": "LifeLog — configure browser connection"},
+  "incognito": "not_allowed",
+  "content_scripts": [{"matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "run_at": "document_idle", "all_frames": false}]
+}

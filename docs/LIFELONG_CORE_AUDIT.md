@@ -172,3 +172,30 @@ measure missed obligations, duplicates, corrections, stale alerts, assisted star
 confirmed outcomes and unwanted interruptions. Record whether suggested steps
 were useful, not merely whether notifications were sent. The pilot is part of
 acceptance; fixture passes cannot establish useful real-world behavior.
+
+## Implementation status (2026-10-22)
+
+The domain-boundary defect is repaired:
+
+- `app.models.__init__` no longer registers School tables; importing the base
+  model package works with `app.models.school` unavailable.
+- Application and worker composition register School routes, tools, capture
+  hooks, jobs and planning contributors only when `SCHOOL_ENABLED` is true.
+  Disabling School restores the base tool registry instead of leaving stale
+  domain handlers.
+- Shared intake, workload and planning no longer query School tables. School
+  supplies busy intervals and effort estimates through the optional
+  `planning_inputs` contributor; the base planner is unchanged.
+- The fresh-process probe
+  [`server/tests/probes/core_without_school.py`](../server/tests/probes/core_without_school.py)
+  passes with the School package and all ten School tables absent. It captures
+  a personal task, plans around a non-School busy interval and effort estimate,
+  records focus progress, completes the task, cancels the pending reminder,
+  reads history, retrieves the note, and confirms that School routes and tools
+  are absent.
+- Historical School rows are not deleted when the domain is disabled. Disabling
+  composition is not a schema downgrade or a data migration.
+
+This resolves the confirmed architectural defect. It does not yet prove the
+full assignment-to-outcome workflow or a real school week; those remain the
+next milestone.

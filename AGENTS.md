@@ -137,13 +137,15 @@ before implementation.
 
 ### Intelligence Layer
 
-The normative assistant and future background-intelligence design is
-[`docs/INTELLIGENCE_LAYER.md`](docs/INTELLIGENCE_LAYER.md). The current agent is
-interactive and read-only: it uses bounded typed tools, owner-scoped LifeLog
-memory, and evidence citations. It must not use a fixed recency dump, generic
-agent memory, raw SQL, shell access, or implicit state changes. Background
-autonomy is deliberately deferred; late data is handled by deterministic,
-batched reconciliation before any future information-delta-gated model run.
+The normative assistant and background-intelligence design is
+[`docs/INTELLIGENCE_LAYER.md`](docs/INTELLIGENCE_LAYER.md). The interactive agent
+uses bounded typed tools, owner-scoped LifeLog memory, and evidence citations.
+It must not use a fixed recency dump, generic agent memory, raw SQL, shell access,
+or implicit state changes. Background interpretation coalesces authorized evidence
+into durable, bounded Pydantic AI runs. Models propose grounded changes; existing
+deterministic services enforce policy, identity, temporal ordering, and action
+review. Preserve pending coverage and request-level usage. There is no free-running
+agent loop. See [the implementation notes](docs/INCREMENTAL_INTELLIGENCE.md).
 
 ### Layer Structure
 ```

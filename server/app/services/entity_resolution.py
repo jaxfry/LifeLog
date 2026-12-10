@@ -133,7 +133,15 @@ async def _propose_similar_candidates(
             )
         ).scalars().all()
     )
-    candidate_by_id = {candidate.id: candidate for candidate in direct_candidates}
+    retrieved_candidates = (await session.execute(
+        select(Entity).where(
+            Entity.id.in_(retrieved_ids),
+            Entity.owner_user_id == mention.owner_user_id,
+            Entity.entity_type == mention.entity_type,
+            Entity.is_superseded == False,
+        )
+    )).scalars().all() if retrieved_ids else []
+    candidate_by_id = {candidate.id: candidate for candidate in [*direct_candidates, *retrieved_candidates]}
     ordered_candidates = [
         *[candidate_by_id[candidate_id] for candidate_id in retrieved_ids if candidate_id in candidate_by_id],
         *[candidate for candidate in direct_candidates if candidate.id not in retrieved_ids],

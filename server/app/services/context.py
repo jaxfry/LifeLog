@@ -5,13 +5,70 @@ from datetime import UTC, datetime
 from sqlalchemy import String, and_, cast, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import select
 
+from app.core.lifecycle_lock import lock_memory
 from app.models.context import ContextLink, LifeArea, MemoryPolicy
+
+
+def capture_processable(capture: object) -> bool:
+    privacy = getattr(capture, "privacy", {}) or {}
+    return not (getattr(capture, "status", None) == "cancelled" or privacy.get("excluded")
+                or privacy.get("process") is False or privacy.get("visibility") == "private")
+
+
+async def file_processable(session: AsyncSession, file_id: uuid.UUID) -> bool:
+    from app.models.captures import Capture, CaptureArtifact
+    from app.models.files import FileAttachment
+
+    attachment = await session.get(FileAttachment, file_id)
+    if attachment is None:
+        return False
+    await lock_memory(session, attachment.owner_user_id)
+    captures = (await session.execute(select(Capture).join(CaptureArtifact).where(
+        CaptureArtifact.file_id == file_id,
+    ).execution_options(populate_existing=True))).scalars().all()
+    return all(capture_processable(capture) for capture in captures) and (
+        attachment.owner_user_id is None or await lineage_permits(
+            session, attachment.owner_user_id, "file_attachment", file_id, None, processing=True,
+        )
+    )
 
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def disclosure_clause(
+    owner: uuid.UUID, target_type: object, target_id: object, area: uuid.UUID | None,
+) -> ColumnElement[bool]:
+    """Filter policies and their descendants before ranking or aggregation."""
+    from app.models.intelligence import MemoryDependency
+
+    restricted = MemoryPolicy.visibility != "global" if area is None else or_(
+        MemoryPolicy.visibility == "private",
+        and_(MemoryPolicy.visibility == "selected_areas",
+             ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area}"')),
+    )
+    blocked = select(MemoryPolicy.target_type.label("kind"), MemoryPolicy.target_id.label("identifier")).where(
+        MemoryPolicy.user_id == owner, or_(restricted, MemoryPolicy.sensitivity == "excluded"),
+    ).cte(recursive=True)
+    blocked = blocked.union(select(MemoryDependency.target_type, MemoryDependency.target_id).join(
+        blocked, and_(MemoryDependency.source_type == blocked.c.kind,
+                      MemoryDependency.source_id == blocked.c.identifier),
+    ).where(MemoryDependency.owner_user_id == owner))
+    return ~target_id.in_(select(blocked.c.identifier).where(blocked.c.kind == target_type))
+
+
+async def has_restrictions(session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None) -> bool:
+    restriction = MemoryPolicy.visibility != "global" if area is None else or_(
+        MemoryPolicy.visibility == "private", and_(MemoryPolicy.visibility == "selected_areas",
+            ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area}"')),
+    )
+    return await session.scalar(select(MemoryPolicy.id).where(
+        MemoryPolicy.user_id == owner, or_(restriction, MemoryPolicy.sensitivity == "excluded"),
+    ).limit(1)) is not None
 
 
 def normalize_slug(value: str) -> str:
@@ -46,18 +103,18 @@ async def scoped_target_ids(
 
 def scoped_targets_query(*, area_id: uuid.UUID, user_id: uuid.UUID, target_type: str) -> Select:
     """Keep lifetime scope/policy filtering in SQL instead of expanding every UUID into bind parameters."""
-    return select(ContextLink.target_id).join(LifeArea, LifeArea.id == ContextLink.life_area_id).outerjoin(
-        MemoryPolicy,
-        and_(MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
-             MemoryPolicy.target_id == ContextLink.target_id),
-    ).where(
-        LifeArea.id == area_id, LifeArea.user_id == user_id, LifeArea.is_active == True,
-        ContextLink.target_type == target_type,
-        or_(
-            MemoryPolicy.id.is_(None), MemoryPolicy.visibility == "global",
+    restricted = select(MemoryPolicy.target_id).where(
+        MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
+        or_(MemoryPolicy.visibility == "private", MemoryPolicy.sensitivity == "excluded",
             and_(MemoryPolicy.visibility == "selected_areas",
-                 cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')),
-        ),
+                 ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"'))),
+    )
+    owned = select(LifeArea.id).where(LifeArea.id == area_id, LifeArea.user_id == user_id,
+                                     LifeArea.is_active == True)
+    return select(ContextLink.target_id).where(
+        ContextLink.life_area_id == area_id, ContextLink.life_area_id.in_(owned),
+        ContextLink.target_type == target_type,
+        ContextLink.target_id.notin_(restricted),
     )
 
 
@@ -104,6 +161,9 @@ async def copy_context(
     to_id: uuid.UUID,
     source: str = "propagated",
 ) -> int:
+    from app.services.memory_dependencies import depend, source_owner
+
+    await depend(session, await source_owner(session, from_type, from_id), from_type, from_id, to_type, to_id)
     links = (
         await session.execute(
             select(ContextLink).where(
@@ -137,6 +197,7 @@ async def set_policy(
     sensitivity: str | None = None,
     reason: str | None = None,
 ) -> MemoryPolicy:
+    await lock_memory(session, user_id)
     policy = (
         await session.execute(
             select(MemoryPolicy).where(
@@ -166,6 +227,9 @@ async def copy_policy(
     to_type: str,
     to_id: uuid.UUID,
 ) -> MemoryPolicy | None:
+    from app.services.memory_dependencies import depend
+
+    await depend(session, user_id, from_type, from_id, to_type, to_id)
     policy = (
         await session.execute(
             select(MemoryPolicy).where(
@@ -207,6 +271,9 @@ async def copy_policies(
         )
     ).scalars().all()
     for policy in policies:
+        from app.services.memory_dependencies import depend
+
+        await depend(session, policy.user_id, from_type, from_id, to_type, to_id)
         await set_policy(
             session,
             policy.user_id,
@@ -228,9 +295,17 @@ async def target_visible(
     target_id: uuid.UUID,
     area_id: uuid.UUID | None,
 ) -> bool:
-    """Global owner scope sees all; Life Area scope requires relevance and policy permission."""
+    """Whole-life recall includes global records only; private means preservation only."""
+    if not await lineage_permits(session, user_id, target_type, target_id, area_id):
+        return False
+    policy = (await session.execute(select(MemoryPolicy).where(
+        MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
+        MemoryPolicy.target_id == target_id,
+    ))).scalar_one_or_none()
+    if policy is not None and (policy.visibility == "private" or policy.sensitivity == "excluded"):
+        return False
     if area_id is None:
-        return True
+        return policy is None or policy.visibility == "global"
     area = await get_owned_area(session, area_id, user_id)
     if area is None or not area.is_active:
         return False
@@ -259,6 +334,48 @@ async def target_visible(
     if policy.visibility == "private":
         return False
     return str(area_id) in policy.allowed_area_ids
+
+
+async def lineage_permits(
+    session: AsyncSession, owner: uuid.UUID, kind: str, identifier: uuid.UUID, area: uuid.UUID | None,
+    *, processing: bool = False,
+) -> bool:
+    """Recheck current source policies, rather than trusting copied policy snapshots."""
+    from app.models.captures import Capture
+    from app.models.ingest import Event
+    from app.models.intelligence import MemoryDependency
+
+    pending = [(kind, identifier)]
+    seen = set()
+    while pending:
+        target_type, target_id = pending.pop()
+        if (target_type, target_id) in seen:
+            continue
+        seen.add((target_type, target_id))
+        if target_type == "capture":
+            capture = await session.get(Capture, target_id)
+            if capture is None or capture.user_id != owner or not capture_processable(capture):
+                return False
+        if target_type == "event":
+            event = await session.get(Event, target_id)
+            if event is not None and event.is_superseded:
+                return False
+        policy = (await session.execute(select(MemoryPolicy).where(
+            MemoryPolicy.user_id == owner, MemoryPolicy.target_type == target_type, MemoryPolicy.target_id == target_id,
+        ))).scalar_one_or_none()
+        if policy is not None:
+            if policy.visibility == "private" or policy.sensitivity == "excluded":
+                return False
+            if not processing and policy.visibility == "selected_areas" and (
+                area is None or str(area) not in policy.allowed_area_ids
+            ):
+                return False
+        edges = (await session.execute(select(MemoryDependency).where(
+            MemoryDependency.owner_user_id == owner, MemoryDependency.target_type == target_type,
+            MemoryDependency.target_id == target_id,
+        ))).scalars().all()
+        pending.extend((edge.source_type, edge.source_id) for edge in edges)
+    return True
 
 
 async def recognize_areas(

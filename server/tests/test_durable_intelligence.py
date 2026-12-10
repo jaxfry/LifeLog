@@ -32,6 +32,54 @@ def _user() -> User:
     return User(username=f"durable-{uuid.uuid4().hex[:8]}", hashed_password="x")
 
 
+@pytest.mark.integration
+async def test_outbox_failure_preserves_retry_and_continues_batch(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.captures import WorkflowOutbox
+    from app.workers.files import task_dispatch_workflow_outbox
+
+    for _ in range(2):
+        job = ProcessingJob(target_type="capture", target_id=uuid.uuid4(),
+                            stage="note_reading", processor="test")
+        session.add(job)
+        await session.flush()
+        await queue_processing_job(session, job)
+    await session.commit()
+    monkeypatch.setattr("app.workers.files.engine", session.bind)
+    pool = AsyncMock()
+    pool.enqueue_job.side_effect = [RuntimeError("queue unavailable"), object()]
+    assert await task_dispatch_workflow_outbox({"redis": pool}) == 1
+    events = (await session.execute(select(WorkflowOutbox))).scalars().all()
+    assert sorted(event.status for event in events) == ["dispatched", "pending"]
+    assert next(event for event in events if event.status == "pending").last_error == "queue unavailable"
+
+
+@pytest.mark.integration
+async def test_worker_failure_is_requeued_after_transaction_rollback(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.captures import WorkflowOutbox
+    from app.workers.files import task_process_file
+
+    job = ProcessingJob(target_type="capture", target_id=uuid.uuid4(),
+                        stage="note_reading", processor="test")
+    session.add(job)
+    await session.commit()
+    job_id = job.id
+    monkeypatch.setattr("app.workers.files.engine", session.bind)
+    monkeypatch.setattr("app.workers.files.run_artifact_workflow_job",
+                        AsyncMock(side_effect=RuntimeError("temporary model outage")))
+    await task_process_file(None, str(job_id))
+    await session.refresh(job)
+    assert job.status == "pending"
+    assert job.attempts == 1
+    assert job.error_message == "temporary model outage"
+    assert (await session.execute(select(WorkflowOutbox).where(
+        WorkflowOutbox.deduplication_key == f"processing-job:{job_id}:2",
+    ))).scalars().one()
+
+
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_processing_job_is_outboxed_leased_and_completed(session):
@@ -225,6 +273,12 @@ async def test_dirty_scope_consolidates_to_versioned_memory_summary(session):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_embedding_record_is_versioned_separately_from_search_document(session, mock_user):
+    from app.models.captures import Capture
+
+    capture = Capture(user_id=mock_user.id, kind="note", text_content="Calculus notes",
+                      captured_at=datetime(2026, 10, 20))
+    session.add(capture)
+    await session.flush()
     with (
         patch("app.services.retrieval.embedding_with_fallback", AsyncMock(return_value=[0.1] * 768)),
         patch("app.services.retrieval._embedding_model_name", return_value="test:embedding:v1"),
@@ -232,7 +286,7 @@ async def test_embedding_record_is_versioned_separately_from_search_document(ses
         document = await upsert_search_document(
             session,
             source_type="capture",
-            source_id=uuid.uuid4(),
+            source_id=capture.id,
             content="Calculus notes",
             metadata={"owner_user_id": str(mock_user.id)},
             generate_embedding=True,

@@ -105,6 +105,14 @@ async def search(
             .limit(limit)
         )
     ).scalars().all()
+    from app.services.context import target_visible
+
+    timeline = [item for item in timeline if await target_visible(db_session, user_id=current_user.id,
+        target_type="timeline", target_id=item.id, area_id=life_area_id)]
+    files = [item for item in files if await target_visible(db_session, user_id=current_user.id,
+        target_type="file_attachment", target_id=item.id, area_id=life_area_id)]
+    chunks = [item for item in chunks if await target_visible(db_session, user_id=current_user.id,
+        target_type="artifact_chunk", target_id=item.id, area_id=life_area_id)]
     return {
         "query": q,
         "mode": "hybrid" if await semantic_recall_available(db_session) else "lexical_graph",

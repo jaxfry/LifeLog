@@ -30,6 +30,7 @@ from app.models.school import (
 )
 from app.models.sources import SourceConnection
 from app.services import school as school_service
+from app.services.commitments import deadline_boundary
 from app.services.readiness import ai_provider_configured, storage_readiness
 
 router = APIRouter(prefix="/school")
@@ -49,7 +50,8 @@ class TermCreate(BaseModel):
 class CourseCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    term_id: uuid.UUID
+    term_id: uuid.UUID | None = None
+    timezone: str = Field(default="UTC", max_length=80)
     display_name: str = Field(min_length=1, max_length=200)
     slug: str | None = Field(default=None, max_length=80)
     code: str | None = Field(default=None, max_length=80)
@@ -87,9 +89,12 @@ class ClassMeetingCreate(BaseModel):
 class AcademicWorkCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    course_section_id: uuid.UUID
+    course_section_id: uuid.UUID | None = None
+    course_name: str | None = Field(default=None, min_length=1, max_length=200)
+    term_id: uuid.UUID | None = None
+    timezone: str = Field(default="UTC", max_length=80)
     title: str = Field(min_length=1, max_length=500)
-    description: str | None = Field(default=None, max_length=10_000)
+    description: str | None = Field(default=None, max_length=1_000_000)
     kind: Literal["assignment", "test", "quiz", "project", "reading", "practice", "other"] = "assignment"
     due_at: datetime | None = None
     not_before: datetime | None = None
@@ -124,6 +129,15 @@ class SubmissionStateCreate(BaseModel):
     evidence_span_id: uuid.UUID | None = None
     is_inferred: bool = False
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkOutcomeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: Literal["worked", "finished", "submitted"]
+    minutes: int | None = Field(default=None, ge=1, le=240)
+    note: str | None = Field(default=None, max_length=2000)
+    observed_at: datetime | None = None
 
 
 class SchoolDashboard(BaseModel):
@@ -310,10 +324,15 @@ async def create_course(
     user: User = Depends(get_current_user),
 ) -> CourseSection:
     try:
+        values = body.model_dump(exclude={"timezone"})
+        term = await school_service.resolve_manual_term(
+            session, owner_user_id=user.id, term_id=body.term_id, timezone=body.timezone,
+        )
+        values["term_id"] = term.id
         course = await school_service.create_course_section(
             session,
             owner_user_id=user.id,
-            **body.model_dump(),
+            **values,
         )
         await session.commit()
         await session.refresh(course)
@@ -551,10 +570,19 @@ async def create_work(
     ):
         raise HTTPException(status_code=400, detail="Maximum estimate cannot be below minimum estimate")
     try:
+        values = body.model_dump(exclude={"course_name", "term_id", "timezone"})
+        if body.course_section_id is not None and (body.course_name is not None or body.term_id is not None):
+            raise ValueError("Choose an existing course or enter a new course, not both")
+        if body.course_section_id is None:
+            course = await school_service.resolve_manual_course(
+                session, owner_user_id=user.id, course_name=body.course_name,
+                term_id=body.term_id, timezone=body.timezone,
+            )
+            values["course_section_id"] = course.id
         work, commitment = await school_service.create_academic_work(
             session,
             owner_user_id=user.id,
-            **body.model_dump(),
+            **values,
         )
         course = await school_service.owned_course(session, work.course_section_id, user.id)
         if course is None:
@@ -600,7 +628,7 @@ async def get_work(
             academic_work=work,
             commitment=commitment,
             course=course,
-            is_overdue=commitment.due_at is not None and now is not None and commitment.due_at < now,
+            is_overdue=bool(now and deadline_boundary(commitment) and deadline_boundary(commitment) < now),
         )
         for work, commitment, course in rows
     ]
@@ -737,6 +765,37 @@ async def add_submission_state(
         await session.commit()
         await session.refresh(submission)
         return submission
+    except ValueError as exc:
+        await session.rollback()
+        raise _bad_request(exc) from exc
+
+
+@router.post("/work/{work_id}/outcome")
+async def record_work_outcome(
+    work_id: uuid.UUID,
+    body: WorkOutcomeCreate,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        result = await school_service.record_user_outcome(
+            session,
+            owner_user_id=user.id,
+            academic_work_id=work_id,
+            **body.model_dump(),
+        )
+        await session.commit()
+        return {
+            "state": body.state,
+            "commitment_status": result["commitment"].status,
+            "verification": result.get("verification"),
+            "submission_id": (
+                str(result["submission"].id) if result.get("submission") is not None else None
+            ),
+            "progress_id": (
+                str(result["progress"].id) if result.get("progress") is not None else None
+            ),
+        }
     except ValueError as exc:
         await session.rollback()
         raise _bad_request(exc) from exc

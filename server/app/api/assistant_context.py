@@ -18,8 +18,16 @@ from app.services.assistant_context import (
     owned_conversation,
     retire_user_context,
 )
+from app.services.conversation_memory import (
+    retract_conversation_turn,
+    set_conversation_memory_mode,
+)
 
 router = APIRouter()
+
+
+class ConversationMemoryMode(BaseModel):
+    mode: Literal["contribute", "private"]
 
 
 class ContextDeclaration(BaseModel):
@@ -88,7 +96,41 @@ async def read_conversation(
     record = await owned_conversation(session, conversation_id, user.id)
     if record is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return await conversation_history(session, record, limit=limit)
+    return await conversation_history(session, record, limit=limit, include_retracted=True)
+
+
+@router.patch("/assistant/conversations/{conversation_id}/memory", response_model=Conversation)
+async def update_conversation_memory(
+    conversation_id: uuid.UUID,
+    body: ConversationMemoryMode,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> Conversation:
+    record = await owned_conversation(session, conversation_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    await set_conversation_memory_mode(session, record, body.mode)
+    await session.commit()
+    await session.refresh(record)
+    return record
+
+
+@router.post("/assistant/conversations/{conversation_id}/turns/{turn_id}/retract", status_code=204)
+async def retract_turn(
+    conversation_id: uuid.UUID,
+    turn_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> Response:
+    record = await owned_conversation(session, conversation_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    turn = await session.get(ConversationTurn, turn_id)
+    if turn is None or turn.conversation_id != record.id:
+        raise HTTPException(status_code=404, detail="Conversation turn not found")
+    await retract_conversation_turn(session, record, turn)
+    await session.commit()
+    return Response(status_code=204)
 
 
 @router.delete("/assistant/conversations/{conversation_id}", status_code=204)

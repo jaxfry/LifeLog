@@ -3,6 +3,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.auth import User
@@ -67,6 +68,11 @@ async def test_agent_recall_fails_closed_without_matching_owner(session, mock_us
     owned_id = uuid.uuid4()
     other = User(username=f"other-{uuid.uuid4().hex[:8]}", hashed_password="x")
     session.add(other)
+    await session.flush()
+    from app.models.captures import Capture
+
+    session.add(Capture(id=owned_id, user_id=mock_user.id, kind="note", text_content="private calculus note",
+                        captured_at=datetime(2026, 10, 20)))
     await session.flush()
     await upsert_search_document(
         session,
@@ -212,3 +218,29 @@ async def test_postgres_hybrid_recall_uses_cosine_and_lexical_fusion(session, mo
     by_id = {hit.source_id: hit for hit in hits}
     assert "lexical" in by_id[lexical.source_id].reasons
     assert "semantic" in by_id[semantic.source_id].reasons
+
+
+@pytest.mark.integration
+async def test_fresh_exact_memory_outranks_unrelated_embedded_history(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if session.bind.dialect.name != "postgresql":
+        pytest.skip("requires PostgreSQL with pgvector")
+    exact = await upsert_search_document(session, source_type="capture", source_id=uuid.uuid4(),
+                                         content="Cedar recovery 6dc1c562 needs a parser and an email.")
+    for index in range(15):
+        unrelated = await upsert_search_document(session, source_type="memory_claim", source_id=uuid.uuid4(),
+            content=f"Chemistry protocol step {index}: label tubes and beakers.")
+        unrelated.embedding = [1.0, *([0.0] * 767)]
+        session.add(unrelated)
+    await session.commit()
+    monkeypatch.setattr("app.services.retrieval.settings.HACK_CLUB_AI_API_KEY", "test-key")
+    embed = AsyncMock(return_value=[1.0, *([0.0] * 767)])
+    monkeypatch.setattr("app.services.retrieval.embedding_with_fallback", embed)
+    hits = await retrieve(session, "Cedar 6dc1c562 recovery", limit=3)
+    assert hits[0].source_id == exact.source_id
+    assert exact.embedding is None
+    embed.assert_awaited_once()
+    hits = await retrieve(session, "Cedar recovery 6dc1c562", limit=3)
+    assert hits[0].source_id == exact.source_id
+    embed.assert_awaited_once()  # Verbatim multiword names use immediate lexical recall.

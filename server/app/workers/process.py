@@ -11,6 +11,7 @@ from app.loader.runner import run_normalization
 from app.models.auth import Device
 from app.models.ingest import Event, RawLog
 from app.models.sources import SourceConnection
+from app.services import capture_hooks
 from app.services.commitment_reconciliation import reconcile_event_commitments
 from app.services.context import copy_context, copy_policy
 from app.services.extraction import extract_event_facts
@@ -18,14 +19,12 @@ from app.services.failures import record_processing_failure
 from app.services.ingestion import supersede_previous_source_events
 from app.services.intake import preserve_note_event
 from app.services.jobs import complete_job, fail_job, start_job
-from app.services.progress_inference import infer_school_progress_from_event
 from app.services.retrieval import upsert_search_document
-from app.services.school_reconciliation import reconcile_school_observation
 
 logger = get_logger(__name__)
 
 
-async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
+async def process_log(session: AsyncSession, log_id: UUID, *, managed: bool = False) -> list[Event]:
     """
     Loads a RawLog, runs the extension processor, and saves Events.
     """
@@ -41,6 +40,9 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
     if owner_user_id is None:
         device = await session.get(Device, log.device_id)
         owner_user_id = device.user_id if device is not None else None
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, owner_user_id)
 
     if log.processing_status == "done":
         existing_events = (
@@ -75,8 +77,10 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
             if event.is_superseded:
                 continue
             await extract_event_facts(session, event)
-            await infer_school_progress_from_event(session, event)
-        await session.commit()
+            for observer in capture_hooks.observers:
+                await observer.process_event(session, event, log)
+        if not managed:
+            await session.commit()
         return list(existing_events)
 
     logger.info("Processing log %s with extension %s", log_id, log.extension_id)
@@ -143,8 +147,8 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
                 continue
             await extract_event_facts(session, event)
             await reconcile_event_commitments(session, event, log)
-            await reconcile_school_observation(session, event, log)
-            await infer_school_progress_from_event(session, event)
+            for observer in capture_hooks.observers:
+                await observer.process_event(session, event, log)
             await upsert_search_document(
                 session,
                 source_type="event",
@@ -159,6 +163,13 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
                     "owner_user_id": str(owner_user_id) if owner_user_id else None,
                 },
             )
+            from app.services.incremental import record_evidence_change
+
+            # Notes use their preserved Capture; avoid interpreting the same
+            # words independently through both source representations.
+            if event.event_type != "note":
+                await record_evidence_change(session, owner=owner_user_id, kind="event", identifier=event.id,
+                                             occurred_at=event.start_time)
 
         await complete_job(
             session,
@@ -168,8 +179,11 @@ async def process_log(session: AsyncSession, log_id: UUID) -> list[Event]:
 
         log.processing_status = "done"
         session.add(log)
-        await session.commit()
+        if not managed:
+            await session.commit()
     except Exception as exc:
+        if managed:
+            raise
         await session.rollback()
         failed_log = await session.get(RawLog, log_id)
         if failed_log is not None:

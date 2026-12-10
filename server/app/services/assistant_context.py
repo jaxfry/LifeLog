@@ -1,5 +1,6 @@
 """Persistent continuity is separate from source evidence and accepted facts."""
 
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -21,10 +22,32 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+async def resolve_declaration_key(
+    session: AsyncSession, owner: uuid.UUID, kind: str, content: str, fallback: str,
+) -> str:
+    """Resolve explicit corrections only when their subject uniquely matches.
+
+    Unknown or ambiguous subjects remain distinct evidence; the reader/review
+    path can resolve them rather than guessing which unrelated goal changed.
+    """
+    if not re.match(r"^(?:actually\b|i now\b|my goal is now\b)", content, re.I):
+        return fallback
+    ignored = {"i", "my", "is", "am", "the", "a", "an", "in", "at", "to", "for", "now",
+               "actually", "prefer", "goal", "decided", "morning", "evening", "night", "afternoon"}
+    def subject(value: str) -> set[str]:
+        return set(re.findall(r"[a-z]+", value.casefold())) - ignored
+    current = await current_user_context(session, owner, kind=kind, limit=100, enforce_policy=True)
+    tokens = subject(content)
+    matches = [record for record in current if tokens and subject(record.content) and
+               len(tokens & subject(record.content)) / max(len(tokens | subject(record.content)), 1) >= 0.6]
+    return matches[0].key if len(matches) == 1 else fallback
+
+
 async def current_user_context(
     session: AsyncSession, owner_user_id: uuid.UUID, *, area_id: uuid.UUID | None = None,
     include_history: bool = False, limit: int = 50,
     kind: str | None = None, key: str | None = None,
+    enforce_policy: bool = False,
 ) -> list[UserContext]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
@@ -53,9 +76,16 @@ async def current_user_context(
             (MemoryPolicy.visibility == "selected_areas")
             & cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')
         )))
-    return list((await session.execute(statement.order_by(
+    records = list((await session.execute(statement.order_by(
         UserContext.observed_at.desc(), UserContext.created_at.desc(), UserContext.id
     ).limit(limit))).scalars())
+    if not enforce_policy:
+        return records
+    from app.services.context import lineage_permits
+
+    return [record for record in records if await lineage_permits(
+        session, owner_user_id, "capture", record.source_capture_id, area_id,
+    )]
 
 
 async def declare_user_context(
@@ -120,6 +150,9 @@ async def declare_user_context(
                          source_capture_id=capture.id, is_current=activate, observed_at=effective_at)
     session.add(record)
     await session.flush()
+    from app.services.reading_memory import link_reading_claims_to_user_context
+
+    await link_reading_claims_to_user_context(session, record)
     return record
 
 
@@ -132,18 +165,25 @@ async def owned_conversation(
 
 async def conversation_history(
     session: AsyncSession, conversation: Conversation, *, limit: int = 20,
+    include_retracted: bool = False,
 ) -> list[ConversationTurn]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    rows = list((await session.execute(select(ConversationTurn).where(
+    statement = select(ConversationTurn).where(
         ConversationTurn.conversation_id == conversation.id, ConversationTurn.status == "completed",
-    ).order_by(ConversationTurn.created_at.desc(), ConversationTurn.id.desc()).limit(limit))).scalars())
+    )
+    if not include_retracted:
+        statement = statement.where(ConversationTurn.retracted_at.is_(None))
+    rows = list((await session.execute(statement.order_by(
+        ConversationTurn.created_at.desc(), ConversationTurn.id.desc()
+    ).limit(limit))).scalars())
     return list(reversed(rows))
 
 
 async def begin_turn(
     session: AsyncSession, *, owner_user_id: uuid.UUID, area_id: uuid.UUID | None,
     conversation_id: uuid.UUID | None, request_id: str, message: str,
+    timezone: str = "UTC", memory_mode: str = "contribute",
 ) -> tuple[Conversation, ConversationTurn, dict | None]:
     if area_id is not None and await get_owned_area(session, area_id, owner_user_id) is None:
         raise ValueError("Unknown Life Area")
@@ -157,7 +197,14 @@ async def begin_turn(
                 ConversationTurn.request_id == request_id, ConversationTurn.role == "user")
         )).scalars().first()
     if conversation_id is None:
-        conversation = Conversation(owner_user_id=owner_user_id, area_id=area_id)
+        if memory_mode not in {"contribute", "private"}:
+            raise ValueError("Conversation memory mode must be contribute or private")
+        conversation = Conversation(
+            owner_user_id=owner_user_id,
+            area_id=area_id,
+            timezone=timezone or "UTC",
+            memory_mode=memory_mode,
+        )
         session.add(conversation)
         await session.flush()
     else:
@@ -202,6 +249,9 @@ async def finish_turn(
     session: AsyncSession, conversation: Conversation, turn: ConversationTurn, result: dict,
     *, attempt_token: str | None = None,
 ) -> None:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, conversation.owner_user_id)
     expected_token = attempt_token or turn.result.get("attempt_token")
     turn = (await session.execute(select(ConversationTurn).where(ConversationTurn.id == turn.id)
                                   .with_for_update().execution_options(populate_existing=True))).scalars().one()
@@ -211,12 +261,41 @@ async def finish_turn(
     conversation.updated_at = _now()
     session.add(turn)
     session.add(conversation)
-    session.add(ConversationTurn(conversation_id=conversation.id, request_id=turn.request_id,
-                                 role="assistant", content=result["response"], result=result))
+    response_turn = ConversationTurn(conversation_id=conversation.id, request_id=turn.request_id,
+                                    role="assistant", content=result["response"], result=result)
+    session.add(response_turn)
     await session.flush()
+    from app.services.memory_dependencies import depend
+
+    await depend(session, conversation.owner_user_id, "conversation_turn", turn.id,
+                 "conversation_turn", response_turn.id)
+    for previous in await conversation_history(session, conversation):
+        if previous.id != response_turn.id:
+            await depend(session, conversation.owner_user_id, "conversation_turn", previous.id,
+                         "conversation_turn", response_turn.id)
+    for citation in result.get("citations", []):
+        source_type, source_id = citation.get("source_type"), citation.get("source_id")
+        if source_type and source_id:
+            await depend(session, conversation.owner_user_id, source_type, uuid.UUID(str(source_id)),
+                         "conversation_turn", response_turn.id)
+        elif "tool" in citation or "fact_tool" in citation:
+            # Aggregates may not enumerate every input. Withdraw the generated
+            # reply conservatively when any owner evidence changes.
+            await depend(session, conversation.owner_user_id, "owner_memory", conversation.owner_user_id,
+                         "conversation_turn", response_turn.id)
+    if conversation.memory_mode == "contribute" and turn.role == "user":
+        from app.services.conversation_memory import ensure_conversation_reading_job
+
+        await ensure_conversation_reading_job(session, conversation, turn)
 
 
 async def delete_conversation(session: AsyncSession, conversation: Conversation) -> None:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, conversation.owner_user_id)
+    from app.services.conversation_memory import delete_conversation_memory
+
+    await delete_conversation_memory(session, conversation)
     rows = list((await session.execute(select(ConversationTurn).where(
         ConversationTurn.conversation_id == conversation.id,
     ))).scalars())

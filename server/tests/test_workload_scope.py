@@ -48,3 +48,42 @@ async def test_school_tools_and_simulated_plan_respect_scope_and_current_block_p
             assert all(datetime.fromisoformat(block["end_at"]) - datetime.fromisoformat(block["start_at"])
                        == timedelta(minutes=15) for block in result["blocks"])
     assert not (await session.execute(select(PlanBlock))).scalars().all()
+
+
+@pytest.mark.integration
+async def test_workload_prioritizes_a_startable_task_not_only_the_nearest_deadline(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    from app.models.files import Commitment
+    from app.services.workload import current_workload
+
+    now = datetime(2026, 9, 3, 15)
+    urgent = Commitment(
+        owner_user_id=mock_user.id,
+        title="Large assignment due first",
+        status="planned",
+        due_at=now + timedelta(days=2),
+        data={"estimate_minutes": 120},
+    )
+    startable = Commitment(
+        owner_user_id=mock_user.id,
+        title="Smaller assignment already started",
+        status="in_progress",
+        due_at=now + timedelta(days=3),
+        data={"estimate_minutes": 10},
+    )
+    session.add_all([urgent, startable])
+    await session.commit()
+
+    workload = await current_workload(
+        session,
+        owner_user_id=mock_user.id,
+        now=now,
+        available_minutes=15,
+    )
+    assert workload["next_action"]["commitment_id"] == str(startable.id)
+    assert "Fits the available window" in workload["next_action"]["reason"]
+    by_id = {item["id"]: item for item in workload["items"]}
+    assert by_id[str(startable.id)]["remaining_minutes"] == 10
+    assert by_id[str(urgent.id)]["remaining_minutes"] == 120
+    assert by_id[str(startable.id)]["priority_score"] > by_id[str(urgent.id)]["priority_score"]

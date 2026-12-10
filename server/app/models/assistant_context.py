@@ -14,10 +14,19 @@ def _utcnow() -> datetime:
 
 class Conversation(SQLModel, table=True):
     __tablename__ = "conversations"
+    __table_args__ = (
+        CheckConstraint(
+            "memory_mode IN ('contribute','private')",
+            name="ck_conversations_memory_mode",
+        ),
+    )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     owner_user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False, index=True)
     area_id: uuid.UUID | None = Field(default=None, foreign_key="life_areas.id", index=True)
+    timezone: str = Field(default="UTC", nullable=False)
+    memory_mode: str = Field(default="contribute", nullable=False)
+    memory_mode_changed_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
@@ -37,6 +46,7 @@ class ConversationTurn(SQLModel, table=True):
     content: str = Field(sa_column=Column(Text, nullable=False))
     status: str = Field(default="completed", nullable=False)
     result: dict = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
+    retracted_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False, index=True)
 
 

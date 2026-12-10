@@ -1,0 +1,36 @@
+{
+  "simulated_model": false,
+  "synthetic_sources": true,
+  "processing_error": null,
+  "models": [
+    "deepseek/deepseek-v4.1-flash-1017"
+  ],
+  "requests": 2,
+  "input_tokens": 13108,
+  "output_tokens": 2909,
+  "estimated_usd": 0.00150711064,
+  "unknown_cost_requests": 0,
+  "quality_findings": {
+    "parser_obligation_found": true,
+    "email_obligation_found": true,
+    "invented_festival_obligation": false
+  },
+  "date": "2026-10-26",
+  "isolated_results": {
+    "passed": 52,
+    "skipped": 2
+  },
+  "live_results": {
+    "passed": 1
+  },
+  "commitments": [
+    {
+      "title": "Finish the Atlas parser",
+      "status": "planned"
+    },
+    {
+      "title": "Send an email to Sam",
+      "status": "planned"
+    }
+  ]
+}

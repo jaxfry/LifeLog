@@ -308,7 +308,11 @@ async def get_entity_graph(
             )
 
     async def visible(target_type: str, target_id: uuid.UUID) -> bool:
-        return area_id is None or target_id in allowed.get(target_type, set())
+        from app.services.context import target_visible
+
+        return user_id is None or await target_visible(
+            session, user_id=user_id, target_type=target_type, target_id=target_id, area_id=area_id,
+        )
 
     if not await visible("entity", requested.id):
         return [], [], [], False
@@ -387,9 +391,11 @@ async def get_entity_graph(
                 relation.object_type, relation.object_id
             ):
                 continue
-            if area_id is not None and relation.source_event_id is not None and not await visible(
+            if relation.source_event_id is not None and not await visible(
                 "event", relation.source_event_id
             ):
+                continue
+            if relation.source_file_id is not None and not await visible("file_attachment", relation.source_file_id):
                 continue
             relations[relation.id] = relation
             next_frontier.add((relation.subject_type, relation.subject_id))
@@ -1284,7 +1290,7 @@ async def aggregate_duration(
             continue
         if user_id is not None and entity.owner_user_id != user_id:
             continue
-        if area_id is not None and user_id is not None:
+        if user_id is not None:
             from app.services.context import target_visible
 
             if not await target_visible(
@@ -1297,6 +1303,11 @@ async def aggregate_duration(
                 continue
             if relation.source_event_id is not None and not await target_visible(
                 session, user_id=user_id, target_type="event", target_id=relation.source_event_id, area_id=area_id
+            ):
+                continue
+            if relation.source_file_id is not None and not await target_visible(
+                session, user_id=user_id, target_type="file_attachment", target_id=relation.source_file_id,
+                area_id=area_id,
             ):
                 continue
         target_id = entity.id

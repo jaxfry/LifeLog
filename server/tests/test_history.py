@@ -216,6 +216,13 @@ async def test_time_totals_stream_every_observation_beyond_the_old_scan_cap(
         "life_area_id": area.id, "target_type": "event", "target_id": event_id, "data": {},
     } for event_id in [*event_ids, idle.id]])
     await session.commit()
+    if session.bind.dialect.name == "postgresql":
+        from sqlalchemy import text
+
+        # A single synthetic bulk insert changes these tables from empty to
+        # 33k rows. Give PostgreSQL representative statistics before measuring
+        # the full-history query rather than waiting for auto-analyze.
+        await session.execute(text("ANALYZE events, raw_logs, context_links, memory_policies, life_areas"))
     measured = await recorded_time(session, owner_user_id=mock_user.id,
                                    area_id=area.id, start_at=T0, end_at=T0 + timedelta(seconds=count))
     assert measured["total_seconds"] == count - 2

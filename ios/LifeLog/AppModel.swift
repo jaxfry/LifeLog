@@ -9,18 +9,20 @@ import UserNotifications
 @MainActor
 final class AppModel: ObservableObject {
     let configurationStore: ConfigurationStore
+    let experience: LifeLogExperience
     let syncEngine: SyncEngine
     let location: LocationCollector
     let motion: MotionCollector
     let health: HealthCollector
     let schedule: ScheduleCollector
     let audio: AudioRecorder
-    let photos: PhotoLibraryCollector
     let contacts: ContactsCollector
     let deviceState: DeviceStateCollector
 
     @Published private(set) var snapshot = VaultSnapshot(signals: [], artifacts: [])
     @Published var selectedTab: AppTab = .today
+    @Published var showingSettings = false
+    @Published var showingSchool = false
     @Published var showingQueue = false
     @Published var showingPrivacy = false
     @Published var lastCaptureError: String?
@@ -43,23 +45,18 @@ final class AppModel: ObservableObject {
     init() {
         let store = ConfigurationStore()
         configurationStore = store
+        experience = LifeLogExperience(store: store)
         syncEngine = SyncEngine(configurationStore: store)
         location = LocationCollector(rules: { store.privacyRules })
         motion = MotionCollector(rules: { store.privacyRules })
         health = HealthCollector(rules: { store.privacyRules })
         schedule = ScheduleCollector(rules: { store.privacyRules })
         audio = AudioRecorder()
-        photos = PhotoLibraryCollector(rules: { store.privacyRules })
         contacts = ContactsCollector(rules: { store.privacyRules })
         deviceState = DeviceStateCollector(rules: { store.privacyRules })
-        if store.configuration.automaticCollectionEnabled, store.configuration.enabledCapabilities.isEmpty {
-            store.configuration.enabledCapabilities = [
-                "location", "motion", "health", "calendar", "reminders", "photos", "contacts", "device"
-            ]
-        }
         [
             location.objectWillChange, motion.objectWillChange, health.objectWillChange,
-            schedule.objectWillChange, audio.objectWillChange, photos.objectWillChange,
+            schedule.objectWillChange, audio.objectWillChange,
             contacts.objectWillChange, deviceState.objectWillChange, store.objectWillChange,
             syncEngine.objectWillChange
         ].forEach { publisher in
@@ -82,8 +79,7 @@ final class AppModel: ObservableObject {
             }
             Task {
                 if enabled.contains("health") { await health.resume() }
-                if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume() }
-                if enabled.contains("photos") { await photos.resume() }
+                if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume(sources: enabled) }
                 if enabled.contains("contacts") { await contacts.resume() }
             }
         }
@@ -108,8 +104,7 @@ final class AppModel: ObservableObject {
                 await deliverPendingNotifications()
                 if configurationStore.configuration.automaticCollectionEnabled {
                     let enabled = configurationStore.configuration.enabledCapabilities
-                    if enabled.contains("photos") { await photos.resume() }
-                    if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume() }
+                    if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume(sources: enabled) }
                 }
             }
         case .background:
@@ -119,14 +114,36 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func startRecording() async {
+        do {
+            try await vault.validateAccount(configurationStore.configuration.accountScope)
+            await audio.start()
+        } catch { lastCaptureError = error.localizedDescription }
+    }
+
     func enableAutomaticCollection() async {
+        guard !configurationStore.configuration.deviceAPIKey.isEmpty else { return }
         configurationStore.configuration.automaticCollectionEnabled = true
         configurationStore.configuration.enabledCapabilities.insert("device")
         deviceState.start()
+        let enabled = configurationStore.configuration.enabledCapabilities
+        if enabled.contains("location") { location.start(precise: configurationStore.configuration.preciseLocationMode) }
+        if enabled.contains("motion"), CMMotionActivityManager.authorizationStatus() == .authorized { motion.start() }
+        if enabled.contains("health") { await health.resume() }
+        if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume(sources: enabled) }
+        if enabled.contains("contacts") { await contacts.resume() }
         await refreshSnapshot()
     }
 
+    func pauseAutomaticCollection() async {
+        configurationStore.configuration.automaticCollectionEnabled = false
+        location.stop(); motion.stop(); schedule.stop(); contacts.stop(); deviceState.stop()
+        await health.stop()
+    }
+
     func toggleCapability(_ id: String) async {
+        guard !configurationStore.configuration.deviceAPIKey.isEmpty else { return }
+        guard canToggleCapability(id) else { return }
         configurationStore.configuration.automaticCollectionEnabled = true
         if isCapabilityEnabled(id) {
             switch id {
@@ -134,10 +151,7 @@ final class AppModel: ObservableObject {
             case "motion": motion.stop()
             case "health": await health.stop()
             case "calendar", "reminders":
-                schedule.stop()
-                configurationStore.configuration.enabledCapabilities.remove("calendar")
-                configurationStore.configuration.enabledCapabilities.remove("reminders")
-            case "photos": photos.stop()
+                schedule.stop(source: id)
             case "contacts": contacts.stop()
             case "device": deviceState.stop()
             default: break
@@ -151,11 +165,9 @@ final class AppModel: ObservableObject {
         case "motion": motion.start()
         case "health": await health.requestAndStart()
         case "calendar", "reminders":
-            configurationStore.configuration.enabledCapabilities.insert("calendar")
-            configurationStore.configuration.enabledCapabilities.insert("reminders")
-            await schedule.requestAndStart()
-        case "photos": await photos.requestAndStart()
+            await schedule.requestAndStart(sources: configurationStore.configuration.enabledCapabilities)
         case "contacts": await contacts.requestAndStart()
+        case "device": deviceState.start()
         default: break
         }
         await refreshSnapshot()
@@ -166,7 +178,7 @@ final class AppModel: ObservableObject {
     }
 
     func canToggleCapability(_ id: String) -> Bool {
-        ["location", "motion", "health", "calendar", "reminders", "photos", "contacts", "device"].contains(id)
+        ["location", "motion", "health", "calendar", "reminders", "contacts", "device"].contains(id)
     }
 
     @discardableResult
@@ -174,6 +186,7 @@ final class AppModel: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         do {
+            try await vault.validateAccount(configurationStore.configuration.accountScope)
             if let activeClassCapture {
                 let temporary = FileManager.default.temporaryDirectory
                     .appendingPathComponent("\(UUID().uuidString).txt")
@@ -203,7 +216,7 @@ final class AppModel: ObservableObject {
                 )
             }
             await refreshSnapshot()
-            await syncEngine.syncNow()
+            Task { await syncEngine.syncNow() }
             return true
         } catch {
             lastCaptureError = "The note could not be made safe locally: \(error.localizedDescription)"
@@ -216,6 +229,7 @@ final class AppModel: ObservableObject {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
+            try await vault.validateAccount(configurationStore.configuration.accountScope)
             var context: [String: String] = [:]
             var captureID = UUID()
             var intent = "user_import"
@@ -240,7 +254,7 @@ final class AppModel: ObservableObject {
                 captureID: captureID
             )
             await refreshSnapshot()
-            await syncEngine.syncNow()
+            Task { await syncEngine.syncNow() }
             return true
         } catch {
             lastCaptureError = "The file could not be made safe locally: \(error.localizedDescription)"
@@ -262,7 +276,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func excludeCaptureBundle(_ artifact: BufferedArtifact) async {
+    @discardableResult
+    func excludeCaptureBundle(_ artifact: BufferedArtifact) async -> Bool {
         do {
             let changed = try await vault.excludeCaptureBundle(artifact.captureID, deleteLocal: false)
             await BackgroundUploadManager.shared.cancel(artifactIDs: Set(changed.map(\.id)))
@@ -270,12 +285,15 @@ final class AppModel: ObservableObject {
                 try await LifeLogAPI(configuration: configurationStore.configuration).excludeCapture(serverID)
             }
             await refreshSnapshot()
+            return true
         } catch {
             lastCaptureError = "The capture could not be excluded: \(error.localizedDescription)"
+            return false
         }
     }
 
-    func deleteCaptureBundle(_ artifact: BufferedArtifact) async {
+    @discardableResult
+    func deleteCaptureBundle(_ artifact: BufferedArtifact) async -> Bool {
         do {
             if let serverID = artifact.serverCaptureID {
                 try await LifeLogAPI(configuration: configurationStore.configuration).deleteCapture(serverID)
@@ -284,8 +302,10 @@ final class AppModel: ObservableObject {
             await BackgroundUploadManager.shared.cancel(artifactIDs: Set(changed.map(\.id)))
             await refreshSnapshot()
             await refreshSchool()
+            return true
         } catch {
             lastCaptureError = "The capture could not be deleted everywhere: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -317,6 +337,10 @@ final class AppModel: ObservableObject {
     }
 
     func refreshSnapshot() async {
+        guard await vault.permitsAccount(configurationStore.configuration.accountScope) else {
+            snapshot = VaultSnapshot(signals: [], artifacts: [])
+            return
+        }
         snapshot = await vault.snapshot()
     }
 
@@ -554,7 +578,7 @@ final class AppModel: ObservableObject {
         guard url.scheme == "lifelog" else { return }
         switch url.host {
         case "school":
-            selectedTab = .school
+            showingSchool = true
             Task { await refreshSchool() }
         case "capture":
             selectedTab = .capture
@@ -573,7 +597,6 @@ final class AppModel: ObservableObject {
             CapabilityStatus(id: "calendar", name: "Calendar", detail: "Events and planned-versus-actual context", symbol: "calendar", state: schedule.calendarState),
             CapabilityStatus(id: "reminders", name: "Reminders", detail: "Commitments, due dates, and completion changes", symbol: "checklist", state: schedule.reminderState),
             CapabilityStatus(id: "audio", name: "Background audio", detail: "Continues while locked after you explicitly begin recording", symbol: "waveform", state: .available),
-            CapabilityStatus(id: "photos", name: "Photo library", detail: "New photo/video metadata, capture time, dimensions, and approved location", symbol: "photo.on.rectangle", state: photos.state),
             CapabilityStatus(id: "contacts", name: "Contacts", detail: "User-approved identity resolution without making Contacts source truth", symbol: "person.2.fill", state: contacts.state),
             CapabilityStatus(id: "device", name: "Device context", detail: "Battery, charging, low-power mode, thermal state, and network transitions", symbol: "iphone.gen3", state: deviceState.state),
             CapabilityStatus(id: "screen-time", name: "Screen Time", detail: "Requires Apple's Family Controls entitlement even when sideloaded", symbol: "hourglass", state: .limited)
@@ -581,13 +604,13 @@ final class AppModel: ObservableObject {
     }
 }
 
-enum AppTab: Hashable { case today, school, capture, assistant, sources, settings }
+enum AppTab: Hashable { case today, memories, capture, assistant }
 
 extension Notification.Name {
     static let lifeLogDeepLink = Notification.Name("LifeLogDeepLink")
 }
 
-final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
     static var backgroundCompletionHandlers: [String: () -> Void] = [:]
 
     func application(

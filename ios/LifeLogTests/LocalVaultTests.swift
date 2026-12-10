@@ -4,6 +4,56 @@ import Testing
 @testable import LifeLog
 
 struct LocalVaultTests {
+    @Test func removedPhotoLibraryQueueDoesNotUploadAndManualPhotosStillWork() async throws {
+        struct LegacyIndex: Encodable {
+            var photoAssetIDs: Set<String>
+            var signals: [BufferedSignal]
+            var artifacts: [BufferedArtifact] = []
+        }
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let key = SymmetricKey(size: .bits256)
+        let queued = BufferedSignal(kind: .photoLibrary, payload: ["local_identifier": "old-queued"], state: .queued)
+        let uploaded = BufferedSignal(kind: .photoLibrary, payload: ["local_identifier": "old-uploaded"], state: .serverVerified)
+        let manual = BufferedSignal(kind: .photo, payload: ["title": "Selected photo"], state: .queued)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let legacy = LegacyIndex(photoAssetIDs: ["old-queued", "old-uploaded"], signals: [queued, uploaded, manual])
+        let encrypted = try AES.GCM.seal(encoder.encode(legacy), using: key)
+        try #require(encrypted.combined).write(to: root.appendingPathComponent("queue.index"))
+
+        let vault = LocalVault(rootURL: root, encryptionKey: key)
+        #expect(await vault.pendingSignals().map(\.id) == [manual.id])
+        try await vault.append(kind: .photoLibrary, payload: ["local_identifier": "new"], privacyRules: PrivacyRules())
+        try await vault.append(kind: .photo, payload: ["title": "Manual capture"], privacyRules: PrivacyRules())
+        let snapshot = await vault.snapshot()
+        #expect(snapshot.signals.count == 4)
+        #expect(snapshot.signals.first(where: { $0.id == queued.id })?.state == .excluded)
+        #expect(snapshot.signals.first(where: { $0.id == uploaded.id })?.state == .serverVerified)
+        #expect(snapshot.pendingCount == 2)
+        #expect(await vault.pendingSignals().allSatisfy { $0.kind == .photo })
+        let reopened = LocalVault(rootURL: root, encryptionKey: key)
+        #expect(await reopened.pendingSignals().count == 2)
+        #expect(await reopened.snapshot().signals.count == 4)
+    }
+
+    @Test func removedPhotoSettingCannotEnableOtherCollectorsDuringUpgrade() throws {
+        let onlyPhotos = try JSONDecoder().decode(ClientConfiguration.self,
+            from: Data(#"{"automaticCollectionEnabled":true,"enabledCapabilities":["photos"]}"#.utf8))
+        #expect(onlyPhotos.enabledCapabilities.isEmpty)
+        #expect(!onlyPhotos.automaticCollectionEnabled)
+        let withLocation = try JSONDecoder().decode(ClientConfiguration.self,
+            from: Data(#"{"automaticCollectionEnabled":true,"enabledCapabilities":["photos","location"]}"#.utf8))
+        #expect(withLocation.enabledCapabilities == ["location"])
+        #expect(withLocation.automaticCollectionEnabled)
+    }
+
+    @Test func voiceAndClassRecordingAuthorityRemainDistinct() {
+        #expect(AudioRecorder.captureIntent(context: [:]) == "voice_note")
+        #expect(AudioRecorder.captureIntent(context: ["intent": "class_capture"]) == "class_capture")
+    }
+
     @Test func journalSurvivesRelaunchWithoutRewritingSnapshot() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

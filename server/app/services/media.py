@@ -1,8 +1,11 @@
 """Provider-neutral layout and transcript normalization adapters."""
 
 import asyncio
+import uuid
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.services.ai import transcribe_audio
@@ -52,11 +55,15 @@ async def extract_pdf_layout(
         ]
 
 
-async def transcribe_media(path: Path) -> list[tuple[str, str, dict[str, Any]]]:
+async def transcribe_media(
+    path: Path, *, session: AsyncSession | None = None, owner_user_id: uuid.UUID | None = None,
+    source_file_id: uuid.UUID | None = None,
+) -> list[tuple[str, str, dict[str, Any]]]:
     """Return speaker/time-addressable transcript blocks when WhisperX is configured."""
     if settings.TRANSCRIPTION_BACKEND.casefold() == "whisperx":
         return await asyncio.to_thread(_transcribe_with_whisperx, path)
-    text = await transcribe_audio(str(path))
+    text = await transcribe_audio(str(path), db_session=session, owner_user_id=owner_user_id,
+                                  source_file_id=source_file_id)
     cleaned = text.strip()
     return [
         (

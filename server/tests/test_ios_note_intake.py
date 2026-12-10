@@ -45,7 +45,8 @@ async def test_ios_quick_note_reaches_searchable_capture_and_workload(
     assert capture.text_content == "Math worksheet due Friday"
     assert capture.captured_at == datetime(2026, 9, 3, 15, 30)
     commitment = (await session.execute(select(Commitment))).scalars().one()
-    assert commitment.due_at == datetime(2026, 9, 5, 6, 59)
+    assert commitment.due_at is None
+    assert commitment.data["due_date"] == "2026-09-04"
     documents = (await session.execute(select(SearchDocument))).scalars().all()
     assert any(document.source_type == "capture" and document.source_id == capture.id for document in documents)
     await process_log(session, log.id)
@@ -100,3 +101,28 @@ async def test_old_done_logs_backfill_previously_dropped_notes_once(session: Asy
     capture = (await session.execute(select(Capture))).scalars().one()
     assert capture.text_content == "My old preserved note"
     assert capture.captured_at == datetime(2026, 9, 3, 15, 30)
+
+
+@pytest.mark.integration
+async def test_removed_photo_library_source_does_not_create_events_or_ai_work(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    from app.models.ingest import Event
+    from app.models.intelligence import DirtyScope
+
+    session.add(Device(id="legacy-photo-phone", user_id=mock_user.id, name="Phone", device_type="ios",
+                       api_key_hash="test"))
+    await session.flush()
+    log = RawLog(owner_user_id=mock_user.id, device_id="legacy-photo-phone", extension_id="com.lifelog.ios",
+                 payload_hash=uuid.uuid4().hex, payload={"events": [{
+                     "id": "legacy-photo", "type": "photo_library", "start_time": "2026-09-03T15:30:00Z",
+                     "data": {"local_identifier": "old-photo", "source": "photo_library"},
+                 }]})
+    session.add(log)
+    await session.commit()
+    assert await process_log(session, log.id) == []
+    assert not (await session.execute(select(Event))).scalars().all()
+    assert not (await session.execute(select(DirtyScope))).scalars().all()
+    assert not (await session.execute(select(SearchDocument))).scalars().all()
+    await session.refresh(log)
+    assert log.processing_status == "done"

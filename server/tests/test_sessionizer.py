@@ -187,7 +187,7 @@ async def test_run_sessionizer_creates_sessions(session):
 
 
 @pytest.mark.asyncio
-async def test_run_sessionizer_skips_sessioned_events(session):
+async def test_run_sessionizer_extends_existing_sessions(session):
     rl = _make_raw_log(session)
 
     ses = Session(
@@ -216,8 +216,8 @@ async def test_run_sessionizer_skips_sessioned_events(session):
     await session.commit()
 
     count = await run_sessionizer(session)
-    assert count == 1
+    assert count == 0  # Reuse the existing episode instead of creating a batch-dependent split.
 
     result = await session.execute(select(Session))
     sessions = result.scalars().all()
-    assert len(sessions) == 2
+    assert len(sessions) == 1

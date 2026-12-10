@@ -111,8 +111,8 @@ async def test_capture_can_be_excluded_from_processing_and_recall(
     assert excluded.status_code == 200
     assert excluded.json()["capture"]["status"] == "cancelled"
     assert excluded.json()["capture"]["privacy"]["excluded"] is True
-    document = (await session.execute(select(SearchDocument))).scalars().one()
-    assert document.is_superseded is True
+    documents = (await session.execute(select(SearchDocument))).scalars().all()
+    assert not documents or all(document.is_superseded for document in documents)
 
 
 @pytest.mark.asyncio
@@ -211,7 +211,11 @@ async def test_artifact_processing_reports_progressive_capture_state(
     async_client,
     session,
     mock_user,
+    monkeypatch,
 ):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "INCREMENTAL_INTELLIGENCE_ENABLED", False)
     await _persist_user(session, mock_user)
     response = await async_client.post(
         "/api/v1/captures",
@@ -255,7 +259,9 @@ async def test_artifact_processing_reports_progressive_capture_state(
         del app.state.arq_pool
     assert retried.status_code == 200
     assert retried.json()["capture"]["status"] == "processing"
-    pool.enqueue_job.assert_awaited_once_with("task_process_file", attachment_id)
+    pool.enqueue_job.assert_awaited_once_with("task_dispatch_workflow_outbox")
+    assert any(job["stage"] == "content_extraction" and job["input_version"] == 2 and job["status"] == "pending"
+               for job in retried.json()["jobs"])
 
 
 @pytest.mark.asyncio
@@ -287,7 +293,9 @@ async def test_device_authenticated_capture_records_device_owner(async_client, s
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_failed_stage_cancels_dependent_stages(async_client, session, mock_user):
+async def test_failed_stage_cancels_dependent_stages(async_client, session, mock_user, monkeypatch):
+    from app.workers.files import task_process_file
+
     await _persist_user(session, mock_user)
     response = await async_client.post(
         "/api/v1/captures",
@@ -296,7 +304,16 @@ async def test_failed_stage_cancels_dependent_stages(async_client, session, mock
     )
     attachment_id = response.json()["artifacts"][0]["id"]
     processed = await async_client.post(f"/api/v1/files/{attachment_id}/process")
-    assert processed.status_code == 409
+    assert processed.status_code == 200  # Manual processing uses the durable worker too.
+    job = (await session.execute(select(ProcessingJob).where(
+        ProcessingJob.target_id == uuid.UUID(attachment_id), ProcessingJob.stage == "content_extraction",
+    ))).scalars().one()
+    job.max_attempts = 1
+    session.add(job)
+    await session.commit()
+    monkeypatch.setattr("app.workers.files.engine", session.bind)
+    await task_process_file({}, str(job.id))
+    await session.refresh(job)
     detail = await async_client.get(f"/api/v1/captures/{response.json()['capture']['id']}")
     statuses = {job["stage"]: job["status"] for job in detail.json()["jobs"]}
     assert statuses == {

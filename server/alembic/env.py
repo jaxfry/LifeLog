@@ -16,6 +16,7 @@ from alembic import context
 from app.models import (
     accounting,  # noqa
     assistant_context,  # noqa
+    attention,  # noqa
     auth,  # noqa
     captures,  # noqa
     claims,  # noqa

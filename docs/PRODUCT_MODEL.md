@@ -2,6 +2,10 @@
 
 ## One life, one memory
 
+The [situational-memory contract](SITUATIONAL_MEMORY.md) applies these principles
+to a real rambling capture: preserve subjects before they become actionable,
+remember useful unknowns, and provide assistance through the shared Core.
+
 LifeLog is one application and one coherent, provenance-backed memory of a
 person's life. School, work, health, relationships, projects, and other parts
 of life must not become separate databases, assistants, or incompatible plugin

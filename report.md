@@ -1,42 +1,78 @@
 # LifeLog — Current Implementation Report
 
 **Updated:** 2026-10-22
-**Product state:** Text-first reliability core implemented; deployment and real-week validation remain
+**Product state:** Lifelong memory core, attention policy, and a complete web-first School assignment workflow implemented; real school-week pilot remains
 
 The current direction is lifetime memory with a shared workload, with School as
 the first use case. The user will not record lessons. The grand plan is
 [RELIABILITY_PLAN.md](docs/RELIABILITY_PLAN.md), and the current rollout procedure
 is [QUICK_CAPTURE_RUNBOOK.md](docs/QUICK_CAPTURE_RUNBOOK.md).
 
-The new core adds save-first text intake, task/deadline/completion receipts,
-duplicate reconciliation, occurrence-time rewind and overlap-safe recorded-time
-measurement, durable conversations and explicit versioned context, current shared
-workload, quieter reminders and interruption recovery. iPhone quick notes now send
-directly to input, and the old normalizer's dropped-note path is repaired. Migration
-`028` adds four persistence tables; `029` adds occurrence-query indices. No web code
-changed after checkpoint `2ff8397`.
+## Current checkpoint (2026-10-22)
 
-Current validation: **325 passed with PostgreSQL/pgvector, zero skipped; 323 passed
-and 2 database-specific skips on SQLite; Ruff clean; changed Swift syntax passed;
-recorded School corpus passed**.
-The complete PostgreSQL/pgvector suite, actual migration chain through `029` and
-cold database restore are covered in [RELIABILITY_VERIFICATION.md](docs/RELIABILITY_VERIFICATION.md).
-The corpus scores recorded outputs, not live provider quality.
+- General note readings are versioned, evidence-grounded interpretations. Each
+  grounded observation projects into a shared, attributed `MemoryClaim` with
+  exact spans, context and policy.
+- `quick_intake` commitments and declarations converge on the same canonical
+  `Commitment` / `UserContext` rows as general readings.
+- Reported corrections preserve provenance and cannot silently overwrite a
+  verified source record. A late older observation cannot replace a newer
+  applied deadline. A negative correction that supplies no replacement date is
+  preserved for review, not written back as the denied date.
+- Interpretation confidence, evidence authority and factual conclusion
+  confidence are stored separately. Reconciliation uses the factual conclusion;
+  a well-read third-party report is not treated as a direct personal assertion.
+- School is optional at composition. With `SCHOOL_ENABLED=false`, the base
+  package, routes, tools, capture hooks, planner and worker run without School
+  tables or the School package. A fresh-process probe covers capture, planning
+  with a non-School contributor, focus progress, reminder cancellation, history
+  and retrieval. Historical School rows are retained when disabled.
+- The live note-reading acceptance test ran against a real model
+  (`dots-3-note-preview:free` via Hack Club AI). Final run: 4 grounded
+  observations, all expected concepts, no invented tasks, no unsupported
+  temporal claims, no duplicate commitments, no unnecessary interruptions, and
+  the reported deadline correction applied to the right commitment. See
+  [LIVE_NOTE_READING_REPORT.md](docs/LIVE_NOTE_READING_REPORT.md). An earlier
+  run caught a wrong negative-date correction, which produced a deterministic
+  guard and a prompt revision.
+- Conversation memory uses the same evidence/reading/claim pipeline. Only user
+  turns are eligible; assistant turns are never evidence. Conversations have
+  explicit `contribute` and `private` modes, retraction and deletion invalidate
+  derived claims/projections, and conversation observations never create tasks,
+  reminders, reviews, or notifications. See
+  [CONVERSATION_MEMORY.md](docs/CONVERSATION_MEMORY.md). Live single-message and
+  fresh multi-turn evaluations passed.
+- The shared attention policy is implemented with `off`, `digest`, and
+  `interrupt_for_consequences` levels. Ordinary observations stay retrievable
+  and quiet; uncertain contradictions do not notify; verified consequential
+  changes can create one notification; explicit reminders are unaffected;
+  private and retracted conversation data cannot surface. See
+  [ATTENTION_POLICY.md](docs/ATTENTION_POLICY.md).
+- The web-first School loop now covers discovery/manual entry, one canonical
+  commitment, source acceptance, effort/progress-aware prioritization, a
+  grounded suggested start tied to the source instructions, focus sessions,
+  manual progress, and distinct user-reported finished/submitted outcomes.
+  Microsoft Teams is the real source, but its adapter is deliberately deferred;
+  the pilot uses pasted instructions. A checksum-verified PostgreSQL and
+  storage backup/restore drill passed. See
+  [SCHOOL_PILOT.md](docs/SCHOOL_PILOT.md).
 
-The subsequent [lifelong architecture audit](docs/LIFELONG_CORE_AUDIT.md) found
-an unmet requirement: personal intake, workload and planning still fail when
-School tables are absent. Term-end filtering can also hide unfinished work. The
-next milestone is limited domain separation followed by the complete
-assignment-to-outcome workflow, rather than more memory infrastructure. The
-passing scenario tests do not establish School independence or useful follow-through.
+Current validation: **full SQLite suite 382 passed, 5 skipped; full
+PostgreSQL/pgvector suite 384 passed, 3 skipped; Ruff clean; Alembic head `033`;
+live note-reading, single-message conversation, and multi-turn conversation
+acceptance passed; web lint and production build passed**. The PostgreSQL run
+used an isolated PostgreSQL 18 cluster with pgvector 0.8.7 and the full migration
+chain from zero through `033`. Cold restore and deployed storage remain separate
+gates. The live runs are synthetic and do not establish reliability across a
+real personal archive.
 
-The final hardening also streams history totals beyond the old observation limit,
-preserves reminder receipts through edits, grounds extracted dates in original-time
-quotes, rejects stale completion/deadline observations, and carries future deadlines
-past term boundaries. The remaining rollout gates are deployed storage/restore,
-signed-phone offline/retry drills, real media extraction and a real school week.
-Arbitrary natural-language extraction and a performance guarantee for lifetime-sized
-queries are not established. Inspect capture receipts and coverage flags.
+The archived [lifelong architecture audit](docs/LIFELONG_CORE_AUDIT.md) finding
+about School-table coupling is now repaired. The complete
+assignment-to-outcome workflow and a real school week are still not established.
+The remaining rollout gates are deployed storage/restore, signed-phone
+offline/retry drills, real media extraction, the School assignment-to-outcome
+pilot, historical reprocessing and a real-life pilot. Inspect capture receipts
+and coverage flags.
 
 ## Historical checkpoint record (2026-08-31)
 

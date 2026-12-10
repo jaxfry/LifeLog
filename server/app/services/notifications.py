@@ -8,8 +8,6 @@ from sqlmodel import select
 
 from app.models.files import Commitment, Notification, PlanBlock
 from app.models.planning import PlannerRun, PlanningProfile
-from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
-from app.services.school import current_schoolwork_clause
 
 
 def _utcnow() -> datetime:
@@ -107,6 +105,9 @@ async def schedule_school_notifications(
     now: datetime | None = None,
 ) -> int:
     """Create quiet, idempotent local-delivery requests from canonical School state."""
+    from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
+    from app.services.school import current_schoolwork_clause
+
     current = now or _utcnow()
     await cancel_suppressed_class_reminders(session)
     owner_ids = list(

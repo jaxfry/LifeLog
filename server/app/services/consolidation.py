@@ -1,15 +1,19 @@
-"""Bounded, deterministic longitudinal consolidation from coalesced dirty scopes."""
+"""Evidence-linked longitudinal synthesis from coalesced dirty scopes."""
 
+import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from app.core.logger import get_logger
 from app.models.claims import MemoryClaim
 from app.models.intelligence import DirtyScope, MemorySummary
-from app.services.derivations import complete_derivation, fingerprint, start_derivation
+from app.services.derivations import complete_derivation, fail_derivation, fingerprint, start_derivation
 from app.services.retrieval import upsert_search_document
+
+logger = get_logger(__name__)
 
 
 def _now() -> datetime:
@@ -17,19 +21,21 @@ def _now() -> datetime:
 
 
 async def consolidate_dirty_scopes(session: AsyncSession, *, limit: int = 20) -> int:
-    """Consume mature invalidations without a free-running model agent.
+    """Consume mature invalidations with bounded, retryable model synthesis."""
+    from app.core.config import settings
+    from app.core.lifecycle_lock import lock_memory
 
-    Consolidation is a deterministic, evidence-linked projection. A future model
-    synthesis can be added as a separate versioned derivation; this baseline is
-    intentionally safe to schedule and easy to inspect.
-    """
+    if not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+        return 0
     now = _now()
     scopes = (
         (
             await session.execute(
                 select(DirtyScope)
                 .where(
-                    DirtyScope.status.in_(("pending", "queued")),
+                    (DirtyScope.status.in_(("pending", "queued"))) |
+                    ((DirtyScope.status == "running") & (DirtyScope.updated_at < now - timedelta(minutes=10))),
+                    ~DirtyScope.reason.startswith("incremental:"),
                     (DirtyScope.quiet_until.is_(None)) | (DirtyScope.quiet_until <= now),
                 )
                 .order_by(DirtyScope.created_at)
@@ -41,59 +47,114 @@ async def consolidate_dirty_scopes(session: AsyncSession, *, limit: int = 20) ->
     )
     completed = 0
     for scope in scopes:
+        await lock_memory(session, scope.owner_user_id)
+        await session.refresh(scope)
+        if scope.status in {"resolved", "cancelled"} or (
+            scope.status == "running" and scope.updated_at >= now - timedelta(minutes=10)
+        ):
+            continue
         scope.status = "running"
         scope.updated_at = now
         session.add(scope)
         try:
-            await _consolidate_scope(session, scope)
+            summary = await _consolidate_scope(session, scope)
+            if scope.status == "cancelled":
+                continue
+            if summary is None:
+                scope.status = "pending"
+                scope.quiet_until = _now() + timedelta(hours=1)
+                session.add(scope)
+                continue
             scope.status = "resolved"
             scope.updated_at = _now()
             session.add(scope)
             completed += 1
         except Exception:
+            logger.exception("Longitudinal synthesis deferred for scope %s", scope.id)
+            if not session.is_active:
+                await session.rollback()
+                await session.refresh(scope)
+            if scope.status == "cancelled":
+                continue
             scope.status = "pending"
+            scope.quiet_until = _now() + timedelta(hours=1)
             scope.updated_at = _now()
             session.add(scope)
-            raise
+            await session.commit()
     await session.flush()
     return completed
 
 
-async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> MemorySummary:
+async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> MemorySummary | None:
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.context import disclosure_clause, target_visible
+    from app.services.memory_dependencies import depend
+
+    await lock_memory(session, scope.owner_user_id)
     entity_ids = {uuid.UUID(value) for value in scope.entity_ids}
     statement = select(MemoryClaim).where(
         MemoryClaim.owner_user_id == scope.owner_user_id,
-        MemoryClaim.reconciliation_status.in_(("accepted", "corroborating")),
+        MemoryClaim.reconciliation_status.in_(("accepted", "corroborating", "pending", "conflicting")),
         MemoryClaim.invalidated_at.is_(None),
+        disclosure_clause(scope.owner_user_id, "memory_claim", MemoryClaim.id, None),
     )
-    claims = (await session.execute(statement)).scalars().all()
+    if entity_ids:
+        statement = statement.where((MemoryClaim.subject_entity_id.in_(entity_ids)) |
+                                    (MemoryClaim.object_entity_id.in_(entity_ids)))
+    elif scope.occurred_from or scope.occurred_until:
+        # Period summaries must not silently include the owner's entire archive.
+        if scope.occurred_from:
+            statement = statement.where(MemoryClaim.valid_from >= scope.occurred_from)
+        if scope.occurred_until:
+            statement = statement.where(MemoryClaim.valid_from <= scope.occurred_until)
+    claims = (await session.execute(statement.order_by(MemoryClaim.learned_at.desc(), MemoryClaim.id).limit(500))).scalars().all()
+    claims = [claim for claim in claims if await target_visible(
+        session, user_id=scope.owner_user_id, target_type="memory_claim", target_id=claim.id, area_id=None,
+    )]
     if entity_ids:
         claims = [
             claim for claim in claims if claim.subject_entity_id in entity_ids or claim.object_entity_id in entity_ids
         ]
-    claims = claims[:100]
+    candidates = claims
+    # Keep earlier context as well as the newest observations within the bounded
+    # candidate window. A repeated recent signal must not erase the beginning.
+    selected = [candidates[index // 2 if index % 2 == 0 else -(index // 2 + 1)]
+                for index in range(min(len(candidates), 100))]
+    claims, used_chars = [], 0
+    for claim in selected:
+        size = len(json.dumps(claim.data, default=str))
+        if used_chars + size <= 28000:
+            claims.append(claim)
+            used_chars += size
     observations = [
         {
             "claim_id": str(claim.id),
             "kind": claim.kind,
             "predicate": claim.predicate,
+            "value": claim.value,
             "valid_from": claim.valid_from.isoformat() if claim.valid_from else None,
             "valid_until": claim.valid_until.isoformat() if claim.valid_until else None,
             "quality_score": claim.quality_score,
+            "statement": claim.data.get("statement"), "quote": (claim.data.get("quote") or "")[:4000],
+            "subject": claim.data.get("subject"), "modality": claim.modality,
+            "status": claim.reconciliation_status, "attribution": claim.data.get("attribution"),
+            "source_type": claim.data.get("source_type"), "source_id": claim.data.get("source_id"),
+            "observed_at": claim.data.get("observed_at"),
+            "authority_class": claim.authority_class,
         }
         for claim in claims
     ]
     dependency_hash = fingerprint(
         {
-            "scope": scope.dependency_hash,
-            "claim_ids": [str(claim.id) for claim in claims],
-            "claim_states": [claim.reconciliation_status for claim in claims],
+            "entities": sorted(str(identifier) for identifier in entity_ids),
+            "period": [scope.occurred_from, scope.occurred_until],
+            "observations": observations,
         }
     )
     derivation_key = fingerprint(
         {
-            "purpose": "deterministic_longitudinal_consolidation",
-            "scope_id": str(scope.id),
+            "purpose": "grounded_longitudinal_synthesis_v2",
+            "owner": str(scope.owner_user_id),
             "dependency_hash": dependency_hash,
         }
     )
@@ -105,7 +166,7 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
             )
         )
     ).scalar_one_or_none()
-    if existing is not None:
+    if existing is not None and not existing.is_superseded and not existing.invalidated_at:
         return existing
     run, attempt, should_run = await start_derivation(
         session,
@@ -113,27 +174,65 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
         purpose="longitudinal_consolidation",
         target_type="dirty_scope",
         target_id=scope.id,
-        inputs={"dependency_hash": dependency_hash},
-        processor="core.deterministic_consolidation",
-        processor_version="1",
+        inputs={"dependency_hash": dependency_hash,
+                "withdrawn_at": existing.invalidated_at if existing else None},
+        processor="core.longitudinal_synthesis",
+        processor_version="2",
         ontology_version="1",
         policy_snapshot={"reason": scope.reason, "materiality": scope.materiality},
+        budget_snapshot={"claims": 100, "requests": 2, "tools": 0},
     )
+    for claim in claims:
+        await depend(session, scope.owner_user_id, "memory_claim", claim.id, "derivation_run", run.id)
+    await depend(session, scope.owner_user_id, "dirty_scope", scope.id, "derivation_run", run.id)
+    await session.commit()
+    from app.services.memory_synthesis import synthesize_memory
+
+    try:
+        quoted = [item for item in observations if item["quote"]]
+        insights = await synthesize_memory(session, owner=scope.owner_user_id, run_id=run.id,
+                                          observations=quoted) if quoted else []
+    except Exception as exc:
+        await lock_memory(session, scope.owner_user_id)
+        await session.refresh(run)
+        await session.refresh(scope)
+        if run.status != "cancelled":
+            await fail_derivation(session, run, attempt, exc)
+        raise
+    await lock_memory(session, scope.owner_user_id)
+    await session.refresh(run)
+    await session.refresh(scope)
+    if run.status == "cancelled" or scope.status == "cancelled":
+        return None
+    # Exact dependencies permit withdrawal during I/O. Check access again before
+    # publishing a new projection or replacing an old one.
+    for claim in claims:
+        await session.refresh(claim)
+        if claim.invalidated_at or not await target_visible(
+            session, user_id=scope.owner_user_id, target_type="memory_claim", target_id=claim.id, area_id=None,
+        ):
+            await fail_derivation(session, run, attempt, RuntimeError("Synthesis evidence changed"))
+            raise RuntimeError("Synthesis evidence changed")
     scope_type = "entity" if len(entity_ids) == 1 else "period"
     scope_id = next(iter(entity_ids)) if len(entity_ids) == 1 else None
-    summary = MemorySummary(
+    summary = existing or MemorySummary(
         owner_user_id=scope.owner_user_id,
         scope_type=scope_type,
         scope_id=scope_id,
         period_from=scope.occurred_from,
         period_until=scope.occurred_until,
-        summary_text=_summary_text(scope, observations),
-        observations=observations,
-        evidence_refs=scope.source_refs,
+        summary_text="\n".join(f"{item['kind']}: {item['text']}" for item in insights) or _summary_text(scope, observations),
+        observations=insights,
+        evidence_refs=[{"type": "memory_claim", "id": str(claim.id)} for claim in claims],
         dependency_hash=dependency_hash,
         derivation_key=derivation_key,
-        coverage={"claim_count": len(observations), "source_count": len(scope.source_refs)},
+        coverage={"claim_count": len(observations), "source_count": len(scope.source_refs),
+                  "exhaustive": False, "claim_limit": 100, "interpretation": "revisable_synthesis"},
     )
+    if existing:
+        summary.summary_text = "\n".join(f"{item['kind']}: {item['text']}" for item in insights) or _summary_text(scope, observations)
+        summary.observations = insights
+        summary.is_superseded, summary.invalidated_at, summary.superseded_by = False, None, None
     previous = (
         (
             await session.execute(
@@ -141,7 +240,10 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
                     MemorySummary.owner_user_id == scope.owner_user_id,
                     MemorySummary.scope_type == scope_type,
                     MemorySummary.scope_id == scope_id,
+                    MemorySummary.period_from == scope.occurred_from,
+                    MemorySummary.period_until == scope.occurred_until,
                     MemorySummary.is_superseded == False,
+                    MemorySummary.id != summary.id,
                 )
             )
         )
@@ -150,6 +252,8 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
     )
     session.add(summary)
     await session.flush()
+    for claim in claims:
+        await depend(session, scope.owner_user_id, "memory_claim", claim.id, "memory_summary", summary.id)
     for item in previous:
         item.is_superseded = True
         item.invalidated_at = _now()
@@ -177,8 +281,6 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
 def _summary_text(scope: DirtyScope, observations: list[dict]) -> str:
     if not observations:
         return f"No reconciled claims currently support the {scope.reason} scope."
-    predicates = ", ".join(sorted({str(item["predicate"]) for item in observations})[:8])
-    return (
-        f"LifeLog reconciled {len(observations)} evidence-backed claim(s) for {scope.reason}. "
-        f"Current predicates: {predicates}."
-    )
+    return "\n".join(f"{item.get('observed_at') or 'Undated'}: "
+                     f"{item.get('statement') or item['quote'] or (str(item['predicate']) + ': ' + json.dumps(item.get('value'), default=str))}"
+                     for item in observations[:20])

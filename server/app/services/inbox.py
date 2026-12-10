@@ -90,6 +90,42 @@ async def decide_review_item(
         item.status = "dismissed"
         if item.kind == "entity_merge":
             item.expires_at = _now() + timedelta(days=30)
+    elif item.kind in {"commitment_acceptance", "commitment_update"}:
+        from app.models.files import Commitment
+        from app.services.commitments import ensure_due_reminder, record_schedule_change
+        from app.services.planning import regenerate_current_plan
+
+        record = await session.get(Commitment, uuid.UUID(str(item.payload["commitment_id"])))
+        if record is None or record.owner_user_id != item.user_id:
+            raise ValueError("Commitment no longer exists")
+        if decision == "accept":
+            old_due, old_before = record.due_at, record.not_before
+            changes = item.payload.get("changes", {}) if item.kind == "commitment_update" else {}
+            changes = {**changes, **{key: field for key, field in value.items() if key in {
+                "title", "description", "due_at", "not_before",
+            }}}
+            for key, field in changes.items():
+                if key in {"title", "description", "status", "due_at", "not_before"}:
+                    setattr(record, key, _parse_action_datetime(field) if field and key in {
+                        "due_at", "not_before",
+                    } else field)
+            if record.due_at and record.not_before and record.due_at < record.not_before:
+                raise ValueError("Due time must be on or after the available time")
+            if item.kind == "commitment_acceptance":
+                record.status = "planned"
+            record.data = {**record.data, "user_confirmed": True, "confirmed_via": str(item.id)}
+            await record_schedule_change(session, record, old_due, old_before)
+            item.status = "accepted"
+        elif decision == "reject":
+            if item.kind == "commitment_acceptance":
+                record.status = "cancelled"
+            item.status = "rejected"
+        else:
+            raise ValueError("Accept or reject this commitment decision")
+        record.updated_at = _now()
+        session.add(record)
+        await ensure_due_reminder(session, record)
+        await regenerate_current_plan(session, item.user_id)
     elif item.kind == "classification":
         from app.models.captures import Capture
         from app.services.jobs import refresh_capture_status
@@ -166,6 +202,23 @@ async def decide_review_item(
             item.status = "rejected"
         else:
             raise ValueError("entity_merge decisions must be accept, reject, or dismiss")
+    elif item.kind == "subject_continuity":
+        from app.models.claims import MemoryClaim
+        from app.services.subject_continuity import reconcile_subject_continuity
+
+        claim = await session.get(MemoryClaim, uuid.UUID(item.payload["claim_id"]))
+        if claim is None or claim.owner_user_id != item.user_id:
+            raise ValueError("Subject observation no longer exists")
+        if decision == "accept":
+            if not await reconcile_subject_continuity(session, claim, confirmed=True):
+                raise ValueError("Subject evidence changed or these established subjects cannot be merged")
+            item.status = "accepted"
+        elif decision == "reject":
+            claim.data = {**claim.data, "continuity_status": "rejected"}
+            session.add(claim)
+            item.status = "rejected"
+        else:
+            raise ValueError("Choose same subject, different subjects, or later")
     elif item.kind == "entity_resolution":
         from app.services.entity_resolution import accept_candidate, reject_mention
 
@@ -188,6 +241,16 @@ async def decide_review_item(
             ):
                 raise ValueError("Entity mention no longer exists")
             item.status = "rejected"
+    elif item.kind == "claim_confirmation":
+        from app.services.reconciliation import decide_claim_confirmation
+
+        await decide_claim_confirmation(
+            session,
+            owner_user_id=item.user_id,
+            claim_id=item.source_id,
+            decision=decision,
+        )
+        item.status = "accepted" if decision in {"accept", "accept_new", "confirm"} else "rejected"
     elif item.kind == "claim_conflict":
         from app.services.reconciliation import decide_claim_conflict
 
@@ -317,6 +380,41 @@ async def decide_review_item(
             data={"calendar_title": (event.data or {}).get("title"), "matching_method": "user"},
         )
         item.status = "accepted"
+    elif item.kind == "source_obligation":
+        from app.services.commitments import confirm_source_obligation
+
+        if decision == "accept":
+            record = await confirm_source_obligation(session, owner=item.user_id, claim_id=item.source_id,
+                                                       area_id=item.life_area_id)
+            item.payload = {**item.payload, "commitment_id": str(record.id)}
+            item.status = "accepted"
+        else:
+            item.status = "rejected"
+    elif item.kind == "note_actions":
+        from app.models.captures import Capture
+        from app.models.intelligence import MemoryReading
+        from app.services.reading_memory import reconcile_reading_actions
+
+        reading = await session.get(MemoryReading, item.source_id)
+        capture = await session.get(Capture, item.capture_id) if item.capture_id else None
+        if reading is None or capture is None or reading.is_superseded or capture.user_id != item.user_id:
+            raise ValueError("The source note is no longer available")
+        if decision == "accept":
+            await reconcile_reading_actions(session, reading=reading, capture=capture, approved=True)
+            item.status = "accepted"
+        else:
+            item.status = "rejected" if decision == "reject" else "dismissed"
+    elif item.kind == "note_reading":
+        from app.services.note_reading import apply_reading_review
+
+        if decision in {"acknowledge", "accept"}:
+            await apply_reading_review(session, item, acknowledge=True)
+            item.status = "accepted"
+        elif decision in {"dismiss", "reject"}:
+            await apply_reading_review(session, item, acknowledge=False)
+            item.status = "dismissed"
+        else:
+            raise ValueError("A note reading review must be acknowledged or dismissed")
     else:
         raise ValueError(f"Unsupported review kind: {item.kind}")
 

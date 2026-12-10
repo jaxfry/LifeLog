@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset="utf-8"><title>LifeLog browser connection</title>
+<style>body{font:16px system-ui;max-width:560px;margin:70px auto;padding:24px;color:#213c37}input,textarea{box-sizing:border-box;width:100%;padding:12px;margin:8px 0 20px;border:1px solid #abc1bc;border-radius:8px}button{padding:12px 22px;background:#167564;color:white;border:0;border-radius:8px}p{line-height:1.6;color:#4e6660}</style></head><body>
+<h1>A better memory of your browsing</h1><p>In LifeLog’s menu bar, open Sources → Copy browser pairing code. Paste it below. The companion sends active page URLs, titles, visible text, and media state to the app on this Mac.</p>
+<label>Pairing code<input id="token" type="password" autocomplete="off"></label>
+<label>Excluded sites (one domain per line)<textarea id="excluded" placeholder="example.com" rows="4"></textarea></label>
+<button id="save">Connect to LifeLog</button><p id="status" role="status"></p>
+<p>Private windows are excluded. Editable fields are omitted. Source text is an observation, not proof you read or wrote it. Pause collection from the LifeLog menu bar.</p>
+<script src="options.js"></script></body></html>

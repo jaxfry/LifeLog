@@ -1,6 +1,7 @@
 import json
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlmodel import select
@@ -418,6 +419,13 @@ async def test_school_source_observations_reconcile_and_review_consequential_rev
         )
     ).scalars().one()
     original_work_id = link.object_id
+    from app.models.context import ReviewItem
+    from app.services.inbox import decide_review_item
+
+    initial_review = (await session.execute(select(ReviewItem).where(
+        ReviewItem.kind == "commitment_acceptance",
+    ))).scalars().one()
+    await decide_review_item(session, initial_review, "accept")
 
     await observe(
         "work-limits",
@@ -431,13 +439,15 @@ async def test_school_source_observations_reconcile_and_review_consequential_rev
         "2",
     )
     await session.refresh(link)
-    assert link.object_id != original_work_id
-    from app.models.context import ReviewItem
+    assert link.object_id == original_work_id
 
-    review = (await session.execute(select(ReviewItem))).scalars().one()
-    assert review.kind == "commitment_revision"
+    review = (await session.execute(select(ReviewItem).where(ReviewItem.status == "pending"))).scalars().one()
+    assert review.kind == "commitment_update"
     assert review.consequential is True
-    assert review.payload["previous_academic_work_id"] == str(original_work_id)
+    assert review.payload["changes"]["due_at"] == "2026-09-14T22:00:00"
+    original = await session.get(AcademicWork, original_work_id)
+    accepted_task = await session.get(Commitment, original.commitment_id)
+    assert accepted_task.due_at == datetime(2026, 9, 12, 22)
 
     meeting_record = await observe(
         "meeting-calc-1",
@@ -556,9 +566,22 @@ async def test_school_assistant_tools_read_canonical_owner_scoped_state(
         user_id=mock_user.id,
         area_id=None,
         name="inspect_schoolwork",
-        arguments={"course_name": "Physics"},
+        arguments={"course_name": "Physics", "timezone": "America/Vancouver"},
     )
     assert work["schoolwork"][0]["estimate_max_minutes"] == 45
+    assert work["schoolwork"][0]["due_at"] == "2026-09-15T00:00:00+00:00"
+    assert work["schoolwork"][0]["due_at_local"] == "2026-09-14T17:00:00-07:00"
+    mistyped_course = await execute_tool(
+        session, user_id=mock_user.id, area_id=None,
+        name="inspect_schoolwork", arguments={"course_name": "Momentum problems"},
+    )
+    assert mistyped_course["schoolwork"] == []
+    assert "Retry without course_name" in mistyped_course["empty_result_hint"]
+    broadened = await execute_tool(
+        session, user_id=mock_user.id, area_id=None,
+        name="inspect_schoolwork", arguments={},
+    )
+    assert broadened["schoolwork"][0]["title"] == "Momentum problems"
     evidence = await execute_tool(
         session,
         user_id=mock_user.id,
@@ -793,18 +816,23 @@ async def test_academic_extraction_requires_exact_grounding_and_inbox_acceptance
 
 @pytest.mark.asyncio
 @pytest.mark.integration
+@pytest.mark.parametrize("shared", [False, True])
 async def test_class_recap_keeps_exact_timestamped_evidence(
     async_client,
     session,
     mock_user,
     monkeypatch,
+    shared,
 ):
+    from app.core.config import settings
     from app.models.captures import Capture, CaptureArtifact
     from app.models.evidence import EvidenceDocument, EvidenceSpan
     from app.models.files import ContentChunk, FileAttachment
     from app.models.intelligence import MemorySummary
     from app.services.school import create_class_meeting, create_course_section, create_term
     from app.services.school_recaps import maybe_generate_class_recap
+
+    monkeypatch.setattr(settings, "INCREMENTAL_INTELLIGENCE_ENABLED", shared)
 
     await _persist_user(session, mock_user)
     term = await create_term(
@@ -891,7 +919,20 @@ async def test_class_recap_keeps_exact_timestamped_evidence(
             }
         )
 
-    monkeypatch.setattr("app.services.school_recaps.call_llm", fake_llm)
+    if shared:
+        from app.models.intelligence import MemoryReading
+
+        reading = MemoryReading(owner_user_id=mock_user.id, source_type="evidence_document",
+            source_id=document.id, capture_id=capture.id, evidence_document_id=document.id, evidence_span_id=span.id,
+            reader="core.incremental_interpretation", reader_version="3", derivation_key=uuid.uuid4().hex,
+            observations=[{"statement": "The lesson used 9.8 m/s² for gravitational acceleration.",
+                "quote": "acceleration due to gravity is 9.8 metres per second squared", "grounding_exact": True}])
+        session.add(reading)
+        await session.flush()
+        monkeypatch.setattr("app.services.school_recaps.call_llm", AsyncMock(
+            side_effect=AssertionError("A School view must not run its own interpretation model")))
+    else:
+        monkeypatch.setattr("app.services.school_recaps.call_llm", fake_llm)
     assert await maybe_generate_class_recap(session, capture)
     await session.commit()
     await session.refresh(meeting)

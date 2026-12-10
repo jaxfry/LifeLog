@@ -43,7 +43,8 @@ async def test_quick_note_tracks_work_without_taxonomy_and_deduplicates(
         assert response.json()["capture"]["status"] == "ready"
     work = (await session.execute(select(AcademicWork))).scalars().one()
     commitment = await session.get(Commitment, work.commitment_id)
-    assert commitment.due_at == datetime(2026, 9, 5, 6, 59)
+    assert commitment.due_at is None
+    assert commitment.data["due_date"] == "2026-09-04"
     assert len(commitment.data["capture_ids"]) == 2
     assert len((await session.execute(select(Notification))).scalars().all()) == 1
     assert not (await session.execute(select(ReviewItem))).scalars().all()
@@ -212,7 +213,8 @@ async def test_old_announcement_with_an_explicit_future_deadline_is_still_tracke
     assert response.status_code == 201, response.text
     assert response.json()["capture"]["classification"]["intake"][0]["status"] == "tracked"
     record = (await session.execute(select(Commitment))).scalars().one()
-    assert record.due_at == datetime(2027, 3, 1, 23, 59)
+    assert record.due_at is None
+    assert record.data["due_date"] == "2027-03-01"
 
 
 @pytest.mark.integration
@@ -238,7 +240,8 @@ async def test_late_notes_cannot_finish_new_work_or_reopen_old_deadline_decision
     assert receipt["status"] == "saved_older_task_observation"
     assert len((await session.execute(select(ReviewItem))).scalars().all()) == 1
     await session.refresh(record)
-    assert record.due_at == datetime(2026, 10, 26, 23, 59)
+    assert record.due_at is None
+    assert record.data["due_date"] == "2026-10-26"
 
 
 @pytest.mark.integration

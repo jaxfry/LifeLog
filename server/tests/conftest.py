@@ -91,12 +91,24 @@ from app.models import (  # noqa: F401
     processing,
 )
 
-# Create test engine
+# Create test engine. PostgreSQL tests fail fast instead of hanging forever on
+# a leaked transaction or table lock; SQLite does not support these settings.
+_engine_kwargs: dict = {}
+if "postgresql" in TEST_DATABASE_URL:
+    _engine_kwargs["connect_args"] = {
+        "server_settings": {
+            "application_name": "lifelog-tests",
+            "statement_timeout": "60000",
+            "lock_timeout": "10000",
+            "idle_in_transaction_session_timeout": os.environ.get("LIFELOG_TEST_IDLE_TRANSACTION_TIMEOUT_MS", "60000"),
+        }
+    }
 test_engine = create_async_engine(
     TEST_DATABASE_URL,
     echo=False,
     future=True,
     poolclass=NullPool if "postgresql" in TEST_DATABASE_URL else None,
+    **_engine_kwargs,
 )
 
 # Create async session factory
@@ -128,17 +140,26 @@ def _cleanup_test_db():
 @pytest_asyncio.fixture(scope="session", autouse=True)
 async def setup_test_database():
     """Create all tables at the start of the test session."""
+    # Fixtures import the application too; register its models before creating
+    # tables so a selected test file has the same schema as a full-suite run.
+    from app.main import app  # noqa: F401
+
     async with test_engine.begin() as conn:
         # Enable pgvector if using PostgreSQL
         if "postgresql" in TEST_DATABASE_URL:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        await conn.run_sync(SQLModel.metadata.create_all)
+        if os.getenv("LIFELOG_TEST_MIGRATED_SCHEMA") == "1":
+            revision = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
+            assert revision == "034", "Run Alembic on the isolated test database first"
+        else:
+            await conn.run_sync(SQLModel.metadata.create_all)
 
     yield
 
     # Cleanup after all tests
-    async with test_engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
+    if os.getenv("LIFELOG_TEST_MIGRATED_SCHEMA") != "1":
+        async with test_engine.begin() as conn:
+            await conn.run_sync(SQLModel.metadata.drop_all)
 
     await test_engine.dispose()
     _cleanup_test_db()

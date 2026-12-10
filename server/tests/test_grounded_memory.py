@@ -20,6 +20,13 @@ from app.services.grounding import align_evidence_quote
 from app.services.model_router import ModelConfigurationError, ModelRole, model_router
 
 
+@pytest.fixture(autouse=True)
+def legacy_extractor_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "INCREMENTAL_INTELLIGENCE_ENABLED", False)
+
+
 @pytest.mark.unit
 def test_grounding_preserves_exact_offsets_and_normalized_whitespace():
     source = "Header\nProject Atlas   belongs to Biology."

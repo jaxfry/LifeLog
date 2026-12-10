@@ -56,10 +56,6 @@
 	<string>LifeLog records audio only when you explicitly begin a recording and can continue while the screen is locked.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>LifeLog uses motion activity and step history to distinguish walking, cycling, driving, and stationary periods.</string>
-	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>LifeLog can associate new photos with the surrounding timeline when you enable photo-library observation.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>LifeLog can observe new photo and video metadata automatically, or import only items you select, according to your chosen access level.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>LifeLog synchronizes reminders with commitments and completion evidence.</string>
 	<key>UIBackgroundModes</key>

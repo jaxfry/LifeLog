@@ -252,6 +252,7 @@ async def configure_extension_pollers(scheduler, arq_pool=None) -> int:
         manifest = ExtensionManifest.model_validate(extension.config)
         if (
             extension.id in connected_extension_ids
+            or manifest.api_version != "1"
             or "collector" not in manifest.capabilities
             or not extension.scheduler_cron
         ):

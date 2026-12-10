@@ -29,6 +29,7 @@ class ModelDeployment:
     embedding_dimensions: int | None = None
     timeout_seconds: float = 90.0
     privacy: str = "remote"
+    extra_body: dict[str, Any] | None = None
 
     def as_litellm_provider(self) -> dict[str, Any]:
         return {
@@ -38,11 +39,17 @@ class ModelDeployment:
             "provider_name": self.provider,
             "role": self.role.value,
             "timeout_seconds": self.timeout_seconds,
+            "extra_body": self.extra_body,
         }
 
 
 class ModelConfigurationError(RuntimeError):
     pass
+
+
+def openrouter_reasoning(effort: str) -> dict[str, str]:
+    """One validated wire representation shared by native and LiteLLM adapters."""
+    return {"effort": settings.validate_reasoning_effort(effort)}
 
 
 class ModelRouter:
@@ -66,7 +73,12 @@ class ModelRouter:
                     embedding_dimensions=(
                         settings.EMBEDDING_DIMENSIONS if role == ModelRole.EMBEDDING else None
                     ),
-                    timeout_seconds=settings.AI_REQUEST_TIMEOUT_SECONDS,
+                    timeout_seconds=(
+                        settings.VISION_REQUEST_TIMEOUT_SECONDS
+                        if role == ModelRole.VISION
+                        else settings.AI_REQUEST_TIMEOUT_SECONDS
+                    ),
+                    extra_body=self._openrouter_extra_body(role),
                 )
             )
 
@@ -190,6 +202,43 @@ class ModelRouter:
         if role == ModelRole.VISION and settings.VISION_MODEL is None:
             return None
         return settings.LITELLM_MODEL
+
+    @staticmethod
+    def _openrouter_extra_body(role: ModelRole | None = None) -> dict[str, Any] | None:
+        """Pin OpenRouter requests to the configured upstream providers."""
+        provider_order = (settings.VISION_PROVIDER_ORDER if role == ModelRole.VISION
+                          else settings.OPENROUTER_PROVIDER_ORDER)
+        allow_fallbacks = (settings.VISION_ALLOW_FALLBACKS if role == ModelRole.VISION
+                           else settings.OPENROUTER_ALLOW_FALLBACKS)
+        order = [
+            slug.casefold()
+            for slug in (item.strip() for item in provider_order.split(","))
+            if slug
+        ]
+        body: dict[str, Any] = {}
+        if order:
+            body["provider"] = {
+                "order": order,
+                "allow_fallbacks": allow_fallbacks,
+            }
+        # Reasoning is a generation capability. Embedding, reranking, and
+        # transcription deployments must not receive generation-only fields.
+        generation_roles = {
+            ModelRole.ASSISTANT,
+            ModelRole.EXTRACTION,
+            ModelRole.GENERAL,
+            ModelRole.RESOLUTION,
+            ModelRole.SUMMARIZATION,
+            ModelRole.VISION,
+        }
+        if role in generation_roles:
+            effort = (
+                settings.VISION_REASONING_EFFORT
+                if role == ModelRole.VISION
+                else settings.OPENROUTER_REASONING_EFFORT
+            ).strip().casefold()
+            body["reasoning"] = openrouter_reasoning(effort)
+        return body or None
 
     @staticmethod
     def _modalities(role: ModelRole) -> frozenset[str]:

@@ -12,6 +12,10 @@ STAGE_DEPENDENCIES = {
     "memory_enrichment": ("content_extraction", "classification"),
 }
 
+# Enrichment stages improve a preserved capture but must not make the user wait
+# or turn a successfully preserved note into a failed capture.
+OPTIONAL_STAGES = {"note_reading", "action_reconciliation"}
+
 
 class StageBlockedError(RuntimeError):
     pass
@@ -195,6 +199,16 @@ async def refresh_capture_status(session: AsyncSession, capture_id: uuid.UUID) -
     if capture.status == "cancelled":
         return capture
     jobs = (await session.execute(select(ProcessingJob).where(ProcessingJob.capture_id == capture_id))).scalars().all()
+    # A reprocessed artifact versions its stages. Stale jobs from an earlier
+    # input_version are history, not current work, and must not keep the
+    # capture stuck in "processing".
+    latest: dict[tuple[str, uuid.UUID, str, str], ProcessingJob] = {}
+    for job in jobs:
+        key = (job.target_type, job.target_id, job.stage, job.work_key)
+        current = latest.get(key)
+        if current is None or (job.input_version or 0) > (current.input_version or 0):
+            latest[key] = job
+    current_jobs = list(latest.values())
     pending_review = False
     if capture.classification.get("needs_review"):
         pending_review = True
@@ -210,6 +224,9 @@ async def refresh_capture_status(session: AsyncSession, capture_id: uuid.UUID) -
                 await session.execute(
                     select(MemoryProposal.id)
                     .where(MemoryProposal.file_id.in_(file_ids))
+                    # Only consequential task proposals require the user.
+                    # Entity and relation enrichment stays quiet.
+                    .where(MemoryProposal.kind == "commitment")
                     .where(MemoryProposal.status == "pending")
                     .limit(1)
                 )
@@ -218,38 +235,24 @@ async def refresh_capture_status(session: AsyncSession, capture_id: uuid.UUID) -
             .first()
             is not None
         )
+    required_jobs = [job for job in current_jobs if job.stage not in OPTIONAL_STAGES]
     if not jobs:
         capture.status = "preserved"
-    elif any(job.status in ("pending", "running") for job in jobs):
+    elif not required_jobs:
+        capture.status = "ready"
+    elif any(job.status in ("pending", "running") for job in required_jobs):
         capture.status = "processing"
     elif pending_review:
         capture.status = "awaiting_review"
-    elif any(job.status in ("failed", "skipped") for job in jobs):
-        capture.status = "partially_ready" if any(job.status == "completed" for job in jobs) else "failed"
+    elif any(job.status in ("failed", "skipped") for job in required_jobs):
+        capture.status = "partially_ready" if any(job.status == "completed" for job in required_jobs) else "failed"
     else:
         capture.status = "ready"
     capture.updated_at = _now()
     session.add(capture)
-    from app.models.school import ClassMeeting
+    from app.services import capture_hooks
 
-    meeting = (
-        await session.execute(
-            select(ClassMeeting).where(
-                ClassMeeting.owner_user_id == capture.user_id,
-                ClassMeeting.capture_id == capture.id,
-            )
-        )
-    ).scalars().first()
-    if meeting is not None:
-        if capture.status == "ready":
-            meeting.status = "ready"
-        elif capture.status in {"processing", "awaiting_review", "partially_ready"}:
-            meeting.status = "processing"
-        elif capture.status in {"preserved", "uploading"}:
-            meeting.status = "recording"
-        elif capture.status in {"failed", "cancelled"}:
-            meeting.status = "cancelled" if capture.status == "cancelled" else "processing"
-        meeting.updated_at = _now()
-        session.add(meeting)
+    for observer in capture_hooks.observers:
+        await observer.changed(session, capture)
     await session.flush()
     return capture

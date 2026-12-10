@@ -15,7 +15,7 @@ from app.models.kernel import Entity, EntityAlias, Relation
 from app.models.processing import DailySummary, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, SearchDocument
 from app.services.ai import embedding_with_fallback, embeddings_with_fallback
-from app.services.context import target_visible
+from app.services.context import disclosure_clause, target_visible
 from app.services.model_router import ModelRole, model_router
 
 logger = get_logger(__name__)
@@ -138,9 +138,12 @@ async def upsert_search_document(
         )
     session.add(document)
     await session.flush()
-    if generate_embedding and document.embedding is None:
+    if generate_embedding and document.embedding is None and (document.owner_user_id is None or await target_visible(
+        session, user_id=document.owner_user_id, target_type=source_type, target_id=source_id, area_id=None,
+    )):
         try:
-            document.embedding = await embedding_with_fallback(content)
+            document.embedding = await embedding_with_fallback(
+                content, db_session=session, owner_user_id=document.owner_user_id)
             document.embedding_model = _embedding_model_name()
             await _store_embedding(session, document, document.embedding, document.embedding_model)
         except Exception as exc:
@@ -171,6 +174,7 @@ async def embed_pending_documents(session: AsyncSession, *, limit: int = 100) ->
                             "artifact_chunk",
                             "evidence_span",
                             "memory_claim",
+                            "memory_reading",
                         )
                     ),
                 )
@@ -187,18 +191,36 @@ async def embed_pending_documents(session: AsyncSession, *, limit: int = 100) ->
     )
     if not documents:
         return 0
-    try:
-        embeddings = await embeddings_with_fallback([document.content for document in documents])
-    except Exception as exc:
-        logger.warning("Embedding batch failed: %s", exc)
+    from app.core.lifecycle_lock import lock_memory
+
+    permitted = []
+    for document in documents:
+        await lock_memory(session, document.owner_user_id)
+        if document.owner_user_id is None or await target_visible(
+            session, user_id=document.owner_user_id, target_type=document.source_type,
+            target_id=document.source_id, area_id=None,
+        ):
+            permitted.append(document)
+    documents = permitted
+    if not documents:
         return 0
     completed = 0
-    for document, embedding in zip(documents, embeddings, strict=True):
-        document.embedding = embedding
-        document.embedding_model = _embedding_model_name()
-        await _store_embedding(session, document, embedding, document.embedding_model)
-        session.add(document)
-        completed += 1
+    # Do not mix owners in provider batches or assign another owner's spend.
+    owners = {document.owner_user_id for document in documents}
+    for owner in owners:
+        batch = [document for document in documents if document.owner_user_id == owner]
+        try:
+            embeddings = await embeddings_with_fallback([document.content for document in batch],
+                                                        db_session=session, owner_user_id=owner)
+        except Exception as exc:
+            logger.warning("Embedding batch failed: %s", exc)
+            continue
+        for document, embedding in zip(batch, embeddings, strict=True):
+            document.embedding = embedding
+            document.embedding_model = _embedding_model_name()
+            await _store_embedding(session, document, embedding, document.embedding_model)
+            session.add(document)
+            completed += 1
     await session.flush()
     return completed
 
@@ -216,6 +238,8 @@ async def retrieve(
     occurred_until: datetime | None = None,
     logical_from: str | None = None,
     logical_until: str | None = None,
+    allow_semantic: bool = True,
+    exclude_source_ids: set[uuid.UUID] | None = None,
 ) -> list[RecallHit]:
     """Hybrid lexical/semantic retrieval with reciprocal-rank fusion."""
     candidate_multiplier = 12
@@ -229,6 +253,8 @@ async def retrieve(
         logical_from=logical_from,
         logical_until=logical_until,
         user_id=user_id,
+        area_id=area_id,
+        exclude_source_ids=exclude_source_ids,
     )
     lexical = await _filter_scoped_documents(
         session,
@@ -238,13 +264,19 @@ async def retrieve(
         require_owner_metadata=require_owner_metadata,
     )
     semantic: list[tuple[SearchDocument, float]] = []
+    # A precise multiword name already found verbatim does not need a remote
+    # embedding request to rediscover it. The agent can broaden a later query
+    # when related context is needed; freshly saved text is immediately usable.
+    exact_phrase = len(query.split()) >= 2 and any(
+        query.strip().casefold() in document.content.casefold() for document, _score in lexical
+    )
     if (
-        model_router.deployments_for(ModelRole.EMBEDDING)
+        allow_semantic and not exact_phrase and model_router.deployments_for(ModelRole.EMBEDDING)
         and session.bind is not None
         and session.bind.dialect.name == "postgresql"
     ):
         try:
-            query_embedding = await embedding_with_fallback(query)
+            query_embedding = await embedding_with_fallback(query, db_session=session, owner_user_id=user_id)
             distance = EmbeddingRecord.embedding.cosine_distance(query_embedding)
             statement = (
                 select(SearchDocument, distance.label("distance"))
@@ -253,10 +285,13 @@ async def retrieve(
                 .order_by(distance)
                 .limit(limit * candidate_multiplier)
             )
+            if exclude_source_ids:
+                statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
             if source_types:
                 statement = statement.where(col(SearchDocument.source_type).in_(source_types))
             if user_id is not None:
-                statement = statement.where(SearchDocument.owner_user_id == user_id)
+                statement = statement.where(SearchDocument.owner_user_id == user_id,
+                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
             statement = _apply_temporal_filter(
                 statement,
                 occurred_from=occurred_from,
@@ -286,7 +321,8 @@ async def retrieve(
                     col(SearchDocument.source_type).in_(source_types)
                 )
             if user_id is not None:
-                legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id)
+                legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id,
+                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
             legacy_statement = _apply_temporal_filter(
                 legacy_statement,
                 occurred_from=occurred_from,
@@ -312,9 +348,12 @@ async def retrieve(
 
     fused: dict[uuid.UUID, tuple[SearchDocument, float, list[str]]] = {}
     for reason, ranked in (("lexical", lexical), ("semantic", semantic)):
-        for rank, (document, raw_score) in enumerate(ranked, start=1):
+        for rank, (document, _raw_score) in enumerate(ranked, start=1):
             prior = fused.get(document.id)
-            score = (prior[1] if prior else 0.0) + 1.0 / (60 + rank) + raw_score * 0.05
+            # PostgreSQL text ranks and cosine similarities are different units.
+            # Fuse ranks only; raw cosine scores otherwise bury freshly indexed
+            # exact matches that do not have an embedding yet.
+            score = (prior[1] if prior else 0.0) + 1.0 / (60 + rank)
             reasons = [*(prior[2] if prior else []), reason]
             fused[document.id] = (document, score, reasons)
     source_boost = {
@@ -324,29 +363,31 @@ async def retrieve(
         "artifact_chunk": 0.012,
         "evidence_span": 0.025,
         "memory_claim": 0.022,
+        "memory_reading": 0.020,
         "entity": 0.010,
         "event": 0.0,
     }
-    candidates = sorted(
-        fused.values(),
-        key=lambda item: item[1] + source_boost.get(item[0].source_type, 0.005),
-        reverse=True,
-    )
+    query_terms = set(re.findall(r"[\w'-]+", query.casefold()))
+    query_terms = {term for term in query_terms if len(term) >= 3}
+    def relevance(item: tuple[SearchDocument, float, list[str]]) -> float:
+        terms = set(re.findall(r"[\w'-]+", item[0].content.casefold()))
+        coverage = len(terms & query_terms) / max(len(query_terms), 1)
+        return item[1] + source_boost.get(item[0].source_type, 0.005) + coverage * 0.1
+
+    candidates = sorted(fused.values(), key=relevance, reverse=True)
     ordered = []
     per_type: dict[str, int] = {}
     selected_terms: set[str] = set()
-    query_terms = set(re.findall(r"[\w'-]+", query.casefold()))
     event_cap = min(3, max(2, limit // 3))
     for candidate in candidates:
         source_type = candidate[0].source_type
         if source_type == "event" and per_type.get(source_type, 0) >= event_cap:
             continue
         candidate_terms = set(re.findall(r"[\w'-]+", candidate[0].content.casefold()))
-        coverage = len(candidate_terms & query_terms)
         novelty = len(candidate_terms - selected_terms) / max(len(candidate_terms), 1)
         # Stable deterministic reranking: query coverage wins, while novelty
         # prevents one repetitive source from consuming the whole answer.
-        candidate = (candidate[0], candidate[1] + coverage * 0.01 + novelty * 0.005, candidate[2])
+        candidate = (candidate[0], relevance(candidate) + novelty * 0.005, candidate[2])
         ordered.append(candidate)
         per_type[source_type] = per_type.get(source_type, 0) + 1
         selected_terms |= candidate_terms
@@ -444,7 +485,7 @@ async def graph_context(
     if occurred_until is not None:
         relation_statement = relation_statement.where(Relation.occurred_from < occurred_until)
     relations = (await session.execute(relation_statement)).scalars().all()
-    if area_id is not None and user_id is not None:
+    if user_id is not None:
         scoped_relations = []
         for relation in relations:
             lineage = [
@@ -452,7 +493,7 @@ async def graph_context(
                 ("file_attachment", relation.source_file_id),
                 ("artifact_chunk", relation.source_chunk_id),
             ]
-            visible = False
+            visible = area_id is None and not any(source_id for _, source_id in lineage)
             for source_type, source_id in lineage:
                 if source_id is not None and await target_visible(
                     session,
@@ -606,10 +647,15 @@ async def _lexical_documents(
     logical_from: str | None = None,
     logical_until: str | None = None,
     user_id: uuid.UUID | None = None,
+    area_id: uuid.UUID | None = None,
+    exclude_source_ids: set[uuid.UUID] | None = None,
 ) -> list[tuple[SearchDocument, float]]:
     statement = select(SearchDocument).where(SearchDocument.is_superseded == False)
+    if exclude_source_ids:
+        statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
     if user_id is not None:
-        statement = statement.where(SearchDocument.owner_user_id == user_id)
+        statement = statement.where(SearchDocument.owner_user_id == user_id,
+            disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
     if source_types:
         statement = statement.where(col(SearchDocument.source_type).in_(source_types))
     statement = _apply_temporal_filter(
@@ -693,9 +739,6 @@ async def _filter_scoped_documents(
     result = []
     for document, score in ranked:
         if document.owner_user_id != user_id:
-            continue
-        if area_id is None:
-            result.append((document, score))
             continue
         if await target_visible(
             session,

@@ -499,7 +499,8 @@ final class ScheduleCollector: ObservableObject {
     private let vault: LocalVault
     private let rules: () -> PrivacyRules
     private var observer: NSObjectProtocol?
-    private var enabled = false
+    private var enabledSources: Set<String> = []
+    private var enabled: Bool { !enabledSources.isEmpty }
 
     init(vault: LocalVault = .shared, rules: @escaping () -> PrivacyRules) {
         self.vault = vault
@@ -514,33 +515,36 @@ final class ScheduleCollector: ObservableObject {
         } }
     }
 
-    func requestAndStart() async {
-        enabled = true
-        do {
-            calendarState = try await store.requestFullAccessToEvents() ? .collecting : .permissionNeeded
-            reminderState = try await store.requestFullAccessToReminders() ? .collecting : .permissionNeeded
-            await refresh()
-        } catch {
-            calendarState = .permissionNeeded
-            reminderState = .permissionNeeded
-        }
-    }
-
-    func resume() async {
-        enabled = true
-        if EKEventStore.authorizationStatus(for: .event) == .fullAccess { calendarState = .collecting }
-        if EKEventStore.authorizationStatus(for: .reminder) == .fullAccess { reminderState = .collecting }
+    func requestAndStart(sources: Set<String>) async {
+        enabledSources = sources.intersection(["calendar", "reminders"])
+        if enabledSources.contains("calendar") {
+            do { calendarState = try await store.requestFullAccessToEvents() ? .collecting : .permissionNeeded }
+            catch { calendarState = .permissionNeeded }
+        } else { calendarState = .disabled }
+        if enabledSources.contains("reminders") {
+            do { reminderState = try await store.requestFullAccessToReminders() ? .collecting : .permissionNeeded }
+            catch { reminderState = .permissionNeeded }
+        } else { reminderState = .disabled }
         await refresh()
     }
 
-    func stop() {
-        enabled = false
-        calendarState = .disabled
-        reminderState = .disabled
+    func resume(sources: Set<String>) async {
+        enabledSources = sources.intersection(["calendar", "reminders"])
+        calendarState = enabledSources.contains("calendar")
+            ? (EKEventStore.authorizationStatus(for: .event) == .fullAccess ? .collecting : .permissionNeeded) : .disabled
+        reminderState = enabledSources.contains("reminders")
+            ? (EKEventStore.authorizationStatus(for: .reminder) == .fullAccess ? .collecting : .permissionNeeded) : .disabled
+        await refresh()
+    }
+
+    func stop(source: String? = nil) {
+        if let source { enabledSources.remove(source) } else { enabledSources.removeAll() }
+        if !enabledSources.contains("calendar") { calendarState = .disabled }
+        if !enabledSources.contains("reminders") { reminderState = .disabled }
     }
 
     func refresh() async {
-        if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
+        if enabledSources.contains("calendar"), EKEventStore.authorizationStatus(for: .event) == .fullAccess {
             let start = Date().addingTimeInterval(-24 * 60 * 60)
             let end = Date().addingTimeInterval(14 * 24 * 60 * 60)
             let events = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: nil))
@@ -562,7 +566,7 @@ final class ScheduleCollector: ObservableObject {
             }
             try? await vault.append(observations, privacyRules: rules())
         }
-        if EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {
+        if enabledSources.contains("reminders"), EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {
             let predicate = store.predicateForReminders(in: nil)
             store.fetchReminders(matching: predicate) { @Sendable [weak self] values in
                 Self.handleReminders(values, collector: self)
@@ -590,6 +594,7 @@ final class ScheduleCollector: ObservableObject {
     }
 
     private func ingest(reminders: [ReminderSnapshot]) async {
+        guard enabledSources.contains("reminders") else { return }
         let observations = reminders.map { reminder in
             SignalObservation(
                 kind: .reminder,

@@ -1,4 +1,6 @@
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -8,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.file_processing import extract_metadata
+from app.core.lifecycle_lock import lock_key
 from app.core.logger import get_logger
 from app.models.files import FileAttachment
 
@@ -68,10 +71,17 @@ async def save_file(file: UploadFile) -> tuple[str, int, str]:
 
     # Write file to disk
     size_bytes = 0
-    with open(storage_path, "wb") as f:
-        while chunk := await file.read(8192):
-            f.write(chunk)
-            size_bytes += len(chunk)
+    descriptor, temporary = tempfile.mkstemp(dir=storage_path.parent, prefix=".upload-")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            while chunk := await file.read(8192):
+                stream.write(chunk)
+                size_bytes += len(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, storage_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
     await file.seek(0) # Reset for any further usage
     logger.info(f"Saved file {content_hash} to {storage_path}")
@@ -104,6 +114,8 @@ async def create_attachment(
         if "artifact_source" not in (extension.config or {}).get("capabilities", []):
             raise ValueError("source extension does not declare the artifact_source capability")
 
+    content_hash = await calculate_hash(file)
+    await lock_key(session, f"blob:{content_hash}")
     content_hash, size_bytes, stored_path = await save_file(file)
 
     # Extract metadata

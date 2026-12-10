@@ -2,12 +2,13 @@ import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col, or_, select
 
+from app.core.lifecycle_lock import lock_memory
 from app.models.captures import Capture
 from app.models.context import LifeArea
 from app.models.files import Commitment
@@ -21,7 +22,7 @@ from app.models.school import (
     CourseMeetingPattern,
     CourseSection,
 )
-from app.services.commitments import ensure_due_reminder
+from app.services.commitments import deadline_boundary, ensure_due_reminder
 from app.services.context import link_target, normalize_slug
 from app.services.kernel import create_entity, get_current_entity_by_name
 
@@ -42,8 +43,6 @@ def current_schoolwork_clause(current: datetime) -> ColumnElement[bool]:
     """A term ending archives old work; an explicit future deadline carries forward."""
     return (
         (CourseSection.is_active == True) & (AcademicTerm.is_active == True)
-        & ((AcademicTerm.ends_on >= current.date())
-           | (Commitment.due_at.is_not(None) & (Commitment.due_at >= current)))
     )
 
 
@@ -212,6 +211,60 @@ async def create_course_section(
     await link_target(session, term.life_area_id, "course_section", course.id, source="school")
     await link_target(session, term.life_area_id, "entity", entity.id, source="school")
     return course
+
+
+async def resolve_manual_term(
+    session: AsyncSession, *, owner_user_id: uuid.UUID,
+    term_id: uuid.UUID | None = None, timezone: str = "UTC",
+) -> AcademicTerm:
+    """Reuse an active term, or create a calendar filing bucket on first write.
+
+    A fallback bucket does not assert attendance or academic-year dates. No
+    planning profile or recording consent is inferred. The caller commits all
+    first-use writes together; the owner lock serializes concurrent PG writes.
+    """
+    try:
+        ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("Unknown timezone") from exc
+    await lock_memory(session, owner_user_id)
+    if term_id is not None:
+        term = await owned_term(session, term_id, owner_user_id)
+        if term is None or not term.is_active:
+            raise ValueError("Active term not found")
+        return term
+    terms = await list_terms(session, owner_user_id)
+    if terms:
+        return terms[0]
+    year = datetime.now(ZoneInfo(timezone)).year
+    return await create_term(
+        session, owner_user_id=owner_user_id, name=f"Schoolwork added in {year}",
+        starts_on=date(year, 1, 1), ends_on=date(year, 12, 31),
+        timezone=timezone, data={"calendar_filing_bucket": True},
+    )
+
+
+async def resolve_manual_course(
+    session: AsyncSession, *, owner_user_id: uuid.UUID,
+    course_name: str | None = None, term_id: uuid.UUID | None = None,
+    timezone: str = "UTC",
+) -> CourseSection:
+    """Select/create a course atomically with a manually entered assignment."""
+    name = (course_name or "General schoolwork").strip()
+    slug = school_slug(name)
+    term = await resolve_manual_term(
+        session, owner_user_id=owner_user_id, term_id=term_id, timezone=timezone,
+    )
+    course = (await session.execute(select(CourseSection).where(
+        CourseSection.owner_user_id == owner_user_id,
+        CourseSection.term_id == term.id, CourseSection.slug == slug,
+        CourseSection.is_active == True,
+    ))).scalars().first()
+    if course is not None:
+        return course
+    return await create_course_section(
+        session, owner_user_id=owner_user_id, term_id=term.id, display_name=name,
+    )
 
 
 async def owned_course(
@@ -459,12 +512,15 @@ async def create_academic_work(
             **(data or {}),
         },
     )
-    commitment.status = "planned"
     commitment.due_at, commitment.not_before = normalized_due, normalized_not_before
-    commitment.data = {**commitment.data, "course_section_id": str(course.id), "life_area": "school",
+    commitment.data = {**commitment.data, "identity_scope": str(course.id),
+                       "course_section_id": str(course.id), "life_area": "school",
                        "work_kind": kind, **(data or {})}
     session.add(commitment)
     await session.flush()
+    if not commitment.data.get("auto_activated"):
+        commitment.data = {**commitment.data, "fulfillment_action": "submit"}
+    session.add(commitment)
     work = AcademicWork(
         owner_user_id=owner_user_id,
         commitment_id=commitment.id,
@@ -539,11 +595,24 @@ async def record_submission_state(
         )
         session.add(submission)
         await session.flush()
+    previous_time = (submission.data or {}).get("state_observed_at")
+    previous_at = datetime.fromisoformat(previous_time) if previous_time else None
+    ranks = {"unknown": 0, "missing": 1, "submitted": 2, "returned": 3, "graded": 4}
+    current_observation = previous_at is None or timestamp > previous_at or (
+        timestamp == previous_at and ranks.get(state, 0) >= ranks.get(submission.state, 0)
+    )
+    session.add(AcademicSubmissionState(
+        submission_id=submission.id, state=state, source_record_id=source_record_id,
+        evidence_span_id=evidence_span_id, observed_at=timestamp,
+        data={**(data or {}), "is_current_observation": current_observation},
+    ))
+    if not current_observation:
+        await session.flush()
+        return submission
     submission.state = state
-    submission.source_record_id = source_record_id
-    submission.evidence_span_id = evidence_span_id
+    submission.source_record_id, submission.evidence_span_id = source_record_id, evidence_span_id
     submission.is_inferred = is_inferred
-    submission.data = {**(submission.data or {}), **(data or {})}
+    submission.data = {**(submission.data or {}), **(data or {}), "state_observed_at": timestamp.isoformat()}
     submission.updated_at = _utcnow()
     if state == "submitted":
         submission.submitted_at = timestamp
@@ -552,18 +621,138 @@ async def record_submission_state(
     elif state == "graded":
         submission.graded_at = timestamp
     session.add(submission)
-    session.add(
-        AcademicSubmissionState(
-            submission_id=submission.id,
-            state=state,
-            source_record_id=source_record_id,
-            evidence_span_id=evidence_span_id,
-            observed_at=timestamp,
-            data=data or {},
-        )
-    )
+    verified = bool(source_record_id and not is_inferred and (data or {}).get("source_verified"))
+    if verified:
+        commitment = await session.get(Commitment, work.commitment_id)
+        previous = (commitment.data or {}).get("completion_verification") or {}
+        prior_at = datetime.fromisoformat(previous["observed_at"]) if previous.get("observed_at") else None
+        if prior_at is None or timestamp >= prior_at:
+            history = list(commitment.data.get("completion_history", []))
+            if previous and previous != {"state": state, "observed_at": timestamp.isoformat()}:
+                history.append(previous)
+            receipt = {"source_record_id": str(source_record_id), "state": state,
+                       "observed_at": timestamp.isoformat(), "attempt_key": attempt_key,
+                       "verified": state in {"submitted", "returned", "graded"}}
+            commitment.data = {**commitment.data, "completion_verification": receipt, "completion_history": history}
+            if receipt["verified"] and commitment.status != "cancelled":
+                commitment.status, commitment.completed_at = "completed", timestamp
+                commitment.data = {**commitment.data, "fulfillment_pending": False, "work_state": "finished"}
+            elif state == "missing" and commitment.status == "completed":
+                commitment.status, commitment.completed_at = "planned", None
+            commitment.updated_at = _utcnow()
+            session.add(commitment)
+            await ensure_due_reminder(session, commitment)
+            from app.services.planning import regenerate_current_plan
+
+            await regenerate_current_plan(session, owner_user_id)
     await session.flush()
     return submission
+
+
+async def record_user_outcome(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    academic_work_id: uuid.UUID,
+    state: str,
+    minutes: int | None = None,
+    note: str | None = None,
+    observed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Record a user-reported start, finish, or submission without claiming verification."""
+    if state not in {"worked", "finished", "submitted"}:
+        raise ValueError("Outcome must be worked, finished, or submitted")
+    work = await owned_work(session, academic_work_id, owner_user_id)
+    if work is None:
+        raise ValueError("Schoolwork not found")
+    commitment = await session.get(Commitment, work.commitment_id)
+    if commitment is None or commitment.owner_user_id != owner_user_id:
+        raise ValueError("Schoolwork commitment not found")
+    timestamp = normalize_datetime(observed_at) or _utcnow()
+    if state == "worked" and commitment.status in {"completed", "cancelled"}:
+        raise ValueError("This schoolwork is already resolved")
+    if commitment.status == "cancelled":
+        raise ValueError("This schoolwork is cancelled")
+    if state == "worked":
+        if minutes is None or not 1 <= minutes <= 240:
+            raise ValueError("Log between 1 and 240 minutes of work")
+        from app.models.files import CommitmentProgress
+
+        progress = CommitmentProgress(
+            owner_user_id=owner_user_id,
+            commitment_id=commitment.id,
+            origin="user",
+            confirmation_state="confirmed",
+            source_type="school_work",
+            source_id=work.id,
+            amount=float(minutes),
+            unit="minutes",
+            note=note,
+            observed_at=timestamp,
+        )
+        session.add(progress)
+        if commitment.status == "planned":
+            commitment.status = "in_progress"
+        commitment.data = {
+            **commitment.data,
+            "last_user_progress_at": timestamp.isoformat(),
+            "completion_verification": None,
+        }
+        commitment.updated_at = _utcnow()
+        session.add(commitment)
+        await session.flush()
+        from app.services.planning import regenerate_current_plan
+
+        await regenerate_current_plan(session, owner_user_id, changed_at=timestamp)
+        return {"commitment": commitment, "progress": progress, "verification": None}
+
+    existing_verification = (commitment.data or {}).get("completion_verification") or {}
+    if existing_verification.get("verified"):
+        return {
+            "commitment": commitment,
+            "progress": None,
+            "verification": existing_verification,
+            "submission": None,
+        }
+    if state == "submitted":
+        submission = await record_submission_state(
+            session,
+            owner_user_id=owner_user_id,
+            academic_work_id=work.id,
+            state="submitted",
+            attempt_key="user-reported",
+            observed_at=timestamp,
+            is_inferred=True,
+            data={"reported_by": "user", "source_verified": False},
+        )
+    else:
+        submission = None
+    verification = {
+        "state": state,
+        "verified": False,
+        "reported_by": "user",
+        "observed_at": timestamp.isoformat(),
+        "submission_id": str(submission.id) if submission is not None else None,
+    }
+    from app.services.commitments import record_outcome
+
+    commitment.data = {**commitment.data, "fulfillment_action": "submit"}
+    record_outcome(commitment, state, timestamp)
+    commitment.data = {
+        **commitment.data,
+        "completion_verification": verification,
+        "completion_history": [
+            *(commitment.data.get("completion_history") or [])[:-1], verification,
+        ],
+    }
+    commitment.updated_at = _utcnow()
+    session.add(commitment)
+    await ensure_due_reminder(session, commitment)
+    from app.services.planning import regenerate_current_plan
+
+    await regenerate_current_plan(session, owner_user_id, changed_at=timestamp)
+    await session.flush()
+    return {"commitment": commitment, "progress": None, "verification": verification, "submission": submission}
 
 
 async def dashboard(
@@ -623,7 +812,7 @@ async def dashboard(
             "academic_work": academic_work,
             "commitment": commitment,
             "course": course,
-            "is_overdue": commitment.due_at is not None and commitment.due_at < current,
+            "is_overdue": bool(deadline_boundary(commitment) and deadline_boundary(commitment) < current),
         }
         for academic_work, commitment, course in rows
     ]

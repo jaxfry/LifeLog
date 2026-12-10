@@ -184,6 +184,9 @@ async def ensure_artifact_evidence(
         .all()
     )
     if previous:
+        from app.services.memory_dependencies import invalidate
+
+        await invalidate(session, owner_user_id, {("evidence_document", item.id) for item in previous})
         await session.execute(
             update(EvidenceDocument)
             .where(col(EvidenceDocument.id).in_([item.id for item in previous]))

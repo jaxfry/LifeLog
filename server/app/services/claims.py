@@ -286,7 +286,7 @@ async def index_claim(session: AsyncSession, claim: MemoryClaim) -> None:
     from app.services.retrieval import upsert_search_document
 
     value = json.dumps(claim.value, sort_keys=True, default=str) if claim.value else ""
-    await upsert_search_document(
+    document = await upsert_search_document(
         session,
         source_type="memory_claim",
         source_id=claim.id,
@@ -298,6 +298,10 @@ async def index_claim(session: AsyncSession, claim: MemoryClaim) -> None:
                 value,
                 claim.modality,
                 claim.polarity,
+                json.dumps(claim.data.get("subject"), ensure_ascii=False)
+                if claim.data.get("subject") else "",
+                json.dumps(claim.data.get("information_gap"), ensure_ascii=False)
+                if claim.data.get("information_gap") else "",
             )
             if part
         ),
@@ -314,6 +318,13 @@ async def index_claim(session: AsyncSession, claim: MemoryClaim) -> None:
             "ontology_version": claim.ontology_version,
         },
     )
+    historical = claim.reconciliation_status in {"superseded", "rejected"} or (
+        claim.invalidated_at is not None
+    )
+    if document.is_superseded != historical:
+        document.is_superseded = historical
+        session.add(document)
+        await session.flush()
 
 
 async def _grounded_span(

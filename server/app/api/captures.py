@@ -1,14 +1,12 @@
 import hashlib
 import json
 import os
-import shutil
-import tempfile
 import uuid
 import zipfile
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
 from fastapi.encoders import jsonable_encoder
@@ -29,8 +27,8 @@ from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, Proc
 from app.models.context import ReviewItem
 from app.models.files import ContentChunk, FileAttachment
 from app.models.retrieval import SearchDocument
-from app.models.school import ClassMeeting
 from app.models.sources import SourceConnection
+from app.services import capture_hooks
 from app.services.context import copy_context, copy_policy, get_owned_area, link_target, recognize_areas, set_policy
 from app.services.jobs import complete_job, refresh_capture_status, start_job
 from app.services.retrieval import upsert_search_document
@@ -89,6 +87,7 @@ class CaptureDraftCreate(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=200)
     source_connection_id: uuid.UUID | None = None
     life_area_ids: list[uuid.UUID] = Field(default_factory=list)
+    expected_artifacts: int | None = Field(default=None, ge=1, le=500)
 
 
 class UploadSessionCreate(BaseModel):
@@ -128,12 +127,15 @@ class CapturePrivacyUpdate(BaseModel):
     process: bool | None = None
     excluded: bool | None = None
     retention_days: int | None = Field(default=None, ge=1, le=3650)
+    visibility: Literal["global", "selected_areas", "private"] | None = None
+    allowed_area_ids: list[uuid.UUID] | None = None
 
 
 class CaptureDetail(BaseModel):
     capture: Capture
     artifacts: list[FileAttachment]
     jobs: list[ProcessingJob]
+    processing: dict[str, Any] = Field(default_factory=dict)
 
 
 async def _owned_capture(session: AsyncSession, capture_id: uuid.UUID, user: User) -> Capture:
@@ -182,7 +184,11 @@ async def _detail(session: AsyncSession, capture: Capture) -> CaptureDetail:
         .scalars()
         .all()
     )
-    return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs))
+    from app.services.capture_progress import interpretation_progress
+
+    progress = await interpretation_progress(session, [capture])
+    return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs),
+                         processing=processing_summary(capture, list(jobs), progress.get(capture.id)))
 
 
 async def _enqueue_file(request: Request, file_id: uuid.UUID) -> None:
@@ -197,39 +203,13 @@ async def _add_artifact_jobs(
     capture: Capture,
     attachment: FileAttachment,
 ) -> None:
-    extraction = ProcessingJob(
-        capture_id=capture.id,
-        target_type="file_attachment",
-        target_id=attachment.id,
-        stage="content_extraction",
-        processor="core.artifact",
-        input_version=attachment.processing_version,
-    )
-    session.add(extraction)
-    await session.flush()
-    classification = ProcessingJob(
-        capture_id=capture.id,
-        target_type="file_attachment",
-        target_id=attachment.id,
-        stage="classification",
-        processor="core.artifact_classifier",
-        input_version=attachment.processing_version,
-        dependency_job_ids=[str(extraction.id)],
-    )
-    session.add(classification)
-    await session.flush()
-    enrichment = ProcessingJob(
-        capture_id=capture.id,
-        target_type="file_attachment",
-        target_id=attachment.id,
-        stage="memory_enrichment",
-        processor="core.artifact_memory",
-        input_version=attachment.processing_version,
-        dependency_job_ids=[str(classification.id)],
-    )
-    session.add(enrichment)
-    await session.flush()
-    await queue_processing_job(session, extraction)
+    from app.services.context import capture_processable
+
+    if not capture_processable(capture):
+        return
+    from app.services.artifact_workflow import queue_artifact_workflow
+
+    await queue_artifact_workflow(session, attachment, capture.id)
 
 
 async def _new_capture(
@@ -249,27 +229,8 @@ async def _new_capture(
     text_content: str | None = None,
 ) -> tuple[Capture, bool]:
     await _validate_connection(session, source_connection_id, user)
-    school_course = None
-    school_meeting = None
-    course_id_value = context_hints.get("course_section_id")
-    meeting_id_value = context_hints.get("class_meeting_id")
-    try:
-        if course_id_value:
-            from app.services.school import owned_course
-
-            school_course = await owned_course(session, uuid.UUID(str(course_id_value)), user.id)
-            if school_course is None:
-                raise HTTPException(status_code=400, detail="Unknown School course")
-        if meeting_id_value:
-            from app.models.school import ClassMeeting
-
-            school_meeting = await session.get(ClassMeeting, uuid.UUID(str(meeting_id_value)))
-            if school_meeting is None or school_meeting.owner_user_id != user.id:
-                raise HTTPException(status_code=400, detail="Unknown School class meeting")
-            if school_course is not None and school_meeting.course_section_id != school_course.id:
-                raise HTTPException(status_code=400, detail="School class meeting does not match the course")
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="School context IDs must be UUIDs") from exc
+    for observer in capture_hooks.observers:
+        await observer.validate(session, user, context_hints)
     if idempotency_key:
         await session.execute(select(User.id).where(User.id == user.id).with_for_update(key_share=True))
         tombstone = (await session.execute(select(CaptureTombstone.id).where(
@@ -309,15 +270,15 @@ async def _new_capture(
     )
     session.add(capture)
     await session.flush()
-    if school_meeting is not None:
-        if school_meeting.capture_id is not None and school_meeting.capture_id != capture.id:
-            raise HTTPException(status_code=409, detail="School class meeting already has a capture")
-        school_meeting.capture_id = capture.id
-        school_meeting.actual_start_at = school_meeting.actual_start_at or capture.captured_at
-        if school_meeting.status == "scheduled":
-            school_meeting.status = "recording"
-        school_meeting.updated_at = _now()
-        session.add(school_meeting)
+    from app.services.memory_dependencies import invalidate_day
+    from app.services.summarizer import _capture_logical_date
+
+    await invalidate_day(session, user.id, _capture_logical_date(capture))
+    if source_connection_id is not None:
+        await copy_policy(session, user_id=user.id, from_type="source_connection", from_id=source_connection_id,
+                          to_type="capture", to_id=capture.id)
+    for observer in capture_hooks.observers:
+        await observer.saved(session, capture)
     explicit_ids = set(life_area_ids or [])
     for area_id in explicit_ids:
         if await get_owned_area(session, area_id, user.id) is None:
@@ -335,6 +296,8 @@ async def _new_capture(
                 confidence=confidence,
             )
     visibility = privacy.get("visibility")
+    if privacy.get("excluded") or privacy.get("process") is False:
+        visibility = "private"
     if visibility in ("global", "selected_areas", "private"):
         allowed_area_ids: list[uuid.UUID] = []
         try:
@@ -382,9 +345,9 @@ async def create_note_capture(
         life_area_ids=body.life_area_ids,
         text_content=body.text,
     )
-    if created and (
-        (capture.privacy or {}).get("excluded") or (capture.privacy or {}).get("process") is False
-    ):
+    from app.services.context import capture_processable
+
+    if created and not capture_processable(capture):
         capture.status = "cancelled" if (capture.privacy or {}).get("excluded") else "preserved"
         session.add(capture)
         await session.commit()
@@ -421,6 +384,9 @@ async def create_note_capture(
         )
         intake_job.status, intake_job.attempts = "pending", 0
         await queue_processing_job(session, intake_job)
+        from app.services.note_reading import ensure_note_reading_job
+
+        await ensure_note_reading_job(session, capture)
         claimed = await claim_processing_job(session, intake_job.id)
         # The original, retry request and lease commit together. A crash at any
         # later point leaves recoverable work without requiring another input.
@@ -457,7 +423,8 @@ async def create_capture_draft(
         captured_at=body.captured_at,
         timezone=body.timezone,
         intent=body.intent,
-        context_hints=body.context_hints,
+        context_hints={**body.context_hints, **({"expected_artifacts": body.expected_artifacts}
+                                              if body.expected_artifacts is not None else {})},
         privacy=body.privacy,
         idempotency_key=body.idempotency_key,
         source_connection_id=body.source_connection_id,
@@ -562,24 +529,72 @@ async def create_capture(
     return detail
 
 
-@router.get("/captures", response_model=list[Capture])
+def processing_summary(capture: Capture, jobs: list[ProcessingJob], interpretation: dict | None = None) -> dict:
+    """Original preservation is distinct from optional understanding and actions."""
+    def stage(name: str) -> str:
+        matching = [job for job in jobs if job.stage == name]
+        if not matching:
+            return "not_requested"
+        return max(matching, key=lambda job: job.created_at).status
+
+    reading = stage("note_reading")
+    actions = stage("action_reconciliation")
+    extraction = stage("content_extraction")
+    enrichment = stage("memory_enrichment")
+    classification = capture.classification or {}
+    result = classification.get("actions", {})
+    # Incremental interpretation reuses the same persisted reading/action records
+    # without creating legacy per-note jobs. Present the actual completed work.
+    if reading in {"not_requested", "skipped"}:
+        reading = classification.get("reading", {}).get("status", reading)
+    if reading in {"not_requested", "skipped"} and extraction != "not_requested":
+        # Photos, PDFs, and audio are understood by the artifact workflow rather
+        # than the note reader. Reporting "not requested" hid real OCR failures.
+        reading = extraction
+    if extraction in {"failed", "cancelled"}:
+        reading = "failed"
+    elif enrichment == "skipped" and reading == "completed":
+        reading = "completed_partially"
+    if interpretation and extraction not in {"failed", "cancelled"}:
+        reading = interpretation["status"]
+    if actions in {"not_requested", "skipped"}:
+        actions = result.get("status", actions)
+    if reading == "completed" and (capture.classification or {}).get("reading", {}).get("status") == "unavailable":
+        reading = "unavailable"
+    if reading in {"pending", "running", "deferred"}:
+        actions = "waiting_for_understanding"
+    elif reading == "failed":
+        actions = "unavailable"
+    if result.get("status") == "disabled":
+        actions = "disabled"
+    elif result.get("review_required"):
+        actions = "needs_review"
+    if (capture.privacy or {}).get("process") is False or (capture.privacy or {}).get("excluded"):
+        reading, actions = "disabled", "disabled"
+    return {"preservation": "saved", "indexing": stage("text_indexing"),
+            "understanding": reading, "actions": actions,
+            "extraction": extraction, "enrichment": enrichment,
+            "action_result": (capture.classification or {}).get("actions", {})}
+
+
+@router.get("/captures", response_model=list[dict[str, Any]])
 async def list_captures(
     limit: int = 50,
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
-) -> list[Capture]:
-    return list(
-        (
-            await session.execute(
-                select(Capture)
-                .where(Capture.user_id == actor.user.id)
-                .order_by(col(Capture.created_at).desc())
-                .limit(min(max(limit, 1), 500))
-            )
-        )
-        .scalars()
-        .all()
-    )
+) -> list[dict[str, Any]]:
+    captures = list((await session.execute(select(Capture).where(Capture.user_id == actor.user.id)
+        .order_by(col(Capture.created_at).desc()).limit(min(max(limit, 1), 500)))).scalars())
+    jobs = list((await session.execute(select(ProcessingJob).where(
+        ProcessingJob.capture_id.in_([capture.id for capture in captures]),
+    ))).scalars()) if captures else []
+    from app.services.capture_progress import interpretation_progress
+
+    progress = await interpretation_progress(session, captures)
+    return [{**capture.model_dump(), "processing": processing_summary(
+        capture, [job for job in jobs if job.capture_id == capture.id],
+        progress.get(capture.id),
+    )} for capture in captures]
 
 
 @router.get("/captures/{capture_id}", response_model=CaptureDetail)
@@ -652,12 +667,29 @@ async def update_capture_privacy(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> CaptureDetail:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, actor.user.id)
     capture = await _owned_capture(session, capture_id, actor.user)
-    changes = body.model_dump(exclude_unset=True)
+    for area_id in body.allowed_area_ids or []:
+        if await get_owned_area(session, area_id, actor.user.id) is None:
+            raise HTTPException(status_code=400, detail=f"Unknown Life Area: {area_id}")
+    changes = body.model_dump(exclude_unset=True, exclude_none=True, mode="json")
     capture.privacy = {**(capture.privacy or {}), **changes}
     capture.updated_at = _now()
     session.add(capture)
     stop_processing = body.process is False or body.excluded is True
+    if body.visibility is not None or body.allowed_area_ids is not None or stop_processing:
+        from app.services.memory_dependencies import invalidate
+
+        await invalidate(session, actor.user.id, {("capture", capture.id)})
+        visibility = "private" if stop_processing else capture.privacy.get("visibility") or "global"
+        await set_policy(session, actor.user.id, "capture", capture.id,
+                         visibility=visibility, allowed_area_ids=capture.privacy.get("allowed_area_ids") or [])
+        if capture.text_content and not stop_processing:
+            await upsert_search_document(session, source_type="capture", source_id=capture.id,
+                title=capture.intent or "Note", content=capture.text_content, occurred_at=capture.captured_at,
+                metadata={"owner_user_id": str(actor.user.id)})
     if stop_processing:
         await session.execute(
             update(ProcessingJob)
@@ -690,24 +722,8 @@ async def update_capture_privacy(
             .where(SearchDocument.owner_user_id == actor.user.id, SearchDocument.source_id.in_(source_ids))
             .values(is_superseded=True)
         )
-        meeting = (
-            await session.execute(
-                select(ClassMeeting).where(
-                    ClassMeeting.owner_user_id == actor.user.id,
-                    ClassMeeting.capture_id == capture.id,
-                )
-            )
-        ).scalars().first()
-        if meeting is not None and meeting.summary_id is not None:
-            await session.execute(
-                update(SearchDocument)
-                .where(
-                    SearchDocument.owner_user_id == actor.user.id,
-                    SearchDocument.source_type == "memory_summary",
-                    SearchDocument.source_id == meeting.summary_id,
-                )
-                .values(is_superseded=True)
-            )
+        for observer in capture_hooks.observers:
+            await observer.changed(session, capture)
         await session.execute(
             update(ReviewItem)
             .where(
@@ -736,6 +752,9 @@ async def delete_capture_everywhere(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> None:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, actor.user.id)
     capture = await _owned_capture(session, capture_id, actor.user)
     from app.services.capture_privacy import erase_capture
 
@@ -744,28 +763,19 @@ async def delete_capture_everywhere(
         capture=capture,
         owner_user_id=actor.user.id,
     )
-    staging = Path(tempfile.mkdtemp(prefix=f"lifelog-delete-{capture.id}-"))
-    moved: list[tuple[Path, Path]] = []
-    try:
-        roots = (UPLOAD_DIR.resolve(), UPLOAD_SESSION_DIR.resolve())
-        for index, relative in enumerate(stored_paths):
-            candidates = [relative] if relative.is_absolute() else [root / relative for root in roots]
-            source = next((item.resolve() for item in candidates if item.exists()), None)
-            if source is None or not any(source.is_relative_to(root) for root in roots):
-                continue
-            destination = staging / f"{index:04d}-{source.name}"
-            source.replace(destination)
-            moved.append((source, destination))
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        for source, staged in reversed(moved):
-            source.parent.mkdir(parents=True, exist_ok=True)
-            if staged.exists():
-                staged.replace(source)
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    shutil.rmtree(staging, ignore_errors=True)
+    from app.services.workflows import cleanup_file, queue_file_cleanup
+
+    events = [await queue_file_cleanup(session, path, UPLOAD_DIR, UPLOAD_SESSION_DIR) for path in stored_paths]
+    await session.commit()
+    # The committed outbox survives a crash or filesystem error here. No live
+    # original is moved before the database transaction commits.
+    for event in events:
+        try:
+            await cleanup_file(session, event)
+            await session.commit()
+        except OSError:
+            await session.rollback()
+            logger.exception("Physical erasure deferred to durable cleanup")
 
 
 @router.post("/captures/{capture_id}/retry", response_model=CaptureDetail)
@@ -776,24 +786,76 @@ async def retry_capture_processing(
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, actor.user.id)
     pool = getattr(request.app.state, "arq_pool", None)
     if pool is None:
         raise HTTPException(status_code=503, detail="Background worker queue is unavailable")
     detail = await _detail(session, capture)
+    if detail.processing.get("understanding") in {"failed", "incomplete"} and not any(
+        job.stage == "content_extraction" and job.status == "failed" for job in detail.jobs
+    ):
+        from app.core.config import settings
+        from app.models.evidence import EvidenceDocument
+        from app.services.context import capture_processable
+        from app.services.incremental import queue_mature_scopes, request_reconsideration
+
+        if settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+            if not capture_processable(capture):
+                raise HTTPException(status_code=409, detail="This capture does not allow processing")
+            sources = [("capture", capture.id)] if capture.text_content else []
+            if not sources:
+                documents = (await session.execute(select(EvidenceDocument).where(
+                    EvidenceDocument.capture_id == capture.id,
+                    EvidenceDocument.owner_user_id == actor.user.id,
+                    EvidenceDocument.is_superseded == False,
+                    EvidenceDocument.parser != "core.document_context",
+                ))).scalars().all()
+                sources = [("evidence_document", document.id) for document in documents]
+            if sources:
+                try:
+                    await request_reconsideration(session, owner=actor.user.id, area=None, sources=sources,
+                        mode="incremental", request_key=f"capture-retry:{capture.id}:{uuid.uuid4()}")
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                await queue_mature_scopes(session)
+                await session.commit()
+                return await _detail(session, capture)
+    if capture.kind == "note":
+        from app.services.context import capture_processable
+        from app.services.note_reading import ensure_note_reading_job
+
+        if not capture_processable(capture):
+            raise HTTPException(status_code=409, detail="This note does not allow processing")
+        failed = [job for job in detail.jobs if job.stage == "action_reconciliation" and job.status == "failed"]
+        if failed:
+            from app.services.workflows import queue_processing_job
+
+            for job in failed:
+                job = await start_job(session, target_type=job.target_type, target_id=job.target_id,
+                                      capture_id=capture.id, stage=job.stage, processor=job.processor,
+                                      input_version=job.input_version)
+                await queue_processing_job(session, job)
+        else:
+            await ensure_note_reading_job(session, capture)
+        await session.commit()
+        return await _detail(session, capture)
     if not detail.artifacts:
         raise HTTPException(status_code=409, detail="Capture has no artifact processing to retry")
     for attachment in detail.artifacts:
-        attachment.processing_status = "failed"
+        attachment.processing_version += 1
+        attachment.processing_status = "pending"
         attachment.processing_error = None
         attachment.updated_at = _now()
         session.add(attachment)
+        await _add_artifact_jobs(session, capture, attachment)
     capture.status = "processing"
     capture.processing_error = None
     capture.updated_at = _now()
     session.add(capture)
     await session.commit()
-    for attachment in detail.artifacts:
-        await pool.enqueue_job("task_process_file", str(attachment.id))
+    await pool.enqueue_job("task_dispatch_workflow_outbox")
     return await _detail(session, capture)
 
 

@@ -1,6 +1,7 @@
 import json
+import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -8,6 +9,14 @@ from sqlmodel import select
 from app.models.claims import FactEvidence, MemoryClaim
 from app.models.context import ReviewItem
 from app.services.dirty_scopes import mark_dirty_scope
+from app.services.evidence_authority import (
+    AUTHORITATIVE_RECORD,
+    DIRECT_USER,
+    claim_authority_class,
+    claim_conclusion_confidence,
+    claim_evidence_authority,
+    claim_interpretation_confidence,
+)
 
 
 async def reconcile_claim(
@@ -15,6 +24,8 @@ async def reconcile_claim(
     *,
     owner_user_id: uuid.UUID,
     claim_id: uuid.UUID,
+    allow_state_change: bool = True,
+    allow_review: bool = True,
 ) -> MemoryClaim | None:
     """Conservatively reconcile one grounded claim against accepted memory."""
     claim = (
@@ -29,12 +40,34 @@ async def reconcile_claim(
         return None
     if claim.reconciliation_status not in ("pending", "review"):
         return claim
-    if claim.quality_score is None or claim.quality_score < 0.8:
-        claim.reconciliation_status = "review"
-        session.add(claim)
-        await _review_conflict(session, claim, [], "Evidence quality is below auto-accept policy.")
-        await session.flush()
-        return claim
+    conclusion = claim_conclusion_confidence(claim)
+
+    correction_id = claim.data.get("corrects_claim_id") or claim.data.get(
+        "contradicts_claim_id"
+    )
+    if correction_id:
+        handled = await _reconcile_correction(
+            session,
+            claim,
+            str(correction_id),
+            allow_state_change=allow_state_change,
+            allow_review=allow_review,
+        )
+        if handled:
+            await mark_dirty_scope(
+                session,
+                owner_user_id=owner_user_id,
+                reason="claim_corrected",
+                occurred_from=claim.valid_from,
+                occurred_until=claim.valid_until,
+                source_refs=[{"type": "memory_claim", "id": str(claim.id)}],
+                materiality=conclusion,
+            )
+            await session.flush()
+            from app.services.claims import index_claim
+
+            await index_claim(session, claim)
+            return claim
 
     candidate_peers = (
         await session.execute(
@@ -47,10 +80,19 @@ async def reconcile_claim(
             )
         )
     ).scalars().all()
-    peers = [peer for peer in candidate_peers if _same_claim_subject(peer, claim)]
+    # Action proposals are not competing atomic factual values: one note can
+    # add steps or report progress on the same obligation. The shared action
+    # reconciler validates their identity, deadlines and state changes.
+    observed_states = claim.data.get("states") or []
+    point_observation = observed_states and all(
+        state.get("temporal_scope") == "at_observation" for state in observed_states
+    )
+    peers = [] if claim.data.get("action") or point_observation else [
+        peer for peer in candidate_peers if _same_claim_subject(peer, claim)
+    ]
     overlapping = [peer for peer in peers if _overlaps(peer, claim)]
     same = [peer for peer in overlapping if _same_object_or_value(peer, claim)]
-    if same:
+    if same and conclusion >= 0.8:
         canonical = next(
             (
                 peer
@@ -65,20 +107,43 @@ async def reconcile_claim(
             claim.canonical_target_id = canonical.canonical_target_id
             await _attach_fact_evidence(session, claim)
         session.add(claim)
-    elif overlapping:
+    elif overlapping and conclusion >= 0.8:
         claim.reconciliation_status = "conflicting"
         session.add(claim)
-        await _review_conflict(
-            session,
-            claim,
-            overlapping,
-            "Two grounded claims overlap in time but disagree.",
-        )
-    else:
+        if allow_review:
+            await _review_conflict(
+                session,
+                claim,
+                overlapping,
+                "Two grounded claims overlap in time but disagree.",
+            )
+    elif conclusion >= 0.8:
         # Reconciliation accepts the claim layer, but canonical projection is a
         # separate deterministic action. No entity/relation is invented here.
         claim.reconciliation_status = "accepted"
         session.add(claim)
+    else:
+        # Keep the interpretation, but do not promote it into accepted memory.
+        # Ordinary low-confidence observations stay searchable and quiet.
+        claim.reconciliation_status = "review"
+        claim.data = {
+            **claim.data,
+            "review_reason": "conclusion_confidence_below_auto_accept",
+            "auto_accept_threshold": 0.8,
+        }
+        session.add(claim)
+        if allow_review and _needs_review(claim) and not (
+            claim.data.get("observation_kind") in {"correction", "contradiction"}
+            and correction_id is None
+        ):
+            # Corrections without a prior target already surface through the
+            # reading-level review item; do not duplicate the interruption.
+            await _review_confirmation(
+                session,
+                claim,
+                "LifeLog read this as something you need to do, but its confidence "
+                "is below the automatic threshold. Confirm it or dismiss it.",
+            )
 
     await mark_dirty_scope(
         session,
@@ -92,13 +157,398 @@ async def reconcile_claim(
             if value is not None
         ],
         source_refs=[{"type": "memory_claim", "id": str(claim.id)}],
-        materiality=claim.quality_score or 0.0,
+        materiality=conclusion,
     )
     await session.flush()
     from app.services.claims import index_claim
 
     await index_claim(session, claim)
     return claim
+
+
+async def _reconcile_correction(
+    session: AsyncSession,
+    claim: MemoryClaim,
+    correction_id: str,
+    *,
+    allow_state_change: bool = True,
+    allow_review: bool = True,
+) -> bool:
+    """Apply a grounded later observation to its prior claim without erasing it."""
+    try:
+        prior_id = uuid.UUID(correction_id)
+    except (TypeError, ValueError):
+        return False
+    prior = await session.get(MemoryClaim, prior_id)
+    if prior is None or prior.owner_user_id != claim.owner_user_id:
+        return False
+    relation = "corrects" if claim.data.get("corrects_claim_id") else "contradicts"
+    interpretation = claim_interpretation_confidence(claim)
+    authority = claim_evidence_authority(claim)
+    conclusion = claim_conclusion_confidence(claim)
+    # A correction is a factual state change, not merely a well-read sentence.
+    # It must clear the factual-confidence bar, not only the interpretation bar.
+    auto_apply = conclusion >= 0.75 and interpretation >= 0.7 and authority >= 0.7
+    if not allow_state_change:
+        # Conversation evidence can inform the claim layer, but this milestone
+        # never mutates obligations or edits earlier knowledge silently.
+        claim.reconciliation_status = "conflicting"
+        claim.data = {
+            **claim.data,
+            "correction_applied": False,
+            "state_change_suppressed": True,
+        }
+        session.add(claim)
+        if allow_review:
+            await _review_conflict(
+                session,
+                claim,
+                [prior],
+                "A later observation would change earlier memory, but this source "
+                "is not allowed to change it automatically.",
+            )
+        return True
+    if (
+        auto_apply
+        and prior.canonical_target_type is None
+        and claim.kind in {"commitment", "classification"}
+    ):
+        from app.services.reading_memory import _find_commitment
+
+        commitment = await _find_commitment(
+            session,
+            claim.owner_user_id,
+            {
+                "statement": claim.data.get("statement"),
+                "value": claim.value or {},
+            },
+            None,
+        )
+        if commitment is not None:
+            prior.canonical_target_type = "commitment"
+            prior.canonical_target_id = commitment.id
+            session.add(prior)
+    if prior.canonical_target_type == "commitment" and prior.canonical_target_id:
+        from app.models.files import Commitment
+
+        commitment = await session.get(Commitment, prior.canonical_target_id)
+        stored_at = _parse_datetime((commitment.data or {}).get("deadline_observed_at")) if commitment else None
+        observed_at = _parse_datetime(claim.data.get("observed_at"))
+        if stored_at is not None and observed_at is not None and observed_at < stored_at:
+            # A late-arriving older observation must not overwrite a newer one,
+            # even when its own factual confidence is limited.
+            claim.reconciliation_status = "superseded"
+            claim.invalidated_at = _now()
+            claim.data = {
+                **claim.data,
+                "correction_applied": False,
+                "superseded_reason": "older_than_applied_deadline_observation",
+                "applied_deadline_observed_at": stored_at.isoformat(),
+            }
+            session.add(claim)
+            await _mark_claim_search_superseded(session, claim.id)
+            return True
+        if (
+            auto_apply
+            and commitment is not None
+            and (commitment.data or {}).get("source_verified")
+            and claim_authority_class(claim) != AUTHORITATIVE_RECORD
+        ):
+            # A verified source record and a user-reported claim disagree.
+            # Preserve both and ask; never silently discard either authority.
+            claim.reconciliation_status = "conflicting"
+            claim.data = {
+                **claim.data,
+                "correction_applied": False,
+                "authority_conflict": True,
+                "authority_conflict_reason": (
+                    "A user-reported change disagrees with a verified source record."
+                ),
+                "source_verified_due_at": (
+                    commitment.due_at.isoformat() if commitment.due_at else None
+                ),
+            }
+            session.add(claim)
+            if allow_review:
+                await _review_conflict(
+                    session,
+                    claim,
+                    [prior],
+                    "A reported change disagrees with a verified source record. "
+                    "Both are preserved until you choose.",
+                )
+            return True
+    if relation == "contradicts" and claim.data.get("observation_kind") != "correction":
+        # A contradiction is preserved for review; do not silently pick a winner.
+        claim.reconciliation_status = "conflicting"
+        session.add(claim)
+        if allow_review:
+            await _review_conflict(
+                session,
+                claim,
+                [prior],
+                "A later note contradicts earlier memory; both interpretations are preserved.",
+            )
+        return True
+    if auto_apply and prior.canonical_target_type == "user_context":
+        # An explicit declaration has its own revision history. Do not silently
+        # attach a contradictory reading as support for it.
+        claim.reconciliation_status = "conflicting"
+        session.add(claim)
+        if allow_review:
+            await _review_conflict(
+                session,
+                claim,
+                [prior],
+                "A later note may change an explicit preference, goal, or decision.",
+            )
+        return True
+    if not auto_apply:
+        claim.reconciliation_status = "conflicting"
+        session.add(claim)
+        if allow_review:
+            await _review_conflict(
+                session,
+                claim,
+                [prior],
+                "A later note appears to correct earlier memory, but confidence is limited.",
+            )
+        return True
+
+    if (
+        claim.polarity == "negative"
+        and prior.canonical_target_type == "commitment"
+        and prior.canonical_target_id is not None
+    ):
+        from app.models.files import Commitment
+        from app.services.date_phrases import resolve_obligation_deadline
+
+        commitment = await session.get(Commitment, prior.canonical_target_id)
+        value = claim.value or {}
+        replacement_due = _parse_datetime(value.get("due_at"))
+        time_expression = value.get("time_expression") or claim.data.get("time_expression")
+        replacement_date = None
+        if replacement_due is None and time_expression:
+            replacement_due, replacement_date, _precision = resolve_obligation_deadline(
+                str(time_expression),
+                observed_at=_parse_datetime(claim.data.get("observed_at")) or _now(),
+                timezone_name=str(claim.data.get("timezone") or "UTC"),
+            )
+        if (
+            commitment is not None
+            and (commitment.due_at is not None or commitment.data.get("due_date"))
+            and ((replacement_due is None and replacement_date is None) or (
+                replacement_due == commitment.due_at and replacement_date == commitment.data.get("due_date")
+            ))
+        ):
+            # "It is not due tomorrow" withdraws the old deadline but does not
+            # establish a new one. Do not write the denied date back as a
+            # correction; preserve the disagreement for review.
+            claim.reconciliation_status = "conflicting"
+            claim.data = {
+                **claim.data,
+                "correction_applied": False,
+                "correction_rejected_reason": "negative_correction_without_replacement",
+            }
+            session.add(claim)
+            if allow_review:
+                await _review_conflict(
+                    session,
+                    claim,
+                    [prior],
+                    "A correction denies the earlier deadline but does not provide a "
+                    "replacement. Both are preserved until you choose.",
+                )
+            return True
+
+    prior.reconciliation_status = "superseded"
+    prior.invalidated_at = _now()
+    session.add(prior)
+    await _mark_claim_search_superseded(session, prior.id)
+    await _annotate_prior_reading(session, prior, claim, relation)
+    claim.reconciliation_status = "accepted"
+    claim.data = {
+        **claim.data,
+        "correction_applied": True,
+        "relation": relation,
+        "prior_claim_id": str(prior.id),
+    }
+    session.add(claim)
+    if prior.canonical_target_type is not None and prior.canonical_target_id is not None:
+        claim.canonical_target_type = prior.canonical_target_type
+        claim.canonical_target_id = prior.canonical_target_id
+        await _attach_fact_evidence(session, claim)
+        if prior.canonical_target_type == "commitment":
+            await _apply_commitment_correction(session, claim, prior)
+        else:
+            await _invalidate_projection_if_unsupported(session, prior)
+    return True
+
+
+async def _annotate_prior_reading(
+    session: AsyncSession,
+    prior: MemoryClaim,
+    claim: MemoryClaim,
+    relation: str,
+) -> None:
+    """Keep the reading-level interpretation visibly corrected, not rewritten."""
+    reading_id = prior.data.get("reading_id")
+    observation_index = prior.data.get("observation_index")
+    if not reading_id or not isinstance(observation_index, int):
+        return
+    try:
+        prior_reading_id = uuid.UUID(str(reading_id))
+    except (TypeError, ValueError):
+        return
+    from app.models.intelligence import MemoryReading
+    from app.services.note_reading import _search_content
+    from app.services.retrieval import upsert_search_document
+
+    prior_reading = await session.get(MemoryReading, prior_reading_id)
+    if prior_reading is None or prior_reading.owner_user_id != prior.owner_user_id:
+        return
+    observations = [dict(item) for item in prior_reading.observations]
+    if not 0 <= observation_index < len(observations):
+        return
+    observations[observation_index] = {
+        **observations[observation_index],
+        "status": "corrected" if relation == "corrects" else "contradicted",
+        "corrected_by_reading_id": claim.data.get("reading_id"),
+        "corrected_by_claim_id": str(claim.id),
+        "corrected_by_quote": claim.data.get("quote"),
+        "corrected_at": _now().isoformat(),
+    }
+    prior_reading.observations = observations
+    prior_reading.updated_at = _now()
+    session.add(prior_reading)
+    await session.flush()
+    document = await upsert_search_document(
+        session,
+        source_type="memory_reading",
+        source_id=prior_reading.id,
+        title="Note reading",
+        content=_search_content(prior_reading)[:12000],
+        occurred_at=prior_reading.created_at,
+        metadata={
+            "owner_user_id": str(prior_reading.owner_user_id),
+            "capture_id": (
+                str(prior_reading.capture_id) if prior_reading.capture_id else None
+            ),
+            "reading_id": str(prior_reading.id),
+            "observation_count": len(prior_reading.observations),
+            "reader_version": prior_reading.reader_version,
+        },
+    )
+    if document.is_superseded != prior_reading.is_superseded:
+        document.is_superseded = prior_reading.is_superseded
+        session.add(document)
+        await session.flush()
+    # Keep the old projection addressable but visibly historical.
+    await _mark_claim_search_superseded(session, prior.id)
+
+
+async def _apply_commitment_correction(
+    session: AsyncSession,
+    claim: MemoryClaim,
+    prior: MemoryClaim,
+) -> None:
+    """Update the canonical obligation while retaining reported provenance."""
+    from app.models.files import Commitment
+    from app.services.commitments import ensure_due_reminder, record_schedule_change
+    from app.services.date_phrases import resolve_obligation_deadline
+
+    if claim.canonical_target_id is None:
+        return
+    commitment = await session.get(Commitment, claim.canonical_target_id)
+    if commitment is None:
+        return
+    value = claim.value or {}
+    previous_due_at = commitment.due_at
+    previous_not_before = commitment.not_before
+    observed_at = _parse_datetime(claim.data.get("observed_at")) or _now()
+    due_at = _parse_datetime(value.get("due_at"))
+    due_date = None
+    previous_due_date = commitment.data.get("due_date")
+    time_expression = value.get("time_expression") or claim.data.get("time_expression")
+    if due_at is None and time_expression:
+        due_at, due_date, precision = resolve_obligation_deadline(
+            str(time_expression),
+            observed_at=observed_at,
+            timezone_name=str(claim.data.get("timezone") or "UTC"),
+        )
+        claim.data = {
+            **claim.data,
+            "resolved_due_at": due_at.isoformat() if due_at else None, "resolved_due_date": due_date,
+            "date_precision": precision,
+        }
+    attribution = claim.data.get("attribution")
+    authority_class = claim_authority_class(claim)
+    conclusion = claim_conclusion_confidence(claim)
+    user_confirmed = authority_class == DIRECT_USER and not attribution
+    common = {
+        "source": "note_reading_correction",
+        "reported_by": attribution,
+        "user_confirmed": user_confirmed,
+        "authority_class": authority_class,
+        "interpretation_confidence": claim_interpretation_confidence(claim),
+        "evidence_authority": claim_evidence_authority(claim),
+        "conclusion_confidence": conclusion,
+        "correction_claim_id": str(claim.id),
+        "correction_reading_id": claim.data.get("reading_id"),
+        "correction_quote": claim.data.get("quote"),
+        "deadline_observed_at": observed_at.isoformat(),
+    }
+    if due_at is not None or due_date is not None:
+        commitment.due_at = due_at
+        commitment.data = {**commitment.data, "due_date": due_date,
+                           "date_precision": "date" if due_date else "exact",
+                           "deadline_timezone": str(claim.data.get("timezone") or "UTC")}
+        if due_at is not None and commitment.not_before is not None and due_at < commitment.not_before:
+            commitment.not_before = due_at
+        commitment.confidence = min(
+            float(commitment.confidence or 1.0),
+            conclusion,
+        )
+        await record_schedule_change(
+            session,
+            commitment,
+            previous_due_at,
+            previous_not_before,
+            origin="source",
+            observed_at=observed_at, previous_due_date=previous_due_date,
+        )
+        commitment.data = {
+            **commitment.data,
+            **common,
+            "due_at_unresolved": False,
+        }
+        session.add(commitment)
+        await ensure_due_reminder(
+            session,
+            commitment,
+            payload={
+                "memory_claim_id": str(claim.id),
+                "reported_by": attribution,
+                "user_confirmed": user_confirmed,
+            },
+        )
+    else:
+        commitment.data = {
+            **commitment.data,
+            **common,
+            "deadline_phrase": time_expression,
+            "due_at_unresolved": True,
+        }
+        session.add(commitment)
+    claim.value = {
+        **(claim.value or {}),
+        "title": commitment.title,
+        "due_at": commitment.due_at.isoformat() if commitment.due_at else None,
+        "due_date": commitment.data.get("due_date"),
+    }
+    claim.data = {**claim.data, "commitment_id": str(commitment.id)}
+    session.add(claim)
+    await session.flush()
 
 
 def _overlaps(left: MemoryClaim, right: MemoryClaim) -> bool:
@@ -138,7 +588,8 @@ def _same_claim_subject(left: MemoryClaim, right: MemoryClaim) -> bool:
 
 
 async def _attach_fact_evidence(session: AsyncSession, claim: MemoryClaim) -> None:
-    if claim.canonical_target_type is None or claim.canonical_target_id is None:
+    if (claim.canonical_target_type is None or claim.canonical_target_id is None
+            or claim.data.get("independent_target")):
         return
     exists = (
         await session.execute(
@@ -160,12 +611,108 @@ async def _attach_fact_evidence(session: AsyncSession, claim: MemoryClaim) -> No
         )
 
 
+def _needs_review(claim: MemoryClaim) -> bool:
+    """Only consequential or explicitly flagged ambiguity should interrupt."""
+    data = claim.data or {}
+    return bool(
+        data.get("requires_review")
+        or str(data.get("consequence") or "none") in {"medium", "high"}
+        or claim.kind in {"commitment", "measurement"}
+    )
+
+
+def _claim_title(claim: MemoryClaim) -> str:
+    value = claim.value or {}
+    return str(
+        value.get("title")
+        or value.get("commitment_title")
+        or claim.data.get("statement")
+        or claim.predicate
+    ).strip()
+
+
+async def _review_confirmation(
+    session: AsyncSession,
+    claim: MemoryClaim,
+    summary: str | None = None,
+) -> ReviewItem:
+    """Ask the user to confirm a low-confidence memory without inventing a conflict."""
+    title_value = _claim_title(claim)[:160]
+    if claim.kind == "commitment":
+        title = f"Confirm this task: {title_value}"
+        default_summary = (
+            "LifeLog read this as something you need to do. Confirm it to add it "
+            "to your plan, or dismiss it."
+        )
+    elif claim.kind == "measurement":
+        title = f"Confirm this measurement: {title_value}"
+        default_summary = "Confirm this value before LifeLog treats it as durable memory."
+    else:
+        title = f"Confirm this memory: {title_value}"
+        default_summary = "Confirm this interpretation before LifeLog relies on it."
+    choices = [
+        {"id": "accept", "label": "Yes, this is right"},
+        {"id": "reject", "label": "No, dismiss"},
+    ]
+    item = (
+        await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == claim.owner_user_id,
+                ReviewItem.source_type == "memory_claim",
+                ReviewItem.source_id == claim.id,
+            )
+        )
+    ).scalar_one_or_none()
+    consequential = claim.kind in {"commitment", "measurement"}
+    if item is None:
+        item = ReviewItem(
+            user_id=claim.owner_user_id,
+            kind="claim_confirmation",
+            source_type="memory_claim",
+            source_id=claim.id,
+            title=title,
+            summary=summary or default_summary,
+            payload={
+                "claim_id": str(claim.id),
+                "conflicting_claim_ids": [],
+            },
+            choices=choices,
+            consequential=consequential,
+            confidence=claim_conclusion_confidence(claim),
+            priority="high" if claim.kind == "commitment" else "normal",
+        )
+        session.add(item)
+        await session.flush()
+        return item
+    if item.status == "pending":
+        item.kind = "claim_confirmation"
+        item.title = title
+        item.summary = summary or default_summary
+        item.payload = {
+            **item.payload,
+            "claim_id": str(claim.id),
+            "conflicting_claim_ids": [],
+        }
+        item.choices = choices
+        item.consequential = consequential
+        item.confidence = claim_conclusion_confidence(claim)
+        item.priority = "high" if claim.kind == "commitment" else "normal"
+        session.add(item)
+        await session.flush()
+    return item
+
+
 async def _review_conflict(
     session: AsyncSession,
     claim: MemoryClaim,
     peers: list[MemoryClaim],
     summary: str,
 ) -> ReviewItem:
+    # A review without any competing claim is a confirmation, not a conflict.
+    # Presenting conflict copy and "keep the existing" choices invented a
+    # disagreement the user never had.
+    if not peers:
+        return await _review_confirmation(session, claim, summary)
     choices = [
         {"id": "accept_new", "label": "Use the new information"},
         {"id": "keep_existing", "label": "Keep the existing information"},
@@ -194,12 +741,15 @@ async def _review_conflict(
             },
             choices=choices,
             consequential=claim.kind in ("commitment", "measurement"),
-            confidence=claim.quality_score,
+            confidence=claim_conclusion_confidence(claim),
             priority="high" if claim.kind == "commitment" else "normal",
         )
         session.add(item)
         await session.flush()
     elif item.status == "pending":
+        item.kind = "claim_conflict"
+        item.title = f"Review conflicting {claim.predicate} memory"
+        item.summary = summary
         item.choices = choices
         item.payload = {
             **item.payload,
@@ -207,6 +757,9 @@ async def _review_conflict(
         }
         session.add(item)
         await session.flush()
+    from app.services.attention import surface_claim_conflict
+
+    await surface_claim_conflict(session, claim, review_item_id=item.id)
     return item
 
 
@@ -242,11 +795,25 @@ async def decide_claim_conflict(
         claim.invalidated_at = _now()
     elif decision in ("accept_new", "keep_both"):
         if decision == "accept_new":
+            relation = str(claim.data.get("relation") or "contradicts")
             for peer in peers:
                 peer.reconciliation_status = "superseded"
                 peer.invalidated_at = _now()
                 session.add(peer)
-                await _invalidate_projection_if_unsupported(session, peer)
+                await _mark_claim_search_superseded(session, peer.id)
+                if (
+                    peer.canonical_target_type == "commitment"
+                    and peer.canonical_target_id is not None
+                    and relation in {"corrects", "contradicts"}
+                ):
+                    claim.canonical_target_type = peer.canonical_target_type
+                    claim.canonical_target_id = peer.canonical_target_id
+                    await _attach_fact_evidence(session, claim)
+                    await _apply_commitment_correction(session, claim, peer)
+                    claim.data = {**claim.data, "correction_applied": True}
+                else:
+                    await _invalidate_projection_if_unsupported(session, peer)
+                await _annotate_prior_reading(session, peer, claim, relation)
         claim.reconciliation_status = "accepted"
         claim.invalidated_at = None
         session.add(claim)
@@ -261,8 +828,60 @@ async def decide_claim_conflict(
     return claim
 
 
+async def decide_claim_confirmation(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    claim_id: uuid.UUID,
+    decision: str,
+) -> MemoryClaim:
+    """Apply a confirm/dismiss decision to a single low-confidence claim."""
+    claim = (
+        await session.execute(
+            select(MemoryClaim).where(
+                MemoryClaim.id == claim_id,
+                MemoryClaim.owner_user_id == owner_user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if claim is None:
+        raise ValueError("Memory claim no longer exists")
+    if decision in ("accept", "accept_new", "confirm"):
+        claim.reconciliation_status = "accepted"
+        claim.invalidated_at = None
+        session.add(claim)
+        await _project_accepted_claim(session, claim)
+    elif decision in ("reject", "keep_existing"):
+        claim.reconciliation_status = "rejected"
+        claim.invalidated_at = _now()
+    else:
+        raise ValueError("Claim confirmations require accept or reject")
+    session.add(claim)
+    await session.flush()
+    from app.services.claims import index_claim
+
+    await index_claim(session, claim)
+    return claim
+
+
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _mark_claim_search_superseded(
+    session: AsyncSession,
+    claim_id: uuid.UUID,
+) -> None:
+    from app.models.retrieval import SearchDocument
+
+    await session.execute(
+        SearchDocument.__table__.update()
+        .where(
+            SearchDocument.source_type == "memory_claim",
+            SearchDocument.source_id == claim_id,
+        )
+        .values(is_superseded=True)
+    )
 
 
 async def _project_accepted_claim(
@@ -291,7 +910,7 @@ async def _project_accepted_claim(
             object_type="entity",
             occurred_from=claim.valid_from,
             occurred_until=claim.valid_until,
-            confidence=claim.quality_score,
+            confidence=claim_conclusion_confidence(claim),
             extractor="claim_reconciliation:user",
             extraction_version=claim.extraction_version,
             data={"memory_claim_id": str(claim.id), "user_confirmed": True},
@@ -308,14 +927,85 @@ async def _project_accepted_claim(
         title = str(value.get("title") or "").strip()
         if not title:
             return
+        from app.services.date_phrases import resolve_obligation_deadline
+
+        time_expression = value.get("time_expression")
+        due_at = _parse_datetime(value.get("due_at") or value.get("resolved_time"))
+        due_date = value.get("resolved_date")
+        precision = value.get("time_precision") or "unknown"
+        if due_at is None and not due_date and time_expression:
+            observed = (
+                _parse_datetime(claim.data.get("observed_at"))
+                or claim.valid_from
+                or _now()
+            )
+            due_at, due_date, precision = resolve_obligation_deadline(
+                str(time_expression),
+                observed_at=observed,
+                timezone_name=str(claim.data.get("timezone") or "UTC"),
+                evidence_quote=str(claim.data.get("quote") or ""),
+            )
+        if due_at is None and due_date:
+            try:
+                due_at = datetime.combine(date.fromisoformat(str(due_date)), time(23, 59))
+            except ValueError:
+                due_at, due_date = None, None
+        # A confirmed task must converge on the existing obligation instead of
+        # creating a second copy of work the user already tracks.
+        canonical = " ".join(re.findall(r"[a-z0-9]+", title.casefold()))
+        existing = (
+            await session.execute(
+                select(Commitment).where(
+                    Commitment.owner_user_id == claim.owner_user_id,
+                    Commitment.status.notin_(("cancelled", "completed")),
+                )
+            )
+        ).scalars().all()
+        match = next(
+            (
+                candidate
+                for candidate in existing
+                if " ".join(re.findall(r"[a-z0-9]+", candidate.title.casefold()))
+                == canonical
+            ),
+            None,
+        )
+        if match is not None:
+            if due_at is not None and match.due_at is None:
+                match.due_at = due_at
+                match.data = {
+                    **(match.data or {}),
+                    "due_date": due_date,
+                    "date_precision": precision,
+                    "original_due_phrase": time_expression,
+                    "user_confirmed": True,
+                }
+                match.updated_at = _now()
+                session.add(match)
+                await ensure_due_reminder(
+                    session, match, payload={"memory_claim_id": str(claim.id)}
+                )
+            await link_claim_projection(
+                session,
+                claim,
+                target_type="commitment",
+                target_id=match.id,
+            )
+            return
         commitment = Commitment(
             owner_user_id=claim.owner_user_id,
             title=title,
             description=value.get("description"),
-            due_at=_parse_datetime(value.get("due_at")),
+            due_at=due_at,
             not_before=_parse_datetime(value.get("not_before")),
-            confidence=claim.quality_score,
-            data={"memory_claim_id": str(claim.id), "user_confirmed": True},
+            confidence=claim_conclusion_confidence(claim),
+            data={
+                "memory_claim_id": str(claim.id),
+                "user_confirmed": True,
+                "due_date": due_date,
+                "date_precision": precision,
+                "original_due_phrase": time_expression,
+            },
         )
         session.add(commitment)
         await session.flush()
@@ -338,7 +1028,7 @@ async def _project_accepted_claim(
             value_text=value.get("value_text"),
             unit=value.get("unit"),
             occurred_at=claim.valid_from,
-            confidence=claim.quality_score,
+            confidence=claim_conclusion_confidence(claim),
             extractor="claim_reconciliation:user",
             extraction_version=claim.extraction_version,
         )
@@ -354,7 +1044,8 @@ async def _invalidate_projection_if_unsupported(
     session: AsyncSession,
     claim: MemoryClaim,
 ) -> None:
-    if claim.canonical_target_type is None or claim.canonical_target_id is None:
+    if (claim.canonical_target_type is None or claim.canonical_target_id is None
+            or claim.data.get("independent_target")):
         return
     active_support = (
         await session.execute(
@@ -393,7 +1084,7 @@ async def _invalidate_projection_if_unsupported(
         from app.models.files import Commitment, Notification, PlanBlock
 
         target = await session.get(Commitment, claim.canonical_target_id)
-        if target is not None:
+        if target is not None and not (target.data or {}).get("independent_work"):
             target.status = "cancelled"
             target.updated_at = _now()
             session.add(target)

@@ -1,260 +1,111 @@
-import { useState } from 'react';
-import { useQuery, useMutation } from '@tanstack/react-query';
-import { aiChatAPI, lifeAreasAPI } from '../services/api';
-import { Sparkles, Send, AlertCircle, MessageCircle, Loader, Database, Wrench } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { ArrowUp, Loader2, MessageCircle, Plus } from 'lucide-react';
+import { aiChatAPI, experienceAPI, lifeAreasAPI } from '../services/api';
 import MarkdownMessage from '../components/MarkdownMessage';
+import { formatDate } from '../utils/dateUtils';
 
-const AIInsights = () => {
-  const [messages, setMessages] = useState([]);
-  const [inputMessage, setInputMessage] = useState('');
-  const [lifeAreaId, setLifeAreaId] = useState('');
-  const { data: lifeAreas = [] } = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
-
-  // Check AI health
-  const { data: health } = useQuery({
-    queryKey: ['ai-health'],
-    queryFn: aiChatAPI.checkHealth,
-  });
-
-  // Chat mutation
-  const chatMutation = useMutation({
-    mutationFn: aiChatAPI.sendMessage,
-    onSuccess: (data) => {
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: data.response,
-          contextUsed: data.context_used,
-          citations: data.citations || [],
-          retrieval: data.retrieval || {},
-        }
-      ]);
-    },
-    onError: (error) => {
-      setMessages(prev => [
-        ...prev,
-        { 
-          role: 'error', 
-          content: `Error: ${error.response?.data?.detail || error.message || 'Failed to get response'}`
-        }
-      ]);
-    }
-  });
-
-  const handleSend = () => {
-    if (!inputMessage.trim()) return;
-
-    const message = inputMessage.trim();
-    const history = messages
-      .filter(item => item.role === 'user' || item.role === 'assistant')
-      .slice(-12)
-      .map(({ role, content }) => ({ role, content }));
-    setMessages(prev => [...prev, { role: 'user', content: message }]);
-    setInputMessage('');
-    chatMutation.mutate({
-      message,
-      history,
-      lifeAreaId: lifeAreaId || null,
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-    });
-  };
-
-  const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
-
-  const suggestedQuestions = [
-    "What unfinished work do I have?",
-    "What did I work on yesterday?",
-    "How have my study habits changed over time?",
-    "What do my notes say about the topics I've been learning?",
-    "What should I focus on next?",
-  ];
-
-  const handleSuggestion = (question) => {
-    setInputMessage(question);
-  };
-
-  if (!health?.configured) {
-    return (
-      <div className="max-w-4xl mx-auto">
-        <div className="mb-8">
-          <h1 className="text-3xl font-bold text-gray-900 mb-2">AI Insights</h1>
-          <p className="text-gray-600">Chat with LifeLog AI about your data</p>
-        </div>
-        
-        <div className="card bg-yellow-50 border-2 border-yellow-200">
-          <div className="flex items-start gap-3">
-            <AlertCircle className="text-yellow-600 flex-shrink-0 mt-1" size={24} />
-            <div>
-              <h3 className="font-semibold text-gray-900 mb-2">AI Service Not Configured</h3>
-              <p className="text-sm text-gray-700">
-                The AI service requires a valid API key to function. Please configure your GEMINI_API_KEY 
-                in the system settings or environment variables.
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="max-w-4xl mx-auto h-[calc(100vh-8rem)] flex flex-col">
-      {/* Header */}
-      <div className="mb-6">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-gradient-to-br from-purple-500 to-pink-500 rounded-lg flex items-center justify-center">
-            <Sparkles className="text-white" size={24} />
-          </div>
-          <div>
-            <h1 className="text-3xl font-bold text-gray-900">AI Insights</h1>
-            <p className="text-gray-600">Ask across your lifetime. LifeLog finds the right memories automatically.</p>
-          </div>
-        </div>
-      </div>
-
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <label className="text-sm font-medium text-gray-700" htmlFor="chat-scope">
-          Scope
-        </label>
-        <select
-          id="chat-scope"
-          value={lifeAreaId}
-          onChange={(e) => setLifeAreaId(e.target.value)}
-          className="px-3 py-1 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500"
-        >
-          <option value="">Whole life</option>
-          {lifeAreas.map((area) => <option key={area.id} value={area.id}>{area.name}</option>)}
-        </select>
-        <span className="text-xs text-gray-500">
-          Time ranges come from your question; only relevant, permitted memories are retrieved.
-        </span>
-      </div>
-
-      {/* Messages Area */}
-      <div className="flex-1 card overflow-y-auto mb-4" style={{ minHeight: '400px' }}>
-        {messages.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-full text-center p-8">
-            <div className="w-16 h-16 bg-gradient-to-br from-purple-500 to-pink-500 rounded-full flex items-center justify-center mb-4">
-              <MessageCircle className="text-white" size={32} />
-            </div>
-            <h3 className="text-xl font-semibold text-gray-900 mb-2">Start a conversation</h3>
-            <p className="text-gray-600 mb-6 max-w-md">
-              Ask LifeLog AI about your activities, patterns, and insights from your personal data.
-            </p>
-            
-            {/* Suggested Questions */}
-            <div className="w-full max-w-xl">
-              <p className="text-sm font-medium text-gray-700 mb-3">Suggested questions:</p>
-              <div className="space-y-2">
-                {suggestedQuestions.map((question, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => handleSuggestion(question)}
-                    className="w-full text-left px-4 py-3 bg-gray-50 hover:bg-gray-100 rounded-lg text-sm text-gray-700 transition-colors"
-                  >
-                    {question}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {messages.map((message, idx) => (
-              <div
-                key={idx}
-                className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}
-              >
-                <div
-                  className={`max-w-[80%] rounded-lg p-4 ${
-                    message.role === 'user'
-                      ? 'bg-blue-600 text-white'
-                      : message.role === 'error'
-                      ? 'bg-red-50 border border-red-200 text-red-700'
-                      : 'bg-gray-100 text-gray-900'
-                  }`}
-                >
-                  {message.role === 'assistant' && (
-                    <div className="flex items-center gap-2 mb-2">
-                      <Sparkles className="text-purple-600" size={16} />
-                      <span className="text-xs font-semibold text-purple-600">LifeLog AI</span>
-                      {message.contextUsed && message.retrieval && (
-                        <span className="text-xs text-gray-500">
-                          {message.retrieval.scope} · {message.retrieval.time_scope} · {message.retrieval.mode}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  {message.role === 'assistant' ? (
-                    <MarkdownMessage content={message.content} />
-                  ) : (
-                    <div className="whitespace-pre-wrap">{message.content}</div>
-                  )}
-                  {message.role === 'assistant' && message.citations?.length > 0 && (
-                    <div className="mt-3 pt-3 border-t border-gray-200 flex flex-wrap gap-2">
-                      {message.citations.map((citation) => (
-                        <span
-                          key={citation.id}
-                          title={citation.locator ? JSON.stringify(citation.locator) : undefined}
-                          className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-1 text-xs text-gray-600 border border-gray-200"
-                        >
-                          {citation.tool ? <Wrench size={12} /> : <Database size={12} />}
-                          <strong>[{citation.id}]</strong>
-                          {citation.filename || citation.title || citation.tool || citation.source_type}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
-            
-            {chatMutation.isPending && (
-              <div className="flex justify-start">
-                <div className="max-w-[80%] bg-gray-100 rounded-lg p-4">
-                  <div className="flex items-center gap-2">
-                    <Loader className="animate-spin text-purple-600" size={16} />
-                    <span className="text-sm text-gray-600">AI is thinking...</span>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Input Area */}
-      <div className="card">
-        <div className="flex gap-3">
-          <textarea
-            value={inputMessage}
-            onChange={(e) => setInputMessage(e.target.value)}
-            onKeyPress={handleKeyPress}
-            placeholder="Ask anything about your life, or name a time range naturally..."
-            className="flex-1 px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent resize-none"
-            rows={2}
-            disabled={chatMutation.isPending}
-          />
-          <button
-            onClick={handleSend}
-            disabled={!inputMessage.trim() || chatMutation.isPending}
-            className="btn-primary px-6 self-end disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Send size={20} />
-          </button>
-        </div>
-        <p className="text-xs text-gray-500 mt-2">
-          Press Enter to send, Shift+Enter for new line
-        </p>
-      </div>
+export default function AIInsights() {
+  const [params] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [busy, setBusy] = useState(false);
+  const id = params.get('conversation');
+  const fresh = params.has('new') || Boolean(location.state?.draft);
+  const conversations = useInfiniteQuery({ queryKey: ['conversations', 'list'], initialPageParam: 0,
+    queryFn: ({ pageParam }) => experienceAPI.conversations(pageParam),
+    getNextPageParam: last => last.next_offset ?? undefined });
+  const items = [...new Map((conversations.data?.pages.flatMap(page => page.items) || []).map(item => [item.id, item])).values()];
+  if (!id && !fresh && items.length) return <Navigate replace to={`/ai-insights?conversation=${items[0].id}`} />;
+  return <div className="max-w-6xl mx-auto space-y-6">
+    <header><p className="eyebrow">One assistant, your whole life</p><h1 className="page-title mt-2">Talk with LifeLog</h1><p className="page-description">Remember, make sense of things, and pick up where you left off.</p></header>
+    <div className="grid lg:grid-cols-[230px_minmax(0,1fr)] gap-6">
+      <aside className="space-y-3">
+        <button className="btn-secondary w-full flex items-center justify-center gap-2" disabled={busy} onClick={() => navigate('/ai-insights?new=1', { state: null })}><Plus size={16} /> New conversation</button>
+        <details className="lg:hidden"><summary className="cursor-pointer text-sm text-stone-600 py-2">Previous conversations ({items.length})</summary><ConversationList items={items} selected={id} busy={busy} onSelect={value => navigate(`/ai-insights?conversation=${value}`, { state: null })} /></details>
+        <div className="hidden lg:block"><ConversationList items={items} selected={id} busy={busy} onSelect={value => navigate(`/ai-insights?conversation=${value}`, { state: null })} /></div>
+        {conversations.isLoading && <p className="text-xs text-stone-500">Loading conversations…</p>}
+        {conversations.isError && <p className="text-xs text-rose-700">Could not load conversations. <button className="underline" onClick={() => conversations.refetch()}>Retry</button></p>}
+        {conversations.hasNextPage && <button className="quiet-button text-xs" disabled={conversations.isFetchingNextPage || busy} onClick={() => conversations.fetchNextPage()}>Older conversations</button>}
+      </aside>
+      <ChatSession key={id || `new:${location.key}`} id={id} initialDraft={location.state?.draft || ''} initialArea={location.state?.areaId || ''} onBusy={setBusy} />
     </div>
-  );
-};
+  </div>;
+}
 
-export default AIInsights;
+function ConversationList({ items, selected, busy, onSelect }) {
+  return <nav aria-label="Conversations" className="space-y-1 max-h-[65vh] overflow-auto">{items.map(item => <button key={item.id} disabled={busy} onClick={() => onSelect(item.id)} className={`w-full text-left px-3 py-3 rounded-xl transition ${item.id === selected ? 'bg-teal-50 text-teal-900' : 'text-stone-600 hover:bg-stone-100'}`}>
+    <p className="text-sm font-medium line-clamp-2">{item.title}</p><p className="text-xs text-stone-400 mt-1">{formatDate(item.updated_at, 'MMM d')}{item.memory_mode === 'private' ? ' · Private' : ''}</p>
+  </button>)}</nav>;
+}
+
+function ChatSession({ id, initialDraft, initialArea, onBusy }) {
+  const [input, setInput] = useState(initialDraft);
+  const [area, setArea] = useState(initialArea);
+  const [mode, setMode] = useState('contribute');
+  const request = useRef(null);
+  const bottom = useRef(null);
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
+  const health = useQuery({ queryKey: ['ai-health'], queryFn: aiChatAPI.checkHealth });
+  const history = useInfiniteQuery({ queryKey: ['conversation', id], initialPageParam: null,
+    queryFn: ({ pageParam }) => experienceAPI.conversation(id, pageParam), enabled: !!id,
+    getNextPageParam: last => last.next_before || undefined });
+  const conversation = history.data?.pages[0]?.conversation;
+  const messages = history.data ? [...history.data.pages].reverse().flatMap(page => page.turns) : [];
+  const scope = conversation?.area_id || (id ? '' : area);
+  const memory = conversation?.memory_mode || mode;
+  const memoryChange = useMutation({ mutationFn: value => aiChatAPI.setMemoryMode(id, value),
+    onSuccess: () => { client.invalidateQueries({ queryKey: ['conversation', id] }); client.invalidateQueries({ queryKey: ['conversations'] }); } });
+  const send = useMutation({ mutationFn: aiChatAPI.sendMessage,
+    onSuccess: async result => {
+      setInput('');
+      request.current = null;
+      await client.invalidateQueries({ queryKey: ['conversations'] });
+      if (id) await history.refetch();
+      else navigate(`/ai-insights?conversation=${result.conversation_id}`, { replace: true, state: null });
+      client.invalidateQueries({ queryKey: ['threads'] });
+    },
+    onSettled: () => onBusy(false),
+  });
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, [messages.length, send.isPending]);
+  const submit = event => {
+    event.preventDefault();
+    const text = input.trim();
+    if (!text || send.isPending || (id && !conversation)) return;
+    if (request.current?.message !== text) request.current = { message: text, id: crypto.randomUUID() };
+    onBusy(true);
+    send.mutate({ message: text, requestId: request.current.id, conversationId: id || null,
+      lifeAreaId: scope || null, memoryMode: memory, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  };
+  const unavailable = health.isSuccess && !health.data?.configured;
+  return <section className="flex flex-col min-w-0 rounded-2xl border border-stone-200 bg-white overflow-hidden">
+    <div className="flex flex-wrap gap-3 items-center px-5 py-3 border-b border-stone-100 text-xs text-stone-500">
+      <label className="flex gap-2 items-center">Scope <select aria-label="Conversation scope" className="bg-stone-50 rounded-lg p-2 text-stone-700 max-w-48" value={scope} disabled={!!id || send.isPending} onChange={event => setArea(event.target.value)}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label className="flex gap-2 items-center">Memory <select aria-label="Conversation memory" className="bg-stone-50 rounded-lg p-2 text-stone-700" value={memoryChange.isPending ? memoryChange.variables : memory} disabled={send.isPending || memoryChange.isPending || (!!id && !conversation)} onChange={event => id ? memoryChange.mutate(event.target.value) : setMode(event.target.value)}><option value="contribute">Remember this conversation</option><option value="private">Keep it private</option></select></label>
+      {memoryChange.isError && <p className="text-rose-700">Memory setting wasn’t changed. Please try again.</p>}
+    </div>
+    <div className="overflow-y-auto px-5 sm:px-7 py-6 space-y-6 min-h-[360px] max-h-[62vh]" aria-live="polite">
+      {history.isLoading && id && <p role="status">Restoring your conversation…</p>}
+      {history.isError && <p role="alert">This conversation couldn’t be restored. <button className="underline" onClick={() => history.refetch()}>Try again</button></p>}
+      {history.hasNextPage && <button className="quiet-button mx-auto" disabled={history.isFetchingNextPage} onClick={() => history.fetchNextPage()}>Load earlier messages</button>}
+      {!messages.length && !id && <div className="py-8"><MessageCircle className="text-teal-700" size={28} /><h2 className="text-2xl font-semibold mt-4">What would help right now?</h2><p className="text-stone-500 mt-3">We can look back, connect the dots, or work through what’s ahead.</p><div className="grid sm:grid-cols-2 gap-2 mt-6">{['What happened today?', 'What has changed with my projects?', 'What am I still trying to figure out?', 'Help me decide what to focus on next.'].map(question => <button className="rounded-xl border border-stone-200 p-3 text-left text-sm text-stone-600 hover:border-teal-400" key={question} onClick={() => setInput(question)}>{question}</button>)}</div></div>}
+      {messages.map(message => <article key={message.id} className={message.role === 'user' ? 'ml-6 sm:ml-14 rounded-2xl bg-stone-100 px-5 py-4' : 'mr-2 sm:mr-8'}>
+        <p className="eyebrow mb-2">{message.role === 'user' ? 'You' : 'LifeLog'}</p>
+        {message.role === 'assistant' ? <MarkdownMessage content={message.content} /> : <p className="whitespace-pre-wrap break-words">{message.content}</p>}
+        {!!message.result?.citations?.length && <details className="mt-4 text-xs text-stone-500"><summary className="cursor-pointer">Sources used · {message.result.citations.length}</summary><div className="space-y-2 mt-3">{message.result.citations.map(citation => <div key={citation.id} className="rounded-lg border border-stone-200 px-3 py-2"><span className="font-medium text-teal-800">[{citation.id}]</span> {citation.filename || citation.title || citation.tool || citation.source_type}{citation.quote && <blockquote className="mt-2 whitespace-pre-wrap">{citation.quote}</blockquote>}</div>)}</div></details>}
+      </article>)}
+      {send.isPending && <><article className="ml-6 sm:ml-14 rounded-2xl bg-stone-100 px-5 py-4"><p className="eyebrow mb-2">You</p><p className="whitespace-pre-wrap">{send.variables.message}</p></article><p className="flex items-center gap-2 text-sm text-teal-800"><Loader2 size={16} className="animate-spin" /> Looking through the relevant context…</p></>}
+      <div ref={bottom} />
+    </div>
+    {unavailable && <p className="px-5 py-3 text-sm text-amber-800">Configure an AI provider in <Link className="underline" to="/settings">Settings</Link> to continue. Your saved conversations are available above.</p>}
+    {health.isError && <p className="px-5 text-xs text-stone-500">Provider status couldn’t be checked. You can still try sending your message.</p>}
+    {send.isError && <p role="alert" className="px-5 py-3 text-sm text-rose-700">{send.error.response?.data?.detail || 'The response didn’t arrive. Your message is still below; send it again to retry.'}</p>}
+    <form onSubmit={submit} className="border-t border-stone-100 p-4">
+      <div className="flex gap-3 items-end"><textarea aria-label="Message LifeLog" maxLength={20000} value={input} disabled={send.isPending} onChange={event => setInput(event.target.value)} rows={3} placeholder="Ask, reflect, or pick up a thought…" className="flex-1 min-w-0 resize-y outline-none px-2 py-2" onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(event); } }} /><button aria-label="Send message" disabled={!input.trim() || send.isPending || unavailable || (!!id && !conversation)} className="btn-primary p-3"><ArrowUp size={19} /></button></div>
+      <p className="text-[11px] text-stone-400 mt-3 px-2">{memory === 'contribute' ? 'This conversation can inform your memory. Tasks and notifications aren’t created from conversation alone.' : 'Saved in this conversation, excluded from general memory. Your configured AI provider still processes messages.'}</p>
+    </form>
+  </section>;
+}

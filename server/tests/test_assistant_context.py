@@ -184,7 +184,7 @@ async def test_late_context_never_overwrites_new_preference_and_withdrawal_reset
 
 
 @pytest.mark.integration
-async def test_finished_terms_leave_current_work_without_erasing_history(
+async def test_finished_terms_keep_unfinished_work_and_preserve_history(
     session: AsyncSession, mock_user: User,
 ) -> None:
     from datetime import date
@@ -201,17 +201,17 @@ async def test_finished_terms_leave_current_work_without_erasing_history(
                                                title="Old worksheet", due_at=datetime(2026, 6, 1))
     await session.commit()
     workload = await current_workload(session, owner_user_id=mock_user.id, now=datetime(2026, 9, 1))
-    assert workload["items"] == []
-    assert workload["next_action"] is None
+    assert [item["id"] for item in workload["items"]] == [str(commitment.id)]
+    assert workload["items"][0]["is_overdue"] is True
     assert await session.get(Commitment, commitment.id) is not None
-    assert await schedule_school_notifications(session, now=datetime(2026, 9, 1)) == 0
+    assert await schedule_school_notifications(session, now=datetime(2026, 9, 1)) == 1
     _, future = await create_academic_work(session, owner_user_id=mock_user.id, course_section_id=course.id,
                                           title="Carried forward project", due_at=datetime(2026, 9, 5),
                                           data={"estimated_minutes": 30})
     workload = await current_workload(session, owner_user_id=mock_user.id, now=datetime(2026, 9, 1))
-    assert [item["id"] for item in workload["items"]] == [str(future.id)]
+    assert {item["id"] for item in workload["items"]} == {str(commitment.id), str(future.id)}
     today = await dashboard(session, owner_user_id=mock_user.id, now=datetime(2026, 9, 1))
-    assert [item["commitment"].id for item in today["open_work"]] == [future.id]
+    assert {item["commitment"].id for item in today["open_work"]} == {commitment.id, future.id}
     blocks = await generate_plan(session, datetime(2026, 9, 1, 9), datetime(2026, 9, 2, 18),
                                  owner_user_id=mock_user.id)
     assert blocks and all(block.commitment_id == future.id for block in blocks)

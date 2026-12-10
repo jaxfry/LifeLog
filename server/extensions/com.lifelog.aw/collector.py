@@ -11,13 +11,18 @@ API_KEY = os.environ.get("LIFELOG_API_KEY")
 SERVER_URL = os.environ.get("LIFELOG_SERVER_URL")
 DEVICE_ID = os.environ.get("LIFELOG_DEVICE_ID")
 AW_API_URL = "http://localhost:5600/api/0"
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+STATE_DIR = os.environ.get("LIFELOG_STATE_DIR", os.path.expanduser("~/.lifelog/state"))
+STATE_FILE = os.path.join(STATE_DIR, "com.lifelog.aw.json")
 
 def get_iso_time(dt):
     return dt.replace(microsecond=0).isoformat()
 
+def ensure_state_dir():
+    os.makedirs(STATE_DIR, exist_ok=True)
+
 def load_last_synced():
     try:
+        ensure_state_dir()
         if os.path.exists(STATE_FILE):
             with open(STATE_FILE) as f:
                 data = json.load(f)
@@ -30,6 +35,7 @@ def load_last_synced():
 
 def save_last_synced(dt):
     try:
+        ensure_state_dir()
         with open(STATE_FILE, 'w') as f:
             json.dump({"last_synced": get_iso_time(dt)}, f)
     except Exception as e:
@@ -48,7 +54,6 @@ def main():
         print(f"Resuming from {last_synced}", file=sys.stderr)
 
     event_buffer = []
-    pending_events = {} # {bucket_id: pending_event_dict}
     last_flush_time = time.time()
 
     while True:
@@ -94,6 +99,7 @@ def main():
 
                         # Construct payload
                         payload = {
+                            "id": event.get("id"),
                             "source": "activitywatch",
                             "bucket_id": bucket_id,
                             "bucket_type": bucket_info.get("type"),
@@ -102,25 +108,10 @@ def main():
                             "data": event.get("data")
                         }
 
-                        # Stateful Buffering Logic
-                        pending = pending_events.get(bucket_id)
-
-                        if pending is None:
-                            pending_events[bucket_id] = payload
-                        else:
-                            # Check if title/app (data) matches
-                            if pending["data"] == payload["data"]:
-                                # Squash: Add duration
-                                pending["duration"] += payload["duration"]
-
-                                # If duration > 60s, flush and reset
-                                if pending["duration"] > 60:
-                                    event_buffer.append(pending)
-                                    pending_events[bucket_id] = None
-                            else:
-                                # No match: Flush pending, set new pending
-                                event_buffer.append(pending)
-                                pending_events[bucket_id] = payload
+                        # This Source owns acquisition, not semantic grouping.
+                        # Preserve exact samples; Core batches interpretation
+                        # after durable storage, without discarding originals.
+                        event_buffer.append(payload)
 
             # Update cursor in memory
             last_synced = current_poll_time
@@ -129,13 +120,9 @@ def main():
             time_since_flush = time.time() - last_flush_time
             if len(event_buffer) >= 50 or time_since_flush > 30:
                 if event_buffer:
-                    print(
-                        json.dumps(
-                            {"events": event_buffer, "format": "activitywatch.raw.v1"}
-                        ),
-                        flush=True,
-                    )
-                    print(f"Flushed {len(event_buffer)} events.", file=sys.stderr)
+                    output = {"events": event_buffer, "format": "activitywatch.raw.v1"}
+                    print(json.dumps(output), flush=True)
+                    print(f"Flushed {len(event_buffer)} raw events.", file=sys.stderr)
                     event_buffer = []
 
                 # Save state (checkpoint)

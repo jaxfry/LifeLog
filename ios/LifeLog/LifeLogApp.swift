@@ -18,7 +18,7 @@ struct LifeLogApp: App {
             RootView()
                 .environmentObject(model)
                 .environmentObject(model.configurationStore)
-                .preferredColorScheme(.dark)
+                .environmentObject(model.experience)
                 .task { model.start() }
                 .onChange(of: scenePhase) { _, phase in model.handleScenePhase(phase) }
         }

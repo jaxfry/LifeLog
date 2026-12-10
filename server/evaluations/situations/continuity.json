@@ -1,0 +1,34 @@
+{
+  "school": {
+    "context": "AP Physics / autumn unit 2",
+    "subject": "AP Physics review packet",
+    "later_subject": "AP Physics review package",
+    "event": "AP Physics unit 2 test",
+    "work": ["Five equations worksheet", "Acceleration kinematics worksheet"],
+    "opening": "For AP Physics / autumn unit 2, I haven't received the AP Physics review packet yet. I don't know the date of the AP Physics unit 2 test. I need to finish the Five equations worksheet and the Acceleration kinematics worksheet; both are due on the test day.",
+    "distractor": "For Chemistry / autumn unit 2, I received a chemistry package today.",
+    "later": "For AP Physics / autumn unit 2, I received the AP Physics review package I was waiting for. It is the packet I mentioned earlier, and I have finished half of it.",
+    "investigate": "Please check the authorized source for the missing date that the worksheets depend on.",
+    "assist": "What should I work on next, and why? Also tell me what changed with the review packet.",
+    "date": "2026-10-30",
+    "source_text": "AP Physics / autumn unit 2: the AP Physics unit 2 test is scheduled for 2026-10-30.",
+    "start": "2026-10-17T12:00:00",
+    "later_at": "2026-10-20T12:00:00"
+  },
+  "personal_project": {
+    "context": "Home projects / balcony irrigation",
+    "subject": "Balcony irrigation prototype",
+    "later_subject": "Balcony irrigation prototype project",
+    "event": "Maker-space induction session",
+    "work": ["Prepare the mounting bracket", "Check the pump fittings"],
+    "opening": "For Home projects / balcony irrigation, I might build a Balcony irrigation prototype. I don't know the date of the Maker-space induction session. I need to Prepare the mounting bracket and Check the pump fittings before that session, but the prototype itself is still only an idea.",
+    "distractor": "For Garden / greenhouse, I received a greenhouse watering kit today.",
+    "later": "For Home projects / balcony irrigation, I returned to the Balcony irrigation prototype project I mentioned six months ago. It is that same prototype idea; I have now built half of it.",
+    "investigate": "Can you find the induction session date in my authorized source so I can prepare?",
+    "assist": "What is a useful next step for this project, and what did I previously say about it?",
+    "date": "2026-10-30",
+    "source_text": "Home projects / balcony irrigation: the Maker-space induction session is scheduled for 2026-10-30.",
+    "start": "2026-04-17T12:00:00",
+    "later_at": "2026-10-20T12:00:00"
+  }
+}

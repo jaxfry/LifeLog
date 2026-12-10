@@ -220,9 +220,14 @@ async def write_memory_policy(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> MemoryPolicy:
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.memory_dependencies import invalidate
+
+    await lock_memory(session, user.id)
     for area_id in body.allowed_area_ids:
         if await get_owned_area(session, area_id, user.id) is None:
             raise HTTPException(status_code=400, detail=f"Unknown Life Area: {area_id}")
+    await invalidate(session, user.id, {(body.target_type, body.target_id)}, preserve_source_search=True)
     policy = await set_policy(
         session,
         user.id,

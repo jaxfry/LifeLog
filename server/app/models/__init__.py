@@ -1,5 +1,6 @@
 from app.models.accounting import AIUsage
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
+from app.models.attention import AttentionPolicy
 from app.models.auth import Device, User
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import (
@@ -22,7 +23,14 @@ from app.models.files import (
     PlanBlock,
 )
 from app.models.ingest import Event, RawLog
-from app.models.intelligence import DerivationAttempt, DerivationRun, DirtyScope, MemorySummary
+from app.models.intelligence import (
+    DerivationAttempt,
+    DerivationRun,
+    DirtyScope,
+    MemoryDependency,
+    MemoryReading,
+    MemorySummary,
+)
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
 from app.models.planning import (
     AvailabilityWindow,
@@ -33,41 +41,22 @@ from app.models.planning import (
 )
 from app.models.processing import DailySummary, Session, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, ProcessingFailure, SearchDocument
-from app.models.school import (
-    AcademicSourceLink,
-    AcademicSubmission,
-    AcademicSubmissionState,
-    AcademicTerm,
-    AcademicWork,
-    ClassMeeting,
-    CourseMeetingPattern,
-    CourseSection,
-    LearningObjective,
-    MasteryObservation,
-)
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord, SourceSecret
 
 __all__ = [
     "AIUsage",
-    "AcademicSourceLink",
-    "AcademicSubmission",
-    "AcademicSubmissionState",
-    "AcademicTerm",
-    "AcademicWork",
+    "AttentionPolicy",
     "AvailabilityWindow",
     "Capture",
     "CaptureArtifact",
     "CaptureTombstone",
     "ClaimEvidence",
-    "ClassMeeting",
     "Commitment",
     "CommitmentProgress",
     "ContentChunk",
     "ContextLink",
     "Conversation",
     "ConversationTurn",
-    "CourseMeetingPattern",
-    "CourseSection",
     "DailySummary",
     "DerivationAttempt",
     "DerivationRun",
@@ -85,13 +74,13 @@ __all__ = [
     "Extension",
     "FactEvidence",
     "FileAttachment",
-    "LearningObjective",
     "LifeArea",
-    "MasteryObservation",
     "Measurement",
     "MemoryClaim",
+    "MemoryDependency",
     "MemoryPolicy",
     "MemoryProposal",
+    "MemoryReading",
     "MemorySummary",
     "Notification",
     "PlanBlock",

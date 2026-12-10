@@ -7,6 +7,7 @@ ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
 
 class Settings(BaseSettings):
+    SCHOOL_ENABLED: bool = True
     model_config = SettingsConfigDict(
         env_file=ROOT_ENV_FILE,
         env_file_encoding="utf-8",
@@ -52,12 +53,18 @@ class Settings(BaseSettings):
     OPENCODE_ZEN_MODEL: str = "deepseek-v4-flash-free"
     OPENROUTER_API_KEY: str | None = None
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+    # Comma-separated OpenRouter provider slugs (e.g. ``deepinfra``) to try in
+    # order. Empty leaves OpenRouter's default price-based load balancing on.
+    OPENROUTER_PROVIDER_ORDER: str = ""
+    OPENROUTER_ALLOW_FALLBACKS: bool = True
     HACK_CLUB_AI_API_KEY: str | None = None
     GEMINI_API_KEY: str | None = None
     LITELLM_MODEL: str = "gemini/gemini-flash-latest"
     ASSISTANT_MODEL: str = "deepseek/deepseek-v4-flash"
     GENERAL_MODEL: str | None = None
     VISION_MODEL: str | None = None
+    VISION_PROVIDER_ORDER: str = ""
+    VISION_ALLOW_FALLBACKS: bool = True
     EXTRACTION_MODEL: str | None = None
     RESOLUTION_MODEL: str | None = None
     SUMMARY_MODEL: str | None = None
@@ -74,9 +81,43 @@ class Settings(BaseSettings):
     ASSISTANT_MAX_TOOL_CALLS: int = 8
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048
     ASSISTANT_MAX_TOTAL_TOKENS: int = 32_000
+    ASSISTANT_REASONING_EFFORT: str = "low"
     AI_REQUEST_TIMEOUT_SECONDS: float = 90.0
+    # Image understanding is slower than text-only roles. The worker job timeout
+    # below is the hard ceiling; this bounds a single provider attempt.
+    VISION_REQUEST_TIMEOUT_SECONDS: float = Field(default=180.0, gt=0, le=900)
     ASSISTANT_RUN_TIMEOUT_SECONDS: float = Field(default=180.0, gt=0, le=900)
+    # ARQ defaults to 300s, which is shorter than a large page OCR + memory
+    # extraction. Keep background work bounded without truncating valid work.
+    WORKER_JOB_TIMEOUT_SECONDS: int = Field(default=900, ge=60, le=3600)
+    # OpenRouter accepts max/high/low/none. High is the provider default for the
+    # configured reasoning model; OCR needs speed rather than deep reasoning.
+    OPENROUTER_REASONING_EFFORT: str = "high"
+    VISION_REASONING_EFFORT: str = "low"
     AI_DAILY_BUDGET_USD: float | None = None
+    # Background interpretation is a base capability, independent of Life Areas.
+    INCREMENTAL_INTELLIGENCE_ENABLED: bool = True
+    INTELLIGENCE_QUIET_SECONDS: int = Field(default=60, ge=0, le=600)
+    INTELLIGENCE_MAX_REQUESTS: int = Field(default=6, ge=1, le=12)
+    INTELLIGENCE_MAX_TOOL_CALLS: int = Field(default=6, ge=0, le=10)
+    INTELLIGENCE_MAX_TOKENS: int = Field(default=64000, ge=1024, le=64000)
+    INTELLIGENCE_MAX_OUTPUT_TOKENS: int = Field(default=8192, ge=1024, le=131072)
+    INTELLIGENCE_RUN_TIMEOUT_SECONDS: float = Field(default=90, gt=0, le=240)
+    # Background interpretation infers obligations and ambiguities from raw
+    # evidence. "none" disables reasoning; low keeps latency/cost bounded.
+    INTELLIGENCE_REASONING_EFFORT: str = "low"
+    INTELLIGENCE_RUN_COST_USD: float = Field(default=0.02, gt=0)
+    AI_MONTHLY_WARNING_CAD: float = Field(default=20, gt=0)
+    AI_MONTHLY_OPTIONAL_CEILING_CAD: float | None = Field(default=40, gt=0)
+    # An explicit operator conversion rate, not a claim of a live exchange rate.
+    AI_USD_TO_CAD: float = Field(default=1.4, gt=0)
+
+    @field_validator("AI_MONTHLY_OPTIONAL_CEILING_CAD", mode="before")
+    @classmethod
+    def parse_optional_ceiling(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().casefold() in {"", "none", "null", "off", "disabled"}:
+            return None
+        return value
 
     @field_validator(
         "ASSISTANT_MAX_REQUESTS",
@@ -89,6 +130,16 @@ class Settings(BaseSettings):
     def parse_human_integer(cls, value: object) -> object:
         """Allow readable environment values such as ``32,000``."""
         return value.replace(",", "").replace("_", "") if isinstance(value, str) else value
+
+    @field_validator("ASSISTANT_REASONING_EFFORT", "OPENROUTER_REASONING_EFFORT", "VISION_REASONING_EFFORT",
+                     "INTELLIGENCE_REASONING_EFFORT", "DOCUMENT_REASONING_EFFORT", mode="before")
+    @classmethod
+    def validate_reasoning_effort(cls, value: object) -> str:
+        effort = str(value).strip().casefold()
+        effort = "xhigh" if effort == "max" else effort
+        if effort not in {"xhigh", "high", "medium", "low", "minimal", "none"}:
+            raise ValueError("Reasoning effort must be xhigh, high, medium, low, minimal, or none")
+        return effort
 
     # Ingestion
     MAX_PAYLOAD_SIZE_MB: int = 10
@@ -113,6 +164,19 @@ class Settings(BaseSettings):
     # Artifact intelligence
     ARTIFACT_CHUNK_CHARS: int = 6000
     ARTIFACT_CHUNK_OVERLAP_CHARS: int = 500
+    # A 6000-character chunk can produce more than 4096 tokens of JSON; the old
+    # ceiling truncated responses mid-object and silently skipped enrichment.
+    ARTIFACT_OCR_MAX_TOKENS: int = Field(default=8192, ge=1024, le=131072)
+    ARTIFACT_MEMORY_MAX_TOKENS: int = Field(default=16_384, ge=1024, le=131072)
+    # Operator ceilings must fit the selected deployment. Documents are kept
+    # whole within these bounds; exceeding them is explicit, never page fanout.
+    DOCUMENT_CONTEXT_TOKENS: int = Field(default=131072, ge=16384, le=2097152)
+    DOCUMENT_MAX_OUTPUT_TOKENS: int = Field(default=32768, ge=8192, le=131072)
+    DOCUMENT_MAX_RUN_TOKENS: int = Field(default=262144, ge=32768, le=4194304)
+    DOCUMENT_MAX_COST_USD: float = Field(default=0.25, gt=0)
+    DOCUMENT_MAX_PAGES: int = Field(default=64, ge=1, le=500)
+    DOCUMENT_RUN_TIMEOUT_SECONDS: float = Field(default=240, gt=0, le=600)
+    DOCUMENT_REASONING_EFFORT: str = "high"
     MEMORY_AUTO_ACCEPT_CONFIDENCE: float = 0.9
     MAX_ARTIFACT_SIZE_MB: int = 1024
     UPLOAD_SESSION_TTL_HOURS: int = 24

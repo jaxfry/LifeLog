@@ -1,6 +1,8 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -10,7 +12,26 @@ from app.services.intelligence import (
     _configured_model,
     _requires_personal_citation,
     assistant_agent,
+    validate_citations,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_valid_adjacent_citations_are_recognized_individually() -> None:
+    context = SimpleNamespace(deps=SimpleNamespace(ledger=EvidenceLedger(citations=[{"id": "S1"}, {"id": "S2"}])))
+    response = "Your blue notebook is in the kitchen drawer [S1][S2]."
+    assert await validate_citations(context, response) == response
+
+
+@pytest.mark.asyncio
+@pytest.mark.unit
+async def test_adjacent_unknown_citation_and_uncited_facts_are_still_rejected() -> None:
+    context = SimpleNamespace(deps=SimpleNamespace(ledger=EvidenceLedger(citations=[{"id": "S1"}])))
+    with pytest.raises(ModelRetry):
+        await validate_citations(context, "Your notebook is in the kitchen drawer [S1][S99].")
+    with pytest.raises(ModelRetry):
+        await validate_citations(context, "Your notebook is in the kitchen drawer. You studied calculus [S1].")
 
 
 def test_openrouter_is_primary_provider(monkeypatch):
@@ -23,11 +44,15 @@ def test_openrouter_is_primary_provider(monkeypatch):
     monkeypatch.setattr(
         "app.services.intelligence.settings.HACK_CLUB_AI_API_KEY", "test-hackclub-key"
     )
+    monkeypatch.setattr(
+        "app.services.intelligence.settings.ASSISTANT_MODEL",
+        "deepseek/deepseek-v4.1-flash-1017",
+    )
 
     _model, provider, model_name = _configured_model()
 
     assert provider == "openrouter"
-    assert model_name == "deepseek/deepseek-v4-flash"
+    assert model_name == "deepseek/deepseek-v4.1-flash-1017"
 
 
 def test_evidence_ledger_reuses_marker_for_same_source():

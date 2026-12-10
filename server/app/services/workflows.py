@@ -7,11 +7,45 @@ queue call cannot silently lose a capture, evidence span, or consolidation.
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from app.core.lifecycle_lock import lock_key
 from app.models.captures import ProcessingJob, WorkflowOutbox
+
+
+async def queue_file_cleanup(
+    session: AsyncSession, path: Path, uploads: Path, staging: Path,
+) -> WorkflowOutbox:
+    root = uploads if not path.is_absolute() else staging
+    absolute = (root / path).resolve()
+    if not absolute.is_relative_to(root.resolve()):
+        raise ValueError("Invalid cleanup path")
+    event = WorkflowOutbox(topic="file_cleanup", payload={"path": str(absolute), "uploads": str(uploads.resolve())},
+                           deduplication_key=f"file-cleanup:{uuid.uuid4()}")
+    session.add(event)
+    await session.flush()
+    return event
+
+
+async def cleanup_file(session: AsyncSession, event: WorkflowOutbox) -> None:
+    from app.models.files import FileAttachment
+
+    path = Path(event.payload["path"])
+    root = Path(event.payload["uploads"])
+    if path.is_relative_to(root):
+        await lock_key(session, f"blob:{path.name}")
+        relative = str(path.relative_to(root))
+        referenced = (await session.execute(select(FileAttachment.id).where(
+            FileAttachment.stored_path == relative,
+        ).limit(1))).scalar_one_or_none()
+        if referenced is not None:
+            await mark_outbox_dispatched(session, event)
+            return
+    path.unlink(missing_ok=True)
+    await mark_outbox_dispatched(session, event)
 
 
 def _now() -> datetime:
@@ -43,11 +77,27 @@ async def queue_processing_job(
 async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) -> int:
     """Re-dispatch expired workers even when their original queue message was consumed."""
     now = _now()
+    from app.models.ingest import RawLog
+    from app.services.ingestion import ensure_normalization_intent
+
+    missing = (await session.execute(select(RawLog).where(
+        RawLog.processing_status == "pending", ~select(ProcessingJob.id).where(
+            ProcessingJob.target_type == "raw_log", ProcessingJob.target_id == RawLog.id,
+            ProcessingJob.stage == "normalization",
+        ).exists(),
+    ).limit(limit))).scalars().all()
+    for raw in missing:
+        await ensure_normalization_intent(session, raw)
     jobs = (await session.execute(select(ProcessingJob).where(
         ProcessingJob.status == "running", ProcessingJob.lease_expires_at <= now,
     ).order_by(ProcessingJob.lease_expires_at).limit(limit).with_for_update(skip_locked=True))).scalars().all()
     recovered = 0
     for job in jobs:
+        if job.stage == "incremental_interpretation":
+            from app.services.derivations import fail_target_derivations
+
+            await fail_target_derivations(session, target_type=job.target_type, target_id=job.target_id,
+                                          error=RuntimeError("Worker lease expired during interpretation"))
         token = job.lease_token
         job.lease_token = None
         job.lease_expires_at = None
@@ -78,11 +128,33 @@ async def claim_processing_job(
 ) -> tuple[ProcessingJob, uuid.UUID] | None:
     """Claim one ready job or reclaim a job whose worker stopped heartbeating."""
     now = _now()
-    job = (
-        await session.execute(select(ProcessingJob).where(ProcessingJob.id == job_id).with_for_update(skip_locked=True))
-    ).scalar_one_or_none()
+    job = await session.get(ProcessingJob, job_id)
+    if job is not None and job.capture_id:
+        from app.core.lifecycle_lock import lock_memory
+        from app.models.captures import Capture
+
+        capture = await session.get(Capture, job.capture_id)
+        if capture is not None:
+            await lock_memory(session, capture.user_id)
+    job = (await session.execute(select(ProcessingJob).where(ProcessingJob.id == job_id)
+        .with_for_update(skip_locked=True).execution_options(populate_existing=True))).scalar_one_or_none()
     if job is None or job.status in ("completed", "skipped", "cancelled"):
         return None
+    if job.capture_id:
+        from app.core.lifecycle_lock import lock_memory
+        from app.models.captures import Capture
+        from app.services.context import capture_processable
+
+        capture = await session.get(Capture, job.capture_id)
+        if capture is None:
+            return None
+        await lock_memory(session, capture.user_id)
+        await session.refresh(capture)
+        if not capture_processable(capture):
+            job.status = "cancelled"
+            session.add(job)
+            await session.flush()
+            return None
     if job.available_at is not None and job.available_at > now:
         return None
     lease_expired = job.lease_expires_at is None or job.lease_expires_at <= now
@@ -175,8 +247,9 @@ async def retry_processing_job(
     job.heartbeat_at = now
     job.updated_at = now
     if job.attempts >= job.max_attempts:
-        job.status = "failed"
-        job.completed_at = now
+        from app.services.jobs import fail_job
+
+        await fail_job(session, job, error)
     else:
         delay = retry_after or timedelta(seconds=min(300, 2 ** min(job.attempts, 8)))
         job.status = "pending"
@@ -238,7 +311,9 @@ async def mark_outbox_dispatched(session: AsyncSession, event: WorkflowOutbox) -
 
 async def mark_outbox_failed(session: AsyncSession, event: WorkflowOutbox, error: Exception) -> None:
     now = _now()
-    event.status = "pending" if event.attempts < 10 else "failed"
+    # Transport/filesystem outages are not failed processing attempts. Keep
+    # durable intent retryable even after a long outage; backoff remains bounded.
+    event.status = "pending"
     event.lease_expires_at = None
     event.available_at = now + timedelta(seconds=min(300, 2 ** min(event.attempts, 8)))
     event.last_error = str(error)[:2_000]

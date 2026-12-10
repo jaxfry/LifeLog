@@ -4,16 +4,17 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.core.utils.intervals import naive_utc
 from app.models.context import ReviewItem
-from app.models.files import Commitment, PlanBlock
-from app.models.planning import AvailabilityWindow, PlanningProfile
-from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
+from app.models.files import Commitment, CommitmentProgress, PlanBlock
+from app.models.planning import AvailabilityWindow, PlanningProfile, WorkBreakdownItem
+from app.services.commitments import deadline_boundary
 from app.services.context import get_owned_area, scoped_target_ids
-from app.services.school import current_schoolwork_clause
+from app.services.planning_inputs import collect_inputs
 
 
 async def current_workload(
@@ -25,14 +26,7 @@ async def current_workload(
     if not 1 <= available_minutes <= 240:
         raise ValueError("available_minutes must be between 1 and 240")
     statement = select(Commitment).where(Commitment.owner_user_id == owner_user_id,
-                                        Commitment.status.in_(["planned", "in_progress"]))
-    archived = select(AcademicWork.commitment_id).join(Commitment, Commitment.id == AcademicWork.commitment_id).join(
-        CourseSection, CourseSection.id == AcademicWork.course_section_id
-    ).join(AcademicTerm, AcademicTerm.id == CourseSection.term_id).where(
-        AcademicWork.owner_user_id == owner_user_id,
-        ~current_schoolwork_clause(current),
-    )
-    statement = statement.where(Commitment.id.notin_(archived))
+                                        Commitment.status.in_(["suggested", "planned", "in_progress"]))
     if area_id is not None:
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Unknown Life Area")
@@ -42,6 +36,41 @@ async def current_workload(
                                                         Commitment.created_at, Commitment.id).limit(501))).scalars())
     truncated = len(rows) > 500
     rows = rows[:500]
+    from app.services.context import target_visible
+
+    rows = [record for record in rows if await target_visible(
+        session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
+    )]
+    contributed = await collect_inputs(
+        session, owner_user_id, current, current + timedelta(hours=4), area_id
+    )
+    breakdown_estimates = dict(
+        (
+            await session.execute(
+                select(
+                    WorkBreakdownItem.commitment_id,
+                    func.nullif(func.sum(WorkBreakdownItem.estimated_minutes), 0),
+                ).where(
+                    WorkBreakdownItem.owner_user_id == owner_user_id,
+                    WorkBreakdownItem.status.notin_(["completed", "skipped", "cancelled"]),
+                ).group_by(WorkBreakdownItem.commitment_id)
+            )
+        ).all()
+    )
+    confirmed_progress = dict(
+        (
+            await session.execute(
+                select(
+                    CommitmentProgress.commitment_id,
+                    func.sum(CommitmentProgress.amount),
+                ).where(
+                    CommitmentProgress.owner_user_id == owner_user_id,
+                    CommitmentProgress.unit == "minutes",
+                    CommitmentProgress.confirmation_state == "confirmed",
+                ).group_by(CommitmentProgress.commitment_id)
+            )
+        ).all()
+    )
     states = select(Commitment.id, Commitment.status).where(
         Commitment.owner_user_id == owner_user_id,
     )
@@ -52,6 +81,8 @@ async def current_workload(
     for record in rows:
         data = record.data or {}
         blockers = []
+        if record.status == "suggested":
+            blockers.append("Needs acceptance")
         if data.get("requires_review"):
             blockers.append("Consequential details need confirmation")
         if record.not_before and record.not_before > current:
@@ -68,12 +99,37 @@ async def current_workload(
                 continue
             if all_states.get(dependency_id) != "completed":
                 blockers.append("A prerequisite is not completed")
+        estimate = (
+            contributed.estimates.get(record.id)
+            or breakdown_estimates.get(record.id)
+            or data.get("estimate_minutes")
+        )
+        estimate_minutes = int(estimate) if estimate is not None else None
+        confirmed_minutes = float(confirmed_progress.get(record.id) or 0.0)
+        remaining = (
+            max(estimate_minutes - int(confirmed_minutes), 0)
+            if estimate_minutes is not None
+            else None
+        )
+        if remaining == 0 and not data.get("fulfillment_pending"):
+            blockers.append("Estimated work complete; confirm the outcome")
         item = {"id": str(record.id), "title": record.title, "status": record.status,
+                "source_verified": bool(data.get("source_verified")),
+                "user_confirmed": bool(data.get("user_confirmed") or data.get("confirmed_via")),
                 "due_at": record.due_at.isoformat() if record.due_at else None,
+                "due_date": data.get("due_date"), "deadline_timezone": data.get("deadline_timezone"),
+                "fulfillment_action": data.get("fulfillment_action"),
                 "date_precision": data.get("date_precision", "specified" if record.due_at else "unknown"),
-                "is_overdue": bool(record.due_at and record.due_at < current), "blockers": sorted(set(blockers)),
+                "is_overdue": bool(deadline_boundary(record) and deadline_boundary(record) < current),
+                "blockers": sorted(set(blockers)),
                 "source_capture_ids": data.get("capture_ids", []),
-                "evidence_span_id": data.get("evidence_span_id"), "remaining_effort_known": False}
+                "evidence_span_id": data.get("evidence_span_id"),
+                "estimate_minutes": estimate_minutes,
+                "confirmed_minutes": round(confirmed_minutes, 1),
+                "remaining_minutes": remaining,
+                "remaining_effort_known": remaining is not None,
+                "fulfillment_pending": bool(data.get("fulfillment_pending")),
+                "priority_score": 0.0, "priority_reasons": []}
         items.append(item)
         if not blockers:
             eligible.append(item)
@@ -101,20 +157,10 @@ async def current_workload(
         PlanBlock.owner_user_id == owner_user_id, PlanBlock.status == "accepted",
         PlanBlock.start_at < current + timedelta(hours=4), PlanBlock.end_at > current,
     )
-    meetings_statement = select(ClassMeeting).where(
-        ClassMeeting.owner_user_id == owner_user_id, ClassMeeting.status.notin_(["cancelled", "missed"]),
-        ClassMeeting.scheduled_end_at > current,
-        ClassMeeting.scheduled_start_at < current + timedelta(hours=4),
-    )
     if area_id is not None:
         fixed_statement = fixed_statement.where(PlanBlock.commitment_id.in_(visible))
-        meeting_ids = await scoped_target_ids(
-            session, area_id=area_id, user_id=owner_user_id, target_type="class_meeting"
-        )
-        meetings_statement = meetings_statement.where(ClassMeeting.id.in_(meeting_ids))
     fixed = [(block.start_at, block.end_at) for block in (await session.execute(fixed_statement)).scalars()]
-    fixed += [(meeting.scheduled_start_at, meeting.scheduled_end_at)
-              for meeting in (await session.execute(meetings_statement)).scalars()]
+    fixed.extend(contributed.busy)
     for start, end in fixed:
         if start <= current < end:
             unavailable = True
@@ -125,17 +171,33 @@ async def current_workload(
             blocked_at = datetime.combine(local.date(), window.starts_at, tzinfo=zone)
             gap = int((blocked_at.astimezone(UTC).replace(tzinfo=None) - current).total_seconds() // 60)
             available_minutes = min(available_minutes, max(gap, 0))
+    for item in eligible:
+        item["priority_score"], item["priority_reasons"] = _priority(
+            item, current=current, available_minutes=available_minutes
+        )
+    eligible.sort(key=lambda value: (-value["priority_score"], value["due_at"] or "9999", value["id"]))
     next_action = None
     if eligible and not unavailable and available_minutes >= 5:
         item = eligible[0]
         preferred = profile.preferred_block_minutes if profile else [5, 15, 25]
         minutes = max((value for value in preferred if 5 <= value <= available_minutes), default=5)
+        if item["remaining_minutes"] is not None:
+            minutes = max(5, min(minutes, item["remaining_minutes"]))
         next_action = {"commitment_id": item["id"], "title": item["title"], "start_minutes": minutes,
-                       "reason": "Earliest accepted deadline with no recorded prerequisite or availability blocker",
+                       "reason": "; ".join(item["priority_reasons"]),
+                       "estimate_minutes": item["estimate_minutes"],
+                       "remaining_minutes": item["remaining_minutes"],
                        "is_completion_estimate": False}
+        from app.services.next_steps import suggest_next_step
+
+        record = next(record for record in rows if str(record.id) == item["id"])
+        next_action["step"] = await suggest_next_step(session, record, minutes)
     pending = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id, ReviewItem.status == "pending",
     ))).scalars())
+    pending = [item for item in pending if item.capture_id is None or await target_visible(
+        session, user_id=owner_user_id, target_type="capture", target_id=item.capture_id, area_id=area_id,
+    )]
     if area_id is not None:
         # Scope decisions before reporting their count, including capture-derived intake.
         capture_ids = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="capture")
@@ -161,3 +223,38 @@ async def current_workload(
                 "A fixed commitment or availability policy blocks starting now" if unavailable else None
             ),
             "coverage_warning": "This is captured/connected work. Uncaptured class announcements are unknown."}
+
+
+def _priority(item: dict, *, current: datetime, available_minutes: int) -> tuple[float, list[str]]:
+    """Deterministic ranking over deadline urgency, progress, effort and fit."""
+    score = 0.0
+    reasons: list[str] = []
+    if item.get("due_at") or item.get("due_date"):
+        due = datetime.fromisoformat(item["due_at"]) if item.get("due_at") else (
+            datetime.combine(datetime.fromisoformat(item["due_date"]).date() + timedelta(days=1),
+                             datetime.min.time(), ZoneInfo(item.get("deadline_timezone") or "UTC"))
+            .astimezone(UTC).replace(tzinfo=None)
+        )
+        if due < current:
+            score += 1000
+            reasons.append("Overdue")
+        else:
+            hours = max((due - current).total_seconds() / 3600, 0)
+            score += 300 / (1 + hours / 24)
+            reasons.append("Due today" if hours < 24 else f"Due in {round(hours / 24)} day(s)")
+    if item.get("status") == "in_progress":
+        score += 12
+        reasons.append("Already started")
+    if item.get("remaining_minutes") is None:
+        reasons.append("Effort unknown")
+    else:
+        if item["remaining_minutes"] <= available_minutes:
+            score += 25
+            reasons.append("Fits the available window")
+        else:
+            score += 2
+            reasons.append("Longer than the available window")
+        if item.get("confirmed_minutes"):
+            score += 5
+            reasons.append("Progress already recorded")
+    return round(score, 2), reasons

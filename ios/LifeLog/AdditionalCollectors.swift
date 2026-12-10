@@ -1,7 +1,6 @@
 import Combine
 import Contacts
 import Foundation
-import Photos
 import UIKit
 
 @MainActor
@@ -71,130 +70,6 @@ final class DeviceStateCollector: ObservableObject {
             origin: "ios-device-state",
             privacyRules: rules()
         )
-    }
-}
-
-@MainActor
-final class PhotoLibraryCollector: NSObject, ObservableObject, PHPhotoLibraryChangeObserver {
-    @Published private(set) var state: CapabilityState = .available
-    private let vault: LocalVault
-    private let rules: () -> PrivacyRules
-    private var enabled = false
-    private var isObservingChanges = false
-    private var lastImportedAt: Date {
-        get { UserDefaults.standard.object(forKey: "photo-library-cursor") as? Date ?? Date().addingTimeInterval(-24 * 60 * 60) }
-        set { UserDefaults.standard.set(newValue, forKey: "photo-library-cursor") }
-    }
-
-    init(vault: LocalVault = .shared, rules: @escaping () -> PrivacyRules) {
-        self.vault = vault
-        self.rules = rules
-        super.init()
-        updateState()
-    }
-
-    deinit {
-        if isObservingChanges {
-            PHPhotoLibrary.shared().unregisterChangeObserver(self)
-        }
-    }
-
-    func requestAndStart() async {
-        enabled = true
-        let authorization = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        updateState(authorization)
-        if [.authorized, .limited].contains(authorization) {
-            startObservingChanges()
-            await scanNewAssets()
-        }
-    }
-
-    func resume() async {
-        enabled = true
-        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if [.authorized, .limited].contains(authorization) {
-            startObservingChanges()
-            await scanNewAssets()
-        }
-        else { updateState(authorization) }
-    }
-
-    func stop() {
-        enabled = false
-        if isObservingChanges {
-            PHPhotoLibrary.shared().unregisterChangeObserver(self)
-            isObservingChanges = false
-        }
-        state = .disabled
-    }
-
-    nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
-        Task { @MainActor [weak self] in
-            guard self?.enabled == true else { return }
-            await self?.scanNewAssets()
-        }
-    }
-
-    func scanNewAssets() async {
-        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard [.authorized, .limited].contains(authorization) else { updateState(authorization); return }
-        state = .collecting
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(format: "creationDate > %@", lastImportedAt as NSDate)
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        options.fetchLimit = 250
-        let assets = PHAsset.fetchAssets(with: options)
-        var newest = lastImportedAt
-        var observations: [SignalObservation] = []
-        assets.enumerateObjects { [weak self] asset, _, _ in
-            guard let self else { return }
-            let created = asset.creationDate ?? .now
-            newest = max(newest, created)
-            var payload: [String: String] = [
-                "local_identifier": asset.localIdentifier,
-                "media_type": String(asset.mediaType.rawValue),
-                "media_subtypes": String(asset.mediaSubtypes.rawValue),
-                "pixel_width": String(asset.pixelWidth),
-                "pixel_height": String(asset.pixelHeight),
-                "duration_seconds": String(asset.duration),
-                "favorite": String(asset.isFavorite),
-                "source": "photo_library"
-            ]
-            if let location = asset.location, !PrivacyEngine(rules: self.rules()).isPrivateLocation(location) {
-                payload["latitude"] = String(location.coordinate.latitude)
-                payload["longitude"] = String(location.coordinate.longitude)
-            }
-            observations.append(
-                SignalObservation(
-                    kind: .photoLibrary,
-                    occurredAt: created,
-                    payload: payload,
-                    origin: "photo-library"
-                )
-            )
-        }
-        do {
-            try await vault.append(observations, privacyRules: rules())
-        } catch {
-            return
-        }
-        lastImportedAt = newest
-    }
-
-    private func updateState(_ value: PHAuthorizationStatus? = nil) {
-        switch value ?? PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-        case .authorized: state = enabled ? .collecting : .available
-        case .limited: state = enabled ? .limited : .available
-        case .notDetermined: state = .permissionNeeded
-        case .denied, .restricted: state = .unavailable
-        @unknown default: state = .unavailable
-        }
-    }
-
-    private func startObservingChanges() {
-        guard !isObservingChanges else { return }
-        PHPhotoLibrary.shared().register(self)
-        isObservingChanges = true
     }
 }
 

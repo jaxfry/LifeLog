@@ -5,7 +5,7 @@ import heapq
 import json
 import uuid
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, literal, or_, union_all
@@ -17,7 +17,7 @@ from app.core.utils.intervals import Interval, OrderedIntervalTotal, naive_utc
 from app.models.captures import Capture
 from app.models.context import MemoryPolicy
 from app.models.ingest import Event, RawLog
-from app.services.context import scoped_targets_query
+from app.services.context import disclosure_clause, scoped_targets_query
 
 HISTORY_BATCH_SIZE = 1_000
 
@@ -53,6 +53,7 @@ async def recorded_history(
         Capture.created_at.label("received_at"), literal("capture").label("source_type"),
     ).where(
         Capture.user_id == owner_user_id, Capture.captured_at >= start_at, Capture.captured_at < end_at,
+        disclosure_clause(owner_user_id, "capture", Capture.id, area_id),
         or_(Capture.privacy["excluded"].as_boolean().is_(None),
             Capture.privacy["excluded"].as_boolean() == False),
         # A source note already has an Event with the same original and timestamp.
@@ -145,10 +146,7 @@ async def recorded_time(
     # Read only normalized interval fields, never the potentially large raw
     # payload repeated on every joined event. No row cap may turn a year total
     # into the first few days while still calling it a total.
-    fields = (Event.start_time, Event.end_time, Event.data, Event.event_type, RawLog.device_id)
-    idle_result = await session.stream(idle_statement.with_only_columns(*fields).order_by(
-        Event.start_time, Event.id
-    ).execution_options(yield_per=HISTORY_BATCH_SIZE))
+    idle_result = _observation_rows(session, idle_statement)
     idle_by_device: dict[str, list[Interval]] = {}
     try:
         async for started, ended, data, _, device_id in idle_result:
@@ -162,16 +160,14 @@ async def recorded_time(
                 else:
                     ranges.append(interval)
     finally:
-        await idle_result.close()
+        await idle_result.aclose()
     idle_ends = {device: [end for _, end in ranges] for device, ranges in idle_by_device.items()}
     total = OrderedIntervalTotal()
     groups: dict[str, OrderedIntervalTotal] = {}
     pending: list[tuple[datetime, datetime, str]] = []
     unknown = observations = 0
     idle_subtracted = False
-    result = await session.stream(statement.with_only_columns(*fields).order_by(
-        Event.start_time, Event.id
-    ).execution_options(yield_per=HISTORY_BATCH_SIZE))
+    result = _observation_rows(session, statement)
     try:
         async for started, ended, data, event_type, device_id in result:
             interval = _clip_interval(started, ended, data, start_at, end_at)
@@ -205,7 +201,7 @@ async def recorded_time(
             total.add(left, right)
             groups[label].add(left, right)
     finally:
-        await result.close()
+        await result.aclose()
     seconds = total.seconds
     return {
         "start_at": start_at.isoformat(), "end_at": end_at.isoformat(),
@@ -226,6 +222,21 @@ async def recorded_time(
     }
 
 
+async def _observation_rows(
+    session: AsyncSession, statement: Select,
+) -> AsyncIterator[tuple[datetime, datetime | None, dict, str, str]]:
+    """Stream every normalized interval in bounded batches without a row cap."""
+    fields = (Event.start_time, Event.end_time, Event.data, Event.event_type, RawLog.device_id)
+    result = await session.stream(statement.with_only_columns(*fields).order_by(
+        Event.start_time, Event.id,
+    ).execution_options(yield_per=HISTORY_BATCH_SIZE))
+    try:
+        async for row in result:
+            yield row[0], row[1], row[2], row[3], row[4]
+    finally:
+        await result.close()
+
+
 def _window(start_at: datetime, end_at: datetime) -> tuple[datetime, datetime]:
     start_at, end_at = naive_utc(start_at), naive_utc(end_at)
     if end_at <= start_at:
@@ -244,6 +255,10 @@ async def _statement(
             and_(Event.end_time.is_(None), Event.start_time >= start_at - timedelta(days=1),
                  Event.data["duration"].as_string().is_not(None))),
     )
+    from app.services.context import has_restrictions
+
+    if await has_restrictions(session, owner_user_id, area_id):
+        statement = statement.where(disclosure_clause(owner_user_id, "event", Event.id, area_id))
     if event_types is not None:
         statement = statement.where(Event.event_type.in_(event_types))
     if area_id is not None:

@@ -4,24 +4,33 @@
 
 @layer base {
   body {
-    @apply bg-gray-50 text-gray-900;
+    @apply bg-stone-50 text-stone-900 antialiased;
   }
+  button:disabled { @apply opacity-50 cursor-not-allowed; }
+  :focus-visible { @apply outline-2 outline-offset-4 outline-teal-600; }
 }
 
 @layer components {
   .btn-primary {
-    @apply bg-blue-600 hover:bg-blue-700 text-white font-medium py-2 px-4 rounded-lg transition-colors duration-200;
+    @apply bg-teal-800 hover:bg-teal-900 text-white font-medium py-2.5 px-4 rounded-xl transition-colors duration-200;
   }
   
   .btn-secondary {
-    @apply bg-gray-200 hover:bg-gray-300 text-gray-800 font-medium py-2 px-4 rounded-lg transition-colors duration-200;
+    @apply bg-white border border-stone-200 hover:border-stone-300 hover:bg-stone-50 text-stone-700 font-medium py-2.5 px-4 rounded-xl transition-colors duration-200;
   }
   
   .card {
-    @apply bg-white rounded-lg shadow-md p-6;
+    @apply bg-white rounded-2xl border border-stone-200 shadow-sm p-6;
   }
   
   .input-field {
-    @apply w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent;
+    @apply w-full px-4 py-2.5 border border-stone-200 rounded-xl bg-white focus:ring-2 focus:ring-teal-600 focus:border-transparent;
   }
+  .memory-card { @apply block bg-white rounded-2xl border border-stone-200 p-5 sm:p-6; }
+  a.memory-card { @apply transition-colors hover:border-teal-400; }
+  .eyebrow { @apply text-[11px] font-semibold uppercase tracking-widest text-stone-500; }
+  .page-title { @apply text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900; }
+  .page-description { @apply text-stone-500 mt-3 leading-relaxed; }
+  .section-title { @apply text-lg font-semibold tracking-tight text-stone-900; }
+  .quiet-button { @apply inline-flex items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm text-stone-600 hover:bg-stone-100 hover:text-teal-900 transition-colors; }
 }

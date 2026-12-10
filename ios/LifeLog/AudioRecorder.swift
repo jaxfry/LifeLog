@@ -32,6 +32,10 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
         Task { await recoverInterruptedRecordings() }
     }
 
+    nonisolated static func captureIntent(context: [String: String]) -> String {
+        context["intent"] == "class_capture" ? "class_capture" : "voice_note"
+    }
+
     func start(context: [String: String] = [:], captureID: UUID? = nil) async {
         guard !isRecording else { return }
         let allowed = await AVAudioApplication.requestRecordPermission()
@@ -213,7 +217,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
             sourceURL: url,
             kind: .audio,
             mimeType: "audio/mp4",
-            intent: "recording",
+            intent: Self.captureIntent(context: context),
             context: segmentContext,
             captureID: sessionID,
             createdAt: capturedAt
@@ -259,7 +263,7 @@ final class AudioRecorder: NSObject, ObservableObject, @preconcurrency AVAudioRe
                     sourceURL: file,
                     kind: .audio,
                     mimeType: "audio/mp4",
-                    intent: "recovered_recording",
+                    intent: Self.captureIntent(context: context),
                     context: context,
                     captureID: recoverySessionID,
                     createdAt: UserDefaults.standard.object(forKey: "active-recording-started-at") as? Date ?? .now

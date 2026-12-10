@@ -1,7 +1,10 @@
 import { createElement, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import { Camera, Download, EyeOff, FileUp, Loader2, Mic, NotebookPen, RefreshCw, Trash2 } from 'lucide-react';
 import { capturesAPI, lifeAreasAPI } from '../services/api';
+import CaptureUnderstanding from '../components/CaptureUnderstanding';
+import { formatDate } from '../utils/dateUtils';
 
 const statusStyle = {
   ready: 'bg-emerald-100 text-emerald-700',
@@ -18,6 +21,7 @@ export default function Captures() {
   const [intent, setIntent] = useState('');
   const [context, setContext] = useState('');
   const [error, setError] = useState('');
+  const [saved, setSaved] = useState(null);
   const [lifeAreaIds, setLifeAreaIds] = useState([]);
   const [visibility, setVisibility] = useState('global');
   const inputRef = useRef(null);
@@ -33,14 +37,16 @@ export default function Captures() {
   const refresh = () => client.invalidateQueries({ queryKey: ['captures'] });
   const noteMutation = useMutation({
     mutationFn: capturesAPI.createNote,
-    onSuccess: () => { setNote(''); setError(''); refresh(); },
+    onSuccess: value => { setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setNote(''); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
   const fileMutation = useMutation({
     mutationFn: capturesAPI.createFiles,
-    onSuccess: () => { setError(''); refresh(); },
+    onSuccess: value => { setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
+  const retryMutation = useMutation({ mutationFn: capturesAPI.retry, onSuccess: refresh,
+    onError: (e) => setError(e.response?.data?.detail || e.message) });
   const privacyMutation = useMutation({
     mutationFn: ({ id, value }) => capturesAPI.updatePrivacy(id, value),
     onSuccess: refresh,
@@ -116,7 +122,7 @@ export default function Captures() {
             <select className="input-field mt-1" value={visibility} onChange={(e) => setVisibility(e.target.value)}>
               <option value="global">Whole-life and selected-area views</option>
               <option value="selected_areas">Only the selected Life Areas</option>
-              <option value="private">Preserve privately; exclude from scoped AI</option>
+              <option value="private">Preserve only; exclude from AI and recall</option>
             </select>
           </label>
         </div>
@@ -137,6 +143,7 @@ export default function Captures() {
         {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
       </div>
 
+      {saved && <CaptureUnderstanding id={saved.id} areaId={saved.area} compact />}
       <section>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-xl font-semibold">Recent captures</h2>
@@ -147,11 +154,13 @@ export default function Captures() {
         ) : <div className="space-y-3">{captures.map((capture) => (
           <div key={capture.id} className="bg-white border border-gray-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
             <div>
-              <p className="font-medium">{capture.intent || capture.classification?.label || capture.kind}</p>
-              <p className="text-sm text-gray-500 mt-1">{new Date(capture.captured_at).toLocaleString()} · {capture.kind}</p>
+              <Link to={`/captures/${capture.id}`} className="font-medium text-teal-800 hover:underline">{capture.intent || capture.classification?.label || capture.kind}</Link>
+              <p className="text-sm text-gray-500 mt-1">{formatDate(capture.captured_at, 'MMM d, yyyy · p')} · {capture.kind}</p>
+              {capture.processing && <p className="text-xs text-slate-500 mt-2">Indexing: {capture.processing.indexing.replaceAll('_', ' ')} · Understanding: {capture.processing.understanding.replaceAll('_', ' ')} · Actions: {capture.processing.actions.replaceAll('_', ' ')}{capture.processing.action_result?.review_required ? ' · Review needed in Inbox' : ''}</p>}
+              {['failed', 'incomplete'].includes(capture.processing?.understanding) && <p className="text-sm text-amber-800 mt-2">Your original is safe. LifeLog could not finish understanding it. You can retry processing.</p>}
               {capture.text_content && <p className="text-sm text-gray-700 mt-2 line-clamp-2">{capture.text_content}</p>}
             </div>
-            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-gray-100 text-gray-700'}`}>{capture.status.replaceAll('_', ' ')}</span><button className="p-2 rounded-lg hover:bg-slate-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-slate-100" title="Exclude from processing and recall" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete everywhere" onClick={() => { if (window.confirm('Delete this capture, its server original, evidence, and derived memory? This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
+            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-gray-100 text-gray-700'}`}>{capture.status === 'ready' ? 'Original saved & indexed' : capture.status.replaceAll('_', ' ')}</span>{['failed', 'incomplete'].includes(capture.processing?.understanding) || ['failed'].includes(capture.processing?.actions) ? <button className="btn-secondary text-xs" disabled={retryMutation.isPending} onClick={() => retryMutation.mutate(capture.id)}>Retry processing</button> : null}<button className="p-2 rounded-lg hover:bg-slate-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-slate-100" title="Exclude from processing and recall" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete everywhere" onClick={() => { if (window.confirm('Delete this capture, its server original, evidence, and derived memory? This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
           </div>
         ))}</div>}
       </section>

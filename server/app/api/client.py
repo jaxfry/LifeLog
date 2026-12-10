@@ -8,10 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.core.database import get_session
-from app.core.dependencies import verify_device
+from app.core.dependencies import get_current_user, verify_device
 from app.core.extension_utils import EXTENSIONS_DIR
 from app.core.logger import get_logger
-from app.models.auth import Device
+from app.models.auth import Device, User
 from app.models.config import Extension
 
 logger = get_logger(__name__)
@@ -59,3 +59,13 @@ async def download_extension(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{extension_id}.zip"'},
     )
+
+
+@router.get("/client/identity")
+async def paired_device_identity(
+    device: Device = Depends(verify_device), user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Verify device/account pairing without exposing another owner's identity."""
+    if device.user_id != user.id:
+        raise HTTPException(status_code=403, detail="This device key belongs to a different LifeLog account")
+    return {"id": device.id, "owner_user_id": str(user.id)}

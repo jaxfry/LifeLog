@@ -20,12 +20,11 @@ from app.models.context import MemoryPolicy, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.models.files import Commitment, Notification, PlanBlock
 from app.models.ingest import Event, RawLog
-from app.models.school import AcademicTerm, CourseSection
-from app.services.academic_dates import resolve_academic_date_phrase
+from app.services import capture_hooks
 from app.services.commitments import ensure_due_reminder
-from app.services.context import copy_context, copy_policy, link_target
+from app.services.context import copy_context, copy_policy
+from app.services.date_phrases import resolve_obligation_deadline
 from app.services.inbox import upsert_review_item
-from app.services.school import create_academic_work, ensure_school_area
 
 _TASK = re.compile(
     r"\b(homework|hw|worksheet|assignment|lab|quiz|test|exam|study|remind me to|remember to|need to|todo)\b", re.I
@@ -59,30 +58,6 @@ def _observation_time(record: Commitment, *, deadline: bool = False) -> datetime
         return record.created_at
 
 
-async def infer_capture_course(session: AsyncSession, capture: Capture, text: str) -> CourseSection | None:
-    """Use explicit unique course names/aliases, never silently choose between matches."""
-    courses = list((await session.execute(select(CourseSection).join(
-        AcademicTerm, AcademicTerm.id == CourseSection.term_id,
-    ).where(
-        CourseSection.owner_user_id == capture.user_id, CourseSection.is_active == True,
-        AcademicTerm.starts_on <= capture.captured_at.date(), AcademicTerm.ends_on >= capture.captured_at.date(),
-    ))).scalars().all())
-    explicit = (capture.context_hints or {}).get("course_section_id")
-    if explicit:
-        return next((course for course in courses if str(course.id) == str(explicit)), None)
-    tokens = set(_key(text).split())
-    matches = []
-    for course in courses:
-        aliases = [course.display_name, course.code or "", *((course.data or {}).get("aliases") or [])]
-        if any(
-            len(word) >= 4 and any(token == word or (len(token) >= 3 and word.startswith(token)) for token in tokens)
-            for alias in aliases if isinstance(alias, str) for word in _key(alias).split()
-            if word not in {"class", "school", "course", "advanced", "studies"}
-        ):
-            matches.append(course)
-    return matches[0] if len(matches) == 1 else None
-
-
 async def ensure_capture_text_evidence(
     session: AsyncSession, capture: Capture, text: str,
 ) -> EvidenceSpan:
@@ -113,16 +88,36 @@ async def ensure_capture_text_evidence(
         )
         session.add(span)
         await session.flush()
+    await copy_context(session, from_type="evidence_document", from_id=document.id,
+                       to_type="evidence_span", to_id=span.id)
+    await copy_policy(session, user_id=capture.user_id, from_type="evidence_document", from_id=document.id,
+                      to_type="evidence_span", to_id=span.id)
     return span
 
 
 async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[dict]:
-    """Save-first interpretation of bounded, explicit user-authored task statements."""
+    """Optional deterministic fast path for explicit task/declaration statements.
+
+    This is not the final interpretation. General meaning is handled by the
+    versioned ``note_reading`` pipeline; this scanner only keeps immediate
+    commitments and declarations responsive.
+    """
+    from app.services.context import capture_processable
+
+    if not capture_processable(capture):
+        return []
     if (
         capture.user_id is None or (capture.privacy or {}).get("excluded")
         or (capture.privacy or {}).get("process") is False
     ):
         return []
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.commitments import action_policy
+
+    await lock_memory(session, capture.user_id)
+    activation = await action_policy(session, capture.user_id)
+    if activation == "off":
+        return [{"status": "saved_memory", "reason": "Automatic note actions are off"}]
     text = capture.text_content or ""
     if not text.strip():
         return []
@@ -134,8 +129,7 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
     now = _utcnow()
     historical = capture.captured_at < now - timedelta(days=90)
     results = []
-    inferred_courses = set()
-    for line in text.splitlines()[:50]:
+    for line in text.splitlines():
         line = line.strip().lstrip("-* ")
         completion = re.match(r"^(?:i\s+)?(?:finished|completed|done with)\s+(.+)$", line, re.I)
         if completion is None:
@@ -152,8 +146,9 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             )) and _observation_time(record) <= capture.captured_at]
             if len(matched) == 1:
                 record = matched[0]
-                record.status = "completed"
-                record.completed_at = capture.captured_at
+                from app.services.commitments import record_outcome
+
+                record_outcome(record, "finished", capture.captured_at)
                 record.updated_at = _utcnow()
                 record.data = {**record.data, "completion_capture_id": str(capture.id),
                                "completion_evidence_span_id": str(span.id), "completion_origin": "user_report"}
@@ -162,7 +157,8 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
                     Notification.commitment_id == record.id, Notification.status == "pending",
                 ))).scalars().all()
                 for notification in pending:
-                    notification.status = "cancelled"
+                    if record.status == "completed":
+                        notification.status = "cancelled"
                     session.add(notification)
                 blocks = (await session.execute(select(PlanBlock).where(
                     PlanBlock.commitment_id == record.id, PlanBlock.status.in_(["suggested", "accepted"]),
@@ -196,6 +192,10 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             context_key = (
                 "study_block_minutes" if block else hashlib.sha256(declared.group(1).encode()).hexdigest()[:24]
             )
+            if not block:
+                from app.services.assistant_context import resolve_declaration_key
+
+                context_key = await resolve_declaration_key(session, capture.user_id, kind, line, context_key)
             record = await declare_user_context(
                 session, owner_user_id=capture.user_id, kind=kind, key=context_key, content=line,
                 source_capture_id=capture.id,
@@ -233,9 +233,9 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             continue
         line = re.sub(r"^(?:don't|do not) forget(?: to)?\s+", "Remember to ", line, flags=re.I)
         line = re.sub(r"^(?:the )?teacher said(?: (?:we|i) (?:have|need))? to\s+", "", line, flags=re.I)
-        course = await infer_capture_course(session, capture, line)
+        context = await capture_hooks.note_context(session, capture, line)
         task_cue = bool(_TASK.search(line) or _ACTION.search(line) or (
-            course and re.search(r"\b(?:q\s*\d|questions?|exercises?|pages?|p\s*\d|chapter)\b", line, re.I)
+            context.task_cue
         ))
         due_match = _DUE.search(line) or (_DATE.search(line) if task_cue else None)
         if (
@@ -252,13 +252,6 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             # Mentioning completed work is a memory, not permission to fabricate
             # a completion receipt or create another task.
             continue
-        if re.search(r"\b(homework|hw|worksheet|assignment|quiz|exam)\b", line, re.I):
-            area = await ensure_school_area(session, capture.user_id)
-            await link_target(session, area.id, "capture", capture.id, source="recognition_rule")
-        if course is not None:
-            inferred_courses.add(course.id)
-            area = await ensure_school_area(session, capture.user_id)
-            await link_target(session, area.id, "capture", capture.id, source="user_capture")
         due_phrase = (
             (due_match.group(1) if due_match.re is _DUE else due_match.group()).strip(" .") if due_match else None
         )
@@ -269,27 +262,32 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             profile = (await session.execute(select(PlanningProfile).where(
                 PlanningProfile.owner_user_id == capture.user_id,
             ))).scalars().first()
-            term = await session.get(AcademicTerm, course.term_id) if course else None
-            timezone_name = profile.timezone if profile else (term.timezone if term else "UTC")
-        due_at, precision = resolve_academic_date_phrase(
+            timezone_name = profile.timezone if profile else (context.timezone or "UTC")
+        due_at, due_date, precision = resolve_obligation_deadline(
             due_phrase, observed_at=capture.captured_at, timezone_name=timezone_name,
         )
         # Old imports do not establish today's outstanding work, but an explicit
         # future obligation still matters even if its announcement arrived late.
-        if historical and (due_at is None or due_at < now):
+        if historical and (due_at is None or due_at < now) and (due_date is None or due_date < now.date().isoformat()):
             continue
         title = (line[:due_match.start()] if due_match else line).strip(" :,-.")
         title = re.sub(r"\s+on$", "", title, flags=re.I)
         title = re.sub(r"^(?:remind me to|remember to|need to|todo)\s*:?\s*", "", title, flags=re.I)
         if not title:
             continue
-        identity_text = f"{capture.user_id}:{course.id if course else 'general'}:{_key(title)}"
+        identity_text = f"{capture.user_id}:{context.key}:{_key(title)}"
         identity = hashlib.sha256(identity_text.encode()).hexdigest()
         existing = (await session.execute(select(Commitment).where(
             Commitment.owner_user_id == capture.user_id,
             Commitment.data["intake_identity"].as_string() == identity,
         ).order_by((Commitment.due_at == due_at).desc().nulls_last(),
                    Commitment.created_at.desc(), Commitment.id.desc()))).scalars().first()
+        if existing is None:
+            from app.services.commitments import matching_capture_commitments
+
+            matches = await matching_capture_commitments(session, capture=capture, title=title)
+            if len(matches) == 1:
+                existing = matches[0]
         if existing is not None and existing.status in {"completed", "cancelled"}:
             if due_at and existing.due_at and due_at > existing.due_at and due_at >= capture.captured_at:
                 # A later explicitly dated occurrence can be new recurring work.
@@ -298,14 +296,15 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
                 results.append({"title": existing.title, "status": "already_resolved",
                                 "commitment_id": str(existing.id)})
                 continue
-        ambiguous = bool(_UNCERTAIN.search(line)) or (due_phrase is not None and due_at is None)
-        if existing is not None and existing.due_at != due_at and (
+        ambiguous = (activation == "review" or bool(_UNCERTAIN.search(line))
+                     or (due_phrase is not None and precision == "unknown"))
+        if existing is not None and (existing.due_at != due_at or existing.data.get("due_date") != due_date) and (
             capture.captured_at < _observation_time(existing, deadline=True)
         ):
             results.append({"title": existing.title, "status": "saved_older_task_observation",
                             "commitment_id": str(existing.id)})
             continue
-        if existing is not None and existing.due_at != due_at:
+        if existing is not None and (existing.due_at != due_at or existing.data.get("due_date") != due_date):
             ambiguous = True
         if ambiguous:
             revision = due_at.isoformat() if due_at else _key(due_phrase or "unknown")
@@ -318,54 +317,43 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
                          "existing_commitment_id": str(existing.id) if existing else None,
                          "original_due_phrase": due_phrase, "reason": "Uncertain or changed task details",
                          "title": title, "due_at": due_at.isoformat() if due_at else None,
-                         "course_section_id": str(course.id) if course else None, "intake_identity": identity},
+                         "due_date": due_date, "deadline_timezone": timezone_name, "date_precision": precision,
+                         "context": context.data, "context_key": context.key, "intake_identity": identity},
                 choices=[{"id": "accept", "label": "Track this"}, {"id": "reject", "label": "Keep as a note"}],
             )
             results.append({"title": title, "status": "needs_review" if item.status == "pending" else "decided",
                             "review_id": str(item.id)})
             continue
         if existing is not None:
+            if not existing.data.get("capture_ids") and not existing.data.get("auto_activated"):
+                results.append({"title": existing.title, "status": "already_tracked",
+                                "commitment_id": str(existing.id)})
+                continue
             sources = set((existing.data or {}).get("capture_ids", [])) | {str(capture.id)}
             existing.data = {**existing.data, "capture_ids": sorted(sources)}
             session.add(existing)
             results.append({"title": existing.title, "status": "already_tracked", "commitment_id": str(existing.id)})
             continue
         data = {"intake_identity": identity, "capture_ids": [str(capture.id)],
+                "identity_scope": context.key,
                 "evidence_span_id": str(span.id), "original_due_phrase": due_phrase,
-                "date_precision": precision, "observed_at": capture.captured_at.isoformat(),
+                "date_precision": precision, "due_date": due_date, "deadline_timezone": timezone_name,
+                "observed_at": capture.captured_at.isoformat(),
                 "deadline_observed_at": capture.captured_at.isoformat(), "source": "user_capture"}
-        if course is not None:
-            kind = "quiz" if re.search(r"\bquiz\b", line, re.I) else (
-                "test" if re.search(r"\b(?:test|exam)\b", line, re.I) else (
-                    "practice" if re.match(r"study\b", title, re.I) else "assignment"
-                )
-            )
-            work, commitment = await create_academic_work(
-                session, owner_user_id=capture.user_id, course_section_id=course.id,
-                title=title, kind=kind, due_at=due_at, data=data,
-            )
-            data["academic_work_id"] = str(work.id)
-        else:
-            commitment = Commitment(owner_user_id=capture.user_id, title=title, due_at=due_at,
-                                    status="planned", confidence=1.0, data=data)
-            session.add(commitment)
-            await session.flush()
-            if _TASK.search(line):
-                area = await ensure_school_area(session, capture.user_id) if re.search(
-                    r"\b(homework|worksheet|assignment|quiz|exam|study)\b", line, re.I
-                ) else None
-                if area:
-                    await link_target(session, area.id, "capture", capture.id, source="user_capture")
-                    await link_target(session, area.id, "commitment", commitment.id, source="user_capture")
-            await ensure_due_reminder(session, commitment)
+        commitment = Commitment(owner_user_id=capture.user_id, title=title, due_at=due_at,
+                                status="planned", confidence=1.0, data=data)
+        session.add(commitment)
+        await session.flush()
+        await capture_hooks.attach_task(session, capture, commitment, context)
+        await ensure_due_reminder(session, commitment)
         commitment.data = {**commitment.data, **data}
         await copy_context(session, from_type="capture", from_id=capture.id,
                            to_type="commitment", to_id=commitment.id)
         await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
                           to_type="commitment", to_id=commitment.id)
-        if course is not None:
-            await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
-                              to_type="academic_work", to_id=work.id)
+        from app.services.reading_memory import link_reading_claims_to_commitment
+
+        await link_reading_claims_to_commitment(session, commitment)
         results.append({"title": title, "status": "tracked", "commitment_id": str(commitment.id)})
     if not results:
         results = [{"status": "saved_historical_memory" if historical else "saved_memory", "reason": (
@@ -373,10 +361,6 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
             else "No explicit task or declaration recognized"
         )}]
     capture.classification = {**(capture.classification or {}), "intake": results}
-    if len(text.splitlines()) > 50:
-        capture.classification = {**capture.classification, "intake_truncated": True}
-    if len(inferred_courses) == 1:
-        capture.context_hints["course_section_id"] = str(next(iter(inferred_courses)))
     await copy_context(session, from_type="capture", from_id=capture.id,
                        to_type="evidence_document", to_id=span.document_id)
     await copy_context(session, from_type="evidence_document", from_id=span.document_id,
@@ -404,7 +388,10 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
     data = {"intake_identity": item.payload["intake_identity"], "capture_ids": [str(capture.id)],
             "observed_at": capture.captured_at.isoformat(),
             "deadline_observed_at": capture.captured_at.isoformat(),
-            "evidence_span_id": item.payload["evidence_span_id"], "confirmed_via": str(item.id)}
+            "evidence_span_id": item.payload["evidence_span_id"], "confirmed_via": str(item.id),
+            "due_date": item.payload.get("due_date") if due_at is None else None,
+            "deadline_timezone": item.payload.get("deadline_timezone"),
+            "date_precision": item.payload.get("date_precision", "unknown")}
     commitment_id = item.payload.get("existing_commitment_id")
     if commitment_id:
         commitment = await session.get(Commitment, uuid.UUID(commitment_id))
@@ -413,8 +400,9 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
         if commitment.status in {"completed", "cancelled"}:
             raise ValueError("This obligation has already been resolved")
         history = list((commitment.data or {}).get("due_history", []))
-        if commitment.due_at != due_at:
+        if commitment.due_at != due_at or commitment.data.get("due_date") != data.get("due_date"):
             history.append({"due_at": commitment.due_at.isoformat() if commitment.due_at else None,
+                            "due_date": commitment.data.get("due_date"),
                             "changed_at": _utcnow().isoformat(), "review_id": str(item.id)})
             stale = (await session.execute(select(Notification).where(
                 Notification.commitment_id == commitment.id, Notification.status == "pending",
@@ -436,17 +424,12 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
         commitment.data = {**commitment.data, **data}
         session.add(commitment)
     else:
-        course_id = value.get("course_section_id", item.payload.get("course_section_id"))
-        if course_id:
-            _, commitment = await create_academic_work(
-                session, owner_user_id=item.user_id, course_section_id=uuid.UUID(str(course_id)),
-                title=title, due_at=due_at, data=data,
-            )
-        else:
-            commitment = Commitment(owner_user_id=item.user_id, title=title, status="planned",
-                                    due_at=due_at, confidence=1.0, data=data)
-            session.add(commitment)
-            await session.flush()
+        commitment = Commitment(owner_user_id=item.user_id, title=title, status="planned",
+                                due_at=due_at, confidence=1.0, data=data)
+        session.add(commitment)
+        await session.flush()
+        context = await capture_hooks.note_context(session, capture, title)
+        await capture_hooks.attach_task(session, capture, commitment, context)
         await copy_context(session, from_type="capture", from_id=capture.id,
                            to_type="commitment", to_id=commitment.id)
         await copy_policy(session, user_id=item.user_id, from_type="capture", from_id=capture.id,
@@ -531,4 +514,9 @@ async def preserve_note_event(session: AsyncSession, event: Event, log: RawLog) 
             await queue_processing_job(session, job)
             await session.refresh(capture)
         await refresh_capture_status(session, capture.id)
+    from app.services.note_reading import ensure_note_reading_job
+
+    await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
+                      to_type="event", to_id=event.id)
+    await ensure_note_reading_job(session, capture)
     return capture

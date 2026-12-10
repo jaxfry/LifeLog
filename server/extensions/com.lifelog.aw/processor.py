@@ -19,10 +19,6 @@ def normalize(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, 
         if raw_event.get("type") and isinstance(raw_event.get("data"), dict):
             normalized_events.append(raw_event)
             continue
-        # Filter out short events (noise)
-        duration = raw_event.get("duration", 0)
-        if duration < 5:
-            continue
 
         bucket_type = raw_event.get("bucket_type", "unknown")
         bucket_id = raw_event.get("bucket_id", "")
@@ -32,6 +28,8 @@ def normalize(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, 
         normalized_data = {
             "start_time": raw_event.get("timestamp"),
             "duration": raw_event.get("duration"),
+            "source_event_id": raw_event.get("id"),
+            "source_bucket_id": bucket_id,
             "source": "activitywatch"
         }
 

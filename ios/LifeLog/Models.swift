@@ -14,6 +14,7 @@ enum SignalKind: String, Codable, CaseIterable, Sendable {
     case audio
     case note
     case photo
+    // Decode historical records only; automatic photo-library collection was removed.
     case photoLibrary = "photo_library"
     case contact
     case bluetooth
@@ -510,9 +511,12 @@ struct CapabilityStatus: Identifiable, Sendable {
 }
 
 struct ClientConfiguration: Codable, Sendable {
-    var serverURL: String = "http://lifelog.local:8000"
+    var serverURL: String = "http://maple.local:8000"
     var deviceAPIKey: String = ""
     var bearerToken: String = ""
+    var refreshToken: String = ""
+    var accountID: String = ""
+    var accountName: String = ""
     var uploadOnCellular = true
     var preciseLocationMode = false
     var keepOriginalDays = 7
@@ -520,7 +524,7 @@ struct ClientConfiguration: Codable, Sendable {
     var enabledCapabilities: Set<String> = []
 
     enum CodingKeys: String, CodingKey {
-        case serverURL, deviceAPIKey, bearerToken, uploadOnCellular, preciseLocationMode
+        case serverURL, deviceAPIKey, bearerToken, refreshToken, accountID, accountName, uploadOnCellular, preciseLocationMode
         case keepOriginalDays, automaticCollectionEnabled, enabledCapabilities
     }
 
@@ -528,14 +532,20 @@ struct ClientConfiguration: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        serverURL = try values.decodeIfPresent(String.self, forKey: .serverURL) ?? "http://lifelog.local:8000"
+        serverURL = try values.decodeIfPresent(String.self, forKey: .serverURL) ?? "http://maple.local:8000"
         deviceAPIKey = try values.decodeIfPresent(String.self, forKey: .deviceAPIKey) ?? ""
         bearerToken = try values.decodeIfPresent(String.self, forKey: .bearerToken) ?? ""
+        refreshToken = try values.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""
+        accountID = try values.decodeIfPresent(String.self, forKey: .accountID) ?? ""
+        accountName = try values.decodeIfPresent(String.self, forKey: .accountName) ?? ""
         uploadOnCellular = try values.decodeIfPresent(Bool.self, forKey: .uploadOnCellular) ?? true
         preciseLocationMode = try values.decodeIfPresent(Bool.self, forKey: .preciseLocationMode) ?? false
         keepOriginalDays = try values.decodeIfPresent(Int.self, forKey: .keepOriginalDays) ?? 7
         automaticCollectionEnabled = try values.decodeIfPresent(Bool.self, forKey: .automaticCollectionEnabled) ?? false
         enabledCapabilities = try values.decodeIfPresent(Set<String>.self, forKey: .enabledCapabilities) ?? []
+        if enabledCapabilities.remove("photos") != nil, enabledCapabilities.isEmpty {
+            automaticCollectionEnabled = false
+        }
     }
 }
 

@@ -277,3 +277,33 @@ state.json
 # Ensure Python bytecode is ignored
 *.pyc
 __pycache__/
+
+# Local verification artifacts (isolated PostgreSQL and package caches)
+.pgdata/
+.nix-pg
+.nix-cache/
+.uv-cache/
+.uv-tools/
+.pg-full.log
+.pilot-storage/
+.pilot-backup/
+.pilot-restored/
+.pilot/
+
+# Native core test build products
+ios/.build/
+ios/.swiftpm/
+
+# Generated live evaluation run outputs (keep static test input fixtures)
+server/evaluations/document_bundle/*.json
+server/evaluations/incremental_alignment/*.json
+server/evaluations/tuesday_fixes/*.json
+server/evaluations/tuesday_fixes/authority_iteration/
+server/evaluations/tuesday_fixes/coverage_iteration/
+server/evaluations/tuesday_fixes/diagnostics/
+server/evaluations/tuesday_fixes/initial/
+server/evaluations/tuesday_fixes/question_iteration/
+server/evaluations/conversation/live/
+server/evaluations/note_reading/live/
+server/evaluations/situations/live/
+server/evaluations/situations/continuity_live/

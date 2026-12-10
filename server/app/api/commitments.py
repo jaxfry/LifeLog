@@ -34,6 +34,46 @@ class CommitmentCreate(BaseModel):
     due_at: datetime | None = None
     not_before: datetime | None = None
     data: dict = Field(default_factory=dict)
+    fulfillment_action: Literal["submit", "send", "pay", "deliver"] | None = None
+
+
+class NoteActionPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["automatic", "review", "off"]
+    timezone: str = Field(default="UTC", max_length=80)
+
+
+@router.get("/commitments/action-policy")
+async def read_note_action_policy(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.commitments import action_policy
+
+    return {"mode": await action_policy(session, user.id)}
+
+
+@router.put("/commitments/action-policy")
+async def save_note_action_policy(
+    body: NoteActionPolicy, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, user.id)
+    profile = (await session.execute(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == user.id,
+    ))).scalars().first()
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        ZoneInfo(body.timezone)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid timezone") from exc
+    profile = profile or PlanningProfile(owner_user_id=user.id, timezone=body.timezone)
+    profile.data = {**profile.data, "note_action_policy": body.mode}
+    session.add(profile)
+    await session.commit()
+    return {"mode": body.mode}
 
 
 class CommitmentUpdate(BaseModel):
@@ -44,6 +84,11 @@ class CommitmentUpdate(BaseModel):
     status: CommitmentStatus | None = None
     due_at: datetime | None = None
     not_before: datetime | None = None
+
+
+class CommitmentOutcome(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: Literal["finished", "submitted", "delivered", "paid", "fulfilled"]
 
 
 class ProgressCreate(BaseModel):
@@ -108,6 +153,7 @@ class FocusStart(BaseModel):
     commitment_id: uuid.UUID
     breakdown_item_id: uuid.UUID | None = None
     planned_minutes: int | None = Field(default=25, ge=1, le=720)
+    step_token: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class FocusFinish(BaseModel):
@@ -117,6 +163,7 @@ class FocusFinish(BaseModel):
     note: str | None = Field(default=None, max_length=4000)
     complete_breakdown_item: bool = False
     complete_commitment: bool = False
+    suggestion_helpful: bool | None = None
 
 
 @router.get("/commitments", response_model=list[Commitment])
@@ -151,7 +198,7 @@ async def create_commitment(
         status=body.status,
         due_at=_normalize_dt(body.due_at),
         not_before=_normalize_dt(body.not_before),
-        data=body.data,
+        data={**body.data, "fulfillment_action": body.fulfillment_action or body.data.get("fulfillment_action")},
     )
     _validate_window(commitment)
     db_session.add(commitment)
@@ -160,6 +207,17 @@ async def create_commitment(
     await db_session.commit()
     await db_session.refresh(commitment)
     return commitment
+
+
+@router.get("/commitments/{commitment_id}", response_model=Commitment)
+async def get_commitment(
+    commitment_id: uuid.UUID, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> Commitment:
+    record = await _owned_commitment(session, commitment_id, user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    return record
 
 
 @router.patch("/commitments/{commitment_id}", response_model=Commitment)
@@ -174,17 +232,23 @@ async def update_commitment(
         raise HTTPException(status_code=404, detail="Commitment not found")
     updates = body.model_dump(exclude_unset=True)
     previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
+    previous_due_date = commitment.data.get("due_date")
+    if "due_at" in updates:
+        commitment.data = {**commitment.data, "due_date": None, "date_precision": "exact" if body.due_at else "unknown"}
     for key, value in updates.items():
         if key in {"due_at", "not_before"}:
             value = _normalize_dt(value)
         setattr(commitment, key, value)
     if body.status == "completed" and commitment.completed_at is None:
-        commitment.completed_at = _utcnow()
+        from app.services.commitments import record_outcome
+
+        record_outcome(commitment, "finished", _utcnow())
     elif body.status is not None and body.status != "completed":
         commitment.completed_at = None
     commitment.updated_at = _utcnow()
     _validate_window(commitment)
-    await record_schedule_change(db_session, commitment, previous_due_at, previous_not_before)
+    await record_schedule_change(db_session, commitment, previous_due_at, previous_not_before,
+                                 previous_due_date=previous_due_date)
     db_session.add(commitment)
     await _sync_notification(db_session, commitment)
     await db_session.commit()
@@ -420,7 +484,13 @@ async def put_planning_profile(
         raise HTTPException(status_code=400, detail="Preferred blocks must be between 5 and 720 minutes")
     profile = await get_planning_profile(db_session, current_user)
     profile = profile or PlanningProfile(owner_user_id=current_user.id, timezone=body.timezone)
-    for key, value in body.model_dump().items():
+    values = body.model_dump()
+    values["data"] = {**profile.data, **body.data}
+    if "note_action_policy" in profile.data:
+        values["data"]["note_action_policy"] = profile.data["note_action_policy"]
+    else:
+        values["data"].pop("note_action_policy", None)
+    for key, value in values.items():
         setattr(profile, key, value)
     profile.updated_at = _utcnow()
     db_session.add(profile)
@@ -515,6 +585,15 @@ async def create_breakdown(
     return item
 
 
+@router.get("/focus/active", response_model=WorkSession | None)
+async def active_focus(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> WorkSession | None:
+    return (await session.execute(select(WorkSession).where(
+        WorkSession.owner_user_id == user.id, WorkSession.status == "running",
+    ).order_by(WorkSession.started_at.desc()))).scalars().first()
+
+
 @router.post("/focus/start", response_model=WorkSession, status_code=201)
 async def start_focus(
     body: FocusStart,
@@ -545,6 +624,15 @@ async def start_focus(
         planned_minutes=body.planned_minutes,
         started_at=_utcnow(),
     )
+    if commitment.status not in {"planned", "in_progress"} or (commitment.data or {}).get("requires_review"):
+        raise HTTPException(status_code=409, detail="Accept or resolve this commitment before starting work")
+    if body.step_token:
+        from app.services.next_steps import suggest_next_step
+
+        suggestion = await suggest_next_step(db_session, commitment, body.planned_minutes or 25)
+        if suggestion["token"] != body.step_token:
+            raise HTTPException(status_code=409, detail="The suggested step changed; refresh before starting")
+        work_session.data = {"suggested_step": suggestion}
     linked_block = (
         await db_session.execute(
             select(PlanBlock)
@@ -589,6 +677,8 @@ async def finish_focus(
     work_session.ended_at = ended_at
     work_session.status = body.status
     work_session.note = body.note
+    if body.suggestion_helpful is not None:
+        work_session.data = {**work_session.data, "suggestion_helpful": body.suggestion_helpful}
     work_session.updated_at = ended_at
     elapsed_minutes = max(int((ended_at - work_session.started_at).total_seconds() // 60), 0)
     if elapsed_minutes > 0:
@@ -619,8 +709,9 @@ async def finish_focus(
             raise HTTPException(status_code=400, detail="A blocked or abandoned session cannot finish the assignment")
         commitment = await _owned_commitment(db_session, work_session.commitment_id, current_user.id)
         if commitment is not None:
-            commitment.status = "completed"
-            commitment.completed_at = ended_at
+            from app.services.commitments import record_outcome
+
+            record_outcome(commitment, "finished", ended_at)
             commitment.updated_at = ended_at
             db_session.add(commitment)
             await _sync_notification(db_session, commitment)
@@ -644,6 +735,28 @@ async def finish_focus(
 
 async def _sync_notification(session: AsyncSession, commitment: Commitment) -> None:
     await ensure_due_reminder(session, commitment, deep_link=f"lifelog://commitments/{commitment.id}")
+
+
+@router.post("/commitments/{commitment_id}/outcome", response_model=Commitment)
+async def report_commitment_outcome(
+    commitment_id: uuid.UUID, body: CommitmentOutcome,
+    session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user),
+) -> Commitment:
+    from app.services.commitments import report_outcome
+
+    record = await _owned_commitment(session, commitment_id, current_user.id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    if record.status == "cancelled":
+        raise HTTPException(status_code=409, detail="Commitment is cancelled")
+    try:
+        await report_outcome(session, record, body.state, _utcnow())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    session.add(record)
+    await _sync_notification(session, record)
+    await session.commit()
+    return record
 
 
 async def _owned_commitment(
@@ -672,6 +785,14 @@ def _utcnow() -> datetime:
 
 
 def _validate_window(commitment: Commitment) -> None:
+    from app.services.commitments import deadline_boundary
+
+    try:
+        if commitment.due_at and commitment.data.get("due_date"):
+            raise ValueError("Specify either a due date or an exact due time")
+        deadline_boundary(commitment)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid deadline date or timezone") from exc
     if (
         commitment.due_at is not None
         and commitment.not_before is not None

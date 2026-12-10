@@ -4,9 +4,11 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from app.models.auth import User
 from app.models.evidence import EvidenceDocument
 from app.models.files import Commitment
 from app.models.ingest import Event, RawLog
@@ -17,8 +19,10 @@ from app.models.school import (
     ClassMeeting,
     CourseSection,
 )
-from app.models.sources import SourceConnection
+from app.models.sources import SourceConnection, SourceRecord
+from app.services.commitments import ensure_due_reminder, record_schedule_change
 from app.services.inbox import upsert_review_item
+from app.services.planning import regenerate_current_plan
 from app.services.school import (
     create_academic_work,
     create_class_meeting,
@@ -32,6 +36,12 @@ from lifelog_sdk.school import SchoolObservation, validate_school_observation
 
 def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _verified_source(connection: SourceConnection) -> bool:
+    return connection.extension_id in {"com.lifelog.canvas", "com.lifelog.classroom"} or (
+        connection.config.get("trusted_assignment_source") is True
+    )
 
 
 def _parse_datetime(value: object | None) -> datetime | None:
@@ -228,155 +238,140 @@ async def _reconcile_course(
 
 
 async def _reconcile_work(
-    session: AsyncSession,
-    connection: SourceConnection,
-    raw_log: RawLog,
-    observation: SchoolObservation,
+    session: AsyncSession, connection: SourceConnection, raw_log: RawLog, observation: SchoolObservation,
 ) -> AcademicWork:
+    """One canonical task with source revisions, independently verified and accepted."""
     if raw_log.source_record_id is None:
         raise ValueError("School observations require source_record_id")
+    await session.execute(select(User.id).where(
+        User.id == connection.user_id,
+    ).with_for_update(key_share=True))
     data = observation.data
-    course_key = str(data.get("course_external_key") or "")
-    course_link = await _external_link(
-        session,
-        connection_id=connection.id,
-        external_key=course_key,
-        object_type="course_section",
-    )
+    course_link = await _external_link(session, connection_id=connection.id,
+                                      external_key=str(data.get("course_external_key") or ""),
+                                      object_type="course_section")
     if course_link is None:
-        raise ValueError(f"Schoolwork references unknown course {course_key!r}")
-    link = await _source_link(
-        session,
-        source_record_id=raw_log.source_record_id,
-        object_type="academic_work",
-    )
-    current_work = await session.get(AcademicWork, link.object_id) if link else None
-    current_commitment = (
-        await session.get(Commitment, current_work.commitment_id) if current_work is not None else None
-    )
-    if current_work is not None and current_work.owner_user_id != connection.user_id:
+        raise ValueError("Schoolwork references an unknown course")
+    link = await _source_link(session, source_record_id=raw_log.source_record_id, object_type="academic_work")
+    work = await session.get(AcademicWork, link.object_id) if link else None
+    current = await session.get(Commitment, work.commitment_id) if work else None
+    if current is not None:
+        current = (await session.execute(select(Commitment).where(
+            Commitment.id == current.id,
+        ).with_for_update(key_share=True).execution_options(populate_existing=True))).scalars().one()
+    observed = normalize_datetime(observation.source_updated_at or observation.occurred_at or raw_log.source_updated_at)
+    if work and work.owner_user_id != connection.user_id:
         raise ValueError("Cross-owner School source link rejected")
-    if observation.deleted:
-        if current_commitment is None or current_work is None:
-            raise ValueError("Cannot delete unknown schoolwork")
-        current_commitment.status = "cancelled"
-        current_commitment.updated_at = _utcnow()
-        session.add(current_commitment)
-        await _upsert_link(
-            session,
-            connection=connection,
-            raw_log=raw_log,
-            observation=observation,
-            object_type="academic_work",
-            object_id=current_work.id,
-        )
-        return current_work
-
-    title = str(data.get("title") or (current_commitment.title if current_commitment else observation.external_key))
-    description = data.get("description") if "description" in observation.present_fields else (
-        current_commitment.description if current_commitment else None
-    )
-    due_at = _parse_datetime(data.get("due_at")) if "due_at" in observation.present_fields else (
-        current_commitment.due_at if current_commitment else None
-    )
-    not_before = _parse_datetime(data.get("not_before")) if "not_before" in observation.present_fields else (
-        current_commitment.not_before if current_commitment else None
-    )
-    consequential_change = current_commitment is not None and (
-        ("title" in observation.present_fields and title != current_commitment.title)
-        or ("due_at" in observation.present_fields and due_at != current_commitment.due_at)
-        or (
-            "not_before" in observation.present_fields
-            and not_before != current_commitment.not_before
-        )
-    )
-    if current_work is None or consequential_change:
-        work, commitment = await create_academic_work(
-            session,
-            owner_user_id=connection.user_id,
-            course_section_id=course_link.object_id,
-            title=title,
-            description=str(description) if description is not None else None,
-            kind=str(data.get("kind") or (current_work.kind if current_work else "assignment")),
-            due_at=due_at,
-            not_before=not_before,
-            submission_method=data.get("submission_method"),
-            weighting_percent=data.get("weighting_percent"),
-            estimate_min_minutes=data.get("estimate_min_minutes"),
-            estimate_max_minutes=data.get("estimate_max_minutes"),
-            estimate_source="source",
-            data={"source_connection_id": str(connection.id), "external_key": observation.external_key},
-        )
-        commitment.source_record_id = raw_log.source_record_id
-        commitment.source_event_id = None
-        commitment.mapping_key = f"school:{observation.contract}"
-        commitment.status = "suggested"
-        session.add(commitment)
-        source_link = await _upsert_link(
-            session,
-            connection=connection,
-            raw_log=raw_log,
-            observation=observation,
-            object_type="academic_work",
-            object_id=work.id,
-        )
-        if consequential_change and current_commitment is not None and current_work is not None:
-            previous_status = current_commitment.status
-            current_commitment.status = "cancelled"
-            current_commitment.superseded_by = commitment.id
-            current_commitment.updated_at = _utcnow()
-            commitment.data = {**commitment.data, "requires_review": True}
-            session.add(current_commitment)
-            session.add(commitment)
-            await upsert_review_item(
-                session,
-                user_id=connection.user_id,
-                kind="commitment_revision",
-                source_type="school_work_revision",
-                source_id=commitment.id,
-                title=f"Review changed schoolwork: {title}",
-                summary="A connected school source changed the title or timing.",
-                payload={
-                    "previous_commitment_id": str(current_commitment.id),
-                    "previous_status": previous_status,
-                    "previous_academic_work_id": str(current_work.id),
-                    "replacement_academic_work_id": str(work.id),
-                    "academic_source_link_id": str(source_link.id),
-                    "previous_due_at": current_commitment.due_at.isoformat() if current_commitment.due_at else None,
-                    "new_due_at": commitment.due_at.isoformat() if commitment.due_at else None,
-                },
-                consequential=True,
-                priority="high",
-            )
+    if current and observed and link.last_observed_at and observed < link.last_observed_at:
         return work
-
-    if current_commitment is None:
-        raise ValueError("Schoolwork commitment no longer exists")
-    if "description" in observation.present_fields:
-        current_commitment.description = str(description) if description is not None else None
-    for field in (
-        "kind",
-        "submission_method",
-        "weighting_percent",
-        "estimate_min_minutes",
-        "estimate_max_minutes",
-        "difficulty",
-    ):
-        if field in observation.present_fields:
-            setattr(current_work, field, data.get(field))
-    current_work.updated_at = _utcnow()
-    current_commitment.updated_at = _utcnow()
-    session.add(current_work)
-    session.add(current_commitment)
-    await _upsert_link(
-        session,
-        connection=connection,
-        raw_log=raw_log,
-        observation=observation,
-        object_type="academic_work",
-        object_id=current_work.id,
+    due = _parse_datetime(data.get("due_at")) if "due_at" in observation.present_fields else (
+        current.due_at if current else None
     )
-    return current_work
+    before = _parse_datetime(data.get("not_before")) if "not_before" in observation.present_fields else (
+        current.not_before if current else None
+    )
+    title = str(data.get("title") or (current.title if current else observation.external_key)).strip()
+    description = data.get("description", current.description if current else None)
+    verified = _verified_source(connection) and bool(observation.external_key and raw_log.source_record_id)
+    policy = (connection.config or {}).get("assignment_acceptance")
+    if policy is None:
+        # An authoritative assignment source should enter the real workload by
+        # default. Explicit review policy remains available and still wins.
+        policy = "verified_source" if verified else "review"
+    auto_accept = policy == "verified_source" and verified and due is not None and (before is None or before <= due)
+    if current is None and not observation.deleted:
+        # Corroborate a uniquely matching, grounded capture in the same course.
+        candidates = (await session.execute(select(AcademicWork, Commitment).join(
+            Commitment, Commitment.id == AcademicWork.commitment_id,
+        ).where(AcademicWork.owner_user_id == connection.user_id,
+                AcademicWork.course_section_id == course_link.object_id,
+                func.lower(Commitment.title) == title.lower(), Commitment.due_at == due,
+                Commitment.source_record_id.is_(None)))).all()
+        if len(candidates) == 1 and due is not None:
+            work, current = candidates[0]
+    created = current is None
+    if current is None:
+        if observation.deleted:
+            raise ValueError("Cannot delete unknown schoolwork")
+        work, current = await create_academic_work(
+            session, owner_user_id=connection.user_id, course_section_id=course_link.object_id,
+            title=title, description=description, kind=str(data.get("kind") or "assignment"),
+            due_at=due, not_before=before, submission_method=data.get("submission_method"),
+            estimate_min_minutes=data.get("estimate_min_minutes"),
+            estimate_max_minutes=data.get("estimate_max_minutes"), estimate_source="source",
+        )
+        current.status = "planned" if auto_accept else "suggested"
+    changed = (current.title, current.due_at, current.not_before) != (title, due, before) or observation.deleted
+    decision_time = (current.data or {}).get("deadline_observed_at")
+    if (
+        changed and observed and decision_time and (current.data or {}).get("user_confirmed")
+        and observed < datetime.fromisoformat(decision_time)
+    ):
+        auto_accept = False
+    reference = {"type": "source_record", "id": str(raw_log.source_record_id),
+                 "connection_id": str(connection.id), "external_key": observation.external_key,
+                 "revision": observation.external_revision or raw_log.external_revision,
+                 "raw_log_id": str(raw_log.id), "observed_at": observed.isoformat() if observed else None}
+    old_sources = list((current.data or {}).get("supporting_sources", []))
+    if reference not in old_sources:
+        old_sources.append(reference)
+    current.source_record_id = raw_log.source_record_id
+    current.mapping_key = f"school:{observation.contract}"
+    current.data = {**current.data, "source_verified": verified, "supporting_sources": old_sources,
+                    "acceptance_policy": policy, "source_connection_id": str(connection.id),
+                    "external_key": observation.external_key}
+    if changed and not auto_accept and current.status in {"planned", "in_progress", "completed"}:
+        revision_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lifelog:commitment-update:{current.id}:{reference}")
+        await upsert_review_item(
+            session, user_id=connection.user_id, kind="commitment_update", source_type="source_revision",
+            source_id=revision_id, title=f"Review changed details: {title}", consequential=True,
+            summary="The existing accepted task remains in effect until you decide.",
+            payload={"commitment_id": str(current.id), "source": reference,
+                     "changes": {"title": title, "description": description,
+                                 "due_at": due.isoformat() if due else None,
+                                 "not_before": before.isoformat() if before else None,
+                                 "status": "cancelled" if observation.deleted else current.status}},
+            choices=[{"id": "accept", "label": "Use the new details"}, {"id": "reject", "label": "Keep current"}],
+        )
+    else:
+        old_due, old_before = current.due_at, current.not_before
+        previous_description = current.description
+        current.title, current.description = title, description
+        current.due_at, current.not_before = due, before
+        if observation.deleted and current.status != "completed":
+            current.status = "cancelled"
+        elif auto_accept and current.status == "suggested":
+            current.status = "planned"
+        await record_schedule_change(session, current, old_due, old_before, origin="source", observed_at=observed)
+        if previous_description != description:
+            current.data = {**current.data, "instruction_history": [
+                *(current.data.get("instruction_history") or []),
+                {"text": previous_description, "changed_at": _utcnow().isoformat()},
+            ]}
+        if description:
+            current.data = {**current.data, "instructions": {"text": description, "source": reference}}
+        if observed:
+            current.data = {**current.data, "deadline_observed_at": observed.isoformat()}
+        if current.status == "suggested":
+            await upsert_review_item(
+                session, user_id=connection.user_id, kind="commitment_acceptance", source_type="commitment",
+                source_id=current.id, title=f"Review discovered work: {title}", summary=description,
+                payload={"commitment_id": str(current.id), "source": reference}, consequential=True,
+                choices=[{"id": "accept", "label": "Track this"}, {"id": "reject", "label": "Not my work"}],
+            )
+    for field in ("kind", "submission_method", "weighting_percent", "estimate_min_minutes",
+                  "estimate_max_minutes", "difficulty"):
+        if field in observation.present_fields:
+            setattr(work, field, data.get(field))
+    current.updated_at, work.updated_at = _utcnow(), _utcnow()
+    session.add(current)
+    session.add(work)
+    await _upsert_link(session, connection=connection, raw_log=raw_log, observation=observation,
+                       object_type="academic_work", object_id=work.id)
+    await ensure_due_reminder(session, current)
+    if not created and changed and auto_accept:
+        await regenerate_current_plan(session, connection.user_id)
+    return work
 
 
 async def _reconcile_submission(
@@ -401,10 +396,10 @@ async def _reconcile_submission(
         academic_work_id=work_link.object_id,
         state=str(data.get("state") or "unknown"),
         attempt_key=str(data.get("attempt_key") or "default"),
-        observed_at=observation.occurred_at or observation.source_updated_at,
+        observed_at=observation.source_updated_at or observation.occurred_at or raw_log.source_updated_at,
         source_record_id=raw_log.source_record_id,
         is_inferred=False,
-        data={"external_key": observation.external_key},
+        data={"external_key": observation.external_key, "source_verified": _verified_source(connection)},
     )
     await _upsert_link(
         session,
@@ -502,11 +497,12 @@ async def _reconcile_result(
         academic_work_id=work_link.object_id,
         state="graded",
         attempt_key=str(data.get("attempt_key") or "default"),
-        observed_at=observation.occurred_at or observation.source_updated_at,
+        observed_at=observation.source_updated_at or observation.occurred_at or raw_log.source_updated_at,
         source_record_id=raw_log.source_record_id,
         is_inferred=False,
         data={
             "result_external_key": observation.external_key,
+            "source_verified": _verified_source(connection),
             "score": data.get("score"),
             "points_possible": data.get("points_possible"),
             "percentage": data.get("percentage"),
@@ -631,6 +627,9 @@ async def reconcile_school_observation(
     connection = await session.get(SourceConnection, raw_log.source_connection_id)
     if connection is None or connection.user_id != event.owner_user_id:
         raise ValueError("School observation owner does not match its source connection")
+    record = await session.get(SourceRecord, raw_log.source_record_id)
+    if record is None or record.connection_id != connection.id or record.external_key != raw_log.external_key:
+        raise ValueError("School observation does not match its authoritative source record")
     observation = validate_school_observation(payload)
     if observation.contract == "school.course_section.observed.v1":
         await _reconcile_course(session, connection, raw_log, observation)

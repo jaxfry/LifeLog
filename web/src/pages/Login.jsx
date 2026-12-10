@@ -34,7 +34,7 @@ const Login = () => {
             <LogIn className="text-blue-600" size={32} />
           </div>
           <h1 className="text-3xl font-bold text-gray-900 mb-2">Welcome to LifeLog</h1>
-          <p className="text-gray-600">Sign in to access your dashboard</p>
+          <p className="text-gray-600">Your memories, plans and everyday life.</p>
         </div>
 
         {error && (
@@ -86,7 +86,7 @@ const Login = () => {
         </form>
 
         <div className="mt-6 text-center text-sm text-gray-600">
-          <p>Don't have an account? Contact your administrator.</p>
+          <p>Use the account created for your LifeLog installation.</p>
         </div>
       </div>
     </div>

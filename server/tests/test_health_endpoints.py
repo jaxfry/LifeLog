@@ -9,6 +9,12 @@ from httpx import ASGITransport, AsyncClient
 from app.main import app
 
 
+@pytest.fixture(autouse=True)
+def healthy_infrastructure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("redis.asyncio.from_url", lambda *args, **kwargs: AsyncMock())
+    monkeypatch.setattr("app.api.health.storage_readiness", lambda: {"status": "ok"})
+
+
 @pytest.mark.asyncio
 @pytest.mark.unit
 async def test_health_check_basic(async_client):
@@ -59,7 +65,7 @@ async def test_readiness_check_database_failure():
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as ac:
             response = await ac.get("/api/v1/health/ready")
-            assert response.status_code == 200
+            assert response.status_code == 503
             data = response.json()
             assert data["database"] == "unreachable"
     finally:
@@ -79,7 +85,7 @@ async def test_readiness_check_redis_failure():
             mock_redis.return_value = mock_redis_instance
 
             response = await ac.get("/api/v1/health/ready")
-            assert response.status_code == 200
+            assert response.status_code == 503
             data = response.json()
             assert data["redis"] == "unreachable"
 

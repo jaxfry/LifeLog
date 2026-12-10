@@ -12,7 +12,6 @@ ALLOWED_TYPES = {
     "connectivity",
     "battery",
     "power",
-    "photo_library",
     "contact",
     "bluetooth",
 }

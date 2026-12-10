@@ -30,7 +30,7 @@ export default function LifeAreas() {
     <div>
       <p className="text-sm font-semibold uppercase tracking-wider text-blue-600">One memory, many views</p>
       <h1 className="text-3xl font-bold text-gray-900">Life Areas</h1>
-      <p className="text-gray-600 mt-1">Create useful lenses such as School, Health, Work, or Family. Memories stay unified and can belong to more than one area.</p>
+      <p className="text-gray-600 mt-1">Optional lenses such as School, Health, Work, or Family. Memories stay unified and can belong to more than one area.</p>
     </div>
     <form className="card border border-gray-200 grid md:grid-cols-[1fr_2fr_auto_auto] gap-3 items-end" onSubmit={(event) => { event.preventDefault(); create.mutate(form); }}>
       <label className="text-sm font-medium">Name<input className="input-field mt-1" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="School" required /></label>
@@ -54,7 +54,7 @@ export default function LifeAreas() {
         contributed_by: template.extension_id,
       },
     })}>Use {template.name}</button>)}</div></section>}
-    {isLoading ? <Loader2 className="animate-spin" /> : areas.length === 0 ? <div className="card text-center text-gray-500"><Layers3 className="mx-auto mb-3" />Create your first Life Area. Nothing is copied or siloed.</div> : <div className="grid lg:grid-cols-[320px_1fr] gap-5">
+    {isLoading ? <Loader2 className="animate-spin" /> : areas.length === 0 ? <div className="card text-center text-gray-500"><Layers3 className="mx-auto mb-3" />You can capture, ask questions and explore memory without creating an area. Add one when it becomes useful.</div> : <div className="grid lg:grid-cols-[320px_1fr] gap-5">
       <div className="space-y-2">{areas.map((area) => <button key={area.id} onClick={() => setSelected(area.id)} className={`w-full text-left bg-white border rounded-xl p-4 ${selected === area.id ? 'border-blue-500 ring-2 ring-blue-100' : 'border-gray-200'}`}>
         <div className="flex items-center gap-3"><span className="w-3 h-3 rounded-full" style={{ backgroundColor: area.color || '#6b7280' }} /><span className="font-semibold">{area.name}</span></div>
         {area.description && <p className="text-sm text-gray-600 mt-2">{area.description}</p>}

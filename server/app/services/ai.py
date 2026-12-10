@@ -33,20 +33,28 @@ def _provider_candidates(role: ModelRole) -> list[dict[str, Any]]:
     return _PROVIDERS or _build_providers(role)
 
 
-async def embedding_with_fallback(text: str) -> list[float]:
+async def embedding_with_fallback(text: str, *, db_session: AsyncSession | None = None,
+                                  owner_user_id: uuid.UUID | None = None) -> list[float]:
     """Generate one embedding through the capability router."""
-    embeddings = await embeddings_with_fallback([text])
+    embeddings = await embeddings_with_fallback([text], db_session=db_session, owner_user_id=owner_user_id)
     return embeddings[0]
 
 
-async def embeddings_with_fallback(texts: list[str]) -> list[list[float]]:
+async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession | None = None,
+                                   owner_user_id: uuid.UUID | None = None) -> list[list[float]]:
     """Generate a batch of recall embeddings in one provider request."""
     last_error: Exception | None = None
     for deployment in model_router.require(ModelRole.EMBEDDING):
+        if db_session is not None:
+            await ensure_ai_budget(db_session, owner_user_id=owner_user_id)
+        started = time.monotonic()
+        response = None
+        error_type = None
         try:
             client = AsyncOpenAI(
                 api_key=deployment.api_key,
                 base_url=deployment.api_base,
+                max_retries=0,
             )
             model = (
                 deployment.model.removeprefix("openrouter/")
@@ -59,12 +67,30 @@ async def embeddings_with_fallback(texts: list[str]) -> list[list[float]]:
             return [item.embedding[:dimensions] for item in ordered]
         except Exception as exc:
             last_error = exc
+            error_type = type(exc).__name__
             logger.warning(
                 "Embedding deployment %s/%s failed: %s",
                 deployment.provider,
                 deployment.model,
                 exc,
             )
+        finally:
+            if db_session is not None:
+                from app.services.usage_accounting import record_usage
+
+                usage = getattr(response, "usage", None)
+                tokens = getattr(usage, "prompt_tokens", 0) or 0
+                reported = getattr(usage, "cost", None)
+                cost = float(reported) if isinstance(reported, (int, float)) else estimate_model_cost(
+                    deployment.provider, deployment.model, tokens, 0)
+                known = isinstance(reported, (int, float)) or cost > 0
+                await record_usage(db_session, AIUsage(owner_user_id=owner_user_id, operation="embedding",
+                    provider=deployment.provider, model=deployment.model, input_tokens=tokens, cost=cost,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    data={"request_count": 1, "status": "responded" if response else "failed",
+                          "error_type": error_type, "cost_known": known, "token_usage_available": usage is not None,
+                          "pricing": "provider_reported" if isinstance(reported, (int, float)) else
+                          "catalogue_estimate" if known else "unknown", "document_count": len(texts)}))
     raise RuntimeError(f"All embedding deployments failed. Last error: {last_error}") from last_error
 
 
@@ -86,14 +112,26 @@ async def call_llm(
     max_tokens: int = 1024,
     response_format: dict[str, Any] | None = None,
     role: ModelRole = ModelRole.GENERAL,
+    timeout_seconds: float | None = None,
 ) -> str:
+    owner_user_id = _optional_uuid((session_context or {}).get("owner_user_id"))
     if db_session is not None:
+        from app.core.lifecycle_lock import lock_memory
+        from app.models.files import FileAttachment
+        from app.services.context import file_processable
+
+        file_id = _optional_uuid((session_context or {}).get("source_file_id"))
+        if owner_user_id is None and file_id is not None:
+            attachment = await db_session.get(FileAttachment, file_id)
+            owner_user_id = attachment.owner_user_id if attachment else None
+        await lock_memory(db_session, owner_user_id)
+        if file_id is not None and not await file_processable(db_session, file_id):
+            raise RuntimeError("Source does not permit AI processing")
         await ensure_ai_budget(
             db_session,
-            owner_user_id=(session_context or {}).get("owner_user_id"),
+            owner_user_id=owner_user_id,
         )
     last_error: Exception | None = None
-    start = time.monotonic()
 
     for provider in _provider_candidates(role):
         model = model_override or provider["model"]
@@ -111,7 +149,7 @@ async def call_llm(
             user_prompt=user_prompt,
             response_format=response_format,
         )
-        if effective_cache_key and settings.LLM_CACHE_ENABLED:
+        if effective_cache_key and settings.LLM_CACHE_ENABLED and owner_user_id is None:
             try:
                 from app.services.cache import get_cached_response
 
@@ -121,6 +159,8 @@ async def call_llm(
                     return cached
             except Exception:
                 pass
+        request_started = time.monotonic()
+        recorded = False
         try:
             # Reasoning models consume completion tokens before emitting visible text.
             # A generic 1K ceiling can therefore yield a successful but empty answer.
@@ -134,22 +174,20 @@ async def call_llm(
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.3,
+                "num_retries": 0,
                 "max_tokens": effective_max_tokens,
-                "timeout": provider.get("timeout_seconds", settings.AI_REQUEST_TIMEOUT_SECONDS),
+                "timeout": timeout_seconds or provider.get("timeout_seconds", settings.AI_REQUEST_TIMEOUT_SECONDS),
             }
             if response_format is not None:
                 completion_kwargs["response_format"] = response_format
+            if provider.get("extra_body"):
+                completion_kwargs["extra_body"] = provider["extra_body"]
             response = await litellm.acompletion(
                 **completion_kwargs,
             )
 
-            elapsed_ms = int((time.monotonic() - start) * 1000)
+            elapsed_ms = int((time.monotonic() - request_started) * 1000)
             content = response.choices[0].message.content or ""
-            if not content.strip():
-                raise RuntimeError(
-                    f"Provider {model} returned an empty response; "
-                    "the completion may have exhausted its token budget while reasoning"
-                )
             usage = getattr(response, "usage", None)
 
             prompt_text = _prompt_to_text(system_prompt, user_prompt)
@@ -163,23 +201,53 @@ async def call_llm(
             )
 
             if db_session is not None:
+                actual_cost = (getattr(response, "_hidden_params", None) or {}).get("response_cost")
+                estimated_cost = _response_cost(response, provider_name, input_tokens, output_tokens, model=model)
                 usage_record = AIUsage(
-                    owner_user_id=(session_context or {}).get("owner_user_id"),
+                    owner_user_id=owner_user_id,
                     operation=(session_context or {}).get("operation"),
-                    source_file_id=(session_context or {}).get("source_file_id"),
-                    source_event_id=(session_context or {}).get("source_event_id"),
-                    data=(session_context or {}).get("data", {}),
+                    source_file_id=_optional_uuid(
+                        (session_context or {}).get("source_file_id")
+                    ),
+                    source_event_id=_optional_uuid(
+                        (session_context or {}).get("source_event_id")
+                    ),
+                    data={**(session_context or {}).get("data", {}), "request_count": 1,
+                          "usage_measured": usage is not None,
+                          "empty_response": not bool(content.strip()),
+                          "finish_reason": getattr(response.choices[0], "finish_reason", None),
+                          "max_output_tokens": effective_max_tokens,
+                          "cost_known": isinstance(actual_cost, (int, float))
+                          or provider_name in {"hackclub", "opencode_zen"} or estimated_cost > 0,
+                          "pricing": "provider_reported" if isinstance(actual_cost, (int, float)) else "estimated",
+                          "usd_to_cad": settings.AI_USD_TO_CAD,
+                          "cached_tokens": getattr(getattr(usage, "prompt_tokens_details", None),
+                                                   "cached_tokens", 0) or 0,
+                          "reasoning_tokens": getattr(getattr(usage, "completion_tokens_details", None),
+                                                      "reasoning_tokens", 0) or 0},
                     provider=provider_name,
                     model=model,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
-                    cost=_response_cost(response, provider_name, input_tokens, output_tokens),
+                    cost=estimated_cost,
                     latency_ms=elapsed_ms,
                 )
-                db_session.add(usage_record)
-                await db_session.flush()
+                from app.services.usage_accounting import record_usage
 
-            if effective_cache_key and settings.LLM_CACHE_ENABLED:
+                await record_usage(db_session, usage_record)
+                recorded = True
+
+            if not content.strip():
+                raise RuntimeError(
+                    f"Provider {model} returned an empty response; "
+                    "the completion may have exhausted its token budget while reasoning"
+                )
+            if getattr(response.choices[0], "finish_reason", None) in {"length", "max_tokens"}:
+                raise RuntimeError(
+                    "Model output was truncated at its completion limit; no partial extraction was accepted"
+                )
+
+            if effective_cache_key and settings.LLM_CACHE_ENABLED and owner_user_id is None:
                 try:
                     from app.services.cache import set_cached_response
 
@@ -198,6 +266,14 @@ async def call_llm(
             return content
 
         except Exception as exc:
+            if db_session is not None and not recorded:
+                from app.services.usage_accounting import record_usage
+
+                await record_usage(db_session, AIUsage(owner_user_id=owner_user_id,
+                    operation=(session_context or {}).get("operation"), provider=circuit_key[0], model=model,
+                    latency_ms=int((time.monotonic() - request_started) * 1000),
+                    data={"request_count": 1, "usage_measured": False, "cost_known": False,
+                          "failure": type(exc).__name__}))
             last_error = exc
             failures += 1
             _CIRCUITS[circuit_key] = (
@@ -235,22 +311,65 @@ async def ensure_ai_budget(
         raise RuntimeError("Daily AI budget reached; preserved data remains available")
 
 
-async def transcribe_audio(file_path: str, language: str | None = None) -> str:
+async def transcribe_audio(
+    file_path: str, language: str | None = None, *, db_session: AsyncSession | None = None,
+    owner_user_id: uuid.UUID | None = None, source_file_id: uuid.UUID | None = None,
+) -> str:
     """Transcribe audio through LiteLLM's provider-neutral transcription API."""
     last_error: Exception | None = None
     for provider in _provider_candidates(ModelRole.TRANSCRIPTION):
+        if db_session is not None:
+            await ensure_ai_budget(db_session, owner_user_id=owner_user_id)
+        started = time.monotonic()
         try:
             with open(file_path, "rb") as audio_file:
-                response = await litellm.atranscription(
-                    model=provider["model"],
-                    file=audio_file,
-                    language=language,
-                    api_key=provider.get("api_key"),
-                    api_base=provider.get("api_base"),
-                )
+                if provider.get("provider_name") == "openrouter":
+                    # LiteLLM's transcription adapter does not route OpenRouter STT.
+                    model = provider["model"].removeprefix("openrouter/")
+                    if "/" not in model:
+                        model = f"openai/{model}"
+                    client = AsyncOpenAI(
+                        api_key=provider.get("api_key"), base_url=provider.get("api_base"),
+                        max_retries=0, timeout=60,
+                    )
+                    response = await client.audio.transcriptions.create(
+                        model=model, file=audio_file, **({"language": language} if language else {}),
+                    )
+                else:
+                    response = await litellm.atranscription(
+                        model=provider["model"], file=audio_file, language=language, timeout=60,
+                        num_retries=0, api_key=provider.get("api_key"), api_base=provider.get("api_base"),
+                    )
+            if db_session is not None:
+                from app.services.usage_accounting import record_usage
+
+                measured = getattr(response, "usage", None)
+                measured = measured if isinstance(measured, dict) else (
+                    measured.model_dump() if hasattr(measured, "model_dump") else {})
+                cost = measured.get("cost", (getattr(response, "_hidden_params", None) or {}).get("response_cost"))
+                await record_usage(db_session, AIUsage(owner_user_id=owner_user_id, source_file_id=source_file_id,
+                    operation="transcription", provider=provider.get("provider_name", "unknown"),
+                    model=provider["model"], cost=float(cost) if isinstance(cost, (int, float)) else 0,
+                    input_tokens=measured.get("input_tokens", measured.get("prompt_tokens", 0)) or 0,
+                    output_tokens=measured.get("output_tokens", measured.get("completion_tokens", 0)) or 0,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    data={"request_count": 1, "cost_known": isinstance(cost, (int, float)),
+                          "duration_seconds": measured.get("seconds", getattr(response, "duration", None)),
+                          "usage": measured, "status": "responded",
+                          "pricing": "provider_reported" if isinstance(cost, (int, float)) else "unknown",
+                          "token_usage_available": any(isinstance(measured.get(key), int)
+                              for key in ("input_tokens", "prompt_tokens", "output_tokens", "completion_tokens"))}))
             return str(response.text)
         except Exception as exc:
             last_error = exc
+            if db_session is not None:
+                from app.services.usage_accounting import record_usage
+
+                await record_usage(db_session, AIUsage(owner_user_id=owner_user_id, source_file_id=source_file_id,
+                    operation="transcription", provider=provider.get("provider_name", "unknown"),
+                    model=provider["model"], latency_ms=int((time.monotonic() - started) * 1000),
+                    data={"request_count": 1, "status": "failed", "error_type": type(exc).__name__,
+                          "cost_known": False, "token_usage_available": False}))
             logger.warning("Transcription provider failed: %s", exc)
     raise RuntimeError(f"All transcription providers failed. Last error: {last_error}") from last_error
 
@@ -328,9 +447,20 @@ def _response_cost(
     provider: str,
     input_tokens: int,
     output_tokens: int,
+    *, model: str | None = None,
 ) -> float:
     hidden = getattr(response, "_hidden_params", None) or {}
     actual = hidden.get("response_cost")
     if isinstance(actual, (int, float)) and actual >= 0:
         return float(actual)
-    return _estimate_cost(provider, input_tokens, output_tokens)
+    return (estimate_model_cost(provider, model, input_tokens, output_tokens) if model
+            else _estimate_cost(provider, input_tokens, output_tokens))
+
+
+def _optional_uuid(value: object | None) -> uuid.UUID | None:
+    if value is None or isinstance(value, uuid.UUID):
+        return value
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        return None

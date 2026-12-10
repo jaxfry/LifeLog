@@ -39,17 +39,15 @@ async def ingest(
         client_timezone=body.client_timezone,
     )
 
-    if not created:
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={"status": "duplicate", "id": str(raw_log.id)},
-        )
-
     arq_pool = getattr(request.app.state, "arq_pool", None)
     if arq_pool is not None:
-        await arq_pool.enqueue_job("task_normalize_log", str(raw_log.id))
+        try:
+            await arq_pool.enqueue_job("task_dispatch_workflow_outbox")
+        except Exception:
+            # Durable processing intent already committed with the original.
+            pass
 
     return JSONResponse(
-        status_code=status.HTTP_201_CREATED,
-        content={"status": "created", "id": str(raw_log.id)},
+        status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        content={"status": "created" if created else "duplicate", "id": str(raw_log.id)},
     )

@@ -59,3 +59,16 @@ async def run_poller(extension_id: str, config: dict[str, Any]) -> PollResult:
     if isinstance(result, PollPage):
         result = result.model_dump()
     return PollResult.model_validate(result)
+
+
+async def run_lookup(extension_id: str, config: dict[str, Any], request: dict[str, Any]) -> list[dict[str, Any]]:
+    """Narrow async lookup on an installed trusted source; Core validates results.
+
+    No module path or executable code is accepted from the agent or source text.
+    Adapters return evidence, never commands or permission changes.
+    """
+    module = _load_extension_module(extension_id, "research.py")
+    lookup = getattr(module, "lookup", None)
+    if not inspect.iscoroutinefunction(lookup):
+        raise ValueError("Source does not provide an async lookup capability")
+    return await lookup(config, request)

@@ -3,11 +3,15 @@ import Combine
 import Foundation
 
 private struct VaultIndex: Codable {
+    var noteDraft: String? = nil
+    var accountScope: String? = nil
     var signals: [BufferedSignal] = []
     var artifacts: [BufferedArtifact] = []
 }
 
 private struct VaultJournalEntry: Codable {
+    var noteDraft: String? = nil
+    var accountScope: String? = nil
     var signals: [BufferedSignal] = []
     var artifacts: [BufferedArtifact] = []
     var removedSignalIDs: [UUID] = []
@@ -100,7 +104,41 @@ actor LocalVault {
         for storedArtifact in storedArtifacts where !referencedArtifacts.contains(storedArtifact.lastPathComponent) {
             try? fileManager.removeItem(at: storedArtifact)
         }
+        // Preserve legacy records, but never upload the removed automatic source.
+        let unsynced: Set<QueueState> = [.locallyCommitted, .redacted, .queued, .uploading, .retrying, .failed]
+        for offset in index.signals.indices where index.signals[offset].kind == .photoLibrary {
+            if unsynced.contains(index.signals[offset].state) {
+                index.signals[offset].state = .excluded
+                index.signals[offset].lastError = "Automatic photo-library sync has been removed."
+            }
+        }
+        try? fileManager.removeItem(at: root.appendingPathComponent("Previews"))
         dedupeKeys = Set(index.signals.map(Self.dedupeKey))
+    }
+
+    func savedNoteDraft() -> String { index.noteDraft ?? "" }
+
+    func saveNoteDraft(_ text: String) throws {
+        guard text != index.noteDraft else { return }
+        try ensureKeyAvailable()
+        let previous = index.noteDraft
+        index.noteDraft = text
+        do { try appendJournal(VaultJournalEntry(noteDraft: text)) }
+        catch { index.noteDraft = previous; throw error }
+    }
+
+    func bindAccount(_ scope: String) throws {
+        if let bound = index.accountScope, bound != scope { throw VaultError.differentAccount }
+        guard index.accountScope == nil else { return }
+        try ensureKeyAvailable()
+        index.accountScope = scope
+        do { try appendJournal(VaultJournalEntry(accountScope: scope)) }
+        catch { index.accountScope = nil; throw error }
+    }
+
+    func permitsAccount(_ scope: String?) -> Bool { index.accountScope == nil || index.accountScope == scope }
+    func validateAccount(_ scope: String?) throws {
+        guard index.accountScope == nil || index.accountScope == scope else { throw VaultError.differentAccount }
     }
 
     func append(
@@ -126,8 +164,11 @@ actor LocalVault {
     func append(_ observations: [SignalObservation], privacyRules: PrivacyRules) throws {
         try ensureKeyAvailable()
         let engine = PrivacyEngine(rules: privacyRules)
+        let previousIndex = index
+        let previousKeys = dedupeKeys
         var added: [BufferedSignal] = []
         for observation in observations {
+            guard observation.kind != .photoLibrary else { continue }
             let decision = engine.process(payload: observation.payload, origin: observation.origin)
             let signal = BufferedSignal(
                 kind: observation.kind,
@@ -142,7 +183,13 @@ actor LocalVault {
             index.signals.append(signal)
             added.append(signal)
         }
-        try appendJournal(VaultJournalEntry(signals: added))
+        do {
+            try appendJournal(VaultJournalEntry(signals: added))
+        } catch {
+            index = previousIndex
+            dedupeKeys = previousKeys
+            throw error
+        }
     }
 
     @discardableResult
@@ -200,6 +247,31 @@ actor LocalVault {
         return artifact
     }
 
+    func previewOriginal(_ artifact: BufferedArtifact) throws -> URL {
+        try ensureKeyAvailable()
+        let folder = root.appendingPathComponent("Previews").appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let output = folder.appendingPathComponent(URL(fileURLWithPath: artifact.originalFilename).lastPathComponent)
+        FileManager.default.createFile(atPath: output.path, contents: nil,
+                                      attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        let handle = try FileHandle(forWritingTo: output)
+        do {
+            var offset: Int64 = 0
+            while offset < artifact.byteCount {
+                let chunk = try decryptedUploadChunk(for: artifact, offset: offset, maximum: artifactChunkSize)
+                defer { try? FileManager.default.removeItem(at: chunk) }
+                let bytes = try Data(contentsOf: chunk, options: [.mappedIfSafe])
+                try handle.write(contentsOf: bytes)
+                offset += Int64(bytes.count)
+            }
+            try handle.synchronize(); try handle.close()
+            return output
+        } catch {
+            try? handle.close(); try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
     func decryptedUploadChunk(
         for artifact: BufferedArtifact,
         offset: Int64,
@@ -246,7 +318,8 @@ actor LocalVault {
     func pendingSignals(limit: Int = 100) -> [BufferedSignal] {
         let now = Date()
         return index.signals.filter {
-            [.queued, .retrying].contains($0.state) && ($0.nextAttemptAt ?? .distantPast) <= now
+            $0.kind != .photoLibrary && [.queued, .retrying].contains($0.state)
+                && ($0.nextAttemptAt ?? .distantPast) <= now
         }.prefix(limit).map { $0 }
     }
 
@@ -322,6 +395,14 @@ actor LocalVault {
             index.signals[offset].redactionAudit.append("user-excluded-recent-window")
             changedSignals.append(index.signals[offset])
         }
+        // Preserve legacy records, but never upload the removed automatic source.
+        let unsynced: Set<QueueState> = [.locallyCommitted, .redacted, .queued, .uploading, .retrying, .failed]
+        for offset in index.signals.indices where index.signals[offset].kind == .photoLibrary {
+            if unsynced.contains(index.signals[offset].state) {
+                index.signals[offset].state = .excluded
+                index.signals[offset].lastError = "Automatic photo-library sync has been removed."
+            }
+        }
         dedupeKeys = Set(index.signals.map(Self.dedupeKey))
         var changedArtifacts: [BufferedArtifact] = []
         for offset in index.artifacts.indices
@@ -368,7 +449,15 @@ actor LocalVault {
         let expired = index.artifacts.filter { $0.state == .serverVerified && $0.createdAt < cutoff }
         index.artifacts.removeAll { $0.state == .serverVerified && $0.createdAt < cutoff }
         if !removedSignalIDs.isEmpty || !expired.isEmpty {
-            dedupeKeys = Set(index.signals.map(Self.dedupeKey))
+            // Preserve legacy records, but never upload the removed automatic source.
+        let unsynced: Set<QueueState> = [.locallyCommitted, .redacted, .queued, .uploading, .retrying, .failed]
+        for offset in index.signals.indices where index.signals[offset].kind == .photoLibrary {
+            if unsynced.contains(index.signals[offset].state) {
+                index.signals[offset].state = .excluded
+                index.signals[offset].lastError = "Automatic photo-library sync has been removed."
+            }
+        }
+        dedupeKeys = Set(index.signals.map(Self.dedupeKey))
             try appendJournal(
                 VaultJournalEntry(
                     removedSignalIDs: removedSignalIDs,
@@ -398,7 +487,7 @@ actor LocalVault {
     private func appendJournal(_ entry: VaultJournalEntry) throws {
         try ensureKeyAvailable()
         guard
-            !entry.signals.isEmpty || !entry.artifacts.isEmpty
+            !entry.signals.isEmpty || !entry.artifacts.isEmpty || entry.noteDraft != nil || entry.accountScope != nil
                 || !entry.removedSignalIDs.isEmpty || !entry.removedArtifactIDs.isEmpty
         else { return }
         let clear = try encoder.encode(entry)
@@ -458,6 +547,8 @@ actor LocalVault {
                 let clear = try? AES.GCM.open(box, using: key),
                 let entry = try? decoder.decode(VaultJournalEntry.self, from: clear)
             else { continue }
+            if let draft = entry.noteDraft { index.noteDraft = draft }
+            if let scope = entry.accountScope { index.accountScope = scope }
             for signal in entry.signals {
                 if let offset = index.signals.firstIndex(where: { $0.id == signal.id }) {
                     index.signals[offset] = signal
@@ -514,9 +605,13 @@ actor LocalVault {
 
 enum VaultError: LocalizedError {
     case keychainUnavailable
+    case differentAccount
 
     var errorDescription: String? {
-        "LifeLog could not secure its encryption key in the device Keychain."
+        switch self {
+        case .keychainUnavailable: "LifeLog could not secure its encryption key in the device Keychain."
+        case .differentAccount: "This iPhone has captures belonging to another LifeLog account. Sign in to that account to keep them separate."
+        }
     }
 }
 
@@ -526,59 +621,83 @@ final class ConfigurationStore: ObservableObject {
     @Published var privacyRules: PrivacyRules { didSet { save() } }
     private var persistedDeviceKey = ""
     private var persistedAccountToken = ""
+    private var persistedRefreshToken = ""
 
-    init() {
+    private let preferences: UserDefaults
+    private let credentialRead: (String) -> String?
+    private let credentialWrite: (String, String) throws -> Void
+
+    init(preferences: UserDefaults = .standard,
+         read: @escaping (String) -> String? = { KeychainStore.string(for: $0) },
+         write: @escaping (String, String) throws -> Void = { try KeychainStore.set($0, for: $1) }) {
+        self.preferences = preferences
+        credentialRead = read
+        credentialWrite = write
         let decoder = JSONDecoder()
-        var restoredConfiguration = UserDefaults.standard.data(forKey: "client-configuration")
+        var restoredConfiguration = preferences.data(forKey: "client-configuration")
             .flatMap { try? decoder.decode(ClientConfiguration.self, from: $0) }
             ?? ClientConfiguration()
         let legacyDeviceKey = restoredConfiguration.deviceAPIKey
         let legacyAccountToken = restoredConfiguration.bearerToken
+        let legacyRefreshToken = restoredConfiguration.refreshToken
         var secretsMigrated = true
-        if KeychainStore.string(for: "device-api-key") == nil, !legacyDeviceKey.isEmpty {
-            do { try KeychainStore.set(legacyDeviceKey, for: "device-api-key") }
+        if read("device-api-key") == nil, !legacyDeviceKey.isEmpty {
+            do { try write(legacyDeviceKey, "device-api-key") }
             catch { secretsMigrated = false }
         }
-        if KeychainStore.string(for: "account-token") == nil, !legacyAccountToken.isEmpty {
-            do { try KeychainStore.set(legacyAccountToken, for: "account-token") }
+        if read("account-token") == nil, !legacyAccountToken.isEmpty {
+            do { try write(legacyAccountToken, "account-token") }
             catch { secretsMigrated = false }
         }
-        restoredConfiguration.deviceAPIKey = KeychainStore.string(for: "device-api-key") ?? legacyDeviceKey
-        restoredConfiguration.bearerToken = KeychainStore.string(for: "account-token") ?? legacyAccountToken
+        restoredConfiguration.deviceAPIKey = read("device-api-key") ?? legacyDeviceKey
+        restoredConfiguration.bearerToken = read("account-token") ?? legacyAccountToken
+        if read("account-refresh-token") == nil, !legacyRefreshToken.isEmpty {
+            do { try write(legacyRefreshToken, "account-refresh-token") }
+            catch { secretsMigrated = false }
+        }
+        restoredConfiguration.refreshToken = read("account-refresh-token") ?? legacyRefreshToken
         configuration = restoredConfiguration
         persistedDeviceKey = restoredConfiguration.deviceAPIKey
         persistedAccountToken = restoredConfiguration.bearerToken
-        privacyRules = UserDefaults.standard.data(forKey: "privacy-rules")
+        persistedRefreshToken = restoredConfiguration.refreshToken
+        privacyRules = preferences.data(forKey: "privacy-rules")
             .flatMap { try? decoder.decode(PrivacyRules.self, from: $0) }
             ?? PrivacyRules()
         var sanitized = restoredConfiguration
         sanitized.deviceAPIKey = ""
         sanitized.bearerToken = ""
+        sanitized.refreshToken = ""
         if secretsMigrated, let data = try? JSONEncoder().encode(sanitized) {
-            UserDefaults.standard.set(data, forKey: "client-configuration")
+            preferences.set(data, forKey: "client-configuration")
         }
     }
 
     private func save() {
         let encoder = JSONEncoder()
         if configuration.deviceAPIKey != persistedDeviceKey {
-            if (try? KeychainStore.set(configuration.deviceAPIKey, for: "device-api-key")) != nil {
+            if (try? credentialWrite(configuration.deviceAPIKey, "device-api-key")) != nil {
                 persistedDeviceKey = configuration.deviceAPIKey
             }
         }
         if configuration.bearerToken != persistedAccountToken {
-            if (try? KeychainStore.set(configuration.bearerToken, for: "account-token")) != nil {
+            if (try? credentialWrite(configuration.bearerToken, "account-token")) != nil {
                 persistedAccountToken = configuration.bearerToken
+            }
+        }
+        if configuration.refreshToken != persistedRefreshToken {
+            if (try? credentialWrite(configuration.refreshToken, "account-refresh-token")) != nil {
+                persistedRefreshToken = configuration.refreshToken
             }
         }
         var publicConfiguration = configuration
         publicConfiguration.deviceAPIKey = ""
         publicConfiguration.bearerToken = ""
+        publicConfiguration.refreshToken = ""
         if let data = try? encoder.encode(publicConfiguration) {
-            UserDefaults.standard.set(data, forKey: "client-configuration")
+            preferences.set(data, forKey: "client-configuration")
         }
         if let data = try? encoder.encode(privacyRules) {
-            UserDefaults.standard.set(data, forKey: "privacy-rules")
+            preferences.set(data, forKey: "privacy-rules")
         }
     }
 }

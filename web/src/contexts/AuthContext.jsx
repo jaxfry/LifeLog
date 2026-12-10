@@ -1,8 +1,10 @@
 import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { authAPI } from '../services/api';
 import { AuthContext } from './AuthContextValue';
 
 export const AuthProvider = ({ children }) => {
+  const queryClient = useQueryClient();
   const [user, setUser] = useState(() => {
     const token = localStorage.getItem('token');
     return token ? { token } : null;
@@ -10,12 +12,14 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (username, password) => {
     const data = await authAPI.login(username, password);
+    queryClient.clear();
     setUser({ token: data.access_token });
     return data;
   };
 
   const logout = () => {
     authAPI.logout();
+    queryClient.clear();
     setUser(null);
   };
 

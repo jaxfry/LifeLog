@@ -28,13 +28,17 @@ does not disable ATS globally.
 
 ## Automatic collection
 
+Automatic photo-library sync is removed. Photos are preserved only when you
+explicitly take, select, or upload them; no library scan or full-library permission
+is requested. Previously queued library metadata is excluded from upload; the
+server also ignores this removed signal type from older clients.
+
 - Core Location visits and significant-change monitoring; optional precise
   background trails.
 - Core Motion classification with six-hour backfill plus pedometer summaries.
 - HealthKit observer queries and background delivery for steps, heart rate,
   active energy, distance, sleep, and workouts.
 - EventKit calendar and reminders, refreshed on store changes.
-- New Photos-library metadata, capture time, dimensions, and approved location.
 - User-approved Contacts identity metadata and Contacts-store changes.
 - Connectivity, battery, charge, low-power, and thermal transitions.
 - Batched signal transport, background-safe resumable artifact upload, and

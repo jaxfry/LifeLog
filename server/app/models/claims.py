@@ -71,8 +71,28 @@ class MemoryClaim(SQLModel, table=True):
             name="ck_memory_claims_extraction_confidence",
         ),
         CheckConstraint(
+            "interpretation_confidence IS NULL OR "
+            "(interpretation_confidence >= 0 AND interpretation_confidence <= 1)",
+            name="ck_memory_claims_interpretation_confidence",
+        ),
+        CheckConstraint(
+            "evidence_authority IS NULL OR "
+            "(evidence_authority >= 0 AND evidence_authority <= 1)",
+            name="ck_memory_claims_evidence_authority",
+        ),
+        CheckConstraint(
+            "conclusion_confidence IS NULL OR "
+            "(conclusion_confidence >= 0 AND conclusion_confidence <= 1)",
+            name="ck_memory_claims_conclusion_confidence",
+        ),
+        CheckConstraint(
             "quality_score IS NULL OR (quality_score >= 0 AND quality_score <= 1)",
             name="ck_memory_claims_quality_score",
+        ),
+        CheckConstraint(
+            "authority_class IS NULL OR authority_class IN "
+            "('direct_user','reported_third_party','model_inference','authoritative_record')",
+            name="ck_memory_claims_authority_class",
         ),
         CheckConstraint(
             "valid_until IS NULL OR valid_from IS NULL OR valid_until >= valid_from",
@@ -106,6 +126,10 @@ class MemoryClaim(SQLModel, table=True):
     valid_until: datetime | None = Field(default=None, index=True)
     time_precision: str | None = None
     extraction_confidence: float | None = None
+    interpretation_confidence: float | None = None
+    evidence_authority: float | None = None
+    authority_class: str | None = None
+    conclusion_confidence: float | None = None
     quality_score: float | None = None
     reconciliation_status: str = Field(default="pending", nullable=False, index=True)
     extractor: str = Field(nullable=False)

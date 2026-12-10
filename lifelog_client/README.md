@@ -1,5 +1,8 @@
 # LifeLog Client
 
+For the native macOS menu bar client, see [LifeLog for Mac](../macos/README.md).
+This directory contains the legacy Python collector; its queue is not migrated or deleted automatically.
+
 The LifeLog Client runs on your machine to collect data and sync it with the LifeLog Server.
 
 ## Installation & Setup

@@ -364,7 +364,9 @@ async def test_commitment_reconciliation_compares_identity_not_every_subjectless
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_accepting_new_conflicting_deadline_projects_only_after_review(session):
+async def test_accepting_new_conflicting_deadline_updates_commitment_only_after_review(
+    session,
+):
     owner = _user("deadline-review")
     session.add(owner)
     await session.flush()
@@ -425,11 +427,14 @@ async def test_accepting_new_conflicting_deadline_projects_only_after_review(ses
 
     assert review.status == "accepted"
     assert old_claim.reconciliation_status == "superseded"
-    assert old_commitment.status == "cancelled"
+    assert old_commitment.status == "planned"
+    assert old_commitment.due_at == datetime(2026, 9, 3, 15)
     assert new_claim.reconciliation_status == "accepted"
-    replacement = await session.get(Commitment, new_claim.canonical_target_id)
-    assert replacement is not None
-    assert replacement.due_at == datetime(2026, 9, 3, 15)
+    assert new_claim.canonical_target_type == "commitment"
+    assert new_claim.canonical_target_id == old_commitment.id
+    assert new_claim.data["correction_applied"] is True
+    commitments = (await session.execute(select(Commitment))).scalars().all()
+    assert len(commitments) == 1
 
 
 @pytest.mark.asyncio

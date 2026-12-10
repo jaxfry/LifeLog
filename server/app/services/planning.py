@@ -10,10 +10,10 @@ from sqlmodel import col, select
 
 from app.models.files import Commitment, CommitmentProgress, PlanBlock
 from app.models.planning import AvailabilityWindow, PlannerRun, PlanningProfile, WorkBreakdownItem
-from app.models.school import AcademicTerm, AcademicWork, ClassMeeting, CourseSection
-from app.services.school import current_schoolwork_clause
+from app.services.commitments import deadline_boundary
+from app.services.planning_inputs import collect_inputs
 
-PLANNER_VERSION = 4
+PLANNER_VERSION = 5
 WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -45,16 +45,12 @@ async def generate_plan(
     if not 5 <= block_minutes <= daily_capacity_minutes:
         raise ValueError("block_minutes must be between 5 and daily capacity")
     visible = None
-    meeting_ids = None
     if area_id is not None:
         from app.services.context import get_owned_area, scoped_target_ids
 
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Unknown Life Area")
         visible = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="commitment")
-        meeting_ids = await scoped_target_ids(
-            session, area_id=area_id, user_id=owner_user_id, target_type="class_meeting"
-        )
     timezone_name = profile.timezone if profile is not None else "UTC"
     try:
         timezone = ZoneInfo(timezone_name)
@@ -75,6 +71,7 @@ async def generate_plan(
         )
         for window in availability
     )
+    contributed = await collect_inputs(session, owner_user_id, start_at, end_at, area_id)
     input_values = {
         "start_at": start_at.isoformat(),
         "end_at": end_at.isoformat(),
@@ -116,15 +113,6 @@ async def generate_plan(
                     )
                 ).scalar_one_or_none()
             ),
-            "class_meetings": _timestamp_value(
-                (
-                    await session.execute(
-                        select(func.max(ClassMeeting.updated_at)).where(
-                            ClassMeeting.owner_user_id == owner_user_id
-                        )
-                    )
-                ).scalar_one_or_none()
-            ),
             "breakdown": _timestamp_value(
                 (
                     await session.execute(
@@ -134,15 +122,7 @@ async def generate_plan(
                     )
                 ).scalar_one_or_none()
             ),
-            "academic_work": _timestamp_value(
-                (
-                    await session.execute(
-                        select(func.max(AcademicWork.updated_at)).where(
-                            AcademicWork.owner_user_id == owner_user_id
-                        )
-                    )
-                ).scalar_one_or_none()
-            ),
+            "contributions": contributed.revisions,
         },
     }
     fingerprint = hashlib.sha256(
@@ -191,20 +171,13 @@ async def generate_plan(
         await session.execute(
             select(Commitment)
             .where(Commitment.owner_user_id == owner_user_id)
-            .where(Commitment.status.in_(["suggested", "planned", "in_progress"]))
+            .where(Commitment.status.in_(["planned", "in_progress"]))
             .order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).asc())
         )
     ).scalars().all())
-    archived = set((await session.execute(select(AcademicWork.commitment_id).join(
-        Commitment, Commitment.id == AcademicWork.commitment_id,
-    ).join(
-        CourseSection, CourseSection.id == AcademicWork.course_section_id,
-    ).join(AcademicTerm, AcademicTerm.id == CourseSection.term_id).where(
-        AcademicWork.owner_user_id == owner_user_id,
-        ~current_schoolwork_clause(start_at),
-    ))).scalars())
-    commitments = [record for record in commitments if record.id not in archived
-                   and (visible is None or record.id in visible)]
+    commitments = [record for record in commitments if (visible is None or record.id in visible)
+                   and not (record.data or {}).get("requires_review")]
+    commitments.sort(key=lambda record: (deadline_boundary(record) or datetime(9999, 12, 31), record.created_at))
     commitments, dependency_cycle_ids = _dependency_order(commitments)
     accepted_blocks = (
         await session.execute(
@@ -217,34 +190,14 @@ async def generate_plan(
     ).scalars().all()
     if visible is not None:
         accepted_blocks = [block for block in accepted_blocks if block.commitment_id in visible]
-    class_meetings = (
-        await session.execute(
-            select(ClassMeeting).where(
-                ClassMeeting.owner_user_id == owner_user_id,
-                ClassMeeting.status.notin_(["cancelled", "missed"]),
-                ClassMeeting.scheduled_start_at < end_at,
-                ClassMeeting.scheduled_end_at.is_not(None),
-                ClassMeeting.scheduled_end_at > start_at,
-            )
-        )
-    ).scalars().all()
-    if meeting_ids is not None:
-        class_meetings = [meeting for meeting in class_meetings if meeting.id in meeting_ids]
-    academic_estimates = {
-        item.commitment_id: item.estimate_max_minutes or item.estimate_min_minutes
-        for item in (
-            await session.execute(
-                select(AcademicWork).where(AcademicWork.owner_user_id == owner_user_id)
-            )
-        ).scalars().all()
-        if item.estimate_max_minutes is not None or item.estimate_min_minutes is not None
-    }
+    busy_intervals = contributed.busy
+    contributed_estimates = contributed.estimates
     breakdown_estimates = dict(
         (
             await session.execute(
                 select(
                     WorkBreakdownItem.commitment_id,
-                    func.sum(WorkBreakdownItem.estimated_minutes),
+                    func.nullif(func.sum(WorkBreakdownItem.estimated_minutes), 0),
                 )
                 .where(
                     WorkBreakdownItem.owner_user_id == owner_user_id,
@@ -280,10 +233,12 @@ async def generate_plan(
         ).scalar_one()
         estimate = int(
             breakdown_estimates.get(commitment.id)
-            or academic_estimates.get(commitment.id)
+            or contributed_estimates.get(commitment.id)
             or _estimated_minutes(commitment, block_minutes)
         )
         remaining = max(estimate - int(progress_minutes), 0)
+        if (commitment.data or {}).get("fulfillment_pending"):
+            remaining = 5
         if commitment.id in dependency_cycle_ids:
             remaining_by_commitment[commitment.id] = remaining
             infeasible_reasons[commitment.id] = "The work dependency graph contains a cycle."
@@ -298,7 +253,7 @@ async def generate_plan(
         ]
         if prerequisite_ends:
             cursor = max(cursor, max(prerequisite_ends))
-        scheduling_deadline = commitment.due_at
+        scheduling_deadline = deadline_boundary(commitment)
         if scheduling_deadline is not None and profile is not None and profile.buffer_days:
             scheduling_deadline -= timedelta(days=profile.buffer_days)
         while remaining > 0:
@@ -307,7 +262,7 @@ async def generate_plan(
                 end_at,
                 daily_capacity_minutes,
                 used_by_day,
-                [*accepted_blocks, *class_meetings, *generated, *blocked_intervals],
+                [*accepted_blocks, *busy_intervals, *generated, *blocked_intervals],
                 allowed_intervals,
                 timezone,
                 profile.daily_capacity_minutes if profile else {},
@@ -332,7 +287,7 @@ async def generate_plan(
             next_existing = min(
                 (
                     _interval_start(block)
-                    for block in [*accepted_blocks, *class_meetings, *generated]
+                    for block in [*accepted_blocks, *busy_intervals, *generated]
                     if cursor < _interval_start(block) < block_end
                 ),
                 default=None,
@@ -384,6 +339,7 @@ async def generate_plan(
                 "title": commitment.title,
                 "remaining_minutes": remaining_by_commitment[commitment.id],
                 "due_at": commitment.due_at.isoformat() if commitment.due_at else None,
+                "due_date": commitment.data.get("due_date"),
                 "reason": infeasible_reasons.get(
                     commitment.id,
                     "Not enough allowed capacity before the protected deadline.",
@@ -591,7 +547,10 @@ def _dependency_order(commitments: list[Commitment]) -> tuple[list[Commitment], 
 
 
 def _rationale(commitment: Commitment, remaining: int) -> str:
-    due = commitment.due_at.isoformat() if commitment.due_at else "no fixed deadline"
+    due = commitment.due_at.isoformat() if commitment.due_at else (
+        f"due on {commitment.data['due_date']} (time not stated)" if commitment.data.get("due_date")
+        else "no fixed deadline"
+    )
     return f"{remaining} estimated minutes remain; {due}."
 
 

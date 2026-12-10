@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { devicesAPI, configAPI, healthAPI, schedulerAPI } from '../services/api';
-import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock } from 'lucide-react';
+import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI } from '../services/api';
+import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell } from 'lucide-react';
 
 const Settings = () => {
   const [activeTab, setActiveTab] = useState('devices');
@@ -58,6 +58,19 @@ const Settings = () => {
     queryFn: schedulerAPI.getJobs,
   });
 
+  const { data: attention, isLoading: attentionLoading } = useQuery({
+    queryKey: ['attention-policy'],
+    queryFn: attentionAPI.getPolicy,
+  });
+
+  const actionPolicy = useQuery({ queryKey: ['note-action-policy'], queryFn: personalAPI.actionPolicy });
+  const actionMutation = useMutation({ mutationFn: personalAPI.saveActionPolicy,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['note-action-policy'] }) });
+  const attentionMutation = useMutation({
+    mutationFn: attentionAPI.savePolicy,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['attention-policy'] }),
+  });
+
   const handleAddDevice = () => {
     if (newDeviceName.trim()) {
       createDeviceMutation.mutate({
@@ -77,6 +90,7 @@ const Settings = () => {
 
   const tabs = [
     { id: 'devices', name: 'Devices', icon: Monitor },
+    { id: 'attention', name: 'Attention', icon: Bell },
     { id: 'config', name: 'Configuration', icon: SettingsIcon },
     { id: 'health', name: 'System Health', icon: Activity },
     { id: 'scheduler', name: 'Scheduler', icon: Clock },
@@ -225,6 +239,57 @@ const Settings = () => {
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Attention Tab */}
+          {activeTab === 'attention' && (
+            <div>
+              <h2 className="text-xl font-semibold text-gray-900 mb-2">Notes into actions</h2>
+              <label className="text-sm font-medium" htmlFor="note-action-policy">When a note clearly says I need to do something</label>
+              <select id="note-action-policy" className="input-field max-w-2xl mt-2 mb-3" value={actionPolicy.data?.mode || 'automatic'} disabled={actionPolicy.isLoading || actionMutation.isPending} onChange={(event) => actionMutation.mutate(event.target.value)}><option value="automatic">Track clear obligations automatically</option><option value="review">Ask me to review first</option><option value="off">Keep notes as memory only</option></select>
+              <p className="text-sm text-gray-500 mb-6">Grounded obligations become shared work. Possibilities stay in memory. This does not authorize external actions or notifications.</p>
+              {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this policy. Please try again.</p>}
+              <h2 className="text-xl font-semibold text-gray-900 mb-2">Attention policy</h2>
+              <p className="text-gray-600 mb-6">
+                Controls when passive memory discoveries may interrupt you. Explicit
+                reminders keep their own settings.
+              </p>
+              {attentionLoading ? (
+                <div className="flex items-center justify-center py-12">
+                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                </div>
+              ) : (
+                <div className="space-y-4 max-w-2xl">
+                  <label className="block text-sm font-medium text-gray-700" htmlFor="attention-level">
+                    Memory discoveries
+                  </label>
+                  <select
+                    id="attention-level"
+                    className="input-field"
+                    value={attention?.level || 'interrupt_for_consequences'}
+                    onChange={(e) => attentionMutation.mutate({
+                      level: e.target.value,
+                      digest_hour: attention?.digest_hour ?? 18,
+                    })}
+                    disabled={attentionMutation.isPending}
+                  >
+                    <option value="off">Off — keep discoveries quiet</option>
+                    <option value="digest">Daily digest — collect quiet updates</option>
+                    <option value="interrupt_for_consequences">Interrupt only for verified consequences</option>
+                  </select>
+                  <p className="text-sm text-gray-500">
+                    {attention?.level === 'off'
+                      ? 'Ordinary and consequential memory discoveries remain searchable but never create a proactive notification.'
+                      : attention?.level === 'digest'
+                      ? 'Noteworthy discoveries are collected into one quiet daily digest instead of interrupting immediately.'
+                      : 'Only a verified, consequential change can create a proactive notification. Uncertain or merely interesting findings stay quiet.'}
+                  </p>
+                  <p className="text-xs text-gray-400">
+                    {attention?.explicit_reminders}
+                  </p>
                 </div>
               )}
             </div>

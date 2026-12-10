@@ -1,0 +1,59 @@
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { capturesAPI, filesAPI, lifeAreasAPI } from '../services/api';
+import CaptureUnderstanding from '../components/CaptureUnderstanding';
+import { formatDate } from '../utils/dateUtils';
+
+export default function CaptureDetail() {
+  const { id } = useParams();
+  const [params, setParams] = useSearchParams();
+  const area = params.get('area') || null;
+  const [error, setError] = useState('');
+  const client = useQueryClient();
+  const detail = useQuery({ queryKey: ['capture-status', id], queryFn: () => capturesAPI.get(id), refetchInterval: 5000 });
+  const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
+  const retry = useMutation({ mutationFn: () => capturesAPI.retry(id), onSuccess: () => {
+    client.invalidateQueries({ queryKey: ['capture-status', id] });
+    client.invalidateQueries({ queryKey: ['capture-understanding', id] });
+  } });
+  const download = async file => {
+    try {
+      setError('');
+      const blob = await filesAPI.download(file.id);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a'); link.href = url; link.download = file.filename; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch { setError('Could not download this original. Please try again.'); }
+  };
+  if (detail.isLoading) return <p role="status">Opening your memory…</p>;
+  if (detail.isError) return <p role="alert">This memory could not be opened. <Link to="/captures" className="underline">Return to captures</Link></p>;
+  const capture = detail.data.capture;
+  return <div className="max-w-4xl mx-auto space-y-7">
+    <Link className="text-sm text-teal-800" to="/timeline">← Your timeline</Link>
+    <header><p className="eyebrow">{capture.kind} · {formatDate(capture.captured_at, 'MMM d, yyyy · p')}</p><h1 className="page-title mt-2">{capture.intent || 'A moment you kept'}</h1></header>
+    <section className="memory-card"><h2 className="section-title mb-4">The original</h2>{capture.text_content && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.text_content}</p>}
+      {detail.data.artifacts.map(file => <div key={file.id} className="py-3"><div className="flex gap-4 justify-between items-center"><p className="break-all">{file.filename}</p><button className="quiet-button shrink-0" onClick={() => download(file)}>Download original</button></div><MediaPreview file={file} /></div>)}
+      {error && <p role="alert" className="text-rose-700">{error}</p>}
+    </section>
+    <label className="block text-sm text-stone-600">View understanding in <select className="input-field w-auto ml-3" value={area || ''} onChange={event => setParams(event.target.value ? { area: event.target.value } : {})}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+    <CaptureUnderstanding id={id} areaId={area} />
+    <details className="memory-card text-sm"><summary className="cursor-pointer font-medium">Processing & recovery</summary><div className="mt-4 space-y-2">{detail.data.jobs.map(job => <p key={job.id}>{job.stage.replaceAll('_', ' ')} · {job.status}</p>)}<button className="btn-secondary mt-3" disabled={retry.isPending} onClick={() => retry.mutate()}>{retry.isPending ? 'Requesting…' : 'Retry processing'}</button>{retry.isError && <p role="alert">{retry.error.response?.data?.detail || 'Could not retry processing.'}</p>}{retry.isSuccess && <p>Processing retry requested.</p>}</div></details>
+  </div>;
+}
+
+function MediaPreview({ file }) {
+  const [url, setUrl] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(false);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  const type = file.mime_type || '';
+  if (!type.startsWith('image/') && !type.startsWith('audio/') && !type.startsWith('video/')) return null;
+  const preview = async () => {
+    setLoading(true); setError(false);
+    try { setUrl(URL.createObjectURL(await filesAPI.download(file.id))); }
+    catch { setError(true); }
+    finally { setLoading(false); }
+  };
+  return <div className="mt-3">{url ? type.startsWith('image/') ? <img src={url} alt={file.filename} className="max-h-[600px] object-contain rounded-xl" /> : type.startsWith('audio/') ? <audio src={url} controls className="w-full" /> : <video src={url} controls className="max-h-[600px] w-full rounded-xl"><track kind="captions" /></video> : <button className="quiet-button" disabled={loading} onClick={preview}>{loading ? 'Loading original…' : 'Preview original'}</button>}{error && <p className="text-sm text-rose-700">Preview could not be loaded. You can retry or download the original.</p>}</div>;
+}
