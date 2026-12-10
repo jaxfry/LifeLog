@@ -1,8 +1,6 @@
 # LifeLog
 
-**Local web pilot:** open http://127.0.0.1:18080 and follow the
-[pilot quick start](docs/PILOT_QUICKSTART.md) for login, manual Teams assignments,
-start/stop commands, and backups.
+**Local web pilot (canonical boot path):** start the full `pgvector/pgvector:pg16` + Redis + Alembic migrate + FastAPI + ARQ worker + built nginx web stack via `uv run --no-project python scripts/pilot.py start` (backed by [compose.pilot.yml](compose.pilot.yml) and `.pilot/config.env`), then open http://127.0.0.1:18080 and follow the [pilot quick start](docs/PILOT_QUICKSTART.md) for login, manual Teams assignments, start/stop commands, and backups. For hot-reload development, both root [docker-compose.yml](docker-compose.yml) and [server/docker-compose.yml](server/docker-compose.yml) run the same `pgvector/pgvector:pg16` + Redis + migrate + server + worker + web topology (plus the `testing` profile `test_db`).
 
 LifeLog is a self-hosted, evidence-first personal memory platform: FastAPI and
 PostgreSQL/pgvector on the server, a React/Vite web app, a Python collector,

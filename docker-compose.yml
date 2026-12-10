@@ -1,6 +1,12 @@
+# Canonical local pilot: use `compose.pilot.yml` via
+#   uv run --no-project python scripts/pilot.py start
+#
+# This root compose file provides the matching local development stack
+# (pgvector/pgvector:pg16, redis, alembic migrate, FastAPI server, ARQ worker,
+# Vite web UI, and the isolated `testing` profile test_db).
 services:
   db:
-    image: postgres:17
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: lifelog
       POSTGRES_PASSWORD: lifelogpassword
@@ -13,7 +19,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U lifelog -d lifelog_db"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 20
 
   redis:
     image: redis:7-alpine
@@ -23,21 +29,35 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+
+  migrate:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    command: alembic upgrade head
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://lifelog:lifelogpassword@db:5432/lifelog_db
 
   server:
     build:
       context: ./server
       dockerfile: Dockerfile
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    env_file:
+      - path: ./.env
+        required: false
     volumes:
       - ./server:/app
       - ./server/storage:/app/storage
     ports:
       - "8000:8000"
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     environment:
@@ -46,13 +66,53 @@ services:
       SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-in-production}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
-      ASSISTANT_MODEL: ${ASSISTANT_MODEL:-deepseek/deepseek-v4-flash}
+      ASSISTANT_MODEL: ${ASSISTANT_MODEL:-deepseek/deepseek-v4.1-flash-1017}
       ASSISTANT_MAX_OUTPUT_TOKENS: ${ASSISTANT_MAX_OUTPUT_TOKENS:-2048}
       HACK_CLUB_AI_API_KEY: ${HACK_CLUB_AI_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    command: arq app.workers.main.WorkerSettings --watch /app
+    env_file:
+      - path: ./.env
+        required: false
+    volumes:
+      - ./server:/app
+      - ./server/storage:/app/storage
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://lifelog:lifelogpassword@db:5432/lifelog_db
+      REDIS_URL: redis://redis:6379
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-in-production}
+
+  web:
+    build:
+      context: ./web
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      - VITE_API_URL=http://localhost:8000/api/v1
 
   test_db:
-    image: postgres:17
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: lifelog_test
       POSTGRES_PASSWORD: lifelog_test_password

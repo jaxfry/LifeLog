@@ -1,3 +1,6 @@
+# Local development compose (mirrors root `docker-compose.yml` when running from `server/`).
+# For the canonical persistent local pilot, run from the repository root:
+#   uv run --no-project python scripts/pilot.py start
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -19,6 +22,11 @@ services:
     image: redis:7
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   server:
     build: .
@@ -33,7 +41,7 @@ services:
       migrate:
         condition: service_completed_successfully
       redis:
-        condition: service_started
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+asyncpg://lifelog:lifelogpassword@db:5432/lifelog_db
       REDIS_URL: redis://redis:6379
@@ -49,7 +57,7 @@ services:
       migrate:
         condition: service_completed_successfully
       redis:
-        condition: service_started
+        condition: service_healthy
     environment:
       DATABASE_URL: postgresql+asyncpg://lifelog:lifelogpassword@db:5432/lifelog_db
       REDIS_URL: redis://redis:6379

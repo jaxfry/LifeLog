@@ -9,13 +9,38 @@ import Layout from '../components/Layout';
 import Dashboard from './Dashboard';
 import School from './School';
 import AIInsights from './AIInsights';
-import { personalAPI, capturesAPI, schoolAPI, aiChatAPI, lifeAreasAPI } from '../services/api';
+import {
+  aiChatAPI,
+  capturesAPI,
+  experienceAPI,
+  historyAPI,
+  lifeAreasAPI,
+  personalAPI,
+  schoolAPI,
+  summariesAPI,
+  timelineAPI,
+} from '../services/api';
 
 vi.mock('../services/api', () => ({
   personalAPI: { features: vi.fn(), workload: vi.fn(), activeFocus: vi.fn() },
-  capturesAPI: { createNote: vi.fn() },
-  schoolAPI: { terms: vi.fn(), createWork: vi.fn() },
-  aiChatAPI: { checkHealth: vi.fn(), sendMessage: vi.fn() },
+  capturesAPI: { createNote: vi.fn(), createFiles: vi.fn(), get: vi.fn() },
+  experienceAPI: { threads: vi.fn(), conversations: vi.fn(), conversation: vi.fn(), understanding: vi.fn() },
+  historyAPI: { list: vi.fn() },
+  timelineAPI: { getTimeline: vi.fn() },
+  summariesAPI: { getSummaryByDate: vi.fn() },
+  schoolAPI: {
+    terms: vi.fn(),
+    courses: vi.fn(),
+    dashboard: vi.fn(),
+    workload: vi.fn(),
+    work: vi.fn(),
+    meetings: vi.fn(),
+    plan: vi.fn(),
+    readiness: vi.fn(),
+    planningProfile: vi.fn(),
+    createWork: vi.fn(),
+  },
+  aiChatAPI: { checkHealth: vi.fn(), sendMessage: vi.fn(), setMemoryMode: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
 }));
 
@@ -25,7 +50,22 @@ beforeEach(() => {
   personalAPI.activeFocus.mockResolvedValue(null);
   personalAPI.features.mockResolvedValue({ school: true });
   personalAPI.workload.mockResolvedValue({ items: [], next_action: null });
+  capturesAPI.get.mockResolvedValue({ processing: { understanding: 'ready' } });
+  experienceAPI.threads.mockResolvedValue({ items: [] });
+  experienceAPI.conversations.mockResolvedValue({ items: [], next_offset: null });
+  experienceAPI.understanding.mockResolvedValue({ available: true, items: [], has_more: false });
+  historyAPI.list.mockResolvedValue({ items: [], next_cursor: null });
+  timelineAPI.getTimeline.mockResolvedValue([]);
+  summariesAPI.getSummaryByDate.mockResolvedValue(null);
   schoolAPI.terms.mockResolvedValue([]);
+  schoolAPI.courses.mockResolvedValue([]);
+  schoolAPI.dashboard.mockResolvedValue({ open_work: [], overdue_count: 0, next_meeting: null });
+  schoolAPI.workload.mockResolvedValue({ items: [], next_action: null });
+  schoolAPI.work.mockResolvedValue([]);
+  schoolAPI.meetings.mockResolvedValue([]);
+  schoolAPI.plan.mockResolvedValue([]);
+  schoolAPI.readiness.mockResolvedValue({ status: 'ready', capabilities: [] });
+  schoolAPI.planningProfile.mockResolvedValue({});
   lifeAreasAPI.list.mockResolvedValue([]);
   aiChatAPI.checkHealth.mockResolvedValue({ configured: true });
   window.matchMedia = () => ({ matches: false });
@@ -38,12 +78,12 @@ function view(element, withLayout = false) {
 describe('First use without setup', () => {
   it('saves an unrestricted note from Home without creating a Life Area', async () => {
     const user = userEvent.setup();
-    capturesAPI.createNote.mockResolvedValue({ id: 'saved' });
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'saved' } });
     view(<Dashboard />);
     const note = 'A rambling thought. I might want to travel. Actually, maybe next year.';
-    await user.type(screen.getByLabelText('Write anything'), note);
-    await user.click(screen.getByRole('button', { name: 'Save note' }));
-    await screen.findByRole('status');
+    await user.type(screen.getByLabelText('Add something to your life log'), note);
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText('Saved to your life log');
     expect(capturesAPI.createNote.mock.calls[0][0]).toMatchObject({ text: note, privacy: { process: true, visibility: 'global' } });
     expect(schoolAPI.terms).not.toHaveBeenCalled();
   });
@@ -51,18 +91,19 @@ describe('First use without setup', () => {
     const user = userEvent.setup();
     capturesAPI.createNote.mockRejectedValue(new Error('offline'));
     view(<Dashboard />);
-    await user.type(screen.getByLabelText('Write anything'), 'Keep this thought');
+    await user.type(screen.getByLabelText('Add something to your life log'), 'Keep this thought');
+    await user.click(screen.getByText(/Whole-life memory/));
     await user.click(screen.getByRole('checkbox'));
-    await user.click(screen.getByRole('button', { name: 'Save note' }));
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
     await screen.findByRole('alert');
-    expect(screen.getByLabelText('Write anything').value).toBe('Keep this thought');
+    expect(screen.getByLabelText('Add something to your life log').value).toBe('Keep this thought');
     expect(capturesAPI.createNote.mock.calls[0][0].privacy.process).toBe(false);
   });
   it('hands a question to the existing assistant for review without silently sending it', async () => {
     const user = userEvent.setup();
     view(<Dashboard />);
-    await user.type(screen.getByLabelText('Write anything'), 'What did I say about travel?');
-    await user.click(screen.getByRole('button', { name: 'Ask LifeLog' }));
+    await user.type(screen.getByLabelText('Add something to your life log'), 'What did I say about travel?');
+    await user.click(screen.getByRole('button', { name: 'Talk it through' }));
     await screen.findByDisplayValue('What did I say about travel?');
     expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
   });
@@ -82,7 +123,7 @@ describe('First use without setup', () => {
   it('hides School when disabled and starts with navigation closed on mobile', async () => {
     personalAPI.features.mockResolvedValue({ school: false });
     view(<Dashboard />, true);
-    await screen.findByText('No open commitments recorded yet. Capture something you need to do.');
+    await screen.findByText('No open commitments recorded. Ideas and moments can stay memories without becoming work.');
     expect(screen.queryByRole('link', { name: 'School' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Toggle navigation' }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.getByText('Explore & manage').parentElement.open).toBe(false);
@@ -98,7 +139,7 @@ describe('First use without setup', () => {
   it('does not misreport a pending health check as an unconfigured assistant', () => {
     aiChatAPI.checkHealth.mockImplementation(() => new Promise(() => {}));
     view(<AIInsights />);
-    expect(screen.getByText('Connecting to LifeLog…')).toBeTruthy();
-    expect(screen.queryByText('AI Service Not Configured')).toBeNull();
+    expect(screen.getByLabelText('Message LifeLog')).toBeTruthy();
+    expect(screen.queryByText(/Configure an AI provider/)).toBeNull();
   });
 });

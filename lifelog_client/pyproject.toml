@@ -1,6 +1,6 @@
 [build-system]
 requires = ["setuptools>=69.0"]
-build-backend = "setuptools.backends._legacy:_Backend"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "lifelog-client"
@@ -15,9 +15,13 @@ dependencies = [
     "schedule>=1.2",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
 [project.scripts]
 lifelog = "lifelog_client.main:main"
 lifelog-install = "lifelog_client.install:cli"
 
-[tool.setuptools.packages.find]
-include = ["lifelog_client*"]
+[tool.setuptools]
+packages = ["lifelog_client", "lifelog_client.core"]
+package-dir = {"lifelog_client" = "."}

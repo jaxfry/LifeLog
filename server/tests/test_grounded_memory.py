@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -75,14 +75,17 @@ async def test_owned_artifact_dual_writes_grounded_claims(
 ):
     from app.services import artifacts
 
-    text = "Project Atlas belongs to Biology. Submit the lab report by 2026-09-10T17:00:00."
+    now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+    captured_at = now - timedelta(days=1)
+    due_at = (now + timedelta(days=9)).isoformat()
+    text = f"Project Atlas belongs to Biology. Submit the lab report by {due_at}."
     path = tmp_path / "assignment.txt"
     path.write_text(text)
     monkeypatch.setattr(artifacts, "UPLOAD_DIR", tmp_path)
     capture = Capture(
         user_id=mock_user.id,
         kind="file",
-        captured_at=datetime(2026, 9, 1, 16, 0),
+        captured_at=captured_at,
         status="preserved",
     )
     attachment = FileAttachment(
@@ -126,9 +129,9 @@ async def test_owned_artifact_dual_writes_grounded_claims(
         commitments=[
             ExtractedCommitment(
                 title="Submit the lab report",
-                due_at="2026-09-10T17:00:00",
+                due_at=due_at,
                 confidence=0.97,
-                evidence_quote="Submit the lab report by 2026-09-10T17:00:00",
+                evidence_quote=f"Submit the lab report by {due_at}",
             )
         ],
     )

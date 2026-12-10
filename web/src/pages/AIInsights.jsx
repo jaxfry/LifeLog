@@ -70,7 +70,7 @@ function ChatSession({ id, initialDraft, initialArea, onBusy }) {
     },
     onSettled: () => onBusy(false),
   });
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, [messages.length, send.isPending]);
+  useEffect(() => { bottom.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' }); }, [messages.length, send.isPending]);
   const submit = event => {
     event.preventDefault();
     const text = input.trim();
