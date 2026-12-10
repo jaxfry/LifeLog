@@ -720,3 +720,26 @@ async def test_ingestion_normalization_shared_interpretation_and_duplicate_retry
     assert len((await session.execute(select(DirtyScope).where(
         DirtyScope.reason.startswith("incremental:"),
     ))).scalars().all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_explicit_note_capture_matures_immediately_while_background_events_coalesce(
+    session: AsyncSession, mock_user: User, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.note_reading import ensure_note_reading_job
+
+    monkeypatch.setattr(settings, "INTELLIGENCE_QUIET_SECONDS", 60)
+    when = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+
+    # Background watcher event respects the 60s coalescing quiet period.
+    await event(session, mock_user, when, "desktop_context", {"app": "Terminal", "text": "ls -la"})
+    await session.flush()
+    assert await queue_mature_scopes(session) == 0
+
+    # Explicit user note capture accelerates the pending scope immediately.
+    capture = Capture(user_id=mock_user.id, kind="note", text_content="Physics lab report due Friday", captured_at=when)
+    session.add(capture)
+    await session.flush()
+    await ensure_note_reading_job(session, capture)
+    await session.flush()
+    assert await queue_mature_scopes(session) == 1

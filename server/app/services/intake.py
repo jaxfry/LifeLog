@@ -271,7 +271,7 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
         if historical and (due_at is None or due_at < now) and (due_date is None or due_date < now.date().isoformat()):
             continue
         title = (line[:due_match.start()] if due_match else line).strip(" :,-.")
-        title = re.sub(r"\s+on$", "", title, flags=re.I)
+        title = re.sub(r"\s+(?:is|are|was|were|will\s+be|on)$", "", title, flags=re.I)
         title = re.sub(r"^(?:remind me to|remember to|need to|todo)\s*:?\s*", "", title, flags=re.I)
         if not title:
             continue

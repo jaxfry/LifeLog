@@ -195,7 +195,11 @@ async def _enqueue_file(request: Request, file_id: uuid.UUID) -> None:
     """Compatibility nudge; durable dispatch is recorded in the transaction."""
     pool = getattr(request.app.state, "arq_pool", None)
     if pool is not None:
-        await pool.enqueue_job("task_dispatch_workflow_outbox")
+        try:
+            await pool.enqueue_job("task_dispatch_workflow_outbox")
+        except Exception:
+            # Durable processing intent already committed with the original.
+            pass
 
 
 async def _add_artifact_jobs(
@@ -326,6 +330,7 @@ async def _new_capture(
 @router.post("/input", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
 @router.post("/captures/notes", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
 async def create_note_capture(
+    request: Request,
     body: NoteCaptureCreate,
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
@@ -407,6 +412,12 @@ async def create_note_capture(
             await session.refresh(capture)
         await refresh_capture_status(session, capture.id)
         await session.commit()
+        arq_pool = getattr(request.app.state, "arq_pool", None)
+        if arq_pool is not None:
+            try:
+                await arq_pool.enqueue_job("task_dispatch_workflow_outbox")
+            except Exception:
+                pass
     return await _detail(session, capture)
 
 

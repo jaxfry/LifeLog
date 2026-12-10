@@ -741,7 +741,7 @@ async def ensure_note_reading_job(
         from app.services.incremental import record_evidence_change
 
         scope = await record_evidence_change(session, owner=capture.user_id, kind="capture", identifier=capture.id,
-                                             occurred_at=capture.captured_at)
+                                             occurred_at=capture.captured_at, immediate=True)
         if scope and scope.status != "resolved":
             capture.classification = {**capture.classification, "reading": {
                 "status": "pending", "scope_id": str(scope.id)},

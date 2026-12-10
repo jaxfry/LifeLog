@@ -71,3 +71,52 @@ it('keeps recorded history reachable when AI requests fail', async () => {
   expect(screen.queryByText('Interpretations are unavailable right now. Your original records are still below.')).toBeNull();
   await screen.findByText('No moments recorded for this day yet');
 });
+
+it('folds raw macOS background telemetry in story mode without hiding captures or source records', async () => {
+  summariesAPI.getSummaryByDate.mockResolvedValue(null);
+  timelineAPI.getTimeline.mockResolvedValue([]);
+  historyAPI.list.mockResolvedValue({
+    items: [
+      {
+        id: 'bg-1',
+        source_type: 'event',
+        event_type: 'desktop_context',
+        extension_id: 'com.lifelog.macos',
+        record_kind: 'observed',
+        occurred_at: '2026-10-20T18:02:00',
+        received_at: '2026-10-20T18:02:05',
+        data: { app: 'Terminal', window_title: 'zsh' },
+      },
+      {
+        id: 'bg-2',
+        source_type: 'event',
+        event_type: 'app_usage',
+        extension_id: 'com.lifelog.macos',
+        record_kind: 'observed',
+        occurred_at: '2026-10-20T18:01:00',
+        received_at: '2026-10-20T18:01:05',
+        data: { app: 'Safari', title: 'Physics notes' },
+      },
+      {
+        id: 'note-1',
+        source_type: 'capture',
+        event_type: 'note',
+        extension_id: 'capture',
+        record_kind: 'observed',
+        occurred_at: '2026-10-20T17:50:00',
+        received_at: '2026-10-20T17:50:01',
+        text: 'Physics lab report due Friday on Teams',
+        data: {},
+      },
+    ],
+    next_cursor: null,
+  });
+  renderTimeline();
+  expect(await screen.findByText('Background activity recorded')).toBeTruthy();
+  expect(screen.getByText(/2 observations · Terminal, Safari/)).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Physics lab report due Friday on Teams' })).toBeTruthy();
+  expect(screen.queryByText('Recorded · desktop context')).toBeNull();
+  await userEvent.click(screen.getByRole('button', { name: 'Source records' }));
+  expect(screen.queryByText('Background activity recorded')).toBeNull();
+  expect(await screen.findByText(/Recorded · desktop context/)).toBeTruthy();
+});

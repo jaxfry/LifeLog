@@ -10,7 +10,7 @@ from app.models.context import MemoryPolicy
 from app.models.evidence import EvidenceDocument
 from app.models.files import FileAttachment
 from app.services.derivations import fingerprint
-from app.services.incremental import record_evidence_change, request_reconsideration
+from app.services.incremental import queue_mature_scopes, record_evidence_change, request_reconsideration
 
 
 async def queue_document_interpretation(
@@ -63,3 +63,5 @@ async def queue_document_interpretation(
         capture.classification = {**capture.classification, "reading": {
             "status": "pending" if scope.status != "resolved" else "completed", "scope_id": str(scope.id)}}
         session.add(capture)
+        await session.flush()
+        await queue_mature_scopes(session)

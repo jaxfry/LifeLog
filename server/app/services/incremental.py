@@ -73,6 +73,7 @@ async def record_evidence_change(
     session: AsyncSession, *, owner: uuid.UUID | None, kind: str, identifier: uuid.UUID,
     occurred_at: datetime,
     document_group: str | None = None,
+    immediate: bool = False,
 ) -> DirtyScope | None:
     """Record a deduplicated intent in the source transaction; no model or Redis I/O."""
     if owner is None or not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
@@ -112,15 +113,18 @@ async def record_evidence_change(
     ).order_by(DirtyScope.created_at.desc()).limit(1))).scalars().all()
     scope = scopes[0] if scopes and len(scopes[0].source_refs) < MAX_SOURCES else None
     now = _now()
+    target_quiet_until = now if immediate else now + timedelta(seconds=settings.INTELLIGENCE_QUIET_SECONDS)
     if scope is None:
         scope = DirtyScope(owner_user_id=owner, reason=reason, dependency_hash=fingerprint({
             "owner": str(owner), "reason": reason, "generation": str(uuid.uuid4()),
-        }), source_refs=[], quiet_until=now + timedelta(seconds=settings.INTELLIGENCE_QUIET_SECONDS))
+        }), source_refs=[], quiet_until=target_quiet_until)
         session.add(scope)
         await session.flush()
         await copy_context(session, from_type=kind, from_id=identifier, to_type="dirty_scope", to_id=scope.id)
         await copy_policy(session, user_id=owner, from_type=kind, from_id=identifier,
                           to_type="dirty_scope", to_id=scope.id)
+    elif immediate and (scope.quiet_until is None or scope.quiet_until > now):
+        scope.quiet_until = now
     scope.source_refs = [*scope.source_refs, {"type": kind, "id": str(identifier),
                                              "occurred_at": occurred_at.isoformat(), "area_id": area}]
     scope.occurred_from = min(scope.occurred_from or occurred_at, occurred_at)

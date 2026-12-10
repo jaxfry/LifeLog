@@ -142,4 +142,20 @@ describe('First use without setup', () => {
     expect(screen.getByLabelText('Message LifeLog')).toBeTruthy();
     expect(screen.queryByText(/Configure an AI provider/)).toBeNull();
   });
+  it('supports Cmd+Enter quick submit and clipboard screenshot paste on Home', async () => {
+    const user = userEvent.setup();
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'fast-note' } });
+    capturesAPI.createFiles.mockResolvedValue({ capture: { id: 'pasted-shot' } });
+    view(<Dashboard />);
+    const input = screen.getByLabelText('Add something to your life log');
+    await user.type(input, 'Finish calc worksheet tonight{Meta>}{Enter}{/Meta}');
+    await waitFor(() => expect(capturesAPI.createNote).toHaveBeenCalledTimes(1));
+    expect(capturesAPI.createNote.mock.calls[0][0].text).toBe('Finish calc worksheet tonight');
+    const screenshot = new File(['png-bytes'], 'teams-assignment.png', { type: 'image/png' });
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(pasteEvent, 'clipboardData', { value: { files: [screenshot] } });
+    input.dispatchEvent(pasteEvent);
+    await waitFor(() => expect(capturesAPI.createFiles).toHaveBeenCalledTimes(1));
+    expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({ kind: 'photo', files: [screenshot] });
+  });
 });

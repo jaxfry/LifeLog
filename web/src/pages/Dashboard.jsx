@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowUpRight, Search } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import WorkItems from '../components/WorkItems';
 import CaptureComposer from '../components/CaptureComposer';
 import LifeStream from '../components/LifeStream';
@@ -12,7 +12,21 @@ import { formatDate } from '../utils/dateUtils';
 
 export default function Dashboard({ workOnly = false }) {
   const [search, setSearch] = useState('');
+  const searchInput = useRef(null);
   const navigate = useNavigate();
+  useEffect(() => {
+    if (workOnly) return undefined;
+    const onKeyDown = event => {
+      const tag = event.target?.tagName;
+      const editable = tag === 'INPUT' || tag === 'TEXTAREA' || event.target?.isContentEditable;
+      if (((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') || (!editable && event.key === '/')) {
+        event.preventDefault();
+        searchInput.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [workOnly]);
   const workload = useQuery({ queryKey: ['current-work'], queryFn: personalAPI.workload, refetchInterval: 15000 });
   const threads = useQuery({ queryKey: ['threads', 'home'], queryFn: () => experienceAPI.threads(), enabled: !workOnly, refetchInterval: 15000 });
   const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(), enabled: !workOnly });
@@ -28,11 +42,11 @@ export default function Dashboard({ workOnly = false }) {
   if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
   return <div className="max-w-6xl mx-auto space-y-10">
     <header className="flex justify-between items-end gap-5 flex-wrap"><div><p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p><h1 className="page-title mt-2">Your life, connected.</h1><p className="page-description">Keep the moments. Follow the threads. Find your way forward.</p></div><Link className="quiet-button" to="/sources">Connect your sources <ArrowUpRight size={16} /></Link></header>
-    <form onSubmit={event => { event.preventDefault(); if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`); }} className="flex gap-3 items-center rounded-2xl border border-stone-200 bg-white px-5 py-3"><Search size={19} className="text-stone-400 shrink-0" /><input className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life" placeholder="Find something from your life…" value={search} onChange={event => setSearch(event.target.value)} /><button className="text-sm text-teal-800 font-medium" disabled={!search.trim()}>Search</button></form>
+    <form onSubmit={event => { event.preventDefault(); if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`); }} className="flex gap-3 items-center rounded-2xl border border-stone-200 bg-white px-5 py-3"><Search size={19} className="text-stone-400 shrink-0" /><input ref={searchInput} className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life" placeholder="Find something from your life…" value={search} onChange={event => setSearch(event.target.value)} /><kbd className="hidden sm:inline-block rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[11px] text-stone-400">⌘K</kbd><button className="text-sm text-teal-800 font-medium" disabled={!search.trim()}>Search</button></form>
     <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-8 xl:gap-12">
       <div className="space-y-8">
-        <section><div className="flex items-center justify-between mb-5"><h2 className="section-title">Today’s story</h2><Link className="text-sm text-teal-800" to="/timeline">Your timeline →</Link></div><DayStory day={today} compact /><LifeStream day={today} compact /></section>
         <CaptureComposer />
+        <section><div className="flex items-center justify-between mb-5"><h2 className="section-title">Today’s story</h2><Link className="text-sm text-teal-800" to="/timeline">Your timeline →</Link></div><DayStory day={today} compact /><LifeStream day={today} compact /></section>
       </div>
       <aside className="space-y-8">
         {work}

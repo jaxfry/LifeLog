@@ -1,4 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useRef } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, Loader2 } from 'lucide-react';
 import { capturesAPI, experienceAPI } from '../services/api';
@@ -7,12 +8,24 @@ import { EvidenceDetails } from './MemoryCards';
 const waiting = new Set(['pending', 'running', 'queued', 'processing']);
 
 export default function CaptureUnderstanding({ id, areaId = null, compact = false }) {
+  const client = useQueryClient();
   const detail = useQuery({ queryKey: ['capture-status', id], queryFn: () => capturesAPI.get(id),
-    enabled: !!id, refetchInterval: query => waiting.has(query.state.data?.processing?.understanding) ? 4000 : false });
+    enabled: !!id, refetchInterval: query => waiting.has(query.state.data?.processing?.understanding) ? 1500 : false });
   const state = detail.data?.processing?.understanding;
   const understanding = useQuery({ queryKey: ['capture-understanding', id, areaId, state],
     queryFn: () => experienceAPI.understanding(id, areaId), enabled: !!id,
-    refetchInterval: waiting.has(state) ? 4000 : false });
+    refetchInterval: waiting.has(state) ? 1500 : false });
+  const wasWaiting = useRef(false);
+  useEffect(() => {
+    if (waiting.has(state)) {
+      wasWaiting.current = true;
+    } else if (wasWaiting.current && state) {
+      wasWaiting.current = false;
+      ['current-work', 'threads', 'life-stream', 'day-story', 'captures'].forEach(key => {
+        client.invalidateQueries({ queryKey: [key] });
+      });
+    }
+  }, [client, state]);
   const items = understanding.data?.items || [];
   const shown = compact ? items.slice(0, 4) : items;
   const active = waiting.has(state);
