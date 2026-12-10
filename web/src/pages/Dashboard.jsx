@@ -1,14 +1,82 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowUpRight, Search } from 'lucide-react';
+import { Activity, ArrowUpRight, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import WorkItems from '../components/WorkItems';
 import CaptureComposer from '../components/CaptureComposer';
 import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
 import { ThreadCard } from '../components/MemoryCards';
-import { experienceAPI, personalAPI } from '../services/api';
+import { experienceAPI, historyAPI, personalAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
+
+const BAR_COLORS = ['bg-teal-600', 'bg-amber-500', 'bg-indigo-500', 'bg-emerald-500', 'bg-stone-400'];
+
+function formatDuration(seconds) {
+  const total = Math.round(seconds || 0);
+  if (total < 60) return total > 0 ? `${total}s` : '0m';
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+function LiveDayPulse({ day }) {
+  const start = new Date(`${day}T00:00:00`);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  const pulse = useQuery({
+    queryKey: ['day-pulse', day],
+    queryFn: () => historyAPI.time({
+      start_at: start.toISOString(),
+      end_at: end.toISOString(),
+      event_types: 'app_usage',
+      group_by: 'app',
+    }),
+    refetchInterval: 15000,
+  });
+  const data = pulse.data;
+  const groups = (data?.groups || []).filter(group => group.seconds > 0 && group.label !== 'Unknown app');
+  const top = groups.slice(0, 5);
+  const sumTop = top.reduce((acc, item) => acc + item.seconds, 0) || 1;
+  const active = (data?.observation_count || 0) > 0;
+  return <section className="rounded-2xl border border-stone-200 bg-white px-5 py-4 space-y-3" aria-label="Automatic activity today">
+    <div className="flex items-center justify-between gap-3 flex-wrap">
+      <div className="flex items-center gap-2.5">
+        <span className={`h-2.5 w-2.5 rounded-full ${active ? 'bg-emerald-500 animate-pulse' : 'bg-stone-300'}`} />
+        <p className="text-sm font-medium text-stone-800">
+          {active ? `${formatDuration(data.total_seconds)} tracked automatically today` : 'Automatic tracking ready'}
+        </p>
+      </div>
+      <div className="flex items-center gap-3 text-xs text-stone-500">
+        {active && <span><Activity size={13} className="inline mr-1 text-teal-700" />{data.observation_count} observations</span>}
+        <Link className="text-teal-800 font-medium hover:underline" to={`/timeline?day=${day}`}>Live timeline →</Link>
+      </div>
+    </div>
+    {top.length > 0 ? <>
+      <div className="flex h-2 w-full overflow-hidden rounded-full bg-stone-100">
+        {top.map((group, index) => (
+          <div
+            key={group.label}
+            className={`${BAR_COLORS[index % BAR_COLORS.length]} transition-all`}
+            style={{ width: `${Math.max(4, (group.seconds / sumTop) * 100)}%` }}
+            title={`${group.label}: ${formatDuration(group.seconds)}`}
+          />
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {top.map((group, index) => (
+          <span key={group.label} className="inline-flex items-center gap-1.5 rounded-full bg-stone-50 border border-stone-200/80 px-2.5 py-1 text-xs text-stone-700">
+            <span className={`h-2 w-2 rounded-full ${BAR_COLORS[index % BAR_COLORS.length]}`} />
+            <span className="font-medium">{group.label}</span>
+            <span className="text-stone-500">{formatDuration(group.seconds)}</span>
+          </span>
+        ))}
+      </div>
+    </> : <p className="text-xs text-stone-500">
+      {pulse.isLoading ? 'Checking today’s automatic observations…' : 'LifeLog records your apps, browser context, and connected sources automatically in the background.'}
+    </p>}
+  </section>;
+}
 
 export default function Dashboard({ workOnly = false }) {
   const [search, setSearch] = useState('');
@@ -41,12 +109,13 @@ export default function Dashboard({ workOnly = false }) {
   </section>;
   if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
   return <div className="max-w-6xl mx-auto space-y-10">
-    <header className="flex justify-between items-end gap-5 flex-wrap"><div><p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p><h1 className="page-title mt-2">Your life, connected.</h1><p className="page-description">Keep the moments. Follow the threads. Find your way forward.</p></div><Link className="quiet-button" to="/sources">Connect your sources <ArrowUpRight size={16} /></Link></header>
+    <header className="flex justify-between items-end gap-5 flex-wrap"><div><p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p><h1 className="page-title mt-2">Your life, connected.</h1><p className="page-description">Automatically captured across your devices. Synthesized into one memory.</p></div><Link className="quiet-button" to="/sources">Connect your sources <ArrowUpRight size={16} /></Link></header>
     <form onSubmit={event => { event.preventDefault(); if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`); }} className="flex gap-3 items-center rounded-2xl border border-stone-200 bg-white px-5 py-3"><Search size={19} className="text-stone-400 shrink-0" /><input ref={searchInput} className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life" placeholder="Find something from your life…" value={search} onChange={event => setSearch(event.target.value)} /><kbd className="hidden sm:inline-block rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[11px] text-stone-400">⌘K</kbd><button className="text-sm text-teal-800 font-medium" disabled={!search.trim()}>Search</button></form>
+    <LiveDayPulse day={today} />
     <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-8 xl:gap-12">
       <div className="space-y-8">
-        <CaptureComposer />
         <section><div className="flex items-center justify-between mb-5"><h2 className="section-title">Today’s story</h2><Link className="text-sm text-teal-800" to="/timeline">Your timeline →</Link></div><DayStory day={today} compact /><LifeStream day={today} compact /></section>
+        <CaptureComposer />
       </div>
       <aside className="space-y-8">
         {work}

@@ -25,7 +25,7 @@ vi.mock('../services/api', () => ({
   personalAPI: { features: vi.fn(), workload: vi.fn(), activeFocus: vi.fn() },
   capturesAPI: { createNote: vi.fn(), createFiles: vi.fn(), get: vi.fn() },
   experienceAPI: { threads: vi.fn(), conversations: vi.fn(), conversation: vi.fn(), understanding: vi.fn() },
-  historyAPI: { list: vi.fn() },
+  historyAPI: { list: vi.fn(), time: vi.fn() },
   timelineAPI: { getTimeline: vi.fn() },
   summariesAPI: { getSummaryByDate: vi.fn() },
   schoolAPI: {
@@ -55,6 +55,7 @@ beforeEach(() => {
   experienceAPI.conversations.mockResolvedValue({ items: [], next_offset: null });
   experienceAPI.understanding.mockResolvedValue({ available: true, items: [], has_more: false });
   historyAPI.list.mockResolvedValue({ items: [], next_cursor: null });
+  historyAPI.time.mockResolvedValue({ total_seconds: 0, observation_count: 0, groups: [] });
   timelineAPI.getTimeline.mockResolvedValue([]);
   summariesAPI.getSummaryByDate.mockResolvedValue(null);
   schoolAPI.terms.mockResolvedValue([]);
@@ -157,5 +158,19 @@ describe('First use without setup', () => {
     input.dispatchEvent(pasteEvent);
     await waitFor(() => expect(capturesAPI.createFiles).toHaveBeenCalledTimes(1));
     expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({ kind: 'photo', files: [screenshot] });
+  });
+  it('shows live automatic tracked time and top apps on Home without manual input', async () => {
+    historyAPI.time.mockResolvedValue({
+      total_seconds: 4500,
+      observation_count: 18,
+      groups: [
+        { label: 'VS Code', seconds: 3000 },
+        { label: 'Microsoft Teams', seconds: 1500 },
+      ],
+    });
+    view(<Dashboard />);
+    expect(await screen.findByText('1h 15m tracked automatically today')).toBeTruthy();
+    expect(screen.getByText('VS Code')).toBeTruthy();
+    expect(screen.getByText('Microsoft Teams')).toBeTruthy();
   });
 });

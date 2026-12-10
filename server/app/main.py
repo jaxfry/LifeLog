@@ -76,8 +76,8 @@ async def _run_scheduled_summary():
     async with async_session_factory() as session:
         from sqlmodel import select
 
-        from app.models.processing import DailySummary, TimelineEntry
         from app.models.captures import Capture
+        from app.models.processing import DailySummary, TimelineEntry
         from app.services.summarizer import _capture_logical_date, generate_daily_summary
 
         today = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -107,15 +107,21 @@ async def _run_scheduled_summary():
 
 
 async def _run_pending_day_stories() -> None:
+    from sqlalchemy import or_
     from sqlmodel import select
 
     from app.models.processing import DailySummary
     from app.services.summarizer import generate_daily_summary
 
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with async_session_factory() as session:
         pending = (await session.execute(select(DailySummary).where(
             DailySummary.status.in_(["ready", "failed"]), DailySummary.owner_user_id.is_not(None),
-            DailySummary.last_touched_at <= datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=5),
+            or_(
+                DailySummary.summary_text == "",
+                DailySummary.last_touched_at <= now - timedelta(minutes=2),
+                DailySummary.updated_at <= now - timedelta(minutes=10),
+            ),
         ).order_by(DailySummary.last_touched_at).limit(10))).scalars().all()
         for summary in pending:
             await generate_daily_summary(session, summary.logical_date, owner_user_id=summary.owner_user_id)
@@ -242,7 +248,7 @@ async def lifespan(app: FastAPI):
         scheduler.add_job(
             _run_pending_day_stories,
             "interval",
-            minutes=15,
+            minutes=2,
             id="pending_day_stories",
             replace_existing=True,
             max_instances=1,

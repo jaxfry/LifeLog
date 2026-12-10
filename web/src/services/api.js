@@ -478,6 +478,7 @@ export const personalAPI = {
 
 export const historyAPI = {
   list: async (params) => (await api.get('/history', { params })).data,
+  time: async (params) => (await api.get('/history/time', { params })).data,
   day: async (params) => (await api.get('/intelligence/day', { params })).data,
 };
 
