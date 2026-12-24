@@ -281,8 +281,7 @@ async def test_background_window(
     await note(async_client, answer)
     calls = await read_batch(session, pairs=((question, answer),))
     pairs = [item["quote"] for item in await links(async_client, original)]
-    if count <= 16 or "Nia" in answer:
-        assert pairs == [answer]
+    assert pairs == [answer]
     print(
         "QUESTIONS",
         count,

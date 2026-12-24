@@ -2,7 +2,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import String, and_, cast, or_
+from sqlalchemy import String, and_, cast, literal, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
@@ -341,28 +341,38 @@ async def lineage_permits(
     *, processing: bool = False,
 ) -> bool:
     """Recheck current source policies, rather than trusting copied policy snapshots."""
+    from sqlalchemy.orm import load_only
+
     from app.models.captures import Capture
     from app.models.ingest import Event
     from app.models.intelligence import MemoryDependency
 
-    pending = [(kind, identifier)]
-    seen = set()
-    while pending:
-        target_type, target_id = pending.pop()
-        if (target_type, target_id) in seen:
-            continue
-        seen.add((target_type, target_id))
-        if target_type == "capture":
-            capture = await session.get(Capture, target_id)
-            if capture is None or capture.user_id != owner or not capture_processable(capture):
-                return False
-        if target_type == "event":
-            event = await session.get(Event, target_id)
-            if event is not None and event.is_superseded:
-                return False
-        policy = (await session.execute(select(MemoryPolicy).where(
-            MemoryPolicy.user_id == owner, MemoryPolicy.target_type == target_type, MemoryPolicy.target_id == target_id,
-        ))).scalar_one_or_none()
+    # Walk every upstream edge once in the database. UNION deduplicates shared
+    # ancestors and cycles. Never cap a traversal that can uncover a restriction.
+    upstream = select(
+        literal(kind, type_=String()).label("kind"),
+        literal(identifier, type_=MemoryDependency.source_id.type).label("identifier"),
+    ).cte(recursive=True)
+    upstream = upstream.union(select(MemoryDependency.source_type, MemoryDependency.source_id).join(
+        upstream, and_(MemoryDependency.target_type == upstream.c.kind,
+                       MemoryDependency.target_id == upstream.c.identifier),
+    ).where(MemoryDependency.owner_user_id == owner))
+    rows = await session.execute(
+        select(upstream.c.kind, MemoryPolicy, Capture, Event.is_superseded).select_from(upstream)
+        .outerjoin(MemoryPolicy, and_(MemoryPolicy.user_id == owner, MemoryPolicy.target_type == upstream.c.kind,
+                                      MemoryPolicy.target_id == upstream.c.identifier))
+        .outerjoin(Capture, and_(upstream.c.kind == "capture", Capture.id == upstream.c.identifier))
+        .outerjoin(Event, and_(upstream.c.kind == "event", Event.id == upstream.c.identifier))
+        .where(or_(MemoryPolicy.id.is_not(None), upstream.c.kind == "capture", Event.is_superseded == True))
+        .options(load_only(Capture.user_id, Capture.privacy, Capture.status))
+    )
+    for target_type, policy, capture, superseded in rows:
+        if target_type == "capture" and (
+            capture is None or capture.user_id != owner or not capture_processable(capture)
+        ):
+            return False
+        if superseded:
+            return False
         if policy is not None:
             if policy.visibility == "private" or policy.sensitivity == "excluded":
                 return False
@@ -370,11 +380,6 @@ async def lineage_permits(
                 area is None or str(area) not in policy.allowed_area_ids
             ):
                 return False
-        edges = (await session.execute(select(MemoryDependency).where(
-            MemoryDependency.owner_user_id == owner, MemoryDependency.target_type == target_type,
-            MemoryDependency.target_id == target_id,
-        ))).scalars().all()
-        pending.extend((edge.source_type, edge.source_id) for edge in edges)
     return True
 
 

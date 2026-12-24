@@ -230,6 +230,7 @@ actor LocalVault {
             captureID: captureID,
             kind: kind,
             createdAt: createdAt,
+            captureTimezone: TimeZone.current.identifier,
             localFilename: localFilename,
             originalFilename: sourceURL.lastPathComponent,
             mimeType: mimeType,

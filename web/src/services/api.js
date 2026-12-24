@@ -483,6 +483,10 @@ export const personalAPI = {
   progress: async (id, value) => (await api.post(`/commitments/${id}/progress`, value)).data,
   outcome: async (id, state) => (await api.post(`/commitments/${id}/outcome`, { state })).data,
   setReminder: async (id, payload) => (await api.patch(`/commitments/${id}/reminder`, payload)).data,
+  reminderDefault: async () => (await api.get('/commitments/reminder-default')).data,
+  saveReminderDefault: async (preset) => (await api.put('/commitments/reminder-default', {
+    preset, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  })).data,
   actionPolicy: async () => (await api.get('/commitments/action-policy')).data,
   saveActionPolicy: async (mode) => (await api.put('/commitments/action-policy', { mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })).data,
 

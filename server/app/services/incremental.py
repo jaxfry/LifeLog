@@ -311,6 +311,7 @@ class InterpretationDeps:
     grouped_event_ids: dict[uuid.UUID, set[str]] = field(default_factory=dict)
     signal_keys: set[str] = field(default_factory=set)
     supplied_ids: set[uuid.UUID] = field(default_factory=set)
+    instruction_ids: set[str] = field(default_factory=set)
     authored_spans: set[uuid.UUID] = field(default_factory=set)
     run_id: uuid.UUID | None = None
     rejections: list[dict[str, str]] = field(default_factory=list)
@@ -429,9 +430,13 @@ The action field is a proposal to validated services, not permission to execute.
 Preserve each obligation even when some details are unknown.
 Only include action.reminder_quote for a direct user request to be reminded,
 copying the request verbatim from the observation quote; set
-action.reminder_lead_days or action.reminder_lead_minutes when the quote or
-an applicable user_context preference specifies a lead time (for example,
-1 day before). Passive discoveries stay quiet.
+action.reminder_lead_days or action.reminder_lead_minutes only for a
+direct reminder request with a grounded reminder_quote. The server applies
+the owner's standing deadline schedule. Passive discoveries stay quiet.
+For a new dated obligation in user-authored evidence, if exactly one instruction
+in user_context directly requests a reminder for this situation, copy its id to
+action.reminder_instruction_id. Do not copy its timing into the action. Never
+select a rule based only on a shared name. Omit on ambiguity or negation.
 user_context contains explicit owner-declared goals, preferences, and standing
 context — use it to interpret references, never to invent obligations absent
 from current evidence.
@@ -833,6 +838,11 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
     deps = InterpretationDeps(session=session, owner=scope.owner_user_id, area=area)
     bundle, deferred = await _bundle(session, scope, deps)
     whole_document = ":document:" in scope.reason
+    if (whole_document and bundle and settings.INCREMENTAL_INTELLIGENCE_ENABLED
+            and all(ref.get("local_ocr") for ref in scope.source_refs)
+            and all(item["locator"].get("parser") == "local_ocr" and not item["user_authored"] for item in bundle)):
+        await _review_local_text(session, scope, job, deps)
+        return
     budget = None
     signal_signature = fingerprint(sorted(deps.signal_keys))
     prior = (await session.execute(select(DerivationRun).where(
@@ -901,12 +911,15 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
     from app.services.assistant_context import current_user_context
 
     declared_rows = await current_user_context(
-        session, scope.owner_user_id, area_id=area, limit=15, enforce_policy=True,
+        session, scope.owner_user_id, area_id=area, limit=50, enforce_policy=True,
     )
+    # Keep standing instructions available even after unrelated profile edits.
+    declared_rows.sort(key=lambda row: row.kind != "instruction")
     user_context: list[dict[str, Any]] = []
     user_context_chars = 0
     for row in declared_rows:
         entry = {
+            "id": str(row.id),
             "kind": row.kind,
             "key": row.key,
             "content": row.content[:400],
@@ -914,7 +927,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         }
         entry_len = len(json.dumps(entry, ensure_ascii=False))
         if user_context_chars + entry_len > 2500:
-            break
+            continue
+        if row.kind == "instruction" and row.area_id is None and len(row.content) <= 400:
+            deps.instruction_ids.add(str(row.id))
         user_context.append(entry)
         user_context_chars += entry_len
         deps.dependencies.add(("capture", row.source_capture_id))
@@ -1153,9 +1168,44 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session.add(job)
 
 
+async def _review_local_text(
+    session: AsyncSession, scope: DirtyScope, job: ProcessingJob, deps: InterpretationDeps,
+) -> None:
+    from app.services.local_ocr import dated_lines
+
+    proposals = []
+    seen: set[str] = set()
+    for span in deps.spans.values():
+        doc = await session.get(EvidenceDocument, span.document_id)
+        capture = await session.get(Capture, doc.capture_id) if doc and doc.capture_id else None
+        if (not capture or capture.user_id != deps.owner or _user_authored(doc)
+                or span.locator.get("quality_state") != "unreviewed"):
+            continue
+        for quote, title, due in dated_lines(span.text, capture.captured_at, capture.timezone or "UTC"):
+            if quote in seen or len(seen) >= 12:
+                continue
+            seen.add(quote)
+            proposals.append(GroundedProposal(span_id=span.id, observation=ProposedObservation(
+                kind="commitment", statement=quote, quote=quote, modality="reported", attribution="local_ocr",
+                confidence=0.5, requires_review=True, action=ReadingAction(
+                    title=title, intent="obligation", due_expression=due, deadline_quote=quote,
+                ),
+            )))
+    await _apply_proposals(
+        session, scope, deps, Interpretation(summary="", proposals=proposals), {},
+        fingerprint(["local_ocr", str(scope.id)]), local_ocr=True,
+    )
+    await complete_job(session, job, output_refs={
+        "coverage": "incomplete", "reason": "local_ocr", "pending_sources": scope.source_refs,
+        "requests": 0, "semantic_completeness": "unverified",
+    })
+    scope.status = "resolved"
+    session.add(scope)
+
+
 async def _apply_proposals(
     session: AsyncSession, scope: DirtyScope, deps: InterpretationDeps, output: Interpretation,
-    known_refs: dict[tuple[str, int], dict[str, Any]], derivation_key: str,
+    known_refs: dict[tuple[str, int], dict[str, Any]], derivation_key: str, *, local_ocr: bool = False,
 ) -> tuple[list[MemoryReading], int]:
     by_span: dict[uuid.UUID, list[dict[str, Any]]] = {}
     rejected = 0
@@ -1202,6 +1252,8 @@ async def _apply_proposals(
                                     "reason": "optional_action_details_not_grounded"})
         gap = grounded.get("information_gap") or {}
         action = grounded.get("action") or {}
+        if not direct_user or action.get("reminder_instruction_id") not in deps.instruction_ids:
+            action.pop("reminder_instruction_id", None)
         if (direct_user and grounded.get("requires_review") and gap.get("answer_kind") == "date"
                 and action.get("intent") == "obligation" and not action.get("due_expression")
                 and grounded.get("modality") == "asserted" and not grounded.get("attribution")
@@ -1223,10 +1275,10 @@ async def _apply_proposals(
             source_type="capture" if direct_user else "evidence_document",
             source_id=document.capture_id if direct_user else document.id,
             capture_id=document.capture_id, evidence_document_id=document.id, evidence_span_id=span.id,
-            reader=PROCESSOR, reader_version=VERSION, prompt_version=VERSION,
+            reader="core.local_ocr" if local_ocr else PROCESSOR, reader_version=VERSION, prompt_version=VERSION,
             observations=observations, summary=None, derivation_key=fingerprint({
                 "run": derivation_key, "span": str(span_id),
-            }), coverage={"scope_id": str(scope.id), "complete": True, "semantic_completeness": "unverified"})
+            }), coverage={"scope_id": str(scope.id), "complete": not local_ocr, "semantic_completeness": "unverified"})
         session.add(reading)
         await session.flush()
         for source_kind, source_id in [("evidence_span", span.id), ("dirty_scope", scope.id),
@@ -1291,7 +1343,9 @@ async def _review_source_obligations(
                 or not claim.data.get("grounding_exact")):
             continue
         item = await upsert_review_item(session, user_id=deps.owner, kind="source_obligation",
-            source_type="memory_claim", source_id=claim.id, title=f"Track this obligation? {action['title']}",
+            source_type="memory_claim", source_id=claim.id,
+            title=(f"Check the photo before tracking: {action['title']}" if claim.data.get("attribution") == "local_ocr"
+                   else f"Track this obligation? {action['title']}"),
             summary=claim.data.get("quote"), consequential=True, life_area_id=deps.area, capture_id=capture_id,
             payload={"claim_id": str(claim.id)},
             choices=[{"id": "accept", "label": "Track obligation"}, {"id": "reject", "label": "Keep as memory"}])

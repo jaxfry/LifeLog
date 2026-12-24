@@ -59,6 +59,16 @@ interpret question and conversation
         -> validate citations and budgets
 ```
 
+For a fresh chat question without an anchor, a lexical lookup can supply
+two short originals and up to two additional matches via names in the first
+original. It uses no model calls. It rechecks permissions, retains separate
+dates and citations, and labels shared-name matches as candidates. These
+passages never confer authority. If a provider is unavailable or the daily
+budget has been reached, the assistant can return clearly labelled excerpts
+as a partial answer. An exhausted daily budget stops the run before any
+model request.
+The model can still investigate further with its normal tools.
+
 The model may decide that a greeting or general explanation needs no memory.
 Any answer about the user's life must first inspect LifeLog evidence. A Life
 Area is a privacy and relevance scope, not a separate assistant or memory.

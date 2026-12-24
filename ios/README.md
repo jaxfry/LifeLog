@@ -9,22 +9,18 @@ collection. The app targets iOS 18 and builds with Xcode 26.
 2. Select your personal development team for the LifeLog target.
 3. Enable HealthKit and Background Modes (`Audio`, `Location updates`,
    and `Background processing`) in Signing & Capabilities.
-4. Install on your iPhone and enter the LifeLog server URL and device API key
-   under **You**.
-5. Tap **Turn on LifeLog**, then enable the sensitive signals you want once from
-   **Signals**. LifeLog requests each permission in context and continues
-   collecting automatically afterward.
+4. Install on your iPhone. Open **Capture → Settings → Connect LifeLog**
+   and sign in to a reachable LifeLog server. Use HTTPS for a remote server.
+   The phone's loopback address points to the phone itself. Local networking
+   is enabled in the app's transport settings.
+5. Take a photo or save a note. Follow the [continuity pilots](../docs/CONTINUITY_PILOTS.md)
+   to check upload, review, recall and local reminders. The Inbox and work
+   views require account sign-in. A device key alone can upload captures.
 
-For School, open the School tab, confirm recording permission, set the term and
-homework capacity, add courses/timetable entries, and use the central capture
-sheet to record a class or attach a photo, note, scan, or file. A class recording
-is segmented and encrypted locally; related artifacts keep the same capture ID
-and their audio offsets. Class and schoolwork detail screens open cited audio at
-the correct timestamp and expose preservation/processing quality separately.
-
-For a local HTTP development server, add a narrow App Transport Security
-exception for that host or use HTTPS. The committed `Info.plist` intentionally
-does not disable ATS globally.
+School, automatic signals and recording a class are optional. Open School
+from Settings to configure courses and timetable entries. A class recording
+is segmented and encrypted locally. Related artifacts keep the same capture
+ID and their audio offsets.
 
 ## Automatic collection
 

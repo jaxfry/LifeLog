@@ -468,9 +468,7 @@ async def _aggregate_measurements(session, args: AggregateMeasurementsArgs, *, u
 
 
 async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id) -> dict:
-    from datetime import date as date_type
-    from datetime import time as time_type
-    from zoneinfo import ZoneInfo
+    from app.services.commitments import earliest_commitments
 
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
@@ -485,39 +483,9 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
         if not scoped:
             return {"deadlines": [], "truncated": False, "total_matching": 0}
         statement = statement.where(Commitment.id.in_(list(scoped)))
-    # Never truncate date-only deadlines (due_at IS NULL) before evaluating the
-    # requested window; filter and order by effective deadline before slicing.
-    candidates = (
-        await session.execute(
-            statement.order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).asc()).limit(2000)
-        )
-    ).scalars().all()
-    from app.services.commitments import deadline_boundary
-
-    def _window_bounds(item: Commitment) -> tuple[datetime | None, datetime | None]:
-        if item.due_at is not None:
-            return item.due_at, item.due_at
-        due_date = (item.data or {}).get("due_date")
-        if not due_date:
-            return None, None
-        tz = ZoneInfo((item.data or {}).get("deadline_timezone") or "UTC")
-        day = date_type.fromisoformat(due_date)
-        start = datetime.combine(day, time_type(), tz).astimezone(UTC).replace(tzinfo=None)
-        end = deadline_boundary(item)
-        return start, end
-
-    matched: list[Commitment] = []
-    for item in candidates:
-        start, end = _window_bounds(item)
-        if args.due_from and (end is None or end < args.due_from):
-            continue
-        if args.due_until and (start is None or start > args.due_until):
-            continue
-        matched.append(item)
-
-    matched.sort(key=lambda item: deadline_boundary(item) or datetime(9999, 12, 31, 23, 59, 59))
-    total_matching = len(matched)
-    commitments = matched[: args.limit]
+    commitments, total_matching = await earliest_commitments(
+        session, statement, limit=args.limit, due_from=args.due_from, due_until=args.due_until,
+    )
     return {
         "deadlines": [
             {
@@ -530,7 +498,7 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
             }
             for item in commitments
         ],
-        "truncated": total_matching > len(commitments) or len(candidates) >= 2000,
+        "truncated": total_matching > len(commitments),
         "total_matching": total_matching,
     }
 

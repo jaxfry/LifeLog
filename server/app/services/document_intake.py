@@ -61,6 +61,11 @@ async def queue_document_interpretation(
             request_key=f"document-bundle:{capture.id}:{fingerprint([str(source.id) for source in documents])}")
         order = {str(identifier): index for index, (_, identifier) in enumerate(sources)}
         scope.source_refs = sorted(scope.source_refs, key=lambda ref: order[ref["id"]])
+        # The automatic first pass can recover explicit deadlines without a second
+        # provider request. An explicit retry always uses the normal interpreter.
+        if (len(documents) == len(sources) == 1 and documents[0].structure.get("chunks")
+                and all(c["locator"].get("parser") == "local_ocr" for c in documents[0].structure["chunks"])):
+            scope.source_refs = [{**ref, "local_ocr": True} for ref in scope.source_refs]
         session.add(scope)
         capture.classification = {**capture.classification, "reading": {
             "status": "pending" if scope.status != "resolved" else "completed", "scope_id": str(scope.id)}}

@@ -17,7 +17,12 @@ from app.models.planning import (
     WorkBreakdownItem,
     WorkSession,
 )
-from app.services.commitments import ensure_due_reminder, record_schedule_change
+from app.services.commitments import (
+    apply_deadline_default,
+    ensure_due_reminder,
+    outstanding_notifications,
+    record_schedule_change,
+)
 from app.services.planning import generate_plan, regenerate_current_plan
 
 router = APIRouter()
@@ -74,6 +79,41 @@ async def save_note_action_policy(
     session.add(profile)
     await session.commit()
     return {"mode": body.mode}
+
+
+class ReminderDefault(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preset: Literal["standard", "instructions", "previous_morning", "previous_evening", "same_morning"]
+    timezone: str = Field(default="UTC", max_length=80)
+
+
+@router.get("/commitments/reminder-default")
+async def get_reminder_default(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
+    return {"preset": profile.data.get("deadline_reminder", "standard") if profile else "standard"}
+
+
+@router.put("/commitments/reminder-default")
+async def set_reminder_default(
+    body: ReminderDefault, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from app.core.lifecycle_lock import lock_memory
+
+    try:
+        ZoneInfo(body.timezone)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid timezone") from exc
+    await lock_memory(session, user.id)
+    profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
+    profile = profile or PlanningProfile(owner_user_id=user.id, timezone=body.timezone)
+    profile.data = {**profile.data, "deadline_reminder": body.preset}
+    session.add(profile)
+    await session.commit()
+    return {"preset": body.preset}
 
 
 class CommitmentUpdate(BaseModel):
@@ -203,6 +243,7 @@ async def create_commitment(
     _validate_window(commitment)
     db_session.add(commitment)
     await db_session.flush()
+    await apply_deadline_default(db_session, commitment)
     await _sync_notification(db_session, commitment)
     await db_session.commit()
     await db_session.refresh(commitment)
@@ -268,6 +309,8 @@ async def update_commitment(
     await record_schedule_change(db_session, commitment, previous_due_at, previous_not_before,
                                  previous_due_date=previous_due_date)
     db_session.add(commitment)
+    if not previous_due_at and not previous_due_date:
+        await apply_deadline_default(db_session, commitment)
     await _sync_notification(db_session, commitment)
     await db_session.commit()
     await db_session.refresh(commitment)
@@ -310,6 +353,9 @@ async def update_commitment_reminder(
     for key in ("reminder_at", "reminder_lead_days", "reminder_lead_minutes", "reminder_local_hour", "reminder_quote"):
         data.pop(key, None)
 
+    data.pop("reminder_default", None)
+    data.pop("reminder_instruction_id", None)
+    data["reminder_disabled"] = body.clear
     if body.clear:
         data["explicit_reminder_requested"] = False
         commitment.data = data
@@ -317,7 +363,7 @@ async def update_commitment_reminder(
         db_session.add(commitment)
         await db_session.execute(
             sa_update(Notification)
-            .where(Notification.commitment_id == commitment.id, Notification.status == "pending")
+            .where(Notification.commitment_id == commitment.id, outstanding_notifications())
             .values(status="cancelled")
         )
         await db_session.commit()
@@ -516,6 +562,27 @@ async def list_notifications(
     ).scalars().all()
 
 
+@router.get("/notifications/schedule", response_model=list[Notification])
+async def device_schedule(
+    db_session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user),
+) -> list[Notification]:
+    """The next device queue, including future alerts previously handed to a phone."""
+    from sqlalchemy import or_
+
+    from app.services.notifications import cancel_suppressed_class_reminders
+
+    await cancel_suppressed_class_reminders(db_session, owner_user_id=current_user.id)
+    await db_session.commit()
+    active = select(Commitment.id).where(
+        Commitment.owner_user_id == current_user.id, Commitment.status.in_(["planned", "in_progress"]),
+    )
+    rows = await db_session.scalars(select(Notification).where(
+        Notification.owner_user_id == current_user.id, outstanding_notifications(),
+        or_(Notification.commitment_id.is_(None), Notification.commitment_id.in_(active)),
+    ).order_by(Notification.scheduled_for, Notification.id).limit(48))
+    return list(rows)
+
+
 @router.post("/notifications/{notification_id}/dismiss", response_model=Notification)
 async def dismiss_notification(
     notification_id: uuid.UUID,
@@ -599,10 +666,11 @@ async def put_planning_profile(
     profile = profile or PlanningProfile(owner_user_id=current_user.id, timezone=body.timezone)
     values = body.model_dump()
     values["data"] = {**profile.data, **body.data}
-    if "note_action_policy" in profile.data:
-        values["data"]["note_action_policy"] = profile.data["note_action_policy"]
-    else:
-        values["data"].pop("note_action_policy", None)
+    for controlled in ("note_action_policy", "deadline_reminder"):
+        if controlled in profile.data:
+            values["data"][controlled] = profile.data[controlled]
+        else:
+            values["data"].pop(controlled, None)
     for key, value in values.items():
         setattr(profile, key, value)
     profile.updated_at = _utcnow()

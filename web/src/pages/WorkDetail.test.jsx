@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import WorkDetail from './WorkDetail';
 import { personalAPI } from '../services/api';
 
-vi.mock('../services/api', () => ({ personalAPI: { activeFocus: vi.fn(), commitment: vi.fn(), breakdown: vi.fn(), workload: vi.fn(), progress: vi.fn(), outcome: vi.fn(), startFocus: vi.fn(), finishFocus: vi.fn() } }));
+vi.mock('../services/api', () => ({ personalAPI: { setReminder: vi.fn(), activeFocus: vi.fn(), commitment: vi.fn(), breakdown: vi.fn(), workload: vi.fn(), progress: vi.fn(), outcome: vi.fn(), startFocus: vi.fn(), finishFocus: vi.fn() } }));
 let record;
 afterEach(cleanup);
 beforeEach(() => {
@@ -29,6 +29,18 @@ function view() {
 }
 
 describe('Shared work without School setup', () => {
+  it('shows the origin of a reminder and clears it without changing the deadline timezone', async () => {
+    const user = userEvent.setup();
+    record.data.deadline_timezone = 'America/Vancouver';
+    personalAPI.workload.mockResolvedValue({ items: [{ id: 'task', reminder_at: '2027-01-01T17:00:00Z', reminder_default: 'instructions' }] });
+    personalAPI.setReminder.mockResolvedValue({ cleared: true });
+    view();
+    await screen.findByText(/From About Me/);
+    await user.click(screen.getByRole('button', { name: 'Off' }));
+    expect(personalAPI.setReminder).toHaveBeenCalledWith('task', { clear: true, deadline_timezone: 'America/Vancouver' });
+    await screen.findByText('Pending reminder cleared.');
+  });
+
   it('shows a date without inventing a clock time and separates preparation from submission', async () => {
     const user = userEvent.setup(); view();
     await screen.findByRole('heading', { name: 'Scholarship profile' });

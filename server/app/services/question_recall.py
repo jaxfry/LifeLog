@@ -5,13 +5,14 @@ ranges against current sources. Neither operation runs a model or infers a link.
 """
 
 import hashlib
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.lifecycle_lock import lock_memory
@@ -109,7 +110,7 @@ async def selected_file_passage(
     if not source or source.kind != "file":
         return None
     page = source.span.page_number
-    return {"source_type": "evidence_span", "source_id": str(identifier),
+    return {"source_type": "evidence_span", "source_id": str(identifier), "capture_id": str(source.capture),
             "title": f"Document · p. {page}" if page else "File passage",
             "content": source.span.text[:4096], "occurred_at": source.occurred.isoformat()}
 
@@ -147,11 +148,31 @@ async def recall_context(
             if span_id and item.get("quote"):
                 item["span_id"] = str(span_id)
                 disclosed.setdefault(span_id, []).append(item["quote"])
-    rows = await session.scalars(_query(owner, area).where(
-        QuestionEvidence.answer_span_id.is_(None),
-    ).order_by(QuestionEvidence.created_at.desc()).limit(16))
+    # Keep recent questions and reserve room for older, distinct topics.
+    # Repeated templates (e.g. many numbered items) should not crowd out
+    # an unrelated question. Only the reader may decide what answers it.
+    rows = (await session.execute(_query(owner, area).join(
+        EvidenceSpan, EvidenceSpan.id == QuestionEvidence.question_span_id,
+    ).join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id).where(
+        QuestionEvidence.answer_span_id.is_(None), EvidenceDocument.owner_user_id == owner,
+        EvidenceDocument.is_superseded == False,
+    ).add_columns(func.substr(EvidenceSpan.text, QuestionEvidence.question_start + 1,
+                              QuestionEvidence.question_end - QuestionEvidence.question_start)).order_by(
+        QuestionEvidence.created_at.desc(), QuestionEvidence.id,
+    ).limit(96))).all()
+    diverse, repeated = [], []
+    patterns: set[str] = set()
+    for row, phrase in rows:
+        pattern = re.sub(r"\d+", "#", " ".join(phrase.casefold().split()))
+        (repeated if pattern in patterns else diverse).append(row)
+        patterns.add(pattern)
+    # Order within each group stays chronological (newest first).
+    candidates = [*diverse[:12], *sorted([*diverse[12:], *repeated], key=lambda q: q.created_at, reverse=True)]
     questions = []
-    for row in rows:
+    remaining = 3000
+    for row in candidates[:32]:
+        if row.question_end - row.question_start > remaining:
+            continue
         source = await _source(session, owner, area, row.question_span_id)
         if not source or not source.authored or source.capture != row.question_id:
             continue
@@ -161,7 +182,8 @@ async def recall_context(
         questions.append({"span_id": str(source.span.id), "quote": text, "asked_at": source.occurred.isoformat()})
         disclosed.setdefault(source.span.id, []).append(text)
         dependencies.add(("evidence_span", source.span.id))
-        if sum(len(q["quote"]) for q in questions) >= 3000:
+        remaining -= len(text)
+        if len(questions) == 16 or remaining <= 0:
             break
     return questions
 

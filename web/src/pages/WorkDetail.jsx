@@ -26,7 +26,7 @@ export default function WorkDetail() {
   const start = useMutation({ mutationFn: () => personalAPI.startFocus({ commitment_id: id, planned_minutes: minutes }), onSuccess: (value) => { setFocus(value); client.setQueryData(['active-focus'], value); } });
   const finish = useMutation({ mutationFn: () => personalAPI.finishFocus(focus.id, { status: 'completed' }), onSuccess: () => { setFocus(null); client.setQueryData(['active-focus'], null); invalidate(); } });
   const reminder = useMutation({
-    mutationFn: (payload) => personalAPI.setReminder(id, { ...payload, deadline_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+    mutationFn: (payload) => personalAPI.setReminder(id, { ...payload, deadline_timezone: detail.data?.data?.deadline_timezone || Intl.DateTimeFormat().resolvedOptions().timeZone }),
     onSuccess: invalidate,
   });
   const addStep = useMutation({
@@ -56,7 +56,10 @@ export default function WorkDetail() {
     {!closed && (record.due_at || record.data?.due_date) && <section className="rounded-2xl border border-stone-200 bg-white p-5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-semibold text-stone-900">Reminder</h2>
-        {record.data?.reminder_quote && <span className="text-xs text-teal-800">{record.data.reminder_quote}</span>}
+        {current?.reminder_at ?
+          <span className="text-sm text-teal-800">{formatDate(current.reminder_at, 'MMM d, yyyy · p')}{current.reminder_default === 'instructions' ? ' · From About Me' : current.reminder_default ? ' · From your settings' : ''}</span>
+          : current?.reminder_disabled ? <span className="text-sm text-stone-500">Off</span>
+          : current ? <span className="text-sm text-stone-500">No upcoming reminder</span> : null}
       </div>
       <div className="flex flex-wrap gap-2">
         {[

@@ -527,7 +527,7 @@ async def _create_commitment(
     from datetime import date as date_type
 
     from app.models.files import Commitment
-    from app.services.commitments import ensure_due_reminder
+    from app.services.commitments import apply_deadline_default, ensure_due_reminder
     from app.services.context import get_owned_area, link_target
     from app.services.planning import regenerate_current_plan
 
@@ -573,6 +573,7 @@ async def _create_commitment(
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Life Area not found")
         await link_target(session, area_id, "commitment", record.id, source="proposed_action")
+    await apply_deadline_default(session, record)
     await ensure_due_reminder(session, record)
     await regenerate_current_plan(session, owner_user_id)
 
@@ -608,6 +609,9 @@ async def _set_reminder(
         "reminder_quote",
     ):
         data.pop(key, None)
+    data.pop("reminder_disabled", None)
+    data.pop("reminder_default", None)
+    data.pop("reminder_instruction_id", None)
     data.update(reminder_fields)
     data["explicit_reminder_requested"] = True
     data["user_confirmed"] = True

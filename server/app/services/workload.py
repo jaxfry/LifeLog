@@ -10,9 +10,9 @@ from sqlmodel import select
 
 from app.core.utils.intervals import naive_utc
 from app.models.context import ReviewItem
-from app.models.files import Commitment, CommitmentProgress, PlanBlock
+from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
 from app.models.planning import AvailabilityWindow, PlanningProfile, WorkBreakdownItem
-from app.services.commitments import can_keep_as_memory, deadline_boundary
+from app.services.commitments import can_keep_as_memory, deadline_boundary, earliest_commitments
 from app.services.context import get_owned_area, scoped_target_ids
 from app.services.planning_inputs import collect_inputs
 
@@ -32,15 +32,21 @@ async def current_workload(
             raise ValueError("Unknown Life Area")
         visible = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="commitment")
         statement = statement.where(Commitment.id.in_(visible))
-    rows = list((await session.execute(statement.order_by(Commitment.due_at.asc().nulls_last(),
-                                                        Commitment.created_at, Commitment.id).limit(501))).scalars())
-    truncated = len(rows) > 500
-    rows = rows[:500]
+    rows, count = await earliest_commitments(session, statement, limit=500)
+    truncated = count > len(rows)
     from app.services.context import target_visible
 
     rows = [record for record in rows if await target_visible(
         session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
     )]
+    from app.services.commitments import outstanding_notifications
+
+    scheduled = dict((await session.execute(select(
+        Notification.commitment_id, func.min(Notification.scheduled_for),
+    ).where(
+        Notification.owner_user_id == owner_user_id, Notification.commitment_id.in_([row.id for row in rows]),
+        Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]), outstanding_notifications(),
+    ).group_by(Notification.commitment_id))).all())
     contributed = await collect_inputs(
         session, owner_user_id, current, current + timedelta(hours=4), area_id
     )
@@ -117,6 +123,9 @@ async def current_workload(
                 "source_verified": bool(data.get("source_verified")),
                 "user_confirmed": bool(data.get("user_confirmed") or data.get("confirmed_via")),
                 "due_at": record.due_at.isoformat() if record.due_at else None,
+                "reminder_at": scheduled[record.id].isoformat() + "Z" if record.id in scheduled else None,
+                "reminder_default": data.get("reminder_default"),
+                "reminder_disabled": bool(data.get("reminder_disabled")),
                 "due_date": data.get("due_date"), "deadline_timezone": data.get("deadline_timezone"),
                 "fulfillment_action": data.get("fulfillment_action"),
                 "date_precision": data.get("date_precision", "specified" if record.due_at else "unknown"),

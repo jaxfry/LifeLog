@@ -184,11 +184,13 @@ async def _detail(session: AsyncSession, capture: Capture) -> CaptureDetail:
         .scalars()
         .all()
     )
-    from app.services.capture_progress import interpretation_progress
+    from app.services.capture_progress import interpretation_progress, pending_obligations
 
     progress = await interpretation_progress(session, [capture])
+    pending = await pending_obligations(session, [capture])
     return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs),
-                         processing=processing_summary(capture, list(jobs), progress.get(capture.id)))
+                         processing=processing_summary(capture, list(jobs), progress.get(capture.id),
+                                                       pending_review=capture.id in pending))
 
 
 async def _enqueue_file(request: Request, file_id: uuid.UUID) -> None:
@@ -558,7 +560,9 @@ async def create_capture(
     return detail
 
 
-def processing_summary(capture: Capture, jobs: list[ProcessingJob], interpretation: dict | None = None) -> dict:
+def processing_summary(
+    capture: Capture, jobs: list[ProcessingJob], interpretation: dict | None = None, *, pending_review: bool = False,
+) -> dict:
     """Original preservation is distinct from optional understanding and actions."""
     def stage(name: str) -> str:
         matching = [job for job in jobs if job.stage == name]
@@ -596,7 +600,7 @@ def processing_summary(capture: Capture, jobs: list[ProcessingJob], interpretati
         actions = "unavailable"
     if result.get("status") == "disabled":
         actions = "disabled"
-    elif result.get("review_required"):
+    elif pending_review or result.get("review_required"):
         actions = "needs_review"
     if (capture.privacy or {}).get("process") is False or (capture.privacy or {}).get("excluded"):
         reading, actions = "disabled", "disabled"
@@ -619,12 +623,13 @@ async def list_captures(
     jobs = list((await session.execute(select(ProcessingJob).where(
         ProcessingJob.capture_id.in_([capture.id for capture in captures]),
     ))).scalars()) if captures else []
-    from app.services.capture_progress import interpretation_progress
+    from app.services.capture_progress import interpretation_progress, pending_obligations
 
     progress = await interpretation_progress(session, captures)
+    pending = await pending_obligations(session, captures)
     return [{**capture.model_dump(), "processing": processing_summary(
         capture, [job for job in jobs if job.capture_id == capture.id],
-        progress.get(capture.id),
+        progress.get(capture.id), pending_review=capture.id in pending,
     )} for capture in captures]
 
 

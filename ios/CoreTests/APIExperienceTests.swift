@@ -37,6 +37,47 @@ struct APIExperienceTests {
         return (configuration, URLSession(configuration: settings))
     }
 
+    @Test func test_reconcileOnlyFutureAlertsAfterSuccessfulSync() {
+        let now = Date(timeIntervalSince1970: 1000)
+        let alert = ScheduledAlert(id: "camera", scope: "me", scheduledAt: 1100,
+                                   title: "Return camera", body: "", link: nil)
+        expect(!alert.shouldRemove(scope: "me", retained: nil, now: now))
+        expect(!alert.shouldRemove(scope: "me", retained: ["camera"], now: now))
+        expect(alert.shouldRemove(scope: "me", retained: [], now: now))
+        expect(alert.shouldRemove(scope: nil, retained: nil, now: now))
+        expect(alert.shouldRemove(scope: "someone else", retained: nil, now: now))
+        expect(!alert.shouldRemove(scope: "me", retained: [], now: now.addingTimeInterval(101)))
+    }
+
+    @Test func test_reminderSettingsAndFutureHandoff() async throws {
+        let (configuration, session) = makeClient { request in
+            assertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-account-token")
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/api/v1/notifications/schedule"):
+                return (200, Data(#"[{"id":"21C2A35E-8E97-41BD-9B8B-9E9CB35B4087","kind":"commitment_due","title":"Return camera","scheduled_for":"2027-01-02T03:00:00","status":"delivered"}]"#.utf8))
+            case ("GET", "/api/v1/commitments/reminder-default"):
+                return (200, Data(#"{"preset":"instructions"}"#.utf8))
+            case ("PUT", "/api/v1/commitments/reminder-default"), ("PATCH", "/api/v1/commitments/21C2A35E-8E97-41BD-9B8B-9E9CB35B4087/reminder"):
+                return (200, Data("{}".utf8))
+            default: return (404, Data())
+            }
+        }
+        defer { session.invalidateAndCancel() }
+        let api = LifeLogAPI(configuration: configuration, session: session)
+        let settings = try await api.reminderSettings()
+        assertEqual(settings.preset.rawValue, "instructions")
+        try await api.saveReminderSettings(.previousEvening)
+        let queue = try await api.deviceSchedule()
+        let first = try require(queue.first)
+        assertEqual(first.status, "delivered")
+        try await api.setReminder(first.id, preset: nil, timezone: "America/Vancouver")
+        let change = ReminderChange(preset: .previousEvening, timezone: "America/Vancouver")
+        assertEqual(change.reminder_lead_days, 1)
+        assertEqual(change.reminder_local_hour, 19)
+        let clear = ReminderChange(preset: nil, timezone: "UTC")
+        expect(clear.clear && clear.reminder_lead_days == nil)
+    }
+
     @Test func test_captureUsesAccountAndDeviceAuthWithoutLosingTimestampPrecision() async throws {
         let (configuration, session) = makeClient { request in
             assertEqual(request.url?.path, "/api/v1/captures")
@@ -49,6 +90,35 @@ struct APIExperienceTests {
         let values = try await LifeLogAPI(configuration: configuration, session: session).savedCaptures()
         assertEqual(values.count, 1)
         assertEqual(values[0].stage, .processing)
+    }
+
+    @Test func test_photoReceiptOpensOnlyItsOwnDecisionsAndCanRetry() async throws {
+        let id = UUID()
+        let (configuration, session) = makeClient { request in
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/api/v1/captures/\(id)"):
+                return (200, Data("""
+                {"capture":{"id":"\(id)","kind":"photo","captured_at":"2026-10-20T17:45:00","created_at":"2026-10-20T17:45:00",
+                "status":"processing","privacy":{},"classification":{}},"artifacts":[],
+                "processing":{"actions":"needs_review","understanding":"completed"}}
+                """.utf8))
+            case ("GET", "/api/v1/inbox"):
+                assertEqual(request.url?.query, "status=pending&capture_id=\(id)")
+                return (200, Data("[]".utf8))
+            case ("POST", "/api/v1/captures/\(id)/retry"):
+                return (200, Data("{}".utf8))
+            default: return (404, Data())
+            }
+        }
+        defer { session.invalidateAndCancel() }
+        let api = LifeLogAPI(configuration: configuration, session: session)
+        let detail = try await api.savedCapture(id)
+        assertEqual(detail.capture.stage, .review)
+        let citation = WireValue.object(["source_type": .string("evidence_span"), "source_id": .string(UUID().uuidString),
+                                         "capture_id": .string(id.uuidString), "occurred_at": .string("2026-10-20T17:45:00")])
+        assertEqual(citation.originalCard?.serverID, id)
+        _ = try await api.pendingReviews(captureID: id)
+        try await api.retryProcessing(id)
     }
 
     @Test func test_questionLinksPairOriginalsAndSendOnlyTheDecision() async throws {

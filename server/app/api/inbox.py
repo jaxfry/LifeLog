@@ -26,10 +26,13 @@ class ReviewDecision(BaseModel):
 async def list_inbox(
     status: Literal["pending", "accepted", "rejected", "dismissed"] | None = "pending",
     limit: int = Query(default=100, ge=1, le=500),
+    capture_id: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[ReviewItem]:
     statement = select(ReviewItem).where(ReviewItem.user_id == user.id)
+    if capture_id is not None:
+        statement = statement.where(ReviewItem.capture_id == capture_id)
     if status is not None:
         statement = statement.where(ReviewItem.status == status)
     return list(

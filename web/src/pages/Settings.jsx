@@ -85,6 +85,13 @@ const Settings = () => {
   });
 
   const actionPolicy = useQuery({ queryKey: ['note-action-policy'], queryFn: personalAPI.actionPolicy });
+  const reminderDefault = useQuery({
+    queryKey: ['reminder-default'], queryFn: personalAPI.reminderDefault, enabled: activeTab === 'attention',
+  });
+  const saveDefault = useMutation({
+    mutationFn: personalAPI.saveReminderDefault,
+    onSuccess: (result) => queryClient.setQueryData(['reminder-default'], result),
+  });
   const actionMutation = useMutation({ mutationFn: personalAPI.saveActionPolicy,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['note-action-policy'] }) });
   const attentionMutation = useMutation({
@@ -297,6 +304,23 @@ const Settings = () => {
               <select id="note-action-policy" className="input-field max-w-2xl mt-2 mb-3" value={actionPolicy.data?.mode || 'automatic'} disabled={actionPolicy.isLoading || actionMutation.isPending} onChange={(event) => actionMutation.mutate(event.target.value)}><option value="automatic">Track clear tasks automatically</option><option value="review">Ask me to confirm in Inbox first</option><option value="off">Keep notes as memories only</option></select>
               <p className="text-sm text-stone-500 mb-6">Clear tasks appear in Things to do while rough ideas stay in your memories. LifeLog never sends messages or acts externally without you.</p>
               {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this setting. Please try again.</p>}
+              <div className="mb-7">
+                <label htmlFor="deadline-default" className="text-sm font-medium text-stone-700">Remind me about new deadlines</label>
+                <select id="deadline-default" className="input-field max-w-2xl mt-2 mb-2" value={reminderDefault.data?.preset || 'standard'}
+                  disabled={!reminderDefault.data || saveDefault.isPending} onChange={(event) => saveDefault.mutate(event.target.value)}>
+                  <option value="standard">Use normal timing</option>
+                  <option value="instructions">Follow matching instructions in About Me</option>
+                  <option value="previous_morning">Day before at 9 AM</option>
+                  <option value="previous_evening">Evening before at 7 PM</option>
+                  <option value="same_morning">Due day at 9 AM</option>
+                </select>
+                <p className="text-sm text-stone-500">Applies to new deadlines from notes and confirmed photos in the deadline’s time zone. Normal timing keeps automatically tracked notes quiet. Existing reminders keep their settings.</p>
+                {reminderDefault.data?.preset === 'instructions' && <p className="text-sm text-teal-900 mt-3">
+                  In <Link className="underline" to="/about-me">About Me</Link>, add a global instruction like “Whenever I borrow something, remind me the day before.” LifeLog checks new dated obligations in your notes. It can miss a match. Check the reminder on the task.
+                </p>}
+                {(saveDefault.error || reminderDefault.error) && <p role="alert" className="text-sm text-rose-700">Couldn’t sync your reminder setting.</p>}
+                {saveDefault.isSuccess && <p role="status" className="text-sm text-teal-800">Saved for new deadlines.</p>}
+              </div>
               <h2 className="text-xl font-semibold text-stone-900 mb-2">Quiet hours &amp; proactive nudges</h2>
               <p className="text-stone-600 mb-6">
                 Choose when LifeLog or connected apps like Solace may surface new discoveries.
@@ -395,10 +419,10 @@ const Settings = () => {
             <div className="space-y-6">
               <div className="flex flex-wrap gap-2 border-b border-stone-200 pb-4">
                 {[
-                  { id: 'health', label: 'System Health', icon: Activity },
-                  { id: 'scheduler', label: 'Scheduler', icon: Clock },
-                  { id: 'config', label: 'Configuration', icon: SettingsIcon },
-                ].map(({ id, label, icon: SubIcon }) => (
+                  { id: 'health', label: 'System Health', icon: <Activity size={15} /> },
+                  { id: 'scheduler', label: 'Scheduler', icon: <Clock size={15} /> },
+                  { id: 'config', label: 'Configuration', icon: <SettingsIcon size={15} /> },
+                ].map(({ id, label, icon }) => (
                   <button
                     key={id}
                     type="button"
@@ -409,7 +433,7 @@ const Settings = () => {
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                     }`}
                   >
-                    <SubIcon size={15} />
+                    {icon}
                     {label}
                   </button>
                 ))}

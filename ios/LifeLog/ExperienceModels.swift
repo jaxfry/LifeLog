@@ -127,7 +127,7 @@ struct SavedCapture: Decodable, Identifiable, Sendable {
         if privacy["excluded"].bool == true || privacy["process"].bool == false || status == "cancelled" { return .excluded }
         if status == "failed" { return .failed }
         if status == "awaiting_review" || processing?["actions"].string == "needs_review" { return .review }
-        if status == "partially_ready" { return .incomplete }
+        if status == "partially_ready" || ["incomplete", "completed_partially", "unavailable"].contains(processing?["understanding"].string ?? "") { return .incomplete }
         if processing?["understanding"].string == "completed" { return .interpreted }
         if processing?["understanding"].string == "failed" { return .failed }
         if status == "processing" || processing?["understanding"].string == "running" { return .processing }
@@ -156,6 +156,17 @@ struct ExtractedPassage: Decodable, Identifiable, Sendable {
     let content: String
     let contentType: String
     enum CodingKeys: String, CodingKey { case id, content; case contentType = "content_type" }
+}
+
+extension WireValue {
+    var originalCard: MemoryCard? {
+        guard let kind = self["source_type"].string, ["capture", "evidence_span"].contains(kind),
+              let id = self[kind == "capture" ? "source_id" : "capture_id"].string.flatMap(UUID.init(uuidString:)),
+              let date = self["occurred_at"].string.flatMap(LifeLogDates.parse) else { return nil }
+        return MemoryCard(id: "server:\(id)", title: self["title"].string ?? "Original", text: nil,
+                          kind: kind == "capture" ? "note" : "file", date: date, stage: .uploaded,
+                          serverID: id, artifact: nil)
+    }
 }
 
 struct MemoryCard: Identifiable, Sendable {
@@ -279,6 +290,9 @@ struct LifeCommitment: Decodable, Identifiable, Sendable {
     let dueAt: Date?
     let dueDate: String?
     let deadlineTimezone: String?
+    let reminderAt: Date?
+    let reminderDefault: String?
+    let reminderDisabled: Bool?
     let isOverdue: Bool
     let blockers: [String]
     let canKeepAsMemory: Bool?
@@ -288,6 +302,7 @@ struct LifeCommitment: Decodable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, title, status, blockers
         case dueAt = "due_at", dueDate = "due_date", deadlineTimezone = "deadline_timezone", isOverdue = "is_overdue"
+        case reminderAt = "reminder_at", reminderDefault = "reminder_default", reminderDisabled = "reminder_disabled"
         case canKeepAsMemory = "can_keep_as_memory"
         case sourceCaptureIDs = "source_capture_ids", fulfillmentAction = "fulfillment_action", fulfillmentPending = "fulfillment_pending"
     }
@@ -482,5 +497,70 @@ extension ClientConfiguration {
         value += String(repeating: "=", count: (4 - value.count % 4) % 4)
         guard let data = Data(base64Encoded: value) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+}
+
+
+/// The server acknowledges handoff before the OS fires the alert. An immediate
+/// alarm must survive a second refresh in the interval between those two events.
+struct ScheduledAlert {
+    let id: String
+    let scope: String?
+    let scheduledAt: TimeInterval?
+    let title: String
+    let body: String
+    let link: String?
+
+    func matches(_ item: LifeLogNotification, scope current: String) -> Bool {
+        scope == current && id == item.id.uuidString && scheduledAt == item.scheduledFor.timeIntervalSince1970
+            && title == item.title && body == (item.body ?? "") && link == (item.deepLink ?? "lifelog://today")
+    }
+
+    func shouldRemove(scope current: String?, retained: Set<String>?, now: Date) -> Bool {
+        guard let current, scope == nil || current == scope else { return true }
+        guard let retained, !retained.contains(id) else { return false }
+        return scheduledAt.map { $0 > now.timeIntervalSince1970 } ?? true
+    }
+}
+
+enum DeadlinePreset: String, Codable, CaseIterable, Identifiable {
+    case standard
+    case instructions
+    case previousMorning = "previous_morning"
+    case previousEvening = "previous_evening"
+    case sameMorning = "same_morning"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .standard: "Use normal timing"
+        case .instructions: "Follow About Me"
+        case .previousMorning: "Day before at 9 AM"
+        case .previousEvening: "Evening before at 7 PM"
+        case .sameMorning: "Due day at 9 AM"
+        }
+    }
+}
+
+struct ReminderSettings: Codable {
+    let preset: DeadlinePreset
+    var timezone: String?
+}
+
+struct ReminderChange: Encodable {
+    let clear: Bool
+    let reminder_lead_days: Int?
+    let reminder_local_hour: Int?
+    let deadline_timezone: String
+
+    init(preset: DeadlinePreset?, timezone: String) {
+        clear = preset == nil
+        deadline_timezone = timezone
+        switch preset {
+        case .previousMorning: reminder_lead_days = 1; reminder_local_hour = 9
+        case .previousEvening: reminder_lead_days = 1; reminder_local_hour = 19
+        case .sameMorning: reminder_lead_days = 0; reminder_local_hour = 9
+        default: reminder_lead_days = nil; reminder_local_hour = nil
+        }
     }
 }

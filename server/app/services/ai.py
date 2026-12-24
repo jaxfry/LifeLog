@@ -283,7 +283,15 @@ async def call_llm(
             logger.warning("Provider %s failed: %s", model, exc)
             continue
 
-    raise RuntimeError(f"All LLM providers failed. Last error: {last_error}") from last_error
+    raise ModelProvidersUnavailable(f"All LLM providers failed. Last error: {last_error}") from last_error
+
+
+class ModelProvidersUnavailable(RuntimeError):
+    """No configured generation provider returned usable output."""
+
+
+class DailyBudgetReached(RuntimeError):
+    """Optional model work must stop, but permitted local reads remain available."""
 
 
 async def ensure_ai_budget(
@@ -308,7 +316,7 @@ async def ensure_ai_budget(
         )
     )
     if float(spent or 0.0) >= settings.AI_DAILY_BUDGET_USD:
-        raise RuntimeError("Daily AI budget reached; preserved data remains available")
+        raise DailyBudgetReached("Daily AI budget reached; preserved data remains available")
 
 
 async def transcribe_audio(

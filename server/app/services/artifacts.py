@@ -23,7 +23,7 @@ from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryPro
 from app.models.kernel import Entity, Relation
 from app.models.planning import PlanningProfile
 from app.services import capture_hooks
-from app.services.ai import call_llm
+from app.services.ai import DailyBudgetReached, ModelProvidersUnavailable, call_llm
 from app.services.claims import (
     link_claim_projection,
     mark_mention_resolved,
@@ -40,7 +40,7 @@ from app.services.inbox import upsert_review_item
 from app.services.jobs import complete_job, fail_job, refresh_capture_status, skip_job, start_job
 from app.services.kernel import create_entity, create_relation, get_current_entity_by_name
 from app.services.media import extract_pdf_layout, transcribe_media
-from app.services.model_router import ModelRole
+from app.services.model_router import ModelConfigurationError, ModelRole
 from app.services.reconciliation import reconcile_claim
 from app.services.retrieval import upsert_search_document
 
@@ -748,7 +748,16 @@ async def extract_content(
         image_data = _process_image(file_path)
         if image_data is None:
             raise ValueError("image could not be decoded")
-        result = await _ocr_image(session, image_data, "image/jpeg", filename, source_file_id, describe=True)
+        try:
+            result = await _ocr_image(session, image_data, "image/jpeg", filename, source_file_id, describe=True)
+        except (DailyBudgetReached, ModelConfigurationError, ModelProvidersUnavailable):
+            from app.services.local_ocr import recognize_text
+
+            recovered = await recognize_text(base64.b64decode(image_data))
+            if not recovered:
+                raise
+            return [(recovered, "ocr", {"page": 1, "parser": "local_ocr", "quality_state": _ocr_quality(recovered),
+                                         "requires_review": True})]
         if result.lstrip().startswith("{"):
             description = _parse_model_json(result, ImageReading)
         else:

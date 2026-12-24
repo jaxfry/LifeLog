@@ -18,11 +18,13 @@ async def cancel_suppressed_class_reminders(
     session: AsyncSession, *, owner_user_id: uuid.UUID | None = None,
 ) -> None:
     """Opt-out applies to already queued prompts as well as future scheduling."""
+    from app.services.commitments import outstanding_notifications
+
     opted_in = select(PlanningProfile.owner_user_id).where(
         PlanningProfile.data["class_capture_reminders"].as_boolean() == True,
     )
     statement = update(Notification).where(
-        Notification.kind == "class_recording_suggestion", Notification.status == "pending",
+        Notification.kind == "class_recording_suggestion", outstanding_notifications(),
         Notification.owner_user_id.notin_(opted_in),
     )
     if owner_user_id is not None:

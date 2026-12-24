@@ -17,6 +17,9 @@ struct SavedMemoryView: View {
     @State private var operation: String?
     @State private var confirm = false
     @State private var busy = false
+    @State private var confirmRetry = false
+    @State private var reviewing = false
+    @State private var retryNotice: String?
     private var stage: MemoryStage { detail?.capture.stage ?? item.stage }
     private var mutedFromBrief: Bool { detail?.capture.privacy["suppress_from_brief"].bool == true }
     var body: some View {
@@ -26,6 +29,9 @@ struct SavedMemoryView: View {
                 Text(detail?.capture.title ?? item.title).font(.largeTitle.bold())
                 Text(item.date.formatted(date: .long, time: .shortened)).font(.subheadline).foregroundStyle(.secondary)
                 StageLabel(stage: stage)
+                if stage == .review && life.signedIn && item.serverID != nil {
+                    Button("Review suggestions") { reviewing = true }.buttonStyle(.borderedProminent)
+                }
                 if mutedFromBrief {
                     Label("Hidden from summaries & apps (still searchable)", systemImage: "bell.slash")
                         .font(.caption).foregroundStyle(.orange)
@@ -76,6 +82,14 @@ struct SavedMemoryView: View {
                 if loading || busy { ProgressView().frame(maxWidth: .infinity) }
                 if let error { ExperienceError(message: error) { Task { await load() } } }
                 if item.serverID != nil {
+                    if let status = detail?.processing["understanding"].string, ["failed", "incomplete"].contains(status) {
+                        if detail?.processing["understanding_reason"].string == "provider_billing" {
+                            Text("The model provider declined the request. Check billing before retrying.")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
+                        Button("Retry processing") { confirmRetry = true }.disabled(busy || loading)
+                    }
+                    if let retryNotice { Text(retryNotice).font(.footnote).foregroundStyle(.secondary) }
                     Button("Refresh processing") { Task { await load() } }.disabled(loading)
                     Menu("Privacy & original files", systemImage: "hand.raised") {
                         Button(mutedFromBrief ? "Show in summaries & apps" : "Hide from summaries & apps") {
@@ -93,6 +107,10 @@ struct SavedMemoryView: View {
             }.padding(20)
         }.sheet(item: $exportItem) { CaptureExportSheet(item: $0) }
             .lifeLogPage("Saved memory").background(Color.secondary.opacity(0.06))
+            .sheet(isPresented: $reviewing, onDismiss: { Task { await load() } }) { InboxView(captureID: item.serverID) }
+            .confirmationDialog("Try processing the saved original again?", isPresented: $confirmRetry, titleVisibility: .visible) {
+                Button("Retry processing") { Task { await retry() } }
+            } message: { Text("This can use your model credits. Your original stays saved.") }
             .quickLookPreview($preview)
             .task(id: item.serverID) { await load() }
             .onDisappear { player?.pause(); for url in temporaryFiles { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) } }
@@ -110,12 +128,23 @@ struct SavedMemoryView: View {
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
         }
     }
+    private func retry() async {
+        guard let id = item.serverID else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await life.api.retryProcessing(id)
+            retryNotice = "Retry requested. Refresh to check progress."
+            await load()
+        } catch { self.error = error.localizedDescription }
+    }
     private func load() async {
         guard let id = item.serverID else { return }
         loading = true; error = nil
         defer { loading = false }
         do {
             detail = try await life.api.savedCapture(id)
+            if [.interpreted, .review].contains(stage) { retryNotice = nil }
             if life.signedIn {
                 var extracted: [ExtractedPassage] = []
                 for file in detail?.artifacts ?? [] { extracted += try await life.api.filePassages(file.id) }

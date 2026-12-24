@@ -13,6 +13,9 @@ struct SettingsView: View {
     @State private var exportingAccount = false
     @State private var exportedAccount: ExportedCapture?
     @State private var exportError: String?
+    @State private var preset: DeadlinePreset?
+    @State private var savingPreset = false
+    @State private var presetError: String?
     var body: some View {
         NavigationStack {
             Form {
@@ -41,6 +44,43 @@ struct SettingsView: View {
                         if let exportError { Text(exportError).font(.caption).foregroundStyle(.orange) }
                     }
                     Toggle("Upload using mobile data", isOn: $store.configuration.uploadOnCellular)
+                }
+                if life.signedIn {
+                    Section {
+                        Menu {
+                            ForEach(DeadlinePreset.allCases) { option in
+                                Button(option.label) {
+                                    Task {
+                                        savingPreset = true
+                                        defer { savingPreset = false }
+                                        do {
+                                            try await life.api.saveReminderSettings(option)
+                                            preset = option
+                                            presetError = nil
+                                        } catch { presetError = error.localizedDescription }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label("New deadlines", systemImage: "bell")
+                                Spacer()
+                                Text(preset?.label ?? "Choose").font(.subheadline)
+                            }
+                        }.disabled(savingPreset)
+                        if preset == .instructions {
+                            Text("In About Me, add an instruction like “Whenever I borrow something, remind me the day before.” LifeLog looks for matches in dated notes. Check the task to see if it matched.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if let message = presetError ?? model.reminderWarning {
+                            Text(message).font(.footnote).foregroundStyle(.orange)
+                        }
+                    } footer: {
+                        Text("Choose when to remind you about new deadlines from notes and confirmed photos. Normal timing keeps automatically tracked notes quiet. Existing items keep their settings.")
+                    }.task(id: life.connectionID) {
+                        do { preset = try await life.api.reminderSettings().preset }
+                        catch { presetError = error.localizedDescription }
+                    }
                 }
                 if let day = life.day {
                     Section {

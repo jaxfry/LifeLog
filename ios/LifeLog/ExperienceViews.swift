@@ -78,6 +78,12 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .lifeLogDeepLink)) {
             if let url = $0.object as? URL { model.openDeepLink(url) }
         }
+        .sheet(item: $model.linkedCommitment) { item in
+            NavigationStack {
+                CommitmentDetailView(commitment: item)
+                    .toolbar { Button("Done") { model.linkedCommitment = nil } }
+            }
+        }
         .sheet(isPresented: $model.showingSettings) { SettingsView() }
         .sheet(isPresented: $model.showingSchool) { SchoolMobileView().preferredColorScheme(.dark).presentationDragIndicator(.visible) }
         .sheet(isPresented: $model.showingQueue) { QueueView() }
@@ -96,7 +102,11 @@ struct RootView: View {
             get: { model.lastCaptureError != nil }, set: { if !$0 { model.lastCaptureError = nil } })) {
                 Button("OK") { model.lastCaptureError = nil }
             } message: { Text(model.lastCaptureError ?? "Please try again.") }
+        .onChange(of: life.lastRefreshed) { _, _ in
+            Task { await model.deliverPendingNotifications() }
+        }
         .task(id: life.connectionID) {
+            if !life.signedIn { await model.deliverPendingNotifications() }
             await life.refresh()
             await model.refreshSnapshot()
             await model.syncEngine.syncNow()
@@ -538,6 +548,9 @@ struct CommitmentDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text(commitment.title).font(.largeTitle.bold())
                 Label(commitment.deadline, systemImage: "calendar").foregroundStyle(.secondary)
+                if commitment.dueAt != nil || commitment.dueDate != nil {
+                    DeadlineReminderView(original: commitment)
+                }
                 if commitment.fulfillmentPending {
                     Text("The work is finished. Sending, submitting or delivering it is still a separate step.").memoryPaper()
                 }
@@ -600,7 +613,56 @@ struct CommitmentDetailView: View {
     }
 }
 
+private struct DeadlineReminderView: View {
+    let original: LifeCommitment
+    @EnvironmentObject private var life: LifeLogExperience
+    @EnvironmentObject private var model: AppModel
+    @State private var saving = false
+    @State private var error: String?
+    private var item: LifeCommitment { life.work.first { $0.id == original.id } ?? original }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Reminder", systemImage: "bell").font(.headline)
+                Spacer()
+                Menu {
+                    ForEach(DeadlinePreset.allCases.filter { $0 != .standard && $0 != .instructions }) { option in
+                        Button(option.label) { Task { await save(option) } }
+                    }
+                    Button("Turn off", role: .destructive) { Task { await save(nil) } }
+                } label: { Text(saving ? "Saving…" : "Change") }.disabled(saving)
+            }
+            if let date = item.reminderAt {
+                Text(date.formatted(date: .abbreviated, time: .shortened))
+                if item.reminderDefault != nil {
+                    Text(item.reminderDefault == "instructions" ? "From About Me" : "From your deadline settings").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(item.reminderDisabled == true ? "Off" : "No upcoming reminder").foregroundStyle(.secondary)
+            }
+            if let error = error ?? model.reminderWarning ?? life.failures["Commitments"] {
+                Text(error).font(.footnote).foregroundStyle(.orange)
+            }
+        }.memoryPaper()
+    }
+
+    private func save(_ preset: DeadlinePreset?) async {
+        saving = true
+        defer { saving = false }
+        do {
+            try await life.api.setReminder(item.id, preset: preset, timezone: item.deadlineTimezone ?? TimeZone.current.identifier)
+            error = nil
+            await life.refresh()
+            await model.deliverPendingNotifications()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
 struct InboxView: View {
+    var captureID: UUID? = nil
+    @State private var scopedReviews: [SchoolReviewItem]?
+    private var items: [SchoolReviewItem] { captureID == nil ? life.reviews : scopedReviews ?? [] }
     @EnvironmentObject private var life: LifeLogExperience
     @Environment(\.dismiss) private var dismiss
     @State private var pendingItem: SchoolReviewItem?
@@ -617,8 +679,9 @@ struct InboxView: View {
                 }
                 if let error = error ?? life.failures["Inbox"] { Text(error).foregroundStyle(.orange) }
                 if !life.signedIn { Text("Sign in to see your Inbox.").foregroundStyle(.secondary) }
-                else if life.reviews.isEmpty && life.failures["Inbox"] == nil { ContentUnavailableView("All clear", systemImage: "tray", description: Text("No pending reviews in the information LifeLog has processed.")) }
-                ForEach(life.reviews) { item in
+                else if captureID != nil && scopedReviews == nil && error == nil { ProgressView("Checking this capture…") }
+                else if items.isEmpty && error == nil && life.failures["Inbox"] == nil { ContentUnavailableView("All clear", systemImage: "tray", description: Text("No pending reviews in the information LifeLog has processed.")) }
+                ForEach(items) { item in
                     Section {
                         Text(item.title).font(.headline)
                         if let summary = item.summary { Text(summary).font(.subheadline).foregroundStyle(.secondary) }
@@ -645,17 +708,33 @@ struct InboxView: View {
                         }
                     }
                 }
-            }.lifeLogPage("Inbox").toolbar { Button("Done") { dismiss() } }
-                .refreshable { await life.refresh() }
+            }.lifeLogPage(captureID == nil ? "Inbox" : "Review this capture")
+                .toolbar { Button("Done") { dismiss() } }
+                .task(id: captureID) { await loadCapture() }
+                .refreshable { await loadCapture(); await life.refresh() }
                 .confirmationDialog(choice?.label ?? "Review change", isPresented: $confirm, titleVisibility: .visible) {
                     Button(choice?.label ?? "Confirm") { Task { await decide() } }
                 } message: { Text(pendingItem?.decisionContext ?? pendingItem?.summary ?? pendingItem?.title ?? "Confirm this change to saved understanding.") }
         }
     }
+    private func loadCapture() async {
+        guard let captureID, life.signedIn else { return }
+        do {
+            scopedReviews = try await life.api.pendingReviews(captureID: captureID)
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
     private func decide() async {
         guard let pendingItem, let choice else { return }
         saving = true; defer { saving = false }
-        do { try await life.api.decideReview(pendingItem.id, decision: choice.id); await life.refresh(); error = nil }
+        do {
+            try await life.api.decideReview(pendingItem.id, decision: choice.id)
+            scopedReviews?.removeAll { $0.id == pendingItem.id }
+            error = nil
+            await loadCapture()
+            await life.refresh()
+        }
         catch { self.error = error.localizedDescription }
     }
 }

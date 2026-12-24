@@ -41,6 +41,10 @@ final class AppModel: ObservableObject {
     private var vaultObserver: AnyCancellable?
     private var collectorObservers: Set<AnyCancellable> = []
     private var started = false
+    private var updatingAlerts = false
+    private var updateAlertsAgain = false
+    @Published private(set) var reminderWarning: String?
+    @Published var linkedCommitment: LifeCommitment?
 
     init() {
         let store = ConfigurationStore()
@@ -225,7 +229,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func preserveImportedFile(_ url: URL, kind: SignalKind, mimeType: String) async -> Bool {
+    func preserveImportedFile(_ url: URL, kind: SignalKind, mimeType: String) async -> UUID? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -245,7 +249,7 @@ final class AppModel: ObservableObject {
                     "bundle_role": kind == .photo ? "class_photo" : "class_file"
                 ]
             }
-            _ = try await vault.preserveArtifact(
+            let saved = try await vault.preserveArtifact(
                 sourceURL: url,
                 kind: kind,
                 mimeType: mimeType,
@@ -255,10 +259,10 @@ final class AppModel: ObservableObject {
             )
             await refreshSnapshot()
             Task { await syncEngine.syncNow() }
-            return true
+            return saved.id
         } catch {
             lastCaptureError = "The file could not be made safe locally: \(error.localizedDescription)"
-            return false
+            return nil
         }
     }
 
@@ -541,42 +545,93 @@ final class AppModel: ObservableObject {
     }
 
     func deliverPendingNotifications() async {
-        guard !configurationStore.configuration.bearerToken.isEmpty else { return }
+        guard !updatingAlerts else { updateAlertsAgain = true; return }
+        updatingAlerts = true
+        defer { updatingAlerts = false }
+        repeat {
+            updateAlertsAgain = false
+            await reconcileAlerts()
+        } while updateAlertsAgain
+    }
+
+    private func reconcileAlerts() async {
+        let center = UNUserNotificationCenter.current()
+        let identity = experience.connectionID
+        let requests = await center.pendingNotificationRequests()
+        guard identity == experience.connectionID else { return }
+        let managed = requests.compactMap { request -> ScheduledAlert? in
+            let content = request.content
+            let info = content.userInfo
+            guard info["lifelog_notification_id"] != nil else { return nil }
+            return ScheduledAlert(id: request.identifier, scope: info["lifelog_scope"] as? String,
+                                  scheduledAt: info["lifelog_scheduled_at"] as? Double,
+                                  title: content.title, body: content.body, link: info["deep_link"] as? String)
+        }
+        let scope = experience.signedIn ? experience.alertScope : nil
+        let previousAccount = managed.filter { $0.shouldRemove(scope: scope, retained: nil, now: .now) }
+        center.removePendingNotificationRequests(withIdentifiers: previousAccount.map(\.id))
+        guard let scope else { reminderWarning = nil; linkedCommitment = nil; return }
         do {
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            if settings.authorizationStatus == .notDetermined {
+            let api = experience.api
+            // Only reconcile against a successful, complete device queue. Offline
+            // failures must preserve the alarms that are already on this phone.
+            let schedule = try await api.deviceSchedule()
+            guard identity == experience.connectionID else { return }
+            let retained = Set(schedule.map { $0.id.uuidString })
+            let stale = managed.filter { $0.shouldRemove(scope: scope, retained: retained, now: .now) }
+            center.removePendingNotificationRequests(withIdentifiers: stale.map(\.id))
+            reminderWarning = nil
+            guard !schedule.isEmpty else { return }
+            if await center.notificationSettings().authorizationStatus == .notDetermined {
                 _ = try await center.requestAuthorization(options: [.alert, .badge, .sound])
             }
-            let api = LifeLogAPI(configuration: configurationStore.configuration)
-            for notification in try await api.pendingNotifications() where notification.status == "pending" {
+            guard await center.notificationSettings().authorizationStatus != .denied else {
+                reminderWarning = "Allow notifications for LifeLog in iPhone Settings to receive alerts."
+                return
+            }
+            for notification in schedule {
+                guard identity == experience.connectionID else { return }
                 let content = UNMutableNotificationContent()
                 content.title = notification.title
                 content.body = notification.body ?? ""
                 content.sound = .default
                 content.userInfo = [
                     "lifelog_notification_id": notification.id.uuidString,
-                    "deep_link": notification.deepLink ?? "lifelog://school/today"
+                    "lifelog_scope": scope,
+                    "lifelog_scheduled_at": notification.scheduledFor.timeIntervalSince1970,
+                    "deep_link": notification.deepLink ?? "lifelog://today"
                 ]
                 let delay = max(notification.scheduledFor.timeIntervalSinceNow, 1)
                 let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
-                let request = UNNotificationRequest(
-                    identifier: notification.id.uuidString,
-                    content: content,
-                    trigger: trigger
-                )
-                try await center.add(request)
-                try await api.acknowledgeNotification(notification.id)
+                let request = UNNotificationRequest(identifier: notification.id.uuidString,
+                                                    content: content, trigger: trigger)
+                do {
+                    if !managed.contains(where: { $0.matches(notification, scope: scope) }) {
+                        try await center.add(request)
+                    }
+                    guard identity == experience.connectionID else { updateAlertsAgain = true; return }
+                    if notification.status == "pending" {
+                        try await api.acknowledgeNotification(notification.id)
+                    }
+                } catch {
+                    reminderWarning = "Some alerts could not sync. Refresh to retry."
+                }
             }
         } catch {
-            // Notifications are an enrichment. Durable rows remain pending and
-            // will retry next time the app becomes active.
+            reminderWarning = "Couldn’t sync reminders. Previously scheduled alerts remain on this phone."
         }
     }
 
     func openDeepLink(_ url: URL) {
         guard url.scheme == "lifelog" else { return }
         switch url.host {
+        case "commitments":
+            selectedTab = .today
+            guard let id = UUID(uuidString: url.lastPathComponent) else { return }
+            Task {
+                await experience.refresh()
+                linkedCommitment = experience.work.first(where: { $0.id == id })
+            }
         case "school":
             showingSchool = true
             Task { await refreshSchool() }
@@ -629,6 +684,14 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
             }
         }
         return true
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
     }
 
     func userNotificationCenter(

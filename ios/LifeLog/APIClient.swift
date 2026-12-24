@@ -158,7 +158,7 @@ struct LifeLogAPI: Sendable {
         let body = CaptureDraftBody(
             kind: serverKind(for: artifact.kind),
             capturedAt: artifact.createdAt,
-            timezone: TimeZone.current.identifier,
+            timezone: artifact.captureTimezone ?? TimeZone.current.identifier,
             intent: artifact.intent,
             contextHints: artifact.context,
             privacy: [:],
@@ -546,9 +546,15 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
-    func pendingReviews() async throws -> [SchoolReviewItem] {
-        let request = try authenticatedRequest(path: "/api/v1/inbox?status=pending", method: "GET")
-        return try decoder.decode([SchoolReviewItem].self, from: try await perform(request))
+    func pendingReviews(captureID: UUID? = nil) async throws -> [SchoolReviewItem] {
+        var query = [URLQueryItem(name: "status", value: "pending")]
+        if let captureID { query.append(URLQueryItem(name: "capture_id", value: captureID.uuidString)) }
+        return try await read("/api/v1/inbox", query: query)
+    }
+
+    func retryProcessing(_ id: UUID) async throws {
+        let value = try request(path: "/api/v1/captures/\(id)/retry", method: "POST")
+        _ = try await perform(value)
     }
 
     func personalContext() async throws -> [PersonalContextEntry] {
@@ -638,6 +644,28 @@ struct LifeLogAPI: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try encoder.encode(Body(status: status, completeCommitment: completeCommitment))
         return try decoder.decode(SchoolFocusSession.self, from: try await perform(request))
+    }
+
+    func reminderSettings() async throws -> ReminderSettings {
+        try await read("/api/v1/commitments/reminder-default")
+    }
+
+    func saveReminderSettings(_ preset: DeadlinePreset) async throws {
+        var request = try authenticatedRequest(path: "/api/v1/commitments/reminder-default", method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(ReminderSettings(preset: preset, timezone: TimeZone.current.identifier))
+        _ = try await perform(request)
+    }
+
+    func setReminder(_ id: UUID, preset: DeadlinePreset?, timezone: String) async throws {
+        var request = try authenticatedRequest(path: "/api/v1/commitments/\(id)/reminder", method: "PATCH")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(ReminderChange(preset: preset, timezone: timezone))
+        _ = try await perform(request)
+    }
+
+    func deviceSchedule() async throws -> [LifeLogNotification] {
+        try await read("/api/v1/notifications/schedule")
     }
 
     func pendingNotifications() async throws -> [LifeLogNotification] {

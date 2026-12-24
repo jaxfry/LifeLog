@@ -16,6 +16,7 @@ struct CaptureView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     @State private var working = false
     @State private var notice: String?
+    @State private var lastImport: UUID?
     @State private var failedFile: URL?
     @State private var failedKind: SignalKind = .photo
     @State private var failedMime = "image/jpeg"
@@ -53,6 +54,9 @@ struct CaptureView: View {
                         Label(notice, systemImage: failedFile == nil ? "checkmark.shield" : "exclamationmark.circle")
                             .font(.subheadline).foregroundStyle(failedFile == nil ? Color.teal : .orange)
                             .accessibilityElement(children: .combine)
+                    }
+                    if let lastImport, let artifact = model.snapshot.artifacts.first(where: { $0.id == lastImport }) {
+                        ImportReceipt(artifact: artifact).id(artifact.id)
                     }
                     if let failedFile {
                         Button("Retry saving this capture") { Task { await preserve(failedFile, kind: failedKind, mime: failedMime) } }
@@ -148,13 +152,73 @@ struct CaptureView: View {
         working = true
         let saved = await model.preserveImportedFile(url, kind: kind, mimeType: mime)
         working = false
-        if saved {
-            notice = "Saved on this iPhone. Upload continues when a connection is available."
+        if let saved {
+            lastImport = saved
+            notice = nil
             failedFile = nil
             if temporary { try? FileManager.default.removeItem(at: url) }
         } else {
             notice = "Not saved yet. Retry before leaving this screen."
             failedFile = url; failedKind = kind; failedMime = mime
+        }
+    }
+}
+
+private struct ImportReceipt: View {
+    let artifact: BufferedArtifact
+    @EnvironmentObject private var life: LifeLogExperience
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var phase
+    @State private var capture: SavedCapture?
+    @State private var error: String?
+    @State private var reviewing = false
+    @State private var attempt = 0
+    private var stage: MemoryStage { capture?.stage ?? .local(artifact.state) }
+    private var verifiedID: UUID? {
+        guard phase == .active, [.ready, .serverVerified].contains(artifact.state) else { return nil }
+        return artifact.serverCaptureID
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Latest import").font(.caption).foregroundStyle(.secondary)
+            StageLabel(stage: stage)
+            if stage == .local || stage == .uploading {
+                Text("Your original is safe on this iPhone. Upload continues when connected.").font(.footnote)
+            }
+            if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
+            if stage == .review {
+                if life.signedIn {
+                    Button("Review suggestions") { reviewing = true }.buttonStyle(.borderedProminent)
+                } else { Text("Sign in to review suggestions.").font(.footnote) }
+            }
+            NavigationLink("Inspect original and processing") {
+                SavedMemoryView(item: MemoryCard(id: artifact.id.uuidString, title: capture?.title ?? artifact.originalFilename,
+                    text: capture?.textContent, kind: artifact.kind.rawValue, date: artifact.createdAt,
+                    stage: stage, serverID: artifact.serverCaptureID, artifact: artifact))
+            }
+            Button("Refresh status") {
+                Task { await model.syncEngine.syncNow(); await model.refreshSnapshot(); attempt += 1 }
+            }.font(.footnote)
+        }.memoryPaper()
+        .sheet(isPresented: $reviewing, onDismiss: { attempt += 1 }) { InboxView(captureID: artifact.serverCaptureID) }
+        .task(id: "\(verifiedID?.uuidString ?? "")-\(attempt)") {
+            guard let id = verifiedID else { return }
+            for seconds in [0, 2, 4, 8, 16, 30] {
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                    let detail = try await life.api.savedCapture(id)
+                    try Task.checkCancellation()
+                    capture = detail.capture
+                    error = nil
+                    if ![.uploaded, .processing].contains(stage) {
+                        await life.refresh()
+                        return
+                    }
+                } catch {
+                    if !Task.isCancelled { self.error = "Uploaded. Couldn’t check processing yet." }
+                    return
+                }
+            }
         }
     }
 }

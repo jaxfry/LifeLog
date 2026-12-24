@@ -282,7 +282,11 @@ struct CitationList: View {
                         if let text = citation["content"].string ?? citation["excerpt"].string ?? citation["text"].string {
                             Text(text).font(.caption).textSelection(.enabled)
                         }
-                        if let kind = citation["source_type"].string { Text(kind.replacingOccurrences(of: "_", with: " ")).font(.caption2).foregroundStyle(.secondary) }
+                        if let original = citation.originalCard {
+                            NavigationLink("Open original") { SavedMemoryView(item: original) }.font(.caption.bold())
+                        } else if let kind = citation["source_type"].string {
+                            Text(kind.replacingOccurrences(of: "_", with: " ")).font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }.padding(.top, 8)

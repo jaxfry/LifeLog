@@ -5,38 +5,94 @@ the phone away after one photo, then rely on the right dates days later. A
 second client is useful only if it saves another lookup or catches a change
 you would have missed.
 
+## What counts as a useful result?
+
+LifeLog helps you pick up where you left off. A photo can turn into a
+deadline you choose to track. A conversation can answer an old question.
+An ordinary afternoon with family can simply stay a memory. All three
+belong to the same person and can be found again without setting up School.
+
 ## Try the photo workflow first
 
-From `server/`, run the two isolated examples together.
+From `server/`, run the isolated examples with invented records.
 
 ```sh
-uv run pytest -qs tests/test_homework_photo.py tests/test_wake_brief.py::test_solace_handoff_and_revocation
+SCHOOL_ENABLED=false uv run pytest -qs -m 'not live' tests/test_homework_photo.py tests/test_everyday_continuity.py tests/probes/context_investigation.py
+uv run pytest -qs tests/test_wake_brief.py::test_solace_handoff_and_revocation
 ```
 
-The [photo test](../server/tests/test_homework_photo.py) uploads a blank PNG
-through the real API. It supplies a scripted vision transcript and background
-reader response with two deadlines. It accepts Chemistry, declines History,
+The [photo test](../server/tests/test_homework_photo.py) covers direct upload
+and the iPhone draft, chunk, resume and verification endpoints. Two cases
+use scripted model responses. A third simulates a provider outage and sends
+an image with two printed deadlines through the local reader. It uses the
+real Tesseract executable in the server image and substitutes text on hosts
+without Tesseract. Each case accepts Chemistry, declines History,
 checks the date and original photo link, and erases the photo. The assistant's
 deadline tool and the workload view should agree about the accepted task.
 A date without a time stays a date in the capture's timezone.
 
+On iPhone, sign in through **Settings → Connect LifeLog** using a server
+address reachable from the phone. Use **Capture → Camera** or **Choose
+photos**. The latest import shows local preservation first. While that screen
+is active, the app checks processing for about a minute after upload. Use
+**Refresh status** or reopen the original in **Memories** later. If processing
+fails, open the original, check any provider message and use **Retry processing**
+after correcting the cause. Retrying may use model credits.
+
 For a real trial, use a photo of two different assignments, one with a time
-and one without. Save it without a caption. Compare the Inbox suggestions
+and one without. Save it without a caption. Open **Review suggestions** and compare the Inbox suggestions
 with the photo, track only the ones you want and reopen the original from
 the work item. Then ask LifeLog what's due. Check the answer against the
 board, including anything missing. Keep the existing assignment list for
 comparison. Record where you had to type a date, fix a mistake or look
 elsewhere. Next, test a changed date and a repeated photo.
 
-The default reader needs a configured vision model, background interpretation
-and a running worker. The automated example exercises the handoff between
-those stages. It cannot establish transcription accuracy or phone delivery.
+The full reader needs a vision model, background interpretation and a
+running worker. If the vision service is unavailable, the Docker worker
+can still read a single photo with local English OCR. Try a clear printed
+line such as “Return camera due Friday at 3 PM”. The fallback offers up to
+12 explicit due lines for review. It leaves interpretation incomplete so
+you can retry later. It can miss handwriting, ambiguous dates, and complex
+layouts. Review dates against the photo before accepting. The automated
+test cannot establish real-world handwriting accuracy or phone delivery.
 The Inbox choices here are **Track obligation** and **Keep as memory**.
 Confirming a photo schedules a due reminder automatically, and erasing the
 photo withdraws both the auto-created task and its pending reminder.
 The iPhone [schedules local notifications](../ios/LifeLog/AppModel.swift)
-when it fetches pending records. Its acknowledgement follows scheduling,
-so a server delivery record alone cannot demonstrate that you saw an alert.
+from the next 48 eligible alerts when it refreshes. Its acknowledgement
+follows scheduling. An acknowledgement cannot establish that you saw an alert.
+Reopen the app after making changes elsewhere. Without a successful sync,
+old alerts can still fire. Check a real alert with the phone locked, then
+repeat after rescheduling and turning one off.
+
+## Try a promise outside School
+
+In **Settings → New deadlines** on iPhone or **Settings → Attention** on
+the web, choose **Evening before at 7 PM**. Save a dated note about returning a
+borrowed camera. Once the obligation is tracked, check the reminder in the
+work detail. Turn it off, rename the task and confirm that it stays off.
+The deadline's timezone and quiet hours affect the actual alert time.
+Changing the default applies to new deadlines and leaves existing ones alone.
+
+To try a conditional instruction, select **Follow About Me** on iPhone and add
+a global entry in **About Me → How LifeLog should help**. For example,
+“Whenever I borrow equipment, remind me one day before it is due back.”
+The reader can suggest one matching instruction for a dated personal note.
+The server checks that it is current, permitted and explicitly asks for
+the day before, evening before or morning of. Matching can miss. Use a fixed
+default when timing matters, or set the reminder on the individual task.
+Changing or removing an instruction affects future matches. Turn off any
+existing reminders individually.
+
+## Try a memory with no task
+
+Save “I call my sister Junebug.” Later save “Junebug says I never appear in
+the family album.” Ask “What did my sister say about taking pictures?”
+Check both dated originals in Sources. No work item or reminder should
+appear. The first search can follow a name shared across short memories or
+extracted passages. A shared name is only a clue. If the assistant is
+unavailable or the daily AI budget is used up, LifeLog can still show
+matching excerpts with a warning. This requires a reachable LifeLog server.
 
 ## Try the wake brief
 

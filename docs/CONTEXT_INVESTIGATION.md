@@ -2,6 +2,10 @@
 
 24 December 2026 · Investigation of the local `prod-refactor` working tree based on `9eab7d2`, including uncommitted changes. This is a diagnostic report. It changes no product contracts.
 
+**Follow-up.** This report describes the original failures. See the
+[continuity pilots](CONTINUITY_PILOTS.md) for current behavior, opt-in reminder
+choices, regression tests and the physical phone checks still needed.
+
 **Keep the ambition broad.** I would judge the next version by whether a person can say something once, forget what they called it, and still get the right help later. That includes an ordinary family memory with no task attached. It also includes following through when the person explicitly asks for something to happen.
 
 The [probe](../server/tests/probes/context_investigation.py) uses invented records, an isolated SQLite database, School disabled, and text search with embeddings off. It separates three questions. Can the software find the evidence? Can the model use it? Can LifeLog carry out the result? A green diagnostic run means the experiment ran and its controls held. Some printed observations are product failures.

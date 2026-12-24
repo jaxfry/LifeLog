@@ -154,6 +154,7 @@ class MemoryDependency(SQLModel, table=True):
         UniqueConstraint("owner_user_id", "source_type", "source_id", "target_type", "target_id",
                          name="uq_memory_dependency"),
         Index("ix_memory_dependency_source", "owner_user_id", "source_type", "source_id"),
+        Index("ix_memory_dependency_target", "owner_user_id", "target_type", "target_id"),
     )
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     owner_user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False)

@@ -149,8 +149,15 @@ async def setup_test_database():
         if "postgresql" in TEST_DATABASE_URL:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         if os.getenv("LIFELOG_TEST_MIGRATED_SCHEMA") == "1":
+            from pathlib import Path
+
+            from alembic.config import Config
+            from alembic.script import ScriptDirectory
+
+            config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+            head = ScriptDirectory.from_config(config).get_current_head()
             revision = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-            assert revision == "037", "Run Alembic on the isolated test database first"
+            assert revision == head, "Run Alembic on the isolated test database first"
         else:
             await conn.run_sync(SQLModel.metadata.create_all)
 

@@ -10,8 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.captures import Capture, ProcessingJob
+from app.models.context import ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.models.intelligence import DirtyScope, MemoryDependency
+
+
+async def pending_obligations(session: AsyncSession, captures: list[Capture]) -> set[uuid.UUID]:
+    """Show outstanding source decisions even after extraction and interpretation finish."""
+    owners = {capture.id: capture.user_id for capture in captures}
+    if not owners:
+        return set()
+    pending = await session.execute(select(ReviewItem.capture_id, ReviewItem.user_id).where(
+        ReviewItem.capture_id.in_(owners), ReviewItem.kind == "source_obligation", ReviewItem.status == "pending",
+    ))
+    return {capture_id for capture_id, owner in pending if owner == owners.get(capture_id)}
 
 
 async def interpretation_progress(

@@ -13,7 +13,7 @@ from app.services.model_router import ModelRole
 logger = get_logger(__name__)
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     _HAS_PIL = True
 except ImportError:
@@ -137,6 +137,7 @@ def _process_image(file_path: Path) -> str | None:
         return None
     try:
         with Image.open(file_path) as img:
+            ImageOps.exif_transpose(img, in_place=True)
             if img.mode in ("RGBA", "P"):
                 img = img.convert("RGB")
 

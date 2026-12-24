@@ -105,6 +105,7 @@ struct BufferedArtifact: Identifiable, Codable, Sendable, Hashable {
     let captureID: UUID
     let kind: SignalKind
     let createdAt: Date
+    var captureTimezone: String? = nil
     let localFilename: String
     let originalFilename: String
     let mimeType: String

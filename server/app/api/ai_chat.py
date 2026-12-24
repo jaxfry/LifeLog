@@ -98,6 +98,7 @@ async def chat_with_ai(
                     timezone=request.timezone,
                     history=history,
                     message=request.message, anchor_id=request.anchor_id, anchor_type=request.anchor_type,
+                    assemble_context=True,
                 )
         except Exception as exc:
             await db_session.rollback()

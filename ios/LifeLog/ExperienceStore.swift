@@ -21,6 +21,7 @@ final class LifeLogExperience: ObservableObject {
     let store: ConfigurationStore
     let vault: LocalVault
     private let session: URLSession
+    private var refreshAgain = false
     private var generation = UUID()
     private var accountIdentity: String?
     private var renewal: Task<AccountTokens, Error>?
@@ -37,6 +38,10 @@ final class LifeLogExperience: ObservableObject {
             .map { String(format: "%02x", $0) }.joined()
     }
     var scopeIdentity: String { store.configuration.accountScope ?? store.configuration.serverURL + "#local" }
+
+    var alertScope: String {
+        SHA256.hash(data: Data(scopeIdentity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     func clearRemoteState() {
         generation = UUID()
@@ -85,12 +90,14 @@ final class LifeLogExperience: ObservableObject {
         let identity = scopeIdentity
         if accountIdentity != identity { clearRemoteState(); accountIdentity = identity }
         localAccessAllowed = await vault.permitsAccount(store.configuration.accountScope)
-        guard !isRefreshing else { return }
+        // An Inbox decision may finish after this refresh has already fetched work.
+        guard !isRefreshing else { refreshAgain = true; return }
+        refreshAgain = false
         isRefreshing = true
         let ticket = generation
         defer {
             isRefreshing = false
-            if ticket != generation && captureConnected { Task { await refresh() } }
+            if (refreshAgain || ticket != generation) && captureConnected { Task { await refresh() } }
         }
         guard captureConnected else { return }
         do { try await refreshSessionIfNeeded() }

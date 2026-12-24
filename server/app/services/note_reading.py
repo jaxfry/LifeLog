@@ -98,6 +98,7 @@ class ReadingAction(BaseModel):
     operation: Literal["track", "finished", "submitted", "delivered", "paid"] = "track"
     due_expression: str | None = Field(default=None, max_length=200)
     reminder_quote: str | None = Field(default=None, max_length=4000)
+    reminder_instruction_id: str | None = Field(default=None, max_length=36)
     reminder_lead_days: int | None = Field(default=None, ge=0, le=60)
     reminder_lead_minutes: int | None = Field(default=None, ge=0, le=60 * 24 * 60)
     deadline_quote: str | None = Field(default=None, max_length=4000)

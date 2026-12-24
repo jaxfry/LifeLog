@@ -1,11 +1,13 @@
 import re
 import uuid
+from bisect import insort
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, or_, update
+from sqlalchemy import Select, and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import col, select
 
 from app.core.config import settings
 from app.models.files import Commitment, Notification, PlanBlock
@@ -97,6 +99,8 @@ def _safe_zone(name: str | None) -> ZoneInfo:
 def reminder_time(commitment: Commitment) -> datetime | None:
     """Apply explicit reminder timing or base reminder policy while respecting availability."""
     data = commitment.data or {}
+    if data.get("reminder_disabled"):
+        return None
     explicit_at = data.get("reminder_at")
     if explicit_at:
         parsed = datetime.fromisoformat(str(explicit_at).replace("Z", "+00:00"))
@@ -212,6 +216,59 @@ async def _retire_open_decisions(session: AsyncSession, record: Commitment, now:
     ).values(status="dismissed", decided_at=now, updated_at=now).execution_options(synchronize_session="fetch"))
 
 
+REMINDER_PRESETS = {"previous_morning": (1, 9), "previous_evening": (1, 19), "same_morning": (0, 9)}
+
+
+async def apply_deadline_default(
+    session: AsyncSession, record: Commitment, *, instruction_id: str | None = None,
+) -> None:
+    """Copy a deliberate owner choice once when work first acquires a deadline."""
+    data = record.data or {}
+    if (not record.owner_user_id or (record.due_at is None and not data.get("due_date"))
+            or data.get("reminder_disabled") or data.get("explicit_reminder_requested") or data.get("reminder_at")
+            or data.get("reminder_lead_days") is not None or data.get("reminder_lead_minutes") is not None):
+        return
+    profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == record.owner_user_id))
+    if not profile:
+        return
+    preset = profile.data.get("deadline_reminder")
+    if preset == "instructions" and instruction_id:
+        # Matching meaning is a reader proposal. Timing and permission come
+        # exclusively from an active, owner-written reminder instruction.
+        from app.services.assistant_context import current_user_context
+
+        instructions = await current_user_context(
+            session, record.owner_user_id, kind="instruction", enforce_policy=True,
+        )
+        rule = next((row for row in instructions if str(row.id) == instruction_id and row.area_id is None), None)
+        if not rule or len(rule.content) > 400:
+            return
+        request = re.fullmatch(
+            r"(?:(?:when(?:ever)?|if) [^,;.!?]+,\s*)?remind me (?:the |one |a )?"
+            r"(day before|evening before|morning of)(?: it is due(?: back)?| the deadline)?[.!]?",
+            " ".join(rule.content.casefold().split()),
+        )
+        if not request:
+            return
+        timing = {"day before": "previous_morning", "evening before": "previous_evening", "morning of": "same_morning"}
+        days, hour = REMINDER_PRESETS[timing[request[1]]]
+        data = {**data, "reminder_instruction_id": str(rule.id)}
+    elif preset in REMINDER_PRESETS:
+        days, hour = REMINDER_PRESETS[preset]
+    else:
+        return
+    record.data = {**data, "reminder_default": preset, "reminder_lead_days": days, "reminder_local_hour": hour,
+                   "deadline_timezone": data.get("deadline_timezone") or profile.timezone}
+    session.add(record)
+
+
+def outstanding_notifications() -> ColumnElement[bool]:
+    """Older iOS clients acknowledged a future notification immediately after scheduling it."""
+    return or_(Notification.status == "pending", and_(
+        Notification.status == "delivered", Notification.scheduled_for > datetime.now(UTC).replace(tzinfo=None),
+    ))
+
+
 async def ensure_due_reminder(
     session: AsyncSession, commitment: Commitment, *, kind: str = "commitment_due",
     deep_link: str | None = None, payload: dict | None = None,
@@ -231,7 +288,7 @@ async def ensure_due_reminder(
         or (commitment.data or {}).get("requires_review")
     ):
         await session.execute(update(Notification).where(
-            Notification.commitment_id == commitment.id, Notification.status == "pending",
+            Notification.commitment_id == commitment.id, outstanding_notifications(),
         ).values(status="cancelled"))
         if terminal:
             now = datetime.now(UTC).replace(tzinfo=None)
@@ -243,7 +300,7 @@ async def ensure_due_reminder(
         return None
     data = commitment.data or {}
     if data.get("auto_activated") and not (
-        data.get("explicit_reminder_requested") or data.get("user_confirmed")
+        data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
     ):
         return None
     deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
@@ -273,11 +330,16 @@ async def ensure_due_reminder(
     previous = next((item for item in matching if item.status in {"delivered", "dismissed"}), None) or next(
         (item for item in matching if item.idempotency_key == key), None
     ) or next(iter(matching), None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     for item in reminders:
-        if item.id != (previous.id if previous else None) and item.status == "pending":
+        if item is previous:
+            continue
+        if item.status == "pending" or (item.status == "delivered" and item.scheduled_for > now):
             item.status = "cancelled"
             session.add(item)
-    if previous is not None and previous.status in {"delivered", "dismissed"}:
+    if previous is not None and (previous.status == "dismissed" or (
+        previous.status == "delivered" and previous.scheduled_for <= now
+    )):
         await session.flush()
         return previous
     profile = (await session.execute(select(PlanningProfile).where(
@@ -295,7 +357,7 @@ async def ensure_due_reminder(
             scheduled = (datetime.combine(day, start, tzinfo=zone) - timedelta(minutes=1))
             scheduled = scheduled.astimezone(UTC).replace(tzinfo=None)
     if commitment.not_before and scheduled < commitment.not_before:
-        if previous is not None and previous.status == "pending":
+        if previous is not None and previous.status in {"pending", "delivered"}:
             previous.status = "cancelled"
             session.add(previous)
         await session.flush()
@@ -306,7 +368,9 @@ async def ensure_due_reminder(
         idempotency_key=key, throttle_key=f"commitment:{commitment.id}", scheduled_for=scheduled,
         title=commitment.title, body=commitment.description, deep_link=resolved_deep_link, payload=payload or {},
     )
-    notification.status = "pending"
+    if notification.status != "delivered" or notification.scheduled_for != scheduled:
+        notification.status = "pending"
+        notification.delivered_at = None
     if previous is not None and previous.idempotency_key != key and not any(
         item.idempotency_key == key for item in reminders
     ):
@@ -394,10 +458,10 @@ async def confirm_source_obligation(
                 reminder_fields["reminder_lead_minutes"] = parsed_spec["lead_minutes"]
             if "local_hour" in parsed_spec:
                 reminder_fields["reminder_local_hour"] = parsed_spec["local_hour"]
-        if proposal.reminder_lead_days is not None:
-            reminder_fields["reminder_lead_days"] = proposal.reminder_lead_days
-        if proposal.reminder_lead_minutes is not None:
-            reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
+            if not parsed_spec and proposal.reminder_lead_days is not None:
+                reminder_fields["reminder_lead_days"] = proposal.reminder_lead_days
+            elif not parsed_spec and proposal.reminder_lead_minutes is not None:
+                reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
         record.data = {**record.data, "due_date": due_date, "date_precision": precision,
                        "deadline_timezone": timezone_name, "observed_at": observed_at.isoformat(),
                        "fulfillment_action": proposal.fulfillment_action, **reminder_fields}
@@ -419,6 +483,7 @@ async def confirm_source_obligation(
             context = await capture_hooks.note_context(session, capture,
                 f"{record.title}\n{proposal.context or ''}\n{claim.data.get('quote') or ''}")
             await capture_hooks.attach_task(session, capture, record, context)
+        await apply_deadline_default(session, record)
         await ensure_due_reminder(session, record)
         from app.services.planning import regenerate_current_plan
 
@@ -439,6 +504,37 @@ def deadline_boundary(commitment: Commitment) -> datetime | None:
     return datetime.combine(day, time(), ZoneInfo(data.get("deadline_timezone") or "UTC")).astimezone(
         UTC
     ).replace(tzinfo=None)
+
+
+async def earliest_commitments(
+    session: AsyncSession, statement: Select, *, limit: int,
+    due_from: datetime | None = None, due_until: datetime | None = None,
+) -> tuple[list[Commitment], int]:
+    """Rank timed and local calendar deadlines together before limiting the result."""
+    if due_from:
+        statement = statement.where(col(Commitment.due_at).is_(None) | (Commitment.due_at >= due_from))
+    if due_until:
+        statement = statement.where(col(Commitment.due_at).is_(None) | (Commitment.due_at <= due_until))
+    earliest: list[tuple[datetime, datetime, uuid.UUID, Commitment]] = []
+    total = 0
+    candidates = await session.stream_scalars(statement.execution_options(yield_per=256))
+    async for item in candidates:
+        end = deadline_boundary(item)
+        if item.due_at is None and (due_from or due_until):
+            # The end of a date-only item is exclusive, even across DST.
+            if end is None or (due_from and end <= due_from):
+                continue
+            if due_until:
+                day = date.fromisoformat(item.data["due_date"])
+                tz = _safe_zone(item.data.get("deadline_timezone"))
+                start = datetime.combine(day, time(), tz).astimezone(UTC).replace(tzinfo=None)
+                if start > due_until:
+                    continue
+        total += 1
+        insort(earliest, (end or datetime(9999, 12, 31, 23, 59, 59, 999999), item.created_at, item.id, item))
+        if len(earliest) > limit:
+            earliest.pop()
+    return [entry[-1] for entry in earliest], total
 
 
 async def reconcile_reading_commitment(
@@ -604,7 +700,12 @@ async def reconcile_reading_commitment(
         data["evidence_span_id"] = str(reading.evidence_span_id)
     if approved:
         data["user_confirmed"] = True
-    if proposal.get("reminder_quote"):
+    direct_reminder = not older and proposal.get("reminder_quote") and not data.get("reminder_disabled")
+    if direct_reminder:
+        for field in ("reminder_at", "reminder_default", "reminder_instruction_id", "reminder_lead_days",
+                      "reminder_lead_minutes",
+                      "reminder_local_hour"):
+            data.pop(field, None)
         data["explicit_reminder_requested"] = True
         data["reminder_quote"] = proposal["reminder_quote"]
         parsed_spec = parse_reminder_spec(proposal["reminder_quote"])
@@ -614,12 +715,10 @@ async def reconcile_reading_commitment(
             data["reminder_lead_minutes"] = parsed_spec["lead_minutes"]
         if "local_hour" in parsed_spec:
             data["reminder_local_hour"] = parsed_spec["local_hour"]
-    if proposal.get("reminder_lead_days") is not None:
-        data["explicit_reminder_requested"] = True
-        data["reminder_lead_days"] = proposal["reminder_lead_days"]
-    if proposal.get("reminder_lead_minutes") is not None:
-        data["explicit_reminder_requested"] = True
-        data["reminder_lead_minutes"] = proposal["reminder_lead_minutes"]
+        if not parsed_spec and proposal.get("reminder_lead_days") is not None:
+            data["reminder_lead_days"] = proposal["reminder_lead_days"]
+        elif not parsed_spec and proposal.get("reminder_lead_minutes") is not None:
+            data["reminder_lead_minutes"] = proposal["reminder_lead_minutes"]
     if independent:
         data.pop("capture_ids", None)
     if proposal.get("fulfillment_action") and not data.get("fulfillment_action"):
@@ -663,7 +762,10 @@ async def reconcile_reading_commitment(
         await record_schedule_change(session, record, previous_due, previous_not_before,
                                      origin="user" if approved else "capture", observed_at=capture.captured_at,
                                      previous_due_date=previous_due_date)
-    if record.data.get("explicit_reminder_requested") or (not created and not record.data.get("auto_activated")):
+    if created or (previous_due is None and not previous_due_date):
+        await apply_deadline_default(session, record, instruction_id=proposal.get("reminder_instruction_id"))
+    if (record.data.get("explicit_reminder_requested") or record.data.get("reminder_default")
+            or (not created and (not record.data.get("auto_activated") or record.data.get("user_confirmed")))):
         await ensure_due_reminder(session, record)
     await session.flush()
     return record
