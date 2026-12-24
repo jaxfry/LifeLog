@@ -216,6 +216,32 @@ async def decide_review_item(
             item.status = "rejected"
         else:
             item.status = "dismissed"
+    elif item.kind == "homework_commitment":
+        from app.models.files import Commitment
+        from app.services.homework import schedule_homework_nudge
+
+        commitment = await session.get(Commitment, item.source_id)
+        if commitment is None or commitment.owner_user_id != item.user_id:
+            raise ValueError("Homework commitment no longer exists")
+        if decision == "accept":
+            # Corrections ride in value: {title?, due_at?}
+            if value.get("title"):
+                commitment.title = str(value["title"])
+            if value.get("due_at"):
+                commitment.due_at = _parse_action_datetime(value["due_at"])
+            commitment.status = "planned"
+            commitment.data = {**commitment.data, "requires_review": False}
+            commitment.updated_at = _now()
+            session.add(commitment)
+            await schedule_homework_nudge(session, commitment)
+            item.status = "accepted"
+        elif decision == "reject":
+            commitment.status = "cancelled"
+            commitment.updated_at = _now()
+            session.add(commitment)
+            item.status = "rejected"
+        else:
+            raise ValueError("Homework commitments must be accepted or rejected")
     elif item.kind == "commitment_revision":
         from app.models.files import Commitment, Notification
         from app.services.commitments import reminder_time

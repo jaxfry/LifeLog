@@ -1,4 +1,5 @@
 from app.models.accounting import AIUsage
+from app.models.agent_first import AgentAuditEntry, ClientToken, SuppressedFact
 from app.models.auth import Device, User
 from app.models.captures import Capture, CaptureArtifact, ProcessingJob, UploadSession
 from app.models.claims import (
@@ -29,6 +30,9 @@ from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord,
 
 __all__ = [
     "AIUsage",
+    "AgentAuditEntry",
+    "ClientToken",
+    "SuppressedFact",
     "Capture",
     "CaptureArtifact",
     "ClaimEvidence",

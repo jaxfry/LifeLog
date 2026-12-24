@@ -10,6 +10,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.api import (
     admin,
+    agent_first,
     ai_chat,
     analytics,
     auth,
@@ -248,6 +249,7 @@ app.include_router(kernel.router, prefix="/api/v1/kernel", tags=["kernel"])
 app.include_router(life_areas.router, prefix="/api/v1", tags=["life-areas"])
 app.include_router(captures.router, prefix="/api/v1", tags=["captures"])
 app.include_router(sources.router, prefix="/api/v1", tags=["sources"])
+app.include_router(agent_first.router, prefix="/api/v1", tags=["agent-first"])
 
 if not settings.SECRET_KEY or settings.SECRET_KEY == "change-this-to-a-random-secret-key":
     if not settings.DEBUG:

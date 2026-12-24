@@ -5,7 +5,8 @@ pydantic>=2.10.0,<3.0.0
 pydantic-settings>=2.6.0,<3.0.0
 
 # Database
-sqlmodel>=0.0.22,<1.0.0
+sqlmodel>=0.0.22,<0.0.25
+sqlalchemy[asyncio]>=2.0,<2.1
 asyncpg>=0.30.0,<1.0.0
 alembic>=1.14.0,<2.0.0
 
