@@ -37,6 +37,8 @@ enum QueueState: String, Codable, Sendable {
 struct ExportedCapture: Identifiable {
     let id = UUID()
     let url: URL
+    var title: String = "Your capture, together"
+    var subtitle: String = "Original files and the evidence LifeLog has preserved."
 }
 
 struct BufferedSignal: Identifiable, Codable, Sendable, Hashable {
@@ -474,6 +476,29 @@ struct SchoolReviewItem: Identifiable, Codable, Sendable, Hashable {
         if let earlier = payload.prior_quote, let later = payload.current_quote {
             return "Earlier\n“\(earlier)”\n\nLater\n“\(later)”"
         }
+        if kind == "proposed_action", let action = payload.action {
+            var parts: [String] = []
+            if let proposer = payload.proposed_by, !proposer.isEmpty {
+                parts.append("Suggested by \(proposer)")
+            }
+            if let taskTitle = action.title ?? action.commitment_title {
+                parts.append(taskTitle)
+            }
+            if let due = action.due_date ?? action.new_due_date {
+                parts.append("Due · \(due)")
+            } else if let dueAt = (action.due_at ?? action.new_due_at).flatMap(LifeLogDates.parse) {
+                parts.append("Due · \(dueAt.formatted(date: .abbreviated, time: .shortened))")
+            }
+            if let phrase = action.reminder_phrase {
+                parts.append("Reminder · \(phrase)")
+            } else if let days = action.reminder_lead_days {
+                parts.append("Reminder · \(days == 1 ? "1 day" : "\(days) days") before")
+            }
+            if let content = action.content {
+                parts.append("“\(content)”")
+            }
+            if !parts.isEmpty { return parts.joined(separator: "\n") }
+        }
         guard kind == "commitment_update" || kind == "commitment_revision" || payload.existing_commitment_id != nil
         else { return nil }
         let before = payload.previous_due_at.flatMap(LifeLogDates.parse)?
@@ -496,10 +521,16 @@ struct ReviewEvidence: Codable, Hashable, Sendable {
     struct Changes: Codable, Hashable, Sendable {
         let title, description, due_at, status: String?
     }
+    struct ProposedAction: Codable, Hashable, Sendable {
+        let type, title, commitment_title, due_at, due_date, new_due_at, new_due_date: String?
+        let reminder_phrase, kind, content: String?
+        let reminder_lead_days: Int?
+    }
     let prior_quote, current_quote: String?
     let previous_due_at, previous_due_date, previous_title, previous_description: String?
-    let existing_commitment_id, new_due_at, due_at, due_date, capture_id: String?
+    let existing_commitment_id, new_due_at, due_at, due_date, capture_id, proposed_by: String?
     let changes: Changes?
+    let action: ProposedAction?
 }
 
 struct SchoolReviewChoice: Codable, Sendable, Hashable {
@@ -554,7 +585,7 @@ struct CapabilityStatus: Identifiable, Sendable {
 }
 
 struct ClientConfiguration: Codable, Sendable {
-    var serverURL: String = "http://maple.local:8000"
+    var serverURL: String = ""
     var deviceAPIKey: String = ""
     var bearerToken: String = ""
     var refreshToken: String = ""
@@ -575,7 +606,7 @@ struct ClientConfiguration: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        serverURL = try values.decodeIfPresent(String.self, forKey: .serverURL) ?? "http://maple.local:8000"
+        serverURL = try values.decodeIfPresent(String.self, forKey: .serverURL) ?? ""
         deviceAPIKey = try values.decodeIfPresent(String.self, forKey: .deviceAPIKey) ?? ""
         bearerToken = try values.decodeIfPresent(String.self, forKey: .bearerToken) ?? ""
         refreshToken = try values.decodeIfPresent(String.self, forKey: .refreshToken) ?? ""

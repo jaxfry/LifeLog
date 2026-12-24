@@ -17,6 +17,10 @@ export default function CaptureDetail() {
     client.invalidateQueries({ queryKey: ['capture-status', id] });
     client.invalidateQueries({ queryKey: ['capture-understanding', id] });
   } });
+  const briefVisibility = useMutation({
+    mutationFn: (suppress) => capturesAPI.setBriefVisibility(id, suppress),
+    onSuccess: () => client.invalidateQueries({ queryKey: ['capture-status', id] }),
+  });
   const download = async file => {
     try {
       setError('');
@@ -29,9 +33,28 @@ export default function CaptureDetail() {
   if (detail.isLoading) return <p role="status">Opening your memory…</p>;
   if (detail.isError) return <p role="alert">This memory could not be opened. <Link to="/captures" className="underline">Return to captures</Link></p>;
   const capture = detail.data.capture;
+  const mutedFromBrief = Boolean(capture.privacy?.suppress_from_brief);
+  const safeSourceUrl = typeof capture.context_hints?.source_url === 'string'
+    && /^https?:\/\//i.test(capture.context_hints.source_url)
+    ? capture.context_hints.source_url
+    : null;
   return <div className="max-w-4xl mx-auto space-y-7">
     <Link className="text-sm text-teal-800" to="/timeline">← Your timeline</Link>
-    <header><p className="eyebrow">{capture.kind} · {formatDate(capture.captured_at, 'MMM d, yyyy · p')}</p><h1 className="page-title mt-2">{capture.intent || 'A moment you kept'}</h1></header>
+    <header className="flex flex-wrap items-start justify-between gap-4">
+      <div>
+        <p className="eyebrow">{capture.kind} · {formatDate(capture.captured_at, 'MMM d, yyyy · p')}{capture.context_hints?.source_app ? ` · ${capture.context_hints.source_app}` : ''}</p>
+        <h1 className="page-title mt-2">{capture.intent || 'A moment you kept'}</h1>
+        {safeSourceUrl && <a className="text-xs text-teal-800 underline break-all" href={safeSourceUrl} target="_blank" rel="noreferrer">{safeSourceUrl}</a>}
+      </div>
+      <button
+        type="button"
+        disabled={briefVisibility.isPending}
+        onClick={() => briefVisibility.mutate(!mutedFromBrief)}
+        className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${mutedFromBrief ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50'}`}
+      >
+        {mutedFromBrief ? 'Hidden from summaries (Show again)' : 'Hide from summaries & apps'}
+      </button>
+    </header>
     <section className="memory-card"><h2 className="section-title mb-4">The original</h2>{capture.text_content && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.text_content}</p>}
       {typeof capture.context_hints?.context === 'string' && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.context_hints.context}</p>}
       {detail.data.artifacts.map(file => <div key={file.id} className="py-3"><div className="flex gap-4 justify-between items-center"><p className="break-all">{file.filename}</p><button className="quiet-button shrink-0" onClick={() => download(file)}>Download original</button></div><MediaPreview file={file} /></div>)}

@@ -32,7 +32,8 @@ The default reader needs a configured vision model, background interpretation
 and a running worker. The automated example exercises the handoff between
 those stages. It cannot establish transcription accuracy or phone delivery.
 The Inbox choices here are **Track obligation** and **Keep as memory**.
-Confirming a photo alone did not schedule a reminder in this example.
+Confirming a photo schedules a due reminder automatically, and erasing the
+photo withdraws both the auto-created task and its pending reminder.
 The iPhone [schedules local notifications](../ios/LifeLog/AppModel.swift)
 when it fetches pending records. Its acknowledgement follows scheduling,
 so a server delivery record alone cannot demonstrate that you saw an alert.
@@ -100,6 +101,9 @@ for grant management. All paths below are relative to `/api/v1`.
   `Cache-Control: private, no-store`.
 
 The existing capture export downloads a ZIP with a JSON manifest and originals.
-Erasing an answer withdraws it from later briefs. These controls operate on
-individual captures. Full account export, generalized forgetting, a new daily
-push and hardware integration remain outside these pilots.
+Erasing an answer withdraws it from later briefs, and any capture can be muted
+from ambient briefs without deleting it. Full account export is available from
+**Settings → Your Data** (`GET /api/v1/account/export`), and `solace_wake.py`
+supports both single-question `wake_...` tokens and scoped Connected App
+`llg_...` tokens (see [LIFELOG_MCP.md](LIFELOG_MCP.md)). Physical alarm
+hardware integration remains outside this repository.

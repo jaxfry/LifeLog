@@ -1,11 +1,31 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI } from '../services/api';
-import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug } from 'lucide-react';
+import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI, accountAPI } from '../services/api';
+import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug, Download } from 'lucide-react';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
+import { formatDate } from '../utils/dateUtils';
+
+const SYSTEM_SUBTABS = new Set(['config', 'health', 'scheduler']);
 
 const Settings = () => {
-  const [activeTab, setActiveTab] = useState('devices');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab') || 'clients';
+  const initialTab = SYSTEM_SUBTABS.has(rawTab) ? 'system' : rawTab;
+  const [activeTab, setActiveTab] = useState(initialTab);
+  const [systemView, setSystemView] = useState(SYSTEM_SUBTABS.has(rawTab) ? rawTab : 'health');
+
+  useEffect(() => {
+    const param = searchParams.get('tab') || 'clients';
+    if (SYSTEM_SUBTABS.has(param)) {
+      setActiveTab('system');
+      setSystemView(param);
+    } else {
+      setActiveTab(param);
+    }
+  }, [searchParams]);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceType, setNewDeviceType] = useState('desktop');
@@ -20,7 +40,7 @@ const Settings = () => {
   const createDeviceMutation = useMutation({
     mutationFn: (device) => devicesAPI.createDevice(device),
     onSuccess: () => {
-      queryClient.invalidateQueries(['devices']);
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
       setShowAddDevice(false);
       setNewDeviceName('');
       setNewDeviceType('desktop');
@@ -30,14 +50,14 @@ const Settings = () => {
   const deleteDeviceMutation = useMutation({
     mutationFn: (deviceId) => devicesAPI.deleteDevice(deviceId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['devices']);
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
     },
   });
 
   const rotateKeyMutation = useMutation({
     mutationFn: (deviceId) => devicesAPI.rotateKey(deviceId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['devices']);
+      queryClient.invalidateQueries({ queryKey: ['devices'] });
     },
   });
 
@@ -89,40 +109,63 @@ const Settings = () => {
     }
   };
 
+  const selectTab = (id) => {
+    setActiveTab(id);
+    setSearchParams(id === 'clients' ? {} : { tab: id }, { replace: true });
+  };
+
+  const handleExportAccount = async () => {
+    setExporting(true);
+    setExportError('');
+    try {
+      const blob = await accountAPI.exportZip();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `lifelog-export-${new Date().toISOString().slice(0, 10)}.zip`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setExportError('Could not generate the export archive. Please try again.');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const tabs = [
-    { id: 'devices', name: 'Devices', icon: Monitor },
-    { id: 'clients', name: 'Connected AI (MCP)', icon: Plug },
+    { id: 'clients', name: 'Connected Apps', icon: Plug },
+    { id: 'ownership', name: 'Your Data', icon: Download },
     { id: 'attention', name: 'Attention', icon: Bell },
-    { id: 'config', name: 'Configuration', icon: SettingsIcon },
-    { id: 'health', name: 'System Health', icon: Activity },
-    { id: 'scheduler', name: 'Scheduler', icon: Clock },
+    { id: 'devices', name: 'Devices', icon: Monitor },
+    { id: 'system', name: 'System', icon: SettingsIcon },
   ];
 
   return (
-    <div className="max-w-6xl mx-auto">
+    <div className="max-w-5xl mx-auto">
       {/* Header */}
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold text-gray-900 mb-2">Settings</h1>
-        <p className="text-gray-600">Manage your LifeLog configuration</p>
+      <div className="mb-7">
+        <p className="eyebrow">Control & privacy</p>
+        <h1 className="page-title mt-1">Settings</h1>
+        <p className="page-description">Choose which apps can see your memories, download your backup, or tune notifications.</p>
       </div>
 
       {/* Tabs */}
-      <div className="bg-white rounded-lg shadow-md mb-6">
-        <div className="border-b border-gray-200">
-          <nav className="flex -mb-px">
+      <div className="bg-white rounded-2xl border border-stone-200 shadow-sm mb-6 overflow-hidden">
+        <div className="border-b border-stone-200 overflow-x-auto">
+          <nav className="flex -mb-px min-w-max">
             {tabs.map((tab) => {
               const Icon = tab.icon;
               return (
                 <button
                   key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-6 py-4 border-b-2 font-medium text-sm transition-colors ${
+                  onClick={() => selectTab(tab.id)}
+                  className={`flex items-center gap-2 px-5 py-4 border-b-2 font-medium text-sm transition-colors whitespace-nowrap ${
                     activeTab === tab.id
-                      ? 'border-blue-600 text-blue-600'
-                      : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                      ? 'border-teal-800 text-teal-900'
+                      : 'border-transparent text-stone-500 hover:text-stone-800 hover:border-stone-300'
                   }`}
                 >
-                  <Icon size={20} />
+                  <Icon size={18} />
                   {tab.name}
                 </button>
               );
@@ -146,7 +189,7 @@ const Settings = () => {
               </div>
 
               {showAddDevice && (
-                <div className="bg-blue-50 border border-blue-200 rounded-lg p-6 mb-6">
+                <div className="bg-teal-50/60 border border-teal-200 rounded-xl p-6 mb-6">
                   <h3 className="text-lg font-semibold text-gray-900 mb-4">Add New Device</h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                     <div>
@@ -198,7 +241,7 @@ const Settings = () => {
 
               {devicesLoading ? (
                 <div className="flex items-center justify-center py-12">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-teal-700"></div>
                 </div>
               ) : devices.length === 0 ? (
                 <p className="text-gray-500 text-center py-12">No devices registered</p>
@@ -208,8 +251,8 @@ const Settings = () => {
                     <div key={device.id} className="border border-gray-200 rounded-lg p-4">
                       <div className="flex items-start justify-between">
                         <div className="flex items-start gap-3">
-                          <div className="w-12 h-12 bg-blue-100 rounded-lg flex items-center justify-center">
-                            <Monitor className="text-blue-600" size={24} />
+                          <div className="w-12 h-12 bg-teal-50 rounded-xl flex items-center justify-center">
+                            <Monitor className="text-teal-800" size={22} />
                           </div>
                           <div>
                             <h3 className="font-semibold text-gray-900">{device.name || 'Unnamed Device'}</h3>
@@ -217,7 +260,7 @@ const Settings = () => {
                             <p className="text-xs text-gray-400 mt-1">ID: {device.id}</p>
                             {device.last_cursor && (
                               <p className="text-xs text-gray-400">
-                                Last sync: {new Date(device.last_cursor).toLocaleString()}
+                                Last sync: {formatDate(device.last_cursor, 'MMM d, yyyy · p')}
                               </p>
                             )}
                           </div>
@@ -225,7 +268,7 @@ const Settings = () => {
                         <div className="flex gap-2">
                           <button
                             onClick={() => rotateKeyMutation.mutate(device.id)}
-                            className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
+                            className="p-2 text-teal-800 hover:bg-teal-50 rounded-lg transition-colors"
                             title="Rotate API Key"
                           >
                             <RefreshCw size={20} />
@@ -249,24 +292,24 @@ const Settings = () => {
           {/* Attention Tab */}
           {activeTab === 'attention' && (
             <div>
-              <h2 className="text-xl font-semibold text-gray-900 mb-2">Notes into actions</h2>
-              <label className="text-sm font-medium" htmlFor="note-action-policy">When a note clearly says I need to do something</label>
-              <select id="note-action-policy" className="input-field max-w-2xl mt-2 mb-3" value={actionPolicy.data?.mode || 'automatic'} disabled={actionPolicy.isLoading || actionMutation.isPending} onChange={(event) => actionMutation.mutate(event.target.value)}><option value="automatic">Track clear obligations automatically</option><option value="review">Ask me to review first</option><option value="off">Keep notes as memory only</option></select>
-              <p className="text-sm text-gray-500 mb-6">Grounded obligations become shared work. Possibilities stay in memory. This does not authorize external actions or notifications.</p>
-              {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this policy. Please try again.</p>}
-              <h2 className="text-xl font-semibold text-gray-900 mb-2">Attention policy</h2>
-              <p className="text-gray-600 mb-6">
-                Controls when passive memory discoveries may interrupt you. Explicit
-                reminders keep their own settings.
+              <h2 className="text-xl font-semibold text-stone-900 mb-2">Turning notes into tasks</h2>
+              <label className="text-sm font-medium text-stone-700" htmlFor="note-action-policy">When a note clearly mentions something you need to do</label>
+              <select id="note-action-policy" className="input-field max-w-2xl mt-2 mb-3" value={actionPolicy.data?.mode || 'automatic'} disabled={actionPolicy.isLoading || actionMutation.isPending} onChange={(event) => actionMutation.mutate(event.target.value)}><option value="automatic">Track clear tasks automatically</option><option value="review">Ask me to confirm in Inbox first</option><option value="off">Keep notes as memories only</option></select>
+              <p className="text-sm text-stone-500 mb-6">Clear tasks appear in Things to do while rough ideas stay in your memories. LifeLog never sends messages or acts externally without you.</p>
+              {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this setting. Please try again.</p>}
+              <h2 className="text-xl font-semibold text-stone-900 mb-2">Quiet hours &amp; proactive nudges</h2>
+              <p className="text-stone-600 mb-6">
+                Choose when LifeLog or connected apps like Solace may surface new discoveries.
+                Reminders you explicitly set keep their own timing.
               </p>
               {attentionLoading ? (
                 <div className="flex items-center justify-center py-12">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-teal-700"></div>
                 </div>
               ) : (
                 <div className="space-y-4 max-w-2xl">
-                  <label className="block text-sm font-medium text-gray-700" htmlFor="attention-level">
-                    Memory discoveries
+                  <label className="block text-sm font-medium text-stone-700" htmlFor="attention-level">
+                    Proactive updates
                   </label>
                   <select
                     id="attention-level"
@@ -278,18 +321,18 @@ const Settings = () => {
                     })}
                     disabled={attentionMutation.isPending}
                   >
-                    <option value="off">Off — keep discoveries quiet</option>
-                    <option value="digest">Daily digest — collect quiet updates</option>
-                    <option value="interrupt_for_consequences">Interrupt only for verified consequences</option>
+                    <option value="off">Off — keep updates completely quiet</option>
+                    <option value="digest">Daily summary — gather quiet updates once a day</option>
+                    <option value="interrupt_for_consequences">Only for important changes</option>
                   </select>
-                  <p className="text-sm text-gray-500">
+                  <p className="text-sm text-stone-500">
                     {attention?.level === 'off'
-                      ? 'Ordinary and consequential memory discoveries remain searchable but never create a proactive notification.'
+                      ? 'Everything stays searchable, but LifeLog and ambient devices will stay quiet.'
                       : attention?.level === 'digest'
-                      ? 'Noteworthy discoveries are collected into one quiet daily digest instead of interrupting immediately.'
-                      : 'Only a verified, consequential change can create a proactive notification. Uncertain or merely interesting findings stay quiet.'}
+                      ? 'Noteworthy updates are gathered into one calm daily summary instead of interrupting you.'
+                      : 'Only important, confirmed changes can nudge you. Everything else stays calm and searchable.'}
                   </p>
-                  <p className="text-xs text-gray-400">
+                  <p className="text-xs text-stone-400">
                     {attention?.explicit_reminders}
                   </p>
                 </div>
@@ -297,13 +340,86 @@ const Settings = () => {
             </div>
           )}
 
-          {/* Configuration Tab */}
-          {activeTab === 'config' && (
+          {/* Connected Apps Tab */}
+          {activeTab === 'clients' && <ConnectedClientsTab />}
+
+          {/* Your Data Tab */}
+          {activeTab === 'ownership' && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-xl font-semibold text-stone-900">Your Data</h2>
+                <p className="text-sm text-stone-600 mt-1 max-w-2xl">
+                  Everything you put into LifeLog belongs strictly to you. Download a complete copy
+                  of your notes, photos, voice recordings, tasks, and About Me anytime—no lock-in, ever.
+                </p>
+              </div>
+              <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-6 space-y-4">
+                <h3 className="text-base font-semibold text-stone-900">Download a complete backup</h3>
+                <p className="text-sm text-stone-600">
+                  Saves one portable ZIP file containing all of your original uploads, readable notes,
+                  conversations, tasks, and personal context.
+                </p>
+                {exportError && <p role="alert" className="text-xs text-rose-700">{exportError}</p>}
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={handleExportAccount}
+                    className="inline-flex items-center gap-2 rounded-xl bg-teal-800 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-900 disabled:opacity-50"
+                  >
+                    <Download size={16} />
+                    {exporting ? 'Preparing your download…' : 'Download everything (.zip)'}
+                  </button>
+                  <Link
+                    to="/about-me"
+                    className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-medium text-stone-700 hover:bg-stone-50"
+                  >
+                    Review About Me
+                  </Link>
+                </div>
+                <details className="text-xs text-stone-500 pt-1">
+                  <summary className="cursor-pointer hover:text-stone-800">What’s inside the archive?</summary>
+                  <ul className="list-disc pl-5 mt-2 space-y-1">
+                    <li>Your About Me notes and active commitments in readable Markdown and JSON</li>
+                    <li>Every original note, photo, audio recording, and document you saved</li>
+                    <li>Your conversation history and Life Areas</li>
+                    <li>Verification checksums (passwords and access keys are never exported)</li>
+                  </ul>
+                </details>
+              </div>
+            </div>
+          )}
+
+          {/* System Diagnostics (Health, Scheduler, Configuration) */}
+          {activeTab === 'system' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap gap-2 border-b border-stone-200 pb-4">
+                {[
+                  { id: 'health', label: 'System Health', icon: Activity },
+                  { id: 'scheduler', label: 'Scheduler', icon: Clock },
+                  { id: 'config', label: 'Configuration', icon: SettingsIcon },
+                ].map(({ id, label, icon: SubIcon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSystemView(id)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium ${
+                      systemView === id
+                        ? 'bg-teal-800 text-white'
+                        : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                    }`}
+                  >
+                    <SubIcon size={15} />
+                    {label}
+                  </button>
+                ))}
+              </div>
+          {systemView === 'config' && (
             <div>
               <h2 className="text-xl font-semibold text-gray-900 mb-6">System Configuration</h2>
               {configLoading ? (
                 <div className="flex items-center justify-center py-12">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-teal-700"></div>
                 </div>
               ) : config.length === 0 ? (
                 <p className="text-gray-500 text-center py-12">No configuration items found</p>
@@ -328,7 +444,7 @@ const Settings = () => {
           )}
 
           {/* Health Tab */}
-          {activeTab === 'health' && (
+          {systemView === 'health' && (
             <div>
               <div className="flex items-center justify-between mb-6">
                 <h2 className="text-xl font-semibold text-gray-900">System Health</h2>
@@ -343,7 +459,7 @@ const Settings = () => {
 
               {healthLoading ? (
                 <div className="flex items-center justify-center py-12">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                  <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-teal-700"></div>
                 </div>
               ) : !health ? (
                 <p className="text-gray-500 text-center py-12">Unable to fetch health data</p>
@@ -392,7 +508,7 @@ const Settings = () => {
                         <div>
                           <p className="text-sm text-gray-600">Timestamp</p>
                           <p className="text-sm font-medium text-gray-900">
-                            {health.timestamp ? new Date(health.timestamp).toLocaleString() : 'N/A'}
+                            {health.timestamp ? formatDate(health.timestamp, 'MMM d, yyyy · p') : 'N/A'}
                           </p>
                         </div>
                       </div>
@@ -410,11 +526,8 @@ const Settings = () => {
             </div>
           )}
 
-          {/* Connected AI (MCP) Tab */}
-          {activeTab === 'clients' && <ConnectedClientsTab />}
-
           {/* Scheduler Tab */}
-          {activeTab === 'scheduler' && (
+          {systemView === 'scheduler' && (
             <div>
               <div className="flex items-center justify-between mb-6">
                 <h2 className="text-xl font-semibold text-gray-900">Scheduled Jobs</h2>
@@ -429,23 +542,23 @@ const Settings = () => {
 
               {jobsLoading ? (
                 <div className="flex items-center justify-center py-12">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-teal-700"></div>
                 </div>
               ) : jobs.length === 0 ? (
                 <p className="text-gray-500 text-center py-12">No scheduled jobs found</p>
               ) : (
                 <div className="space-y-4">
                   {jobs.map((job) => (
-                    <div key={job.id} className="border border-gray-200 rounded-lg p-4">
+                    <div key={job.id} className="border border-stone-200 rounded-xl p-4">
                       <div className="flex items-start justify-between">
                         <div>
                           <h3 className="font-semibold text-gray-900">{job.name}</h3>
                           <p className="text-sm text-gray-600 mt-1">Trigger: {job.trigger}</p>
                           <p className="text-sm text-gray-800 mt-2">
-                            Next Run: {job.next_run_time ? new Date(job.next_run_time).toLocaleString() : 'Not scheduled'}
+                            Next Run: {job.next_run_time ? formatDate(job.next_run_time, 'MMM d, yyyy · p') : 'Not scheduled'}
                           </p>
                           {job.next_run_time && (
-                             <p className="text-xs text-blue-600 mt-1">
+                             <p className="text-xs text-teal-800 mt-1">
                                Starts in {Math.max(0, Math.ceil((new Date(job.next_run_time) - new Date()) / 60000))} minutes
                              </p>
                           )}
@@ -455,6 +568,8 @@ const Settings = () => {
                   ))}
                 </div>
               )}
+            </div>
+          )}
             </div>
           )}
         </div>

@@ -36,27 +36,29 @@ export default function AIInsights() {
 }
 
 const ACTION_LABELS = {
-  create_commitment: 'Track commitment',
+  create_commitment: 'New task',
   set_reminder: 'Set reminder',
   reschedule_commitment: 'Reschedule deadline',
-  save_user_context: 'Save standing preference',
-  cancel_commitment: 'Cancel commitment',
+  save_user_context: 'Save to About Me',
+  cancel_commitment: 'Cancel task',
 };
 
-function ProposedActionCard({ proposal, onDecided }) {
-  const [status, setStatus] = useState(proposal.status || 'pending');
+function ProposedActionCard({ proposal, pendingIds, onDecided }) {
+  const [localStatus, setLocalStatus] = useState(null);
   const [error, setError] = useState('');
+  const status = localStatus
+    || (pendingIds && !pendingIds.has(proposal.review_item_id) ? 'decided' : (proposal.status || 'pending'));
   const decide = useMutation({
     mutationFn: (decision) => inboxAPI.decide(proposal.review_item_id, decision),
     onSuccess: (data) => {
-      setStatus(data?.status || 'accepted');
+      setLocalStatus(data?.status || 'accepted');
       setError('');
       onDecided?.();
     },
     onError: (err) => {
       const detail = err?.response?.data?.detail || 'Could not update this proposal.';
       if (detail.toLowerCase().includes('already been decided')) {
-        setStatus('decided');
+        setLocalStatus('decided');
         setError('');
         return;
       }
@@ -137,6 +139,12 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
   const client = useQueryClient();
   const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
   const health = useQuery({ queryKey: ['ai-health'], queryFn: aiChatAPI.checkHealth });
+  const pendingInbox = useQuery({
+    queryKey: ['inbox', 'pending'],
+    queryFn: async () => (inboxAPI?.list ? (await inboxAPI.list('pending')) || [] : []),
+    retry: false,
+  });
+  const pendingIds = Array.isArray(pendingInbox.data) ? new Set(pendingInbox.data.map((item) => item.id)) : null;
   const history = useInfiniteQuery({ queryKey: ['conversation', id], initialPageParam: null,
     queryFn: ({ pageParam }) => experienceAPI.conversation(id, pageParam), enabled: !!id,
     getNextPageParam: last => last.next_before || undefined });
@@ -207,10 +215,12 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
               <ProposedActionCard
                 key={proposal.review_item_id}
                 proposal={proposal}
+                pendingIds={pendingIds}
                 onDecided={() => {
                   client.invalidateQueries({ queryKey: ['inbox'] });
                   client.invalidateQueries({ queryKey: ['current-work'] });
                   client.invalidateQueries({ queryKey: ['threads'] });
+                  client.invalidateQueries({ queryKey: ['user-context'] });
                 }}
               />
             ))}

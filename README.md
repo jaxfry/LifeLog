@@ -1,16 +1,16 @@
 # LifeLog
 
-LifeLog is a self-hosted, owner-controlled **personal context system**—so every
-device, AI assistant, and future version of you starts already knowing your life
-instead of starting from zero. Save a thought, voice note, photo, or file, or let
-connected sources bring in evidence across school, work, projects, and everyday
-life. Come back to see what changed, inspect the exact original, confirm proposed
-reminders or tasks with one click, and share scoped context with any MCP-capable
-AI client under instant revocation.
+LifeLog is a private, owner-controlled **personal context vault for your whole
+life**—like Apple Health, but for your thoughts, memories, projects, schedules,
+and everyday moments. Snap a photo, speak for five seconds, or save a note and
+put your phone away. LifeLog keeps your originals safe, connects what matters
+over time, reminds you before deadlines slip, and lets any app, device, or AI
+you choose start already knowing you—under 1-tap permissions you can revoke
+anytime.
 
 - [The LifeLog experience](docs/LIFELOG_EXPERIENCE.md) — product direction, examples and limits.
-- [Product model](docs/PRODUCT_MODEL.md) — how one memory serves projects, relationships, school and work without domain silos.
-- [LifeLog MCP server & scoped clients](docs/LIFELOG_MCP.md) — plug Claude, Cursor, Gemini, T3 Code, or custom devices into your authorized LifeLog context over MCP with instant revocation.
+- [Product model](docs/PRODUCT_MODEL.md) — how one memory serves projects, relationships, school, health, and work without silos.
+- [Connected apps & MCP](docs/LIFELOG_MCP.md) — how scoped, revocable per-app access works under the hood (including MCP for Claude, Cursor, T3 Code, and Solace).
 - [Continuity pilots](docs/CONTINUITY_PILOTS.md) — end-to-end homework photo tracking (with reminders and clean erasure) and the Solace wake brief.
 
 ## Try LifeLog locally
@@ -66,16 +66,15 @@ npm ci
 npm run dev
 ```
 
-Run all non-destructive Grade 12 release checks together:
+Run optional School workflow verification checks:
 
 ```bash
 cd server
 uv run python -m scripts.verify_school_release
 ```
 
-Signed-phone offline/retry checks, real photo/dictation extraction, deployed
-backup/restore and a controlled school-week pilot remain rollout gates. Validate
-source accounts actually used; lesson recording is not a gate for text-first use.
+Signed-phone offline/retry checks, real photo/dictation extraction, and deployed
+backup/restore checks remain operational release gates.
 See the [quick capture runbook](docs/QUICK_CAPTURE_RUNBOOK.md) and
 [operations runbook](docs/OPERATIONS_RUNBOOK.md).
 

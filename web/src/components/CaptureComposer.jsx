@@ -1,8 +1,8 @@
 import { requestId } from '../utils/requestId';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { ArrowUp, Paperclip, Sparkles } from 'lucide-react';
+import { ArrowUp, Mic, Paperclip, Sparkles, Square } from 'lucide-react';
 import { capturesAPI } from '../services/api';
 import PendingFiles from './PendingFiles';
 import QuestionLinks from './QuestionLinks';
@@ -14,10 +14,37 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
   const [process, setProcess] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [files, setFiles] = useState([]);
+  const [recording, setRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [recordError, setRecordError] = useState('');
   const input = useRef(null);
   const request = useRef(null);
+  const recorderRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const mountedRef = useRef(true);
   const client = useQueryClient();
   const navigate = useNavigate();
+  const canRecord = typeof window !== 'undefined'
+    && typeof navigator !== 'undefined'
+    && Boolean(navigator.mediaDevices?.getUserMedia)
+    && typeof MediaRecorder !== 'undefined';
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (recorderRef.current) {
+        recorderRef.current.onstop = null;
+        if (recorderRef.current.state !== 'inactive') {
+          try { recorderRef.current.stop(); } catch { /* ignore */ }
+        }
+      }
+      streamRef.current?.getTracks?.().forEach((track) => track.stop());
+      streamRef.current = null;
+    };
+  }, []);
   const privacy = { process, visibility: areaId ? 'selected_areas' : 'global', allowed_area_ids: areaId ? [areaId] : [] };
   const save = useMutation({
     mutationFn: payload => payload.files ? capturesAPI.createFiles(payload) : capturesAPI.createNote(payload),
@@ -71,6 +98,59 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
     setDragging(false);
     stageFiles(event.dataTransfer?.files);
   };
+  const toggleVoiceRecording = async () => {
+    setRecordError('');
+    if (recording) {
+      recorderRef.current?.stop();
+      if (timerRef.current) clearInterval(timerRef.current);
+      setRecording(false);
+      return;
+    }
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      const mimeType = MediaRecorder.isTypeSupported?.('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported?.('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      const chunks = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data?.size) chunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        if (!mountedRef.current) return;
+        const type = recorder.mimeType || 'audio/webm';
+        const ext = type.includes('mp4') ? 'm4a' : 'webm';
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+        const blob = new Blob(chunks, { type });
+        if (blob.size > 0) {
+          stageFiles([new File([blob], `voice-note-${stamp}.${ext}`, { type })]);
+        }
+        setRecordSeconds(0);
+      };
+      recorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+      setRecordSeconds(0);
+      timerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
+    } catch {
+      stream?.getTracks?.().forEach((track) => track.stop());
+      streamRef.current = null;
+      if (mountedRef.current) {
+        setRecordError('Microphone access was unavailable. Check browser permissions or attach an audio file.');
+      }
+    }
+  };
+  const formattedTimer = `${Math.floor(recordSeconds / 60)}:${String(recordSeconds % 60).padStart(2, '0')}`;
   return <section className="space-y-4">
     <form
       onSubmit={submit}
@@ -104,13 +184,26 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
           stageFiles(event.target.files);
           event.target.value = '';
         }} />
-        <button type="button" disabled={pending} onClick={() => input.current.click()} aria-label="Attach" className="quiet-button"><Paperclip size={18} /><span className="hidden sm:block">Attach</span></button>
-        {!files.length && <button type="button" disabled={!text.trim() || pending} className="quiet-button" onClick={() => navigate('/ai-insights?new=1', { state: { draft: text, areaId, anchor: subject ? { id: subject.observations[0].claim_id, title: subject.title } : null } })}><Sparkles size={16} /> Talk it through</button>}
-        <button disabled={(!text.trim() && !files.length) || pending} className="ml-auto btn-primary flex items-center gap-2 text-sm px-3 sm:px-4">{pending ? 'Saving…' : 'Remember'}<ArrowUp className="hidden sm:block" size={16} /></button>
+        <button type="button" disabled={pending || recording} onClick={() => input.current.click()} aria-label="Attach" className="quiet-button"><Paperclip size={18} /><span className="hidden sm:block">Attach</span></button>
+        {canRecord && (
+          <button
+            type="button"
+            disabled={pending}
+            onClick={toggleVoiceRecording}
+            aria-label={recording ? 'Stop recording' : 'Record voice note'}
+            className={`quiet-button ${recording ? '!text-rose-700 !bg-rose-50 font-medium' : ''}`}
+          >
+            {recording ? <Square size={15} className="fill-current" /> : <Mic size={18} />}
+            <span>{recording ? `Stop · ${formattedTimer}` : 'Voice'}</span>
+          </button>
+        )}
+        {!files.length && <button type="button" disabled={!text.trim() || pending || recording} className="quiet-button" onClick={() => navigate('/ai-insights?new=1', { state: { draft: text, areaId, anchor: subject ? { id: subject.observations[0].claim_id, title: subject.title } : null } })}><Sparkles size={16} /> Talk it through</button>}
+        <button disabled={(!text.trim() && !files.length) || pending || recording} className="ml-auto btn-primary flex items-center gap-2 text-sm px-3 sm:px-4">{pending ? 'Saving…' : 'Remember'}<ArrowUp className="hidden sm:block" size={16} /></button>
       </div>
+      {recordError && <p role="alert" className="px-5 pb-3 text-xs text-rose-700">{recordError}</p>}
       <details className="border-t border-stone-100 px-5 py-3 text-xs text-stone-600">
-        <summary className="cursor-pointer">{areaId ? 'Only in this Life Area' : 'Whole-life memory'} · {process ? 'AI processing on' : 'Preserve only'}</summary>
-        <label className="flex items-center gap-2 mt-3"><input type="checkbox" checked={process} disabled={pending} onChange={event => setProcess(event.target.checked)} /> Let the configured AI provider process this capture.</label>
+        <summary className="cursor-pointer">{areaId ? 'Only in this Life Area' : 'Whole-life memory'} · {process ? 'Smart organization on' : 'Save original only'}</summary>
+        <label className="flex items-center gap-2 mt-3"><input type="checkbox" checked={process} disabled={pending} onChange={event => setProcess(event.target.checked)} /> Automatically find dates, tasks, and connections in this capture.</label>
         <a href="/captures" target="_blank" rel="noopener noreferrer" className="inline-block mt-2 underline">More capture and privacy options (new tab)</a>
       </details>
     </form>

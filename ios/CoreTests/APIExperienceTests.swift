@@ -127,7 +127,7 @@ struct APIExperienceTests {
             assertEqual(body["anchor_id"] as? String, anchor.uuidString)
             assertEqual(body["memory_mode"] as? String, "private")
             assertNil(body["history"])
-            return (200, Data("{\"response\":\"The deadline is still unknown [S1].\",\"citations\":[{\"id\":\"S1\",\"content\":\"Friday or Monday?\"}],\"conversation_id\":\"\(conversation)\"}".utf8))
+            return (200, Data("{\"response\":\"The deadline is still unknown [S1].\",\"citations\":[{\"id\":\"S1\",\"content\":\"Friday or Monday?\"}],\"proposed_actions\":[{\"review_item_id\":\"\(UUID())\",\"title\":\"Remind me the day before\",\"action_type\":\"set_reminder\",\"status\":\"pending\"}],\"conversation_id\":\"\(conversation)\"}".utf8))
         }
         defer { session.invalidateAndCancel() }
         let client = LifeLogAPI(configuration: configuration, session: session)
@@ -135,7 +135,77 @@ struct APIExperienceTests {
             let reply = try await client.ask("When is it due?", conversation: conversation, area: area, requestID: "retry-keeps-this-id", memoryMode: "private", anchorID: anchor)
             assertEqual(reply.conversationID, conversation)
             assertEqual(reply.citations[0]["id"].string, "S1")
+            assertEqual(reply.proposedActions?.first?.actionType, "set_reminder")
         }
+    }
+
+    @Test func test_personalContextRoundTripsWithoutExposingJargon() async throws {
+        let entryID = UUID()
+        let (configuration, session) = makeClient { request in
+            if request.httpMethod == "POST" {
+                assertEqual(request.url?.path, "/api/v1/assistant/context")
+                return (201, Data("""
+                    {"id":"\(entryID)","kind":"background","key":"my_classes","content":"Chemistry and AP Physics","area_id":null,"visibility":"global"}
+                    """.utf8))
+            }
+            if request.httpMethod == "GET" {
+                assertEqual(request.url?.path, "/api/v1/assistant/context")
+                return (200, Data("""
+                    [{"id":"\(entryID)","kind":"background","key":"my_classes","content":"Chemistry and AP Physics","area_id":null,"visibility":"global"}]
+                    """.utf8))
+            }
+            assertEqual(request.httpMethod, "DELETE")
+            assertEqual(request.url?.path, "/api/v1/assistant/context/\(entryID)")
+            return (204, Data())
+        }
+        defer { session.invalidateAndCancel() }
+        let client = LifeLogAPI(configuration: configuration, session: session)
+        let saved = try await client.savePersonalContext(kind: "background", key: "my_classes", content: "Chemistry and AP Physics")
+        assertEqual(saved.displayTitle, "My Classes")
+        let listed = try await client.personalContext()
+        assertEqual(listed.count, 1)
+        try await client.removePersonalContext(entryID)
+    }
+
+    @Test func test_proposedActionReviewContextAndBriefVisibilityToggle() async throws {
+        let captureID = UUID()
+        let reviewID = UUID()
+        let (configuration, session) = makeClient { request in
+            if request.url?.path == "/api/v1/inbox" {
+                return (200, Data("""
+                    [{
+                      "id": "\(reviewID)",
+                      "kind": "proposed_action",
+                      "title": "Remind me the day before Rae's recorder is due",
+                      "summary": "Nothing changes until you confirm it.",
+                      "consequential": false,
+                      "priority": "normal",
+                      "status": "pending",
+                      "choices": [{"id": "accept", "label": "Confirm"}, {"id": "reject", "label": "Decline"}],
+                      "payload": {
+                        "action": {
+                          "type": "set_reminder",
+                          "commitment_title": "Return Rae's recorder",
+                          "reminder_phrase": "the day before"
+                        }
+                      }
+                    }]
+                    """.utf8))
+            }
+            assertEqual(request.httpMethod, "PATCH")
+            assertEqual(request.url?.path, "/api/v1/captures/\(captureID)/brief-visibility")
+            let body = try JSONSerialization.jsonObject(with: try bodyData(request)) as? [String: Any]
+            assertEqual(body?["suppress_from_brief"] as? Bool, true)
+            return (200, Data(#"{"capture":{}}"#.utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let client = LifeLogAPI(configuration: configuration, session: session)
+        let reviews = try await client.pendingReviews()
+        assertEqual(reviews.count, 1)
+        let context = try require(reviews.first?.decisionContext)
+        expect(context.contains("Return Rae's recorder"))
+        expect(context.contains("the day before"))
+        try await client.setCaptureBriefVisibility(captureID, suppress: true)
     }
 
     @Test func test_signInDoesNotCorruptPlusOrAmpersandInPassword() async throws {

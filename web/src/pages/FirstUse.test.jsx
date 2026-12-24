@@ -211,7 +211,7 @@ describe('First use without setup', () => {
     await user.click(screen.getByRole('button', { name: 'Add files' }));
     const file = new File(['a'], 'private.txt');
     await user.upload(container.querySelector('input[type=file]'), file);
-    await user.selectOptions(screen.getByLabelText(/Use in AI and recall/), 'private');
+    await user.selectOptions(screen.getByLabelText(/Privacy/), 'private');
     expect(capturesAPI.createFiles).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Save files' }));
     await screen.findByText('Saved to your life log');

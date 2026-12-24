@@ -1,6 +1,6 @@
 # Your local LifeLog pilot
 
-Open **http://127.0.0.1:18080** on this Mac.
+Open **http://127.0.0.1:18080** in your browser.
 Your generated password is in the private `.pilot/LOGIN.txt` file.
 
 ## First session
@@ -34,7 +34,7 @@ backups remain. Devices and sources must be reconnected. See the
 
 Closing the browser does not stop LifeLog. Stop/restart preserves the database, Redis, files, and account. **Do not run `docker compose down -v` on the pilot**: that deletes its database/Redis volumes.
 
-The pilot uses Compose project `lifelog-pilot`, PostgreSQL/pgvector on schema 034, persistent Redis, an ARQ worker, a backend scheduler, and a built web app with a same-origin API proxy. The web is on port 18080; the API is also published on port 8000 for device access.
+The pilot uses Compose project `lifelog-pilot`, PostgreSQL/pgvector, persistent Redis, an ARQ worker, a backend scheduler, and a built web app with a same-origin API proxy. The web is on port 18080; the API is also published on port 8000 for device access.
 
 Storage is `.pilot/storage/`; private runtime configuration is `.pilot/config.env`. Do not commit or share `.pilot/`.
 
@@ -44,10 +44,6 @@ The macOS LaunchAgent `com.lifelog.pilot-backup` checks hourly while logged in a
 
 ## AI and verification limits
 
-OpenRouter is configured using the existing key. The assistant and note extraction use `deepseek/deepseek-v4.1-flash-1017`. The configured daily AI budget is US$5. Text submitted for AI processing is disclosed to OpenRouter and its upstream model host. The assistant can still fail or reject an uncited answer; retry rather than treating an error as a saved answer.
+When OpenRouter or another provider is configured in `.pilot/config.env`, text submitted for smart organization is disclosed to that provider and its upstream model host. The assistant can still fail or reject an uncited answer; retry rather than treating an error as a saved answer.
 
-Live HTTP/API verification covers notes and worker processing, complete manual instructions, grounded starts, progress, preparation versus submission, and cited answers. Backup restoration and application restart are checked with synthetic data before clearing it. Browser automation was denied access to both Zen and Chrome, so actual browser clicks remain unverified. The production web build and same-origin routing are checked; please report any UI blocker during your first session.
-
-The initial handoff used a clean account after synthetic verification. Subsequent UX updates preserve existing records and take a new backup before deployment. The first-use update requires no schema change (still 034). It is verified with 420 passing non-live backend tests, 38 passing tests against a freshly migrated PostgreSQL/pgvector database (including concurrent first assignments), frontend interaction tests, lint and a production build. These are correctness checks, not proof of daily usefulness or a substitute for browser layout testing.
-
-The subsequent [memory-to-action update](MEMORY_TO_ACTION.md) also requires no migration. Settings → Attention → Notes into actions controls automatic activation, review first, or memory only. Date-only deadlines display a date with no invented hour. Finishing work and recording required submission remain separate, user-reported outcomes.
+Automated tests cover notes and worker processing, complete manual instructions, grounded starts, progress, preparation versus submission, cited answers, scoped connected apps, and full-account portable export. Run `Settings → Your Data → Download everything (.zip)` anytime for a standalone portable backup.

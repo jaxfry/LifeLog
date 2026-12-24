@@ -26,6 +26,7 @@ const Memory = lazy(() => import('./pages/Memory'));
 const MemoryDetail = lazy(() => import('./pages/MemoryDetail'));
 const MemorySearch = lazy(() => import('./pages/MemorySearch'));
 const CaptureDetail = lazy(() => import('./pages/CaptureDetail'));
+const AboutMe = lazy(() => import('./pages/AboutMe'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -102,6 +103,8 @@ function App() {
             <Route path="/captures/:id" element={<ProtectedRoute><Layout><CaptureDetail /></Layout></ProtectedRoute>} />
             <Route path="/memory" element={<ProtectedRoute><Layout><Memory /></Layout></ProtectedRoute>} />
             <Route path="/memory/:id" element={<ProtectedRoute><Layout><MemoryDetail /></Layout></ProtectedRoute>} />
+            <Route path="/about-me" element={<ProtectedRoute><Layout><AboutMe /></Layout></ProtectedRoute>} />
+            <Route path="/context" element={<Navigate to="/about-me" replace />} />
             <Route path="/search" element={<ProtectedRoute><Layout><MemorySearch /></Layout></ProtectedRoute>} />
             <Route
               path="/sources"

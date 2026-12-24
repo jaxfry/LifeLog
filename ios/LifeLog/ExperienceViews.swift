@@ -634,10 +634,13 @@ struct InboxView: View {
                                 Label("Inspect original", systemImage: "photo.on.rectangle")
                             }
                         }
-                        ForEach(item.choices.isEmpty && item.kind == "commitment_revision" ? [
+                        ForEach(item.choices.isEmpty ? (item.kind == "commitment_revision" ? [
                             SchoolReviewChoice(id: "accept", label: "Use the new details"),
                             SchoolReviewChoice(id: "reject", label: "Keep current"),
-                        ] : item.choices, id: \.id) { value in
+                        ] : [
+                            SchoolReviewChoice(id: "accept", label: "Confirm"),
+                            SchoolReviewChoice(id: "reject", label: "Decline"),
+                        ]) : item.choices, id: \.id) { value in
                             Button(value.label) { pendingItem = item; choice = value; confirm = true }.disabled(saving)
                         }
                     }
@@ -665,10 +668,18 @@ struct CaptureExportSheet: View {
         NavigationStack {
             VStack(spacing: 20) {
                 Image(systemName: "archivebox").font(.largeTitle).foregroundStyle(.teal)
-                Text("Your capture, together").font(.title2.bold())
-                Text("Original files and the evidence LifeLog has preserved.").foregroundStyle(.secondary)
+                Text(item.title).font(.title2.bold())
+                Text(item.subtitle).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 ShareLink("Share export", item: item.url).buttonStyle(.borderedProminent)
             }.padding(24).toolbar { Button("Done") { dismiss() } }
+        }
+        .onDisappear {
+            let folder = item.url.deletingLastPathComponent()
+            if folder.lastPathComponent.hasPrefix("lifelog-export-") {
+                try? FileManager.default.removeItem(at: folder)
+            } else {
+                try? FileManager.default.removeItem(at: item.url)
+            }
         }
     }
 }

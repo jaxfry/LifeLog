@@ -382,11 +382,77 @@ struct ConversationMessage: Decodable, Identifiable, Sendable {
         case id, role, content, status, result; case retractedAt = "retracted_at"
     }
 }
+struct PersonalContextEntry: Decodable, Identifiable, Sendable {
+    let id: UUID
+    let kind: String
+    let key: String
+    let content: String
+    let areaID: UUID?
+    let visibility: String
+    enum CodingKeys: String, CodingKey {
+        case id, kind, key, content, visibility
+        case areaID = "area_id"
+    }
+    var displayTitle: String {
+        key.replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .capitalized
+    }
+}
+
+struct StagedActionProposal: Decodable, Identifiable, Sendable {
+    var id: UUID { reviewItemID }
+    let reviewItemID: UUID
+    let title: String
+    let actionType: String?
+    let status: String
+    var action: WireValue? = nil
+    enum CodingKeys: String, CodingKey {
+        case title, status, action
+        case reviewItemID = "review_item_id"
+        case actionType = "action_type"
+    }
+    var kindLabel: String {
+        switch actionType {
+        case "set_reminder": "Reminder"
+        case "create_commitment": "New task"
+        case "reschedule_commitment": "Reschedule"
+        case "save_user_context": "Save to About Me"
+        case "cancel_commitment": "Cancel task"
+        default: "Suggested action"
+        }
+    }
+    var detailSummary: String? {
+        guard let action else { return nil }
+        var parts: [String] = []
+        if let due = action["due_date"].string ?? action["new_due_date"].string {
+            parts.append("Due \(due)")
+        } else if let dueAt = (action["due_at"].string ?? action["new_due_at"].string).flatMap(LifeLogDates.parse) {
+            parts.append("Due \(dueAt.formatted(date: .abbreviated, time: .shortened))")
+        }
+        if let phrase = action["reminder_phrase"].string {
+            parts.append("Reminder: \(phrase)")
+        } else if let days = action["reminder_lead_days"].number {
+            let count = Int(days)
+            parts.append("Reminder: \(count == 1 ? "1 day" : "\(count) days") before")
+        }
+        if let content = action["content"].string {
+            parts.append("“\(content)”")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 struct AssistantReply: Decodable, Sendable {
     let response: String
     let citations: [WireValue]
+    let proposedActions: [StagedActionProposal]?
     let conversationID: UUID?
-    enum CodingKeys: String, CodingKey { case response, citations; case conversationID = "conversation_id" }
+    enum CodingKeys: String, CodingKey {
+        case response, citations
+        case proposedActions = "proposed_actions"
+        case conversationID = "conversation_id"
+    }
 }
 struct AccountTokens: Decodable, Sendable {
     let accessToken: String

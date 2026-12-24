@@ -18,6 +18,7 @@ struct SavedMemoryView: View {
     @State private var confirm = false
     @State private var busy = false
     private var stage: MemoryStage { detail?.capture.stage ?? item.stage }
+    private var mutedFromBrief: Bool { detail?.capture.privacy["suppress_from_brief"].bool == true }
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -25,6 +26,10 @@ struct SavedMemoryView: View {
                 Text(detail?.capture.title ?? item.title).font(.largeTitle.bold())
                 Text(item.date.formatted(date: .long, time: .shortened)).font(.subheadline).foregroundStyle(.secondary)
                 StageLabel(stage: stage)
+                if mutedFromBrief {
+                    Label("Hidden from summaries & apps (still searchable)", systemImage: "bell.slash")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 if let content = detail?.capture.textContent ?? item.text { Text(content).textSelection(.enabled) }
                 if life.signedIn, let id = item.serverID, detail != nil {
                     QuestionConnections(capture: id).id(life.scopeIdentity + id.uuidString + (detail?.processing["understanding"].string ?? ""))
@@ -73,6 +78,9 @@ struct SavedMemoryView: View {
                 if item.serverID != nil {
                     Button("Refresh processing") { Task { await load() } }.disabled(loading)
                     Menu("Privacy & original files", systemImage: "hand.raised") {
+                        Button(mutedFromBrief ? "Show in summaries & apps" : "Hide from summaries & apps") {
+                            Task { await toggleBriefVisibility() }
+                        }
                         Button("Export capture") { Task { await export() } }
                         Button("Exclude from processing", role: .destructive) { operation = "exclude"; confirm = true }
                         Button("Delete capture", role: .destructive) { operation = "delete"; confirm = true }
@@ -135,6 +143,14 @@ struct SavedMemoryView: View {
         busy = true; defer { busy = false }
         do { exportItem = ExportedCapture(url: try await life.api.exportCapture(id)) }
         catch { self.error = error.localizedDescription }
+    }
+    private func toggleBriefVisibility() async {
+        guard let id = item.serverID else { return }
+        busy = true; defer { busy = false }
+        do {
+            try await life.api.setCaptureBriefVisibility(id, suppress: !mutedFromBrief)
+            await load()
+        } catch { self.error = error.localizedDescription }
     }
     private func changePrivacy() async {
         guard let id = item.serverID else { return }

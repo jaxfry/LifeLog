@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Pause, Play, Plug, RefreshCw, Unplug } from 'lucide-react';
 import { extensionsAPI, lifeAreasAPI, sourcesAPI } from '../services/api';
+import { formatDate } from '../utils/dateUtils';
 
 const emptyForm = {
   extension_id: '', name: '', base_url: '', token: '', schedule_cron: '',
@@ -47,9 +48,9 @@ export default function Sources() {
   return (
     <div className="max-w-6xl mx-auto space-y-7">
       <div>
-        <p className="text-sm font-semibold uppercase tracking-wider text-blue-600">Connected memory</p>
-        <h1 className="text-3xl font-bold">Sources</h1>
-        <p className="text-gray-600 mt-1">Connect places where your life data already exists.</p>
+        <p className="eyebrow">Connected memory</p>
+        <h1 className="page-title mt-1">Sources</h1>
+        <p className="page-description">Connect places where your life data already exists.</p>
       </div>
       <form onSubmit={submit} className="card border border-gray-200 shadow-sm">
         <h2 className="font-semibold text-lg mb-4">Add a source</h2>
@@ -90,7 +91,7 @@ export default function Sources() {
               <div><h3 className="font-semibold">{source.name}</h3><p className="text-sm text-gray-500">{source.extension_id}</p></div>
               <span className={`text-xs px-2.5 py-1 rounded-full h-fit ${source.status === 'error' ? 'bg-red-100 text-red-700' : source.is_active ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-700'}`}>{source.status}</span>
             </div>
-            <p className="text-sm text-gray-600 mt-4">Last sync: {source.last_sync_completed_at ? new Date(source.last_sync_completed_at).toLocaleString() : 'Never'}</p>
+            <p className="text-sm text-gray-600 mt-4">Last sync: {source.last_sync_completed_at ? formatDate(source.last_sync_completed_at, 'MMM d, yyyy · p') : 'Never'}</p>
             {source.last_sync_error && <p className="text-sm text-red-600 mt-2 line-clamp-2">{source.last_sync_error}</p>}
             <div className="flex flex-wrap gap-2 mt-4">
               <button className="btn-secondary flex items-center gap-2 text-sm" onClick={() => act(() => sourcesAPI.sync(source.id))}><RefreshCw size={15} /> Sync now</button>

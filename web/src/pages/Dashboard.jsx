@@ -13,6 +13,12 @@ import { formatDate } from '../utils/dateUtils';
 
 const BAR_COLORS = ['bg-teal-600', 'bg-amber-500', 'bg-indigo-500', 'bg-emerald-500', 'bg-stone-400'];
 
+function greetingForHour(hour) {
+  if (hour < 12) return 'Good morning';
+  if (hour < 17) return 'Good afternoon';
+  return 'Good evening';
+}
+
 function formatDuration(seconds) {
   const total = Math.round(seconds || 0);
   if (total < 60) return total > 0 ? `${total}s` : '0m';
@@ -140,7 +146,7 @@ export default function Dashboard({ workOnly = false }) {
   return <div className="max-w-6xl mx-auto space-y-7">
     <header className="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p>
+        <p className="eyebrow">{greetingForHour(new Date().getHours())} · {formatDate(new Date(), 'EEEE, MMMM d')}</p>
         <h1 className="page-title mt-1">Today</h1>
       </div>
       <form role="search" onSubmit={event => {
@@ -154,9 +160,16 @@ export default function Dashboard({ workOnly = false }) {
           : <kbd className="hidden sm:block rounded border border-stone-200 px-2 text-xs text-stone-500">/</kbd>}
       </form>
     </header>
-    {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && <p className="max-w-2xl text-stone-600 leading-relaxed">
-      Save a thought, photo or question. If you write “Where did I put my passport?”, a later note about its location can bring the answer back here.
-    </p>}
+    {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && (
+      <div className="rounded-2xl border border-stone-200/80 bg-white/80 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-2xl text-sm text-stone-600 leading-relaxed">
+          Save a thought, photo, voice note, or question above. If you write “Where did I put my passport?”, a later note can bring the answer back here automatically.
+        </p>
+        <Link to="/about-me" className="text-sm font-medium text-teal-800 hover:underline shrink-0">
+          Tell LifeLog about yourself →
+        </Link>
+      </div>
+    )}
     <div className="grid gap-7 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-10">
       <div className="contents lg:block lg:min-w-0 lg:space-y-8">
         <CaptureComposer today />

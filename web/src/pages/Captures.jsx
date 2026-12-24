@@ -123,17 +123,33 @@ export default function Captures() {
           <input className="input-field" value={context} onChange={(e) => setContext(e.target.value)} aria-label={mode === 'note' ? 'Context' : 'Caption'} placeholder={mode === 'note' ? 'Context (optional)' : 'Add your own words to the files (optional)'} />
         </div>
         <div className="grid md:grid-cols-2 gap-4 mb-4">
-          <label className="text-sm font-medium text-gray-700">Life Areas
-            <select multiple className="input-field mt-1 min-h-24" value={lifeAreaIds} onChange={(e) => setLifeAreaIds(Array.from(e.target.selectedOptions, (option) => option.value))}>
-              {lifeAreas.map((area) => <option key={area.id} value={area.id}>{area.name}</option>)}
-            </select>
-            <span className="block text-xs text-gray-500 mt-1">Optional. A memory may be relevant to several areas.</span>
-          </label>
-          <label className="text-sm font-medium text-gray-700">Use in AI and recall
+          <div>
+            <p className="text-sm font-medium text-stone-700">Life Areas <span className="font-normal text-stone-400">(optional)</span></p>
+            {lifeAreas.length === 0 ? (
+              <p className="text-xs text-stone-500 mt-2">Everything saves to your whole life by default.</p>
+            ) : (
+              <div className="flex flex-wrap gap-2 mt-2">
+                {lifeAreas.map((area) => {
+                  const active = lifeAreaIds.includes(area.id);
+                  return (
+                    <button
+                      key={area.id}
+                      type="button"
+                      onClick={() => setLifeAreaIds((prev) => active ? prev.filter((item) => item !== area.id) : [...prev, area.id])}
+                      className={`rounded-full border px-3 py-1 text-xs transition-colors ${active ? 'border-teal-600 bg-teal-50 text-teal-900 font-medium' : 'border-stone-300 bg-white text-stone-700 hover:border-stone-400'}`}
+                    >
+                      {area.name}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <label className="text-sm font-medium text-stone-700">Privacy
             <select className="input-field mt-1" value={visibility} onChange={(e) => setVisibility(e.target.value)}>
-              <option value="global">Whole-life and selected-area views</option>
-              <option value="selected_areas">Only the selected Life Areas</option>
-              <option value="private">Preserve only; exclude from AI and recall</option>
+              <option value="global">Visible across LifeLog</option>
+              <option value="selected_areas">Only in the selected Life Areas</option>
+              <option value="private">Keep completely private (never shared with apps or search)</option>
             </select>
           </label>
         </div>
@@ -171,18 +187,24 @@ export default function Captures() {
         </div>
         {isLoading ? <Loader2 className="animate-spin" /> : captures.length === 0 ? (
           <div className="card text-center text-gray-500">Your captures will appear here.</div>
-        ) : <div className="space-y-3">{captures.map((capture) => (
-          <div key={capture.id} className="bg-white border border-gray-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+        ) : <div className="space-y-3">{captures.map((capture) => {
+          const needsReview = Boolean(capture.processing?.action_result?.review_required) || capture.status === 'awaiting_review';
+          const stillReading = capture.status === 'processing' || capture.processing?.understanding === 'running';
+          const readFailed = ['failed', 'incomplete'].includes(capture.processing?.understanding) || capture.processing?.actions === 'failed';
+          return (
+          <div key={capture.id} className="bg-white border border-stone-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
             <div>
               <Link to={`/captures/${capture.id}`} className="font-medium text-teal-800 hover:underline">{capture.intent || capture.classification?.label || capture.kind}</Link>
-              <p className="text-sm text-gray-500 mt-1">{formatDate(capture.captured_at, 'MMM d, yyyy · p')} · {capture.kind}</p>
-              {capture.processing && <p className="text-xs text-slate-500 mt-2">Indexing: {capture.processing.indexing.replaceAll('_', ' ')} · Understanding: {capture.processing.understanding.replaceAll('_', ' ')} · Actions: {capture.processing.actions.replaceAll('_', ' ')}{capture.processing.action_result?.review_required ? ' · Review needed in Inbox' : ''}</p>}
-              {['failed', 'incomplete'].includes(capture.processing?.understanding) && <p className="text-sm text-amber-800 mt-2">Your original is safe. LifeLog could not finish understanding it. You can retry processing.</p>}
-              {capture.text_content && <p className="text-sm text-gray-700 mt-2 line-clamp-2">{capture.text_content}</p>}
+              <p className="text-sm text-stone-500 mt-1">{formatDate(capture.captured_at, 'MMM d, yyyy · p')} · {capture.kind}{capture.context_hints?.source_app ? ` · ${capture.context_hints.source_app}` : ''}</p>
+              {needsReview && <p className="text-xs text-amber-800 mt-1.5">Waiting for your decision in <Link className="underline" to="/inbox">Inbox</Link></p>}
+              {stillReading && !needsReview && <p className="text-xs text-stone-500 mt-1.5">Still reading your memory…</p>}
+              {readFailed && <p className="text-sm text-amber-800 mt-2">Your original is safe. LifeLog could not finish reading it. You can retry anytime.</p>}
+              {capture.text_content && <p className="text-sm text-stone-700 mt-2 line-clamp-2">{capture.text_content}</p>}
             </div>
-            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-gray-100 text-gray-700'}`}>{capture.status === 'ready' ? 'Original saved & indexed' : capture.status.replaceAll('_', ' ')}</span>{['failed', 'incomplete'].includes(capture.processing?.understanding) || ['failed'].includes(capture.processing?.actions) ? <button className="btn-secondary text-xs" disabled={retryMutation.isPending} onClick={() => retryMutation.mutate(capture.id)}>Retry processing</button> : null}<button className="p-2 rounded-lg hover:bg-slate-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-slate-100" title="Exclude from processing and recall" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete everywhere" onClick={() => { if (window.confirm('Delete this capture, its server original, evidence, and derived memory? This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
+            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-stone-100 text-stone-700'}`}>{capture.status === 'ready' ? 'Saved' : capture.status === 'awaiting_review' ? 'Needs review' : capture.status.replaceAll('_', ' ')}</span>{readFailed ? <button className="btn-secondary text-xs" disabled={retryMutation.isPending} onClick={() => retryMutation.mutate(capture.id)}>Retry</button> : null}<button className="p-2 rounded-lg hover:bg-stone-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-stone-100" title="Hide from recall and connected apps" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete memory" onClick={() => { if (window.confirm('Permanently delete this memory and its original files? This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
           </div>
-        ))}</div>}
+          );
+        })}</div>}
       </section>
     </div>
   );

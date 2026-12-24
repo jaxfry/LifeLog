@@ -16,10 +16,83 @@ function Comparison({ earlier, proposed, before = 'Current', after = 'Proposed' 
   </dl>;
 }
 
+const ACTION_BADGES = {
+  create_commitment: 'New task',
+  set_reminder: 'Reminder',
+  reschedule_commitment: 'New date',
+  save_user_context: 'Save to About Me',
+  cancel_commitment: 'Cancel task',
+};
+
+const CONTEXT_SECTION_NAMES = {
+  background: 'My life right now',
+  goal: 'Goals',
+  instruction: 'How LifeLog should help',
+  preference: 'Preferences',
+  decision: 'Decisions',
+};
+
+function formatHour12(hour) {
+  const h = Number(hour);
+  if (Number.isNaN(h)) return `${hour}:00`;
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:00 ${suffix}`;
+}
+
+function ProposedActionPreview({ action, proposedBy }) {
+  if (!action || !action.type) return null;
+  const label = ACTION_BADGES[action.type] || 'Suggested change';
+  const due = action.due_at || action.due_date
+    ? dueLabel({ due_at: action.due_at, due_date: action.due_date })
+    : action.new_due_at || action.new_due_date
+    ? dueLabel({ due_at: action.new_due_at, due_date: action.new_due_date })
+    : null;
+  const reminder = action.reminder_phrase
+    || (action.reminder_at ? formatDate(action.reminder_at, 'MMM d, yyyy · p') : null)
+    || (action.reminder_lead_days != null
+      ? `${action.reminder_lead_days === 1 ? '1 day' : `${action.reminder_lead_days} days`} before${action.reminder_local_hour != null ? ` · ${formatHour12(action.reminder_local_hour)}` : ''}`
+      : null)
+    || (action.reminder_lead_minutes != null ? `${action.reminder_lead_minutes} minutes before` : null);
+  const section = action.kind ? (CONTEXT_SECTION_NAMES[action.kind] || action.kind) : null;
+  const topicLabel = action.key ? String(action.key).replace(/[_-]+/g, ' ') : null;
+  return (
+    <div className="mt-4 rounded-xl border border-teal-200 bg-teal-50/70 p-4 space-y-1.5 text-sm text-stone-800">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-teal-900">{label}</p>
+        {proposedBy && (
+          <span className="rounded-full bg-white/80 border border-teal-200 px-2 py-0.5 text-[11px] text-teal-900">
+            Suggested by {proposedBy}
+          </span>
+        )}
+      </div>
+      {(action.title || action.commitment_title) && (
+        <p className="font-medium text-stone-900">{action.title || action.commitment_title}</p>
+      )}
+      {due && <p className="text-stone-700">Due: {due}</p>}
+      {reminder && <p className="text-stone-700">Reminder: {reminder}</p>}
+      {action.type === 'save_user_context' && (
+        <>
+          {(section || topicLabel) && (
+            <p className="text-xs text-stone-500">
+              {section ? `Section: ${section}` : ''}{section && topicLabel ? ' · ' : ''}{topicLabel ? `Topic: ${topicLabel}` : ''}{action.visibility === 'private' ? ' · Private' : ''}
+            </p>
+          )}
+          {action.content && <p className="whitespace-pre-wrap text-stone-800">“{action.content}”</p>}
+        </>
+      )}
+      {action.description && <p className="text-xs text-stone-600 whitespace-pre-wrap">{action.description}</p>}
+    </div>
+  );
+}
+
 function DecisionContext({ item }) {
   const data = item.payload || {};
   if (data.current_quote && data.prior_quote) return <Comparison before="Earlier" after="Later"
     earlier={data.prior_quote} proposed={data.current_quote} />;
+  if (item.kind === 'proposed_action' && data.action && item.source_type !== 'quick_intake') {
+    return <ProposedActionPreview action={data.action} proposedBy={data.proposed_by} />;
+  }
   const revision = ['commitment_update', 'commitment_revision'].includes(item.kind);
   const quick = item.source_type === 'quick_intake';
   if (!revision && !quick) return null;
@@ -49,7 +122,7 @@ export default function Inbox() {
     mutationFn: ({ item, decision }) => inboxAPI.decide(item.id, decision,
       item.kind === 'classification' ? { label: labels[item.id] || item.payload?.suggested_label } : {}),
     onSuccess: () => Promise.all(['inbox', 'captures', 'capture-understanding', 'current-work', 'commitment', 'threads',
-      'school-workload', 'school-work', 'school-today'].map(key => client.invalidateQueries({ queryKey: [key] }))),
+      'user-context', 'school-workload', 'school-work', 'school-today'].map(key => client.invalidateQueries({ queryKey: [key] }))),
     onError: () => query.refetch(),
   });
   return <div className="max-w-3xl mx-auto space-y-6">

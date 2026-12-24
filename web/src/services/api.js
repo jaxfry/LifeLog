@@ -311,6 +311,10 @@ export const capturesAPI = {
   list: async () => (await api.get('/captures')).data,
   get: async (id) => (await api.get(`/captures/${id}`)).data,
   createNote: async (note) => (await api.post('/captures/notes', note)).data,
+  clip: async (payload) => (await api.post('/captures/clip', payload)).data,
+  setBriefVisibility: async (id, suppressFromBrief) => (
+    await api.patch(`/captures/${id}/brief-visibility`, { suppress_from_brief: suppressFromBrief })
+  ).data,
   createFiles: async ({ files, kind, intent, caption, contextHints, lifeAreaIds = [], privacy = {}, idempotencyKey }) => {
     const form = new FormData();
     form.append('kind', kind);
@@ -475,8 +479,10 @@ export const personalAPI = {
   keepMemory: async (id) => (await api.post(`/commitments/${id}/keep-memory`)).data,
   commitment: async (id) => (await api.get(`/commitments/${id}`)).data,
   breakdown: async (id) => (await api.get(`/commitments/${id}/breakdown`)).data,
+  addBreakdown: async (id, value) => (await api.post(`/commitments/${id}/breakdown`, value)).data,
   progress: async (id, value) => (await api.post(`/commitments/${id}/progress`, value)).data,
   outcome: async (id, state) => (await api.post(`/commitments/${id}/outcome`, { state })).data,
+  setReminder: async (id, payload) => (await api.patch(`/commitments/${id}/reminder`, payload)).data,
   actionPolicy: async () => (await api.get('/commitments/action-policy')).data,
   saveActionPolicy: async (mode) => (await api.put('/commitments/action-policy', { mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })).data,
 
@@ -496,6 +502,24 @@ export const clientGrantsAPI = {
   revoke: async (id) => {
     await api.delete(`/clients/grants/${id}`);
   },
+};
+
+export const userContextAPI = {
+  list: async (params = {}) => (await api.get('/assistant/context', { params })).data,
+  markdown: async (areaId = null) => (
+    await api.get('/assistant/context/markdown', {
+      params: areaId ? { area_id: areaId } : {},
+      responseType: 'text',
+    })
+  ).data,
+  save: async (payload) => (await api.post('/assistant/context', payload)).data,
+  remove: async (id) => {
+    await api.delete(`/assistant/context/${id}`);
+  },
+};
+
+export const accountAPI = {
+  exportZip: async () => (await api.get('/account/export', { responseType: 'blob' })).data,
 };
 
 export const experienceAPI = {

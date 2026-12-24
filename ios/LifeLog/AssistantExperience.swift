@@ -41,13 +41,22 @@ struct AssistantView: View {
                             ForEach(messages.filter { $0.retractedAt == nil }) { message in
                                 messageView(message.content, user: message.role == "user")
                                 if message.status == "failed" { Text("This reply didn't complete. Your question was preserved.").font(.caption).foregroundStyle(.orange) }
-                                if message.role == "assistant", !message.result["citations"].array.isEmpty {
-                                    CitationList(citations: message.result["citations"].array)
+                                if message.role == "assistant" {
+                                    let proposals = message.result["proposed_actions"].array.compactMap(Self.parseProposal)
+                                    ForEach(proposals) { proposal in
+                                        ProposedActionCardView(proposal: proposal)
+                                    }
+                                    if !message.result["citations"].array.isEmpty {
+                                        CitationList(citations: message.result["citations"].array)
+                                    }
                                 }
                             }
                             if let pending { messageView(pending.text, user: true) }
                             if let pendingAnswer {
                                 messageView(pendingAnswer.response, user: false)
+                                ForEach(pendingAnswer.proposedActions ?? []) { proposal in
+                                    ProposedActionCardView(proposal: proposal)
+                                }
                                 if !pendingAnswer.citations.isEmpty { CitationList(citations: pendingAnswer.citations) }
                             }
                             if sending || loadingHistory { ProgressView(sending ? "Looking through relevant memories…" : "Opening conversation…") }
@@ -187,6 +196,77 @@ struct AssistantView: View {
                 pending = nil; pendingAnswer = nil
             }
         } catch { self.error = error.localizedDescription }
+    }
+    private static func parseProposal(_ raw: WireValue) -> StagedActionProposal? {
+        guard let idString = raw["review_item_id"].string,
+              let reviewID = UUID(uuidString: idString),
+              let title = raw["title"].string
+        else { return nil }
+        return StagedActionProposal(
+            reviewItemID: reviewID,
+            title: title,
+            actionType: raw["action_type"].string,
+            status: raw["status"].string ?? "pending",
+            action: raw["action"]
+        )
+    }
+}
+
+struct ProposedActionCardView: View {
+    @EnvironmentObject private var life: LifeLogExperience
+    let proposal: StagedActionProposal
+    @State private var status: String
+    @State private var saving = false
+    @State private var error: String?
+
+    init(proposal: StagedActionProposal) {
+        self.proposal = proposal
+        _status = State(initialValue: proposal.status)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(proposal.kindLabel.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.teal)
+                Spacer()
+                if status != "pending" {
+                    Text(status.capitalized).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Text(proposal.title).font(.subheadline.weight(.medium))
+            if let summary = proposal.detailSummary {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.orange) }
+            if status == "pending" {
+                HStack(spacing: 10) {
+                    Button("Confirm") { Task { await decide("accept") } }
+                        .buttonStyle(.borderedProminent).tint(.teal).disabled(saving)
+                    Button("Decline") { Task { await decide("reject") } }
+                        .buttonStyle(.bordered).disabled(saving)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func decide(_ choice: String) async {
+        saving = true; error = nil
+        defer { saving = false }
+        do {
+            try await life.api.decideReview(proposal.reviewItemID, decision: choice)
+            status = choice == "accept" ? "confirmed" : "declined"
+            await life.refresh()
+        } catch {
+            if error.localizedDescription.lowercased().contains("already been decided") {
+                status = "decided"
+                return
+            }
+            self.error = error.localizedDescription
+        }
     }
 }
 

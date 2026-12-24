@@ -237,18 +237,56 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
+    func setCaptureBriefVisibility(_ captureID: UUID, suppress: Bool) async throws {
+        struct Body: Encodable {
+            let suppressFromBrief: Bool
+            enum CodingKeys: String, CodingKey { case suppressFromBrief = "suppress_from_brief" }
+        }
+        let request = try request(
+            path: "/api/v1/captures/\(captureID)/brief-visibility",
+            method: "PATCH",
+            body: Body(suppressFromBrief: suppress)
+        )
+        _ = try await perform(request)
+    }
+
     func deleteCapture(_ captureID: UUID) async throws {
         let request = try request(path: "/api/v1/captures/\(captureID)", method: "DELETE")
         _ = try await perform(request)
     }
 
+    private func downloadProtectedArchive(_ request: URLRequest, filename: String) async throws -> URL {
+        let (temporary, response) = try await session.download(for: request)
+        guard let http = response as? HTTPURLResponse else { throw APIError.message("Export is unavailable.") }
+        if http.statusCode == 401 { throw APIError.unauthenticated }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIError.message("The export couldn't be downloaded. Please try again.")
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lifelog-export-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent(filename)
+        do {
+            try FileManager.default.moveItem(at: temporary, to: url)
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
     func exportCapture(_ captureID: UUID) async throws -> URL {
         let request = try request(path: "/api/v1/captures/\(captureID)/export", method: "GET")
-        let data = try await perform(request)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lifelog-capture-\(captureID).zip")
-        try data.write(to: url, options: .atomic)
-        return url
+        return try await downloadProtectedArchive(request, filename: "lifelog-capture-\(captureID).zip")
+    }
+
+    func exportAccount() async throws -> URL {
+        let request = try authenticatedRequest(path: "/api/v1/account/export", method: "GET")
+        let day = LifeLogDates.localDay(.now)
+        return try await downloadProtectedArchive(request, filename: "lifelog-export-\(day).zip")
     }
 
     func uploadRequest(captureID: UUID, uploadID: UUID, offset: Int64) throws -> URLRequest {
@@ -511,6 +549,42 @@ struct LifeLogAPI: Sendable {
     func pendingReviews() async throws -> [SchoolReviewItem] {
         let request = try authenticatedRequest(path: "/api/v1/inbox?status=pending", method: "GET")
         return try decoder.decode([SchoolReviewItem].self, from: try await perform(request))
+    }
+
+    func personalContext() async throws -> [PersonalContextEntry] {
+        let request = try authenticatedRequest(path: "/api/v1/assistant/context", method: "GET")
+        return try decoder.decode([PersonalContextEntry].self, from: try await perform(request))
+    }
+
+    func savePersonalContext(
+        kind: String,
+        key: String,
+        content: String,
+        areaID: UUID? = nil,
+        visibility: String = "global"
+    ) async throws -> PersonalContextEntry {
+        struct Body: Encodable {
+            let kind: String
+            let key: String
+            let content: String
+            let areaID: UUID?
+            let visibility: String
+            enum CodingKeys: String, CodingKey {
+                case kind, key, content, visibility
+                case areaID = "area_id"
+            }
+        }
+        var request = try authenticatedRequest(path: "/api/v1/assistant/context", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(
+            Body(kind: kind, key: key, content: content, areaID: areaID, visibility: visibility)
+        )
+        return try decoder.decode(PersonalContextEntry.self, from: try await perform(request))
+    }
+
+    func removePersonalContext(_ id: UUID) async throws {
+        let request = try authenticatedRequest(path: "/api/v1/assistant/context/\(id)", method: "DELETE")
+        _ = try await perform(request)
     }
 
     func decideReview(_ id: UUID, decision: String) async throws {
@@ -810,7 +884,10 @@ extension LifeLogAPI {
     }
     func recordOutcome(_ id: UUID, state: String) async throws {
         struct Body: Encodable { let state: String }
-        _ = try await perform(request(path: "/api/v1/commitments/\(id)/outcome", method: "POST", body: Body(state: state)))
+        var value = try authenticatedRequest(path: "/api/v1/commitments/\(id)/outcome", method: "POST")
+        value.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        value.httpBody = try encoder.encode(Body(state: state))
+        _ = try await perform(value)
     }
 }
 
