@@ -21,9 +21,9 @@ export default function DayStory({ day, compact = false }) {
       <p className="text-xs text-stone-500">{formatTime(episode.start_time)}–{formatTime(episode.end_time)} · observed span</p>
       <h3 className="font-medium mt-1">{episode.title}</h3>
       <p className="text-sm text-stone-600 mt-2">{episode.description}</p>
-      <Link className="text-xs text-teal-800 inline-block mt-2" to={`/ai-insights?draft=${encodeURIComponent(`Explain this part of ${day}: ${episode.title}. Inspect its supporting timeline entries: ${episode.entry_ids.join(', ')}. What is known and what is uncertain?`)}`}>Explore the evidence →</Link>
+      <Link className="text-xs text-teal-800 inline-block mt-2" to="/ai-insights?new=1" state={{ draft: `Explain this part of ${day}: ${episode.title}. Inspect its supporting timeline entries: ${episode.entry_ids.join(', ')}. What is known and what is uncertain?` }}>Explore the evidence →</Link>
     </article>)}
     {!compact && !!data.open_loops?.length && <div className="border-t border-stone-100 pt-4"><p className="text-sm font-medium">Left open in the day’s account</p><ul className="list-disc pl-5 text-sm text-stone-600 mt-2 space-y-1">{data.open_loops.map((item, index) => <li key={index}>{item}</li>)}</ul></div>}
-    <p className="text-xs text-stone-400">Based on available evidence. Gaps between observations are not continuous activity.</p>
+    <p className="text-xs text-stone-500">Based on available evidence. Gaps between observations are not continuous activity.</p>
   </section>;
 }

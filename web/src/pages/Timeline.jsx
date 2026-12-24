@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query';
+import { experienceAPI } from '../services/api';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
@@ -5,12 +7,31 @@ import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
 import { formatDate } from '../utils/dateUtils';
 
+function SelectedEvent({ id, areaId }) {
+  const source = useQuery({
+    queryKey: ['selected-original', 'event', id, areaId], gcTime: 0,
+    queryFn: () => experienceAPI.selection('event', id, areaId), retry: false,
+  });
+  return <div className="max-w-2xl mx-auto space-y-5">
+    <Link className="text-sm text-teal-800" to={`/memory${areaId ? `?area=${areaId}` : ''}`}>← Memories</Link>
+    <h1 className="page-title">Source record</h1>
+    {source.isLoading && <p role="status">Opening the original…</p>}
+    {source.isError && <p role="alert">This record is no longer available here. <button className="underline" onClick={() => source.refetch()}>Try again</button></p>}
+    {source.isSuccess && <article className="memory-card space-y-4">
+      <p className="eyebrow">{formatDate(source.data.occurred_at, 'EEEE, MMM d, yyyy · p')}</p>
+      <p className="whitespace-pre-wrap break-words text-lg">{source.data.content}</p>
+      {!areaId && <Link className="inline-block text-teal-800 underline" to={`/timeline?day=${formatDate(source.data.occurred_at, 'yyyy-MM-dd')}`}>See the whole day →</Link>}
+    </article>}
+  </div>;
+}
+
 export default function Timeline() {
   const [params, setParams] = useSearchParams();
   const today = formatDate(new Date(), 'yyyy-MM-dd');
   const requested = params.get('day');
   const day = requested && /^\d{4}-\d{2}-\d{2}$/.test(requested) && !Number.isNaN(new Date(`${requested}T00:00:00`).getTime()) ? requested : today;
   const [recordsOnly, setRecordsOnly] = useState(false);
+  if (params.get('event')) return <SelectedEvent id={params.get('event')} areaId={params.get('area')} />;
   const step = amount => { const date = new Date(`${day}T12:00:00`); date.setDate(date.getDate() + amount); setParams({ day: formatDate(date, 'yyyy-MM-dd') }); };
   return <div className="max-w-5xl mx-auto space-y-7">
     <header className="flex justify-between items-end gap-4 flex-wrap"><div><p className="eyebrow">The life you’re recording</p><h1 className="page-title mt-2">Your timeline</h1><p className="page-description">A readable history across your sources, with the evidence always close.</p></div><Link to="/search" className="quiet-button"><Search size={17} /> Search your whole archive</Link></header>

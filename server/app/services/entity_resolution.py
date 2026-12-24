@@ -114,6 +114,7 @@ async def _propose_similar_candidates(
         session,
         mention.surface_text,
         source_types={"entity"},
+        match_any_term=True,
         user_id=mention.owner_user_id,
         require_owner_metadata=True,
         limit=8,

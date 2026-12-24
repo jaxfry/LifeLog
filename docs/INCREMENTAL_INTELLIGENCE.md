@@ -17,8 +17,10 @@ Before this change, LifeLog had several substantial but separate paths:
 | Outbox, processing jobs, leases and recovery | Reuse them for coalesced interpretation jobs and close interrupted derivation attempts. |
 | Claims, subjects, unknowns, commitments, privacy and deletion lineage | Extend their existing services instead of introducing another memory store. |
 
-No database tables or columns were added. Alembic `check` against a disposable
-database migrated through revision 034 found no new upgrade operations.
+The original incremental reader used the revision 034 schema. Question recall
+adds revisions 035 and 036 for decisions and grounded evidence references.
+Run `uv run alembic upgrade head` from `server/` before restarting the API and
+worker. The migrations leave existing captures and provider settings alone.
 
 ## Arrival-to-understanding contract
 
@@ -36,14 +38,16 @@ database migrated through revision 034 found no new upgrade operations.
    evidence and explicit reconsideration remain eligible for interpretation.
 4. Build exact evidence spans and mechanically aggregate equivalent watcher
    samples, preserving source/device identity and all originals. Supply at most
-   24,000 source-text characters plus 8,000 prior-context characters. Long text
-   is fragmented into exact reusable spans; remaining spans get durable intents.
-5. Retrieve relevant lifetime readings plus bounded continuity, enforcing owner,
-   current privacy and Life Area policy. The agent can search memory, inspect a
-   situation or prior reading, and inspect exact evidence. Tools run sequentially
-   even if a provider asks for a parallel batch. Background candidate retrieval
-   uses the shared lexical index, avoiding embedding-provider waits while a read
-   lock is held. Interactive hybrid retrieval remains available.
+   24,000 source-text characters in a standard batch. Longer inputs use exact
+   reusable fragments or a separately budgeted document run.
+5. Retrieve relevant earlier readings and bounded continuity under the current
+   owner, privacy and Life Area policies. The reader receives at most 24 earlier
+   observations within a 16,000-character budget. It can also see up to 16
+   earlier questions, stopping once their quotes reach 3,000 characters.
+   PostgreSQL can combine lexical and semantic retrieval. When the query scope
+   contains no searchable vectors, skip the external embedding request.
+   Tools run sequentially and can inspect exact originals. Earlier evidence
+   can support an answer without replaying its actions as new observations.
 6. Journal the derivation attempt, then release the owner's write lock before
    provider waits. Read tools retain their dependencies in short transactions.
    Only one leased investigation runs per owner; other jobs defer without using
@@ -69,10 +73,12 @@ them and withdraw stale derived timeline entries. Original evidence is retained.
 
 ## Limits, coverage and accounting
 
-Defaults are four model requests, three read-tool calls, 16,000 total tokens,
-90 seconds and US$0.02 per background run. Tool exposure retires before the budget
-is exhausted to reserve a final proposal turn. Pydantic AI enforces these limits;
-the provider can still charge the request that reaches a limit.
+Standard background runs default to six model requests, six read-tool calls,
+up to 64,000 tokens, 90 seconds and US$0.02. Individual runs can have smaller
+budgets. The reader reserves room for a final proposal. If OpenRouter refuses
+the output reservation and explicitly offers a smaller usable allowance, the
+worker can retry once within the original request limit. Both attempts count.
+A provider may still charge for the request that reaches a budget limit.
 
 The UTC-month accounting warning defaults to C$20 and the optional-processing
 ceiling to C$40. CAD uses the explicitly configured `AI_USD_TO_CAD` rate (default
@@ -96,8 +102,14 @@ A hard process crash can still leave provider charges ambiguous: individual mode
 requests are not step-checkpointed. Provider billing reconciliation or a future
 durable runtime integration is needed for that stronger guarantee.
 
-`processed` means bounded inputs were supplied and handled, not that all semantic
-meaning was found. `semantic_completeness` remains `unverified`. Deferred spans,
+The reader sees verified authorship for each passage. It can explicitly abstain
+on an individual passage or return no proposals for the entire batch. When it
+accounts for only some user-authored passages, one bounded recheck gives it a
+chance to recover skipped material. An unresolved omission marks the batch
+incomplete. Multi-page documents keep their whole-document interpretation.
+
+`processed` records that the reader handled the supplied inputs.
+`semantic_completeness` remains `unverified`. Deferred spans,
 rejected evidence references, exhausted limits, failed jobs and pending sources
 are inspectable. Privacy changes scrub dependent traces/reviews and requeue
 still-authorized evidence rather than abandoning unrelated records in a batch.

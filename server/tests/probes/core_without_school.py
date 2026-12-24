@@ -64,9 +64,12 @@ async def main() -> None:
         })
         assert response.status_code == 201, response.text
         assert response.json()["capture"]["status"] == "ready", response.text
-        receipt = response.json()["capture"]["classification"]["intake"][0]
-        assert receipt["status"] == "tracked"
-        task_id = receipt["commitment_id"]
+        from tests.reader_fixtures import obligation, read_batch
+
+        async with async_session_factory() as session:
+            await read_batch(session, obligation("Remember to renew passport due tomorrow", "Renew passport",
+                                                 "tomorrow", remind=True))
+        task_id = (await client.get("/api/v1/workload")).json()["items"][0]["id"]
         async def work_context(session, user_id, start, end, area) -> PlanningInputs:
             assert user_id == owner.id
             return PlanningInputs(

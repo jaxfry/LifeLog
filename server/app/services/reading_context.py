@@ -1,6 +1,5 @@
 """Query-directed recall for the shared reader, independent of a life domain."""
 
-import re
 import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,28 +8,10 @@ from sqlmodel import select
 from app.models.claims import MemoryClaim
 from app.services.retrieval import retrieve
 
-_CONVERSATIONAL_WORDS = {
-    "the", "and", "that", "this", "with", "have", "haven't", "has", "had", "was", "were", "are", "for",
-    "from", "just", "like", "need", "needs", "want", "going", "would", "could", "should", "what", "when",
-    "where", "which", "who", "how", "some", "something", "anything", "everything", "really", "also",
-    "about", "because", "then", "than", "there", "their", "they", "them", "it's", "don't", "doesn't",
-    "didn't", "think", "know", "maybe", "probably", "yeah", "well", "okay", "right", "get", "got",
-    "gotten", "let", "let's", "look", "see", "tell", "said", "say", "not", "but", "yet", "can", "will",
-    "all", "one", "two", "more", "most", "only", "into", "been", "being", "before", "after", "now",
-    "today", "tomorrow", "yesterday", "actually", "sort", "thing", "things", "doing", "done", "work",
-    "finish", "finished", "time", "point", "take", "back", "still", "isn't", "other",
-}
-
 
 def _recall_queries(text: str) -> list[str]:
-    """Disjunction avoids requiring an old memory to contain an entire ramble."""
-    queries = []
-    for start in range(0, min(len(text), 12000), 2000):
-        words = dict.fromkeys(re.findall(r"[\w'-]+", text[start:start + 2000].casefold()))
-        terms = [word for word in words if len(word) >= 3 and word not in _CONVERSATIONAL_WORDS][:12]
-        if terms:
-            queries.append(" OR ".join(terms))
-    return queries
+    """Preserve natural language for embeddings, including short and non-English inputs."""
+    return [text[start:start + 2000] for start in range(0, min(len(text), 12000), 2000)]
 
 
 async def relevant_reading_ids(
@@ -56,7 +37,7 @@ async def relevant_reading_ids(
                 session, recall_query, limit=limit,
                 source_types={"memory_reading", "memory_claim"},
                 user_id=owner_user_id, area_id=area_id, require_owner_metadata=True,
-                allow_semantic=allow_semantic,
+                allow_semantic=allow_semantic, match_any_term=True,
             )
             for rank, hit in enumerate(hits):
                 destination = scores if hit.source_type == "memory_reading" else claim_scores

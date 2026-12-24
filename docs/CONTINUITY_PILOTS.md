@@ -1,0 +1,105 @@
+# Can I stop copying things between apps?
+
+Start with a board full of deadlines. The useful outcome is being able to put
+the phone away after one photo, then rely on the right dates days later. A
+second client is useful only if it saves another lookup or catches a change
+you would have missed.
+
+## Try the photo workflow first
+
+From `server/`, run the two isolated examples together.
+
+```sh
+uv run pytest -qs tests/test_homework_photo.py tests/test_wake_brief.py::test_solace_handoff_and_revocation
+```
+
+The [photo test](../server/tests/test_homework_photo.py) uploads a blank PNG
+through the real API. It supplies a scripted vision transcript and background
+reader response with two deadlines. It accepts Chemistry, declines History,
+checks the date and original photo link, and erases the photo. The assistant's
+deadline tool and the workload view should agree about the accepted task.
+A date without a time stays a date in the capture's timezone.
+
+For a real trial, use a photo of two different assignments, one with a time
+and one without. Save it without a caption. Compare the Inbox suggestions
+with the photo, track only the ones you want and reopen the original from
+the work item. Then ask LifeLog what's due. Check the answer against the
+board, including anything missing. Keep the existing assignment list for
+comparison. Record where you had to type a date, fix a mistake or look
+elsewhere. Next, test a changed date and a repeated photo.
+
+The default reader needs a configured vision model, background interpretation
+and a running worker. The automated example exercises the handoff between
+those stages. It cannot establish transcription accuracy or phone delivery.
+The Inbox choices here are **Track obligation** and **Keep as memory**.
+Confirming a photo alone did not schedule a reminder in this example.
+The iPhone [schedules local notifications](../ios/LifeLog/AppModel.swift)
+when it fetches pending records. Its acknowledgement follows scheduling,
+so a server delivery record alone cannot demonstrate that you saw an alert.
+
+## Try the wake brief
+
+The [Solace simulator](../server/scripts/solace_wake.py) displays one possible
+answer to a selected question note. It never receives homework photos,
+tasks, the rest of either note, account credentials or an assistant session.
+
+> You asked “Who has the cabin keys?”
+> A later note might answer it. “Nina has the cabin keys.”
+
+The [demo](../server/tests/test_wake_brief.py) runs two separate background
+readings, with a fresh HTTP client for the clock. It checks silence before
+the answer and HTTP 401 after revocation. Run with `LIFELOG_MEASURE_BRIEF=1`
+to count tokens with tiktoken, which may download the tokenizer on first use.
+One local run against migrated PostgreSQL returned **257 bytes, 96 cl100k_base
+tokens** in **32 ms** in process. IDs and dates vary. This timing excludes
+background interpretation, network transit and physical hardware.
+
+### Connect a separate client
+
+Apply migration 037 after 036 through the usual [deployment procedure](QUICK_CAPTURE_RUNBOOK.md).
+The grant is an opt-in capability. The owner uses normal login authentication
+for grant management. All paths below are relative to `/api/v1`.
+
+1. Create a question note through `POST /input` with `text` and an explicit
+   `life_area_ids` list. Use its `capture.id` as the question ID. Choose a
+   note containing just the question you want to share. The grant covers
+   any qualifying question in that note.
+2. Send `POST /brief/grants` with `{"area_id":"<area UUID>","question_id":"<capture UUID>"}`.
+   Save the returned grant ID. Give only the returned `token` to the client.
+   The server stores its hash and references. The token expires in seven days.
+3. Save a later answer note with the same explicit area. Wait for the reader
+   to propose an exact, grounded connection. Check the question on the owner
+   side if the client stays quiet.
+4. Set `LIFELOG_URL` to the server origin and provide `LIFELOG_BRIEF_TOKEN`
+   through the client's environment. From `server/`, run
+   `uv run scripts/solace_wake.py`. It sends a bearer token to
+   `GET /brief?moment=wake` over HTTPS or loopback. This is a display-only
+   simulator. No physical alarm or scheduled push is connected.
+5. List active grants with `GET /brief/grants`. Revoke with
+   `DELETE /brief/grants/{id}` and repeat the client request. Revocation stops
+   future reads. It cannot remove text a recipient already saved.
+
+### Why it stays quiet
+
+- The only ambient state is the chosen moment. No personal profile is cached.
+  An indexed, bounded query reads existing question evidence. A read makes
+  zero model calls. Further investigation uses the owner's existing tools.
+- Both originals must be explicitly linked notes in the authorized active
+  area. The service rechecks the original text, evidence, owner and current
+  permissions. It ignores automatically inferred membership. A wake token
+  cannot access general retrieval or change owner decisions.
+- The later note must be less than 24 hours old by capture time. The service
+  withholds multiple competing matches and candidate overflow. Keeping an
+  answer closes the question note for this pilot. Dismissing a pair hides it.
+  Attention off silences the brief. A valid silent read returns
+  `{"moment":"wake","possible_answer":null}`. Repeated reads can show the
+  same eligible answer during the window.
+- Successful responses are limited to 512 UTF-8 bytes including escaping,
+  timestamps and both capture IDs. That also caps byte-level BPE encoding
+  at 512 tokens. Oversized pairs are withheld intact. Responses use
+  `Cache-Control: private, no-store`.
+
+The existing capture export downloads a ZIP with a JSON manifest and originals.
+Erasing an answer withdraws it from later briefs. These controls operate on
+individual captures. Full account export, generalized forgetting, a new daily
+push and hardware integration remain outside these pilots.

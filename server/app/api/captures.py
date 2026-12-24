@@ -358,67 +358,76 @@ async def create_note_capture(
         await session.commit()
         return await _detail(session, capture)
     if created:
-        job = await start_job(
-            session,
-            target_type="capture",
-            target_id=capture.id,
-            capture_id=capture.id,
-            stage="text_indexing",
-            processor="core.note",
-        )
-        await upsert_search_document(
-            session,
-            source_type="capture",
-            source_id=capture.id,
-            title=body.intent or "Note",
-            content=body.text,
-            occurred_at=capture.captured_at,
-            metadata={
-                "kind": "note",
-                "context_hints": body.context_hints,
-                "owner_user_id": str(actor.user.id),
-            },
-        )
-        await complete_job(session, job, output_refs={"search_document": str(capture.id)})
-        capture.status = "ready"
-        capture.updated_at = _now()
-        session.add(capture)
-        intake_job = await start_job(
-            session, target_type="capture", target_id=capture.id, capture_id=capture.id,
-            stage="quick_intake", processor="core.quick_intake",
-        )
-        intake_job.status, intake_job.attempts = "pending", 0
-        await queue_processing_job(session, intake_job)
-        from app.services.note_reading import ensure_note_reading_job
-
-        await ensure_note_reading_job(session, capture)
-        claimed = await claim_processing_job(session, intake_job.id)
-        # The original, retry request and lease commit together. A crash at any
-        # later point leaves recoverable work without requiring another input.
-        await session.commit()
-        from app.services.intake import interpret_quick_note
-
-        if claimed is None:
-            return await _detail(session, capture)
-        intake_job, lease_token = claimed
-        try:
-            async with session.begin_nested():
-                results = await interpret_quick_note(session, capture)
-            await complete_job(session, intake_job, output_refs={"interpretations": results})
-        except Exception:
-            logger.exception("Quick-note interpretation failed for preserved capture %s", capture.id)
-            await retry_processing_job(session, intake_job, lease_token,
-                                       RuntimeError("Note saved; interpretation will retry"))
-            await session.refresh(capture)
-        await refresh_capture_status(session, capture.id)
-        await session.commit()
-        arq_pool = getattr(request.app.state, "arq_pool", None)
-        if arq_pool is not None:
-            try:
-                await arq_pool.enqueue_job("task_dispatch_workflow_outbox")
-            except Exception:
-                pass
+        await _save_authored_text(request, session, capture, standalone=True)
     return await _detail(session, capture)
+
+
+async def _save_authored_text(
+    request: Request, session: AsyncSession, capture: Capture, *, standalone: bool,
+) -> None:
+    """Index and preserve typed text before interpretation. Captions share the file reading."""
+    job = await start_job(
+        session,
+        target_type="capture",
+        target_id=capture.id,
+        capture_id=capture.id,
+        stage="text_indexing",
+        processor="core.note",
+    )
+    await upsert_search_document(
+        session,
+        source_type="capture",
+        source_id=capture.id,
+        title=capture.intent or ("Note" if standalone else "Caption"),
+        content=capture.text_content,
+        occurred_at=capture.captured_at,
+        metadata={
+            "kind": capture.kind,
+            "context_hints": capture.context_hints,
+            "owner_user_id": str(capture.user_id),
+        },
+    )
+    await complete_job(session, job, output_refs={"search_document": str(capture.id)})
+    if standalone:
+        capture.status = "ready"
+    capture.updated_at = _now()
+    session.add(capture)
+    intake_job = await start_job(
+        session, target_type="capture", target_id=capture.id, capture_id=capture.id,
+        stage="quick_intake", processor="core.quick_intake",
+    )
+    intake_job.status, intake_job.attempts = "pending", 0
+    await queue_processing_job(session, intake_job)
+    from app.services.note_reading import ensure_note_reading_job
+
+    if standalone:
+        await ensure_note_reading_job(session, capture)
+    claimed = await claim_processing_job(session, intake_job.id)
+    # The original, retry request and lease commit together. A crash at any
+    # later point leaves recoverable work without requiring another input.
+    await session.commit()
+    from app.services.intake import interpret_quick_note
+
+    if claimed is None:
+        return
+    intake_job, lease_token = claimed
+    try:
+        async with session.begin_nested():
+            results = await interpret_quick_note(session, capture)
+        await complete_job(session, intake_job, output_refs={"interpretations": results})
+    except Exception:
+        logger.exception("Quick-note interpretation failed for preserved capture %s", capture.id)
+        await retry_processing_job(session, intake_job, lease_token,
+                                   RuntimeError("Note saved; interpretation will retry"))
+        await session.refresh(capture)
+    await refresh_capture_status(session, capture.id)
+    await session.commit()
+    arq_pool = getattr(request.app.state, "arq_pool", None)
+    if arq_pool is not None:
+        try:
+            await arq_pool.enqueue_job("task_dispatch_workflow_outbox")
+        except Exception:
+            pass
 
 
 @router.post("/captures/drafts", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
@@ -455,6 +464,7 @@ async def create_capture(
     files: Annotated[list[UploadFile], File()],
     timezone: Annotated[str | None, Form()] = None,
     intent: Annotated[str | None, Form()] = None,
+    caption: Annotated[str | None, Form(max_length=1_000_000)] = None,
     context_hints: Annotated[str | None, Form()] = None,
     privacy: Annotated[str | None, Form()] = None,
     idempotency_key: Annotated[str | None, Form()] = None,
@@ -467,6 +477,8 @@ async def create_capture(
         raise HTTPException(status_code=400, detail="At least one file is required")
     hints = _parse_json_object(context_hints, "context_hints")
     privacy_data = _parse_json_object(privacy, "privacy")
+    if caption and source_connection_id:
+        raise HTTPException(status_code=422, detail="Source metadata cannot be submitted as a personal caption")
     try:
         area_ids = [uuid.UUID(value) for value in json.loads(life_area_ids or "[]")]
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -484,6 +496,7 @@ async def create_capture(
         source_connection_id=source_connection_id,
         device_id=actor.device.id if actor.device else None,
         life_area_ids=area_ids,
+        text_content=caption if caption and caption.strip() else None,
     )
     if not created:
         return await _detail(session, capture)
@@ -533,7 +546,12 @@ async def create_capture(
     capture.status = "preserved"
     capture.updated_at = _now()
     session.add(capture)
-    await session.commit()
+    from app.services.context import capture_processable
+
+    if capture.text_content and capture_processable(capture):
+        await _save_authored_text(request, session, capture, standalone=False)
+    else:
+        await session.commit()
     detail = await _detail(session, capture)
     for attachment in detail.artifacts:
         await _enqueue_file(request, attachment.id)
@@ -583,6 +601,8 @@ def processing_summary(capture: Capture, jobs: list[ProcessingJob], interpretati
     if (capture.privacy or {}).get("process") is False or (capture.privacy or {}).get("excluded"):
         reading, actions = "disabled", "disabled"
     return {"preservation": "saved", "indexing": stage("text_indexing"),
+            **({"understanding_reason": "provider_billing"} if reading == "failed" and interpretation
+               and interpretation.get("reason") == "provider_billing" else {}),
             "understanding": reading, "actions": actions,
             "extraction": extraction, "enrichment": enrichment,
             "action_result": (capture.classification or {}).get("actions", {})}
@@ -800,9 +820,6 @@ async def retry_capture_processing(
     from app.core.lifecycle_lock import lock_memory
 
     await lock_memory(session, actor.user.id)
-    pool = getattr(request.app.state, "arq_pool", None)
-    if pool is None:
-        raise HTTPException(status_code=503, detail="Background worker queue is unavailable")
     detail = await _detail(session, capture)
     if detail.processing.get("understanding") in {"failed", "incomplete"} and not any(
         job.stage == "content_extraction" and job.status == "failed" for job in detail.jobs
@@ -816,14 +833,16 @@ async def retry_capture_processing(
             if not capture_processable(capture):
                 raise HTTPException(status_code=409, detail="This capture does not allow processing")
             sources = [("capture", capture.id)] if capture.text_content else []
-            if not sources:
-                documents = (await session.execute(select(EvidenceDocument).where(
-                    EvidenceDocument.capture_id == capture.id,
-                    EvidenceDocument.owner_user_id == actor.user.id,
-                    EvidenceDocument.is_superseded == False,
-                    EvidenceDocument.parser != "core.document_context",
-                ))).scalars().all()
-                sources = [("evidence_document", document.id) for document in documents]
+            documents = (await session.execute(select(EvidenceDocument).join(
+                CaptureArtifact, CaptureArtifact.file_id == EvidenceDocument.source_file_id,
+            ).where(
+                CaptureArtifact.capture_id == capture.id,
+                EvidenceDocument.capture_id == capture.id,
+                EvidenceDocument.owner_user_id == actor.user.id,
+                EvidenceDocument.is_superseded == False,
+                EvidenceDocument.parser != "core.document_context",
+            ).order_by(CaptureArtifact.sequence))).scalars().unique().all()
+            sources.extend(("evidence_document", document.id) for document in documents)
             if sources:
                 try:
                     await request_reconsideration(session, owner=actor.user.id, area=None, sources=sources,
@@ -833,6 +852,11 @@ async def retry_capture_processing(
                 await queue_mature_scopes(session)
                 await session.commit()
                 return await _detail(session, capture)
+    # Incremental retries above use the durable outbox. Only the legacy
+    # paths below need a live connection to enqueue directly.
+    pool = getattr(request.app.state, "arq_pool", None)
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Background worker queue is unavailable")
     if capture.kind == "note":
         from app.services.context import capture_processable
         from app.services.note_reading import ensure_note_reading_job

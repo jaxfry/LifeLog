@@ -1,8 +1,9 @@
 # Quick capture: daily use and rollout
 
-The primary loop is **save → inspect the receipt → see current work → start →
-report completion**. No lesson recordings are required. Courses/preferences
-improve School, but text saving and generic tasks work without School setup or AI.
+Save an original, inspect what LifeLog understood, and correct anything that
+would affect your day. Search and manual tasks work without AI or School setup.
+Automatic understanding needs an enabled reader, worker and configured model.
+A note can remain a memory without creating work.
 
 ## Deploy this revision
 
@@ -11,11 +12,18 @@ with `uv`, run `uv run alembic upgrade head` from `server/`, then restart API, w
 and scheduler together. Migration `028` adds conversations, turns, explicit context
 and content-free erased-request tombstones. It does not alter vector types or remove
 existing memories. Migration `029` adds owner/occurrence indices for history queries.
-Retain tombstones: otherwise old offline requests can resurrect.
+Revisions 035 and 036 add question decisions and grounded links. Retain
+tombstones to prevent old offline requests from restoring erased captures.
 
 Use `/api/v1/health/ready` for infrastructure and authenticated `/api/v1/readiness`
 for capabilities, pending/failed jobs, model roles and source sync status. Ready
 does not mean all class announcements were captured or OS notifications are allowed.
+
+If the original is saved but the provider declines a reading for billing
+reasons, check the provider account before retrying. On the web, open the
+original, expand **Processing & recovery** and select **Retry processing**.
+This queues the existing source for another reading without uploading it
+again. The background worker must be running to finish the request.
 
 Recover owner-attributed iOS notes dropped by the previous normalizer:
 
@@ -38,7 +46,7 @@ capture actor. Shared services remain authoritative.
 | Intent | Contract |
 | --- | --- |
 | Quick text | `POST /api/v1/input`: text, original captured_at, timezone, unique idempotency_key |
-| Original and receipt | Existing `GET /api/v1/captures/{id}`; classification.intake and jobs |
+| Original and receipt | GET /api/v1/captures/{id} with processing.understanding and processing.action_result |
 | Photos/files/personal dictation | Existing draft/artifact/resumable upload contracts |
 | Current work | `GET /api/v1/workload`, optional area_id and available_minutes |
 | Rewind | `GET /api/v1/history` with time bounds and returned cursor |
@@ -48,17 +56,16 @@ capture actor. Shared services remain authoritative.
 | Continue chat | `/api/v1/ai/chat`: stable request_id and returned conversation_id |
 | Erase original/derivatives | Existing capture DELETE; replay of erased key returns 410 |
 
-Examples: `Math worksheet questions 1 to 6 due Friday`, `English: read chapter 5
-tomorrow`, `Remind me to renew passport by Monday`, `Finished Math worksheet`,
-and `I prefer 15-minute study blocks`. Dates use note time, including offline uploads.
-An explicitly later dated occurrence can become new recurring work after the prior
-occurrence is resolved.
+The save receipt confirms preservation. Check the processing state before
+assuming the reader has finished. A user may write naturally, combine several
+topics, or attach a supporting file. The reader proposes meaning and cites
+the original. Services check authority and policy, resolve supported dates
+relative to the original observation time, and reconcile approved work.
 
-Unknown dates and changed details appear as one decision. A completion needs a
-unique active task match; unmatched reports change nothing and say why. Completion
-does not prove submission. Ordinary ideas stay memories. `saved_memory` means no
-task was recognized, not that every obligation in prose was understood. The first
-50 lines are interpreted; larger notes retain their original and report intake_truncated.
+Changed deadlines and reported outcomes require review. Unmatched completion
+reports leave work unchanged. Completion alone does not prove submission.
+An explicit reminder request needs a grounded quote and a schedulable date.
+An unavailable model leaves the original intact and searchable.
 Late notes preserve chronology: an older completion cannot finish newer work, and
 an older deadline observation cannot undo a newer accepted correction. A future
 deadline stays current after its term ends unless the course/term is deactivated.
@@ -78,7 +85,7 @@ explicit commands without raw SQL, shell access or an independent task database.
    one task and the original-time deadline.
 2. Repeat it, change its deadline and resolve the decision. Verify one task, date
    history and cancellation of stale alerts/blocks.
-3. Report finishing it. Verify it leaves current work and pending alerts disappear.
+3. Report finishing it. Confirm the outcome in Inbox. Verify current work and pending alerts update.
 4. Delete a saved note with a lost-upload-response simulation, then retry the old
    key. It must stay erased and the queue must acknowledge suppression.
 5. Save a personal thought and an old note; neither should become a chore.

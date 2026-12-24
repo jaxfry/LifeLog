@@ -311,9 +311,12 @@ export const capturesAPI = {
   list: async () => (await api.get('/captures')).data,
   get: async (id) => (await api.get(`/captures/${id}`)).data,
   createNote: async (note) => (await api.post('/captures/notes', note)).data,
-  createFiles: async ({ files, kind, intent, contextHints, lifeAreaIds = [], privacy = {} }) => {
+  createFiles: async ({ files, kind, intent, caption, contextHints, lifeAreaIds = [], privacy = {}, idempotencyKey }) => {
     const form = new FormData();
     form.append('kind', kind);
+    form.append('timezone', Intl.DateTimeFormat().resolvedOptions().timeZone);
+    if (caption?.trim()) form.append('caption', caption);
+    if (idempotencyKey) form.append('idempotency_key', idempotencyKey);
     form.append('captured_at', new Date().toISOString());
     if (intent) form.append('intent', intent);
     if (contextHints) form.append('context_hints', JSON.stringify(contextHints));
@@ -393,6 +396,8 @@ export const aiChatAPI = {
     timezone = 'UTC',
     conversationId = null,
     memoryMode = 'contribute',
+    anchorId = null,
+    anchorType = "memory_claim",
     requestId = null,
   }) => {
     const response = await api.post('/ai/chat', {
@@ -402,6 +407,8 @@ export const aiChatAPI = {
       timezone,
       conversation_id: conversationId,
       memory_mode: memoryMode,
+      anchor_id: anchorId,
+      anchor_type: anchorType,
       request_id: requestId,
     });
     return response.data;
@@ -465,6 +472,7 @@ export const personalAPI = {
   startFocus: async (value) => (await api.post('/focus/start', value)).data,
   finishFocus: async (id, value) => (await api.post(`/focus/${id}/finish`, value)).data,
 
+  keepMemory: async (id) => (await api.post(`/commitments/${id}/keep-memory`)).data,
   commitment: async (id) => (await api.get(`/commitments/${id}`)).data,
   breakdown: async (id) => (await api.get(`/commitments/${id}/breakdown`)).data,
   progress: async (id, value) => (await api.post(`/commitments/${id}/progress`, value)).data,
@@ -483,12 +491,24 @@ export const historyAPI = {
 };
 
 export const experienceAPI = {
+  questionLinks: async (captureId, areaId, kept = false) => (
+    await api.get('/experience/question-links', { params: { capture_id: captureId, area_id: areaId, kept } })
+  ).data,
+  decideLink: async ({ question_id, kind, source_id, token }, choice, areaId) => (
+    await api.post(`/experience/question-links/${question_id}`, { kind, source_id, token, choice }, { params: { area_id: areaId } })
+  ).data,
   threads: async (params = {}) => (await api.get('/experience/threads', { params })).data,
   thread: async (id, areaId = null) => (await api.get(`/experience/threads/${id}`, { params: { area_id: areaId } })).data,
+  selection: async (kind, id, areaId) => (
+    await api.get(`/experience/selection/${kind}/${id}`, { params: { area_id: areaId } })
+  ).data,
+  separate: async (id, areaId) => (
+    await api.post(`/experience/observations/${id}/separate`, null, { params: { area_id: areaId } })
+  ).data,
   understanding: async (id, areaId = null) => (
     await api.get(`/experience/captures/${id}/understanding`, { params: { area_id: areaId } })
   ).data,
-  conversations: async (offset = 0) => (await api.get('/experience/conversations', { params: { offset } })).data,
+  conversations: async (offset = 0, home = false) => (await api.get('/experience/conversations', { params: { offset, home } })).data,
   conversation: async (id, before = null) => (
     await api.get(`/experience/conversations/${id}`, { params: { before } })
   ).data,

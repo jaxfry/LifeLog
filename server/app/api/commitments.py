@@ -220,6 +220,24 @@ async def get_commitment(
     return record
 
 
+@router.post("/commitments/{commitment_id}/keep-memory", response_model=Commitment)
+async def keep_memory(
+    commitment_id: uuid.UUID, db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Commitment:
+    from app.services.commitments import keep_as_memory
+
+    try:
+        record = await keep_as_memory(db_session, current_user.id, commitment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    await db_session.commit()
+    await db_session.refresh(record)
+    return record
+
+
 @router.patch("/commitments/{commitment_id}", response_model=Commitment)
 async def update_commitment(
     commitment_id: uuid.UUID,

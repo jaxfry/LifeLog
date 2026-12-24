@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
@@ -33,6 +34,25 @@ from app.services.sessionizer import run_sessionizer
 from app.services.usage_accounting import capture_usage, restore_usage
 
 pytestmark = pytest.mark.integration
+
+
+def test_reader_tool_schema_asks_for_explicit_decisions_even_when_null() -> None:
+    from app.services.incremental import Interpretation
+
+    schema = Interpretation.model_json_schema()["$defs"]["ProposedObservation"]
+    for field in ("action", "information_gap"):
+        assert field in schema["required"]
+        assert {"type": "null"} in schema["properties"][field]["anyOf"]
+
+
+@pytest.mark.parametrize("kind", ["question", "information_gap", "commitment", "obligation", "open_loop"])
+def test_reader_requires_the_details_for_each_proposed_meaning(kind: str) -> None:
+    from app.services.incremental import ProposedObservation
+
+    fields = {"statement": "A detail", "quote": "A detail", "confidence": 0.9}
+    with pytest.raises(ValidationError, match="needs"):
+        ProposedObservation.model_validate({"kind": kind, **fields})
+    assert ProposedObservation.model_validate({"kind": "observation", **fields}).action is None
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +91,43 @@ async def process_pending(session: AsyncSession) -> list[ProcessingJob]:
         await run_incremental_job(session, job)
     await session.commit()
     return jobs
+
+
+@pytest.mark.parametrize("abstains", [True, False])
+async def test_skipped_note_gets_one_recheck_and_can_be_left_alone(
+    session: AsyncSession, mock_user: User, monkeypatch: pytest.MonkeyPatch, abstains: bool,
+) -> None:
+    from tests.reader_fixtures import observation
+
+    session.add(mock_user)
+    when = datetime.now(UTC).replace(tzinfo=None)
+    for text in ("J'ai aimé les couleurs.", "また雨だ。"):
+        note = Capture(user_id=mock_user.id, kind="note", status="ready", captured_at=when, text_content=text)
+        session.add(note)
+        await session.flush()
+        await record_evidence_change(session, owner=mock_user.id, kind="capture", identifier=note.id,
+                                     occurred_at=when)
+    calls = []
+
+    async def model(messages: list, info: AgentInfo) -> ModelResponse:
+        prompt = next(part.content for message in messages if isinstance(message, ModelRequest)
+                      for part in message.parts if isinstance(part, UserPromptPart))
+        first, second = json.loads(prompt)["evidence"]
+        calls.append(second["span_id"])
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "summary": "One passage retained",
+            "proposals": [{"span_id": first["span_id"], "observation": observation(first["text"])}],
+            "abstained_span_ids": [second["span_id"]] if abstains else [],
+        })])
+
+    monkeypatch.setattr("app.services.intelligence._configured_model",
+                        lambda *args: (FunctionModel(model), "test", "scripted"))
+    job, = await process_pending(session)
+    assert len(calls) == (1 if abstains else 2)
+    assert job.output_refs["coverage"] == ("processed" if abstains else "incomplete")
+    assert job.output_refs["rejections"] == ([] if abstains else [
+        {"span_id": calls[0], "reason": "passage_not_considered"},
+    ])
 
 
 def scripted_model(monkeypatch: pytest.MonkeyPatch, *, investigate: bool = False) -> list[dict[str, Any]]:
@@ -168,6 +225,8 @@ async def test_multisource_replay(
         await event(session, mock_user, now + timedelta(minutes=10), "gps", {"lat": 49.2, "lon": -123.1})
     jobs = await process_pending(session)
     assert jobs and all(job.status == "completed" for job in jobs)
+    authorship = {(item["source_type"], item["user_authored"]) for call in calls for item in call["evidence"]}
+    assert authorship == {("capture", True), ("event", False)}
     commitments = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == mock_user.id,
     ))).scalars())

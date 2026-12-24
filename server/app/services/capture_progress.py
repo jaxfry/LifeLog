@@ -59,12 +59,15 @@ async def interpretation_progress(
             state = "completed" if job.output_refs.get("coverage") in {"processed", "mechanical_only"} else "incomplete"
         else:
             state = job.status
-        latest[key] = (capture_id, state)
+        billing = state == "failed" and job.output_refs.get("reason") == "provider_billing"
+        latest[key] = (capture_id, state, billing)
     result = {}
     for capture in captures:
-        states = {state for capture_id, state in latest.values() if capture_id == capture.id}
+        states = {state for capture_id, state, _ in latest.values() if capture_id == capture.id}
         for state in ("failed", "running", "pending", "deferred", "incomplete", "cancelled", "completed"):
             if state in states:
                 result[capture.id] = {"status": state}
+                if state == "failed" and any(cid == capture.id and billing for cid, _, billing in latest.values()):
+                    result[capture.id]["reason"] = "provider_billing"
                 break
     return result

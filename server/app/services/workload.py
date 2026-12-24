@@ -12,7 +12,7 @@ from app.core.utils.intervals import naive_utc
 from app.models.context import ReviewItem
 from app.models.files import Commitment, CommitmentProgress, PlanBlock
 from app.models.planning import AvailabilityWindow, PlanningProfile, WorkBreakdownItem
-from app.services.commitments import deadline_boundary
+from app.services.commitments import can_keep_as_memory, deadline_boundary
 from app.services.context import get_owned_area, scoped_target_ids
 from app.services.planning_inputs import collect_inputs
 
@@ -122,6 +122,7 @@ async def current_workload(
                 "date_precision": data.get("date_precision", "specified" if record.due_at else "unknown"),
                 "is_overdue": bool(deadline_boundary(record) and deadline_boundary(record) < current),
                 "blockers": sorted(set(blockers)),
+                "can_keep_as_memory": can_keep_as_memory(record),
                 "source_capture_ids": data.get("capture_ids", []),
                 "evidence_span_id": data.get("evidence_span_id"),
                 "estimate_minutes": estimate_minutes,
@@ -184,7 +185,7 @@ async def current_workload(
         if item["remaining_minutes"] is not None:
             minutes = max(5, min(minutes, item["remaining_minutes"]))
         next_action = {"commitment_id": item["id"], "title": item["title"], "start_minutes": minutes,
-                       "reason": "; ".join(item["priority_reasons"]),
+                       "reason": " · ".join(item["priority_reasons"]),
                        "estimate_minutes": item["estimate_minutes"],
                        "remaining_minutes": item["remaining_minutes"],
                        "is_completion_estimate": False}
@@ -194,10 +195,12 @@ async def current_workload(
         next_action["step"] = await suggest_next_step(session, record, minutes)
     pending = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id, ReviewItem.status == "pending",
-    ))).scalars())
+    ).order_by(ReviewItem.consequential.desc(), ReviewItem.created_at, ReviewItem.id))).scalars())
     pending = [item for item in pending if item.capture_id is None or await target_visible(
         session, user_id=owner_user_id, target_type="capture", target_id=item.capture_id, area_id=area_id,
     )]
+    if area_id is None:
+        pending = [item for item in pending if item.life_area_id is None]
     if area_id is not None:
         # Scope decisions before reporting their count, including capture-derived intake.
         capture_ids = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="capture")
@@ -222,7 +225,7 @@ async def current_workload(
             "availability_warning": (
                 "A fixed commitment or availability policy blocks starting now" if unavailable else None
             ),
-            "coverage_warning": "This is captured/connected work. Uncaptured class announcements are unknown."}
+            "coverage_warning": "Only work from your saved memories and connected sources is included."}
 
 
 def _priority(item: dict, *, current: datetime, available_minutes: int) -> tuple[float, list[str]]:
@@ -241,7 +244,11 @@ def _priority(item: dict, *, current: datetime, available_minutes: int) -> tuple
         else:
             hours = max((due - current).total_seconds() / 3600, 0)
             score += 300 / (1 + hours / 24)
-            reasons.append("Due today" if hours < 24 else f"Due in {round(hours / 24)} day(s)")
+            zone = ZoneInfo(item.get("deadline_timezone") or "UTC")
+            deadline_day = (datetime.fromisoformat(item["due_date"]).date() if item.get("due_date")
+                            else due.replace(tzinfo=UTC).astimezone(zone).date())
+            days = (deadline_day - current.replace(tzinfo=UTC).astimezone(zone).date()).days
+            reasons.append({0: "Due today", 1: "Due tomorrow"}.get(days, f"Due in {days} days"))
     if item.get("status") == "in_progress":
         score += 12
         reasons.append("Already started")

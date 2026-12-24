@@ -27,7 +27,7 @@ from app.services.inbox import upsert_review_item
 from app.services.kernel import aggregate_duration, get_current_entity_by_name, get_entity_graph
 from app.services.measurements import aggregate_measurements
 from app.services.planning import generate_plan
-from app.services.query_planning import plan_query
+from app.services.query_planning import QueryIntent, plan_query
 from app.services.retrieval import retrieve
 
 MAX_TOOLS_PER_CHAT = 3
@@ -121,6 +121,7 @@ class ProposeActionArgs(BaseModel):
 
 class PlanQueryArgs(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
+    intents: list[QueryIntent] = Field(default_factory=list, max_length=len(QueryIntent))
 
 
 class InspectEvidenceArgs(BaseModel):
@@ -274,7 +275,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Propose a state change for the user's confirmation; nothing executes "
         "until accepted."
     ),
-    "plan_query": "Classify a question into bounded recall and computation intents.",
+    "plan_query": "Map selected intents to bounded retrieval and computation steps.",
     "inspect_evidence": "Inspect exact spans and locators for one owner-scoped source.",
     "inspect_claim_history": "Inspect grounded accepted, conflicting, and historical claims.",
     "inspect_coverage": "Measure which owner-scoped sources have data in a period.",
@@ -724,7 +725,7 @@ async def _resolve_source_history(
 
 
 async def _plan_query(_session, args: PlanQueryArgs, **_) -> dict:
-    return plan_query(args.question).model_dump(mode="json")
+    return plan_query(args.intents).model_dump(mode="json")
 
 
 async def _inspect_evidence(
@@ -1036,8 +1037,10 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
                           "statement": claim.data.get("statement"), "quote": claim.data.get("quote"),
                           "observed_at": claim.data.get("observed_at"), "polarity": claim.polarity,
                           "modality": claim.modality} for claim in observations if await target_visible(
-                              session, user_id=user_id, target_type="memory_claim", target_id=claim.id, area_id=area_id)],
-        "interpretation": "Declarations are explicit profile records; observations are grounded readings of user statements. "
+                              session, user_id=user_id, target_type="memory_claim", target_id=claim.id,
+                              area_id=area_id)],
+        "interpretation": "Declarations are explicit profile records. Observations are grounded readings of "
+                          "user statements. "
                           "Preserve temporal scope, negation and contradictions. Neither establishes external facts."}
 
 

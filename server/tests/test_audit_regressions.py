@@ -13,15 +13,17 @@ from app.models.auth import Device, User
 from app.models.captures import Capture
 from app.models.files import Commitment, Notification
 from app.models.ingest import Event, RawLog
+from app.models.intelligence import MemoryReading
 from app.models.processing import DailySummary, Session, TimelineEntry
 from app.models.school import AcademicWork
 from app.services.capture_privacy import erase_capture
-from app.services.intake import interpret_quick_note
+from app.services.incremental import record_evidence_change
 from app.services.processing import _mark_dirty_sessions
 from app.services.retrieval import retrieve
 from app.services.summarizer import generate_daily_summary
 from app.services.timeline import generate_timeline_for_session
 from app.services.workload import current_workload
+from tests.reader_fixtures import observation, read_batch
 from tests.test_assignment_loop import SchoolSource
 
 pytestmark = pytest.mark.integration
@@ -114,7 +116,12 @@ async def test_explicit_preference_correction_versions_current_context(session: 
         )
         session.add(capture)
         await session.flush()
-        await interpret_quick_note(session, capture)
+        await record_evidence_change(session, immediate=True, owner=mock_user.id, kind="capture", identifier=capture.id,
+                                     occurred_at=capture.captured_at)
+        prior = await session.scalar(select(MemoryReading))
+        reference = {"relation": "corrects", "related_reading_id": str(prior.id),
+                     "related_observation_index": 0} if prior else {}
+        await read_batch(session, observation(text, "preference", **reference))
     current = (
         (
             await session.execute(

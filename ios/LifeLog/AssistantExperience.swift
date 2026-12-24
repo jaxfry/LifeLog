@@ -3,7 +3,13 @@ import SwiftUI
 struct AssistantView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var life: LifeLogExperience
-    @State private var input = ""
+    @State private var input: String
+    @State private var anchor: SubjectUpdate?
+
+    init(anchor: SubjectUpdate? = nil) {
+        _anchor = State(initialValue: anchor)
+        _input = State(initialValue: anchor == nil ? "" : "Where did I leave off? What changed, and what still needs an answer?")
+    }
     @State private var conversationID: UUID?
     @State private var messages: [ConversationMessage] = []
     @State private var saved: [SavedConversation] = []
@@ -16,15 +22,22 @@ struct AssistantView: View {
     @State private var pending: PendingQuestion?
     @State private var pendingAnswer: AssistantReply?
     @FocusState private var focused: Bool
-    private struct PendingQuestion { let id: String; let text: String; let conversationID: UUID?; let area: UUID?; let mode: String }
+    private struct PendingQuestion { let id: String; let text: String; let conversationID: UUID?; let area: UUID?; let mode: String; let anchorID: UUID? }
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 scopeBar
+                if let anchor {
+                    HStack {
+                        Text("Using the history of \(anchor.title)").font(.subheadline)
+                        Spacer()
+                        Button("Remove") { self.anchor = nil }.disabled(sending)
+                    }.padding(.horizontal, 20).padding(.vertical, 10).background(.teal.opacity(0.08))
+                }
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            if messages.isEmpty && pending == nil && !loadingHistory { introduction }
+                            if anchor == nil && messages.isEmpty && pending == nil && !loadingHistory { introduction }
                             ForEach(messages.filter { $0.retractedAt == nil }) { message in
                                 messageView(message.content, user: message.role == "user")
                                 if message.status == "failed" { Text("This reply didn't complete. Your question was preserved.").font(.caption).foregroundStyle(.orange) }
@@ -65,7 +78,7 @@ struct AssistantView: View {
                 Picker("Conversation scope", selection: $area) {
                     Text("Whole life").tag(UUID?.none)
                     ForEach(life.areas) { Text($0.name).tag(Optional($0.id)) }
-                }.disabled(conversationID != nil || sending || !messages.isEmpty)
+                }.disabled(anchor != nil || conversationID != nil || sending || !messages.isEmpty)
                 Spacer()
                 Label(memoryMode == "private" ? "Private chat" : "Contributes to memory", systemImage: memoryMode == "private" ? "lock" : "leaf")
                     .font(.caption).foregroundStyle(.secondary)
@@ -142,11 +155,13 @@ struct AssistantView: View {
         defer { loadingHistory = false }
         do {
             let values = try await life.api.conversation(conversation.id)
+            anchor = nil
             conversationID = conversation.id; messages = values
             area = conversation.areaID; memoryMode = conversation.memoryMode; pending = nil; pendingAnswer = nil
         } catch { self.error = error.localizedDescription }
     }
     private func newConversation() {
+        anchor = nil
         conversationID = nil; messages = []; input = ""; error = nil; pending = nil; pendingAnswer = nil; area = nil
     }
     private func send(retry: Bool = false) async {
@@ -154,7 +169,7 @@ struct AssistantView: View {
         if !retry {
             let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
-            pending = PendingQuestion(id: UUID().uuidString, text: text, conversationID: conversationID, area: area, mode: memoryMode)
+            pending = PendingQuestion(id: UUID().uuidString, text: text, conversationID: conversationID, area: area, mode: memoryMode, anchorID: anchor?.id)
             input = ""; focused = false
         }
         guard let question = pending else { return }
@@ -162,7 +177,8 @@ struct AssistantView: View {
         defer { sending = false }
         do {
             let reply = try await life.api.ask(question.text, conversation: question.conversationID,
-                area: question.area, requestID: question.id, memoryMode: question.mode)
+                area: question.area, requestID: question.id, memoryMode: question.mode, anchorID: question.anchorID)
+            anchor = nil
             conversationID = reply.conversationID
             pendingAnswer = reply
             if let id = reply.conversationID {

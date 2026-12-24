@@ -15,6 +15,7 @@ from app.services.assistant_context import begin_turn, declare_user_context, fin
 from app.services.intelligence import IntelligenceResult
 from app.services.tools import execute_tool
 from app.services.workload import current_workload
+from tests.reader_fixtures import observation, read_batch
 
 
 @pytest.fixture(autouse=True)
@@ -131,7 +132,8 @@ async def test_universal_input_remembers_explicit_preference_without_creating_a_
             "text": f"I prefer {minutes}-minute study blocks", "timezone": "America/Vancouver",
         })
         assert response.status_code == 201, response.text
-        assert response.json()["capture"]["classification"]["intake"][0]["status"] == "remembered"
+        await read_batch(session, observation(f"I prefer {minutes}-minute study blocks", "preference",
+                                               preferred_block_minutes=minutes))
     active = await async_client.get("/api/v1/assistant/context")
     assert len(active.json()) == 1
     assert active.json()[0]["revision"] == 2
@@ -171,6 +173,8 @@ async def test_late_context_never_overwrites_new_preference_and_withdrawal_reset
             "text": f"I prefer {minutes}-minute study blocks", "captured_at": f"{day}T15:30:00Z",
         })
         assert response.status_code == 201, response.text
+        await read_batch(session, observation(f"I prefer {minutes}-minute study blocks", "preference",
+                                               preferred_block_minutes=minutes))
     active = (await session.execute(select(UserContext).where(UserContext.is_current == True))).scalars().one()
     assert "15-minute" in active.content
     profile = (await session.execute(select(PlanningProfile))).scalars().one()

@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import update
+from sqlalchemy import and_, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -76,6 +76,48 @@ async def record_schedule_change(
     ).values(status="cancelled", updated_at=now))
 
 
+def can_keep_as_memory(record: Commitment) -> bool:
+    data = record.data or {}
+    return bool(
+        record.status in {"planned", "suggested"} and data.get("source") == "user_capture"
+        and data.get("capture_ids") and not record.source_record_id and not data.get("independent_work")
+        and not data.get("user_confirmed") and not data.get("confirmed_via") and not data.get("source_verified")
+    )
+
+
+async def keep_as_memory(session: AsyncSession, owner: uuid.UUID, identifier: uuid.UUID) -> Commitment | None:
+    from app.core.lifecycle_lock import lock_memory
+
+    await lock_memory(session, owner)
+    record = (await session.execute(select(Commitment).where(
+        Commitment.id == identifier, Commitment.owner_user_id == owner,
+    ).with_for_update().execution_options(populate_existing=True))).scalars().first()
+    if record is None or (record.status == "cancelled" and record.data.get("kept_as_memory")):
+        return record
+    if not can_keep_as_memory(record):
+        raise ValueError("This task has changed. Open it before making a correction.")
+    record.status = "cancelled"
+    record.data = {**record.data, "kept_as_memory": True}
+    record.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    session.add(record)
+    await ensure_due_reminder(session, record)
+    return record
+
+
+async def _retire_open_decisions(session: AsyncSession, record: Commitment, now: datetime) -> None:
+    from app.models.context import ReviewItem
+
+    await session.execute(update(ReviewItem).where(
+        ReviewItem.user_id == record.owner_user_id, ReviewItem.status == "pending",
+        or_(
+            and_(ReviewItem.source_type.in_(["quick_intake", "memory_reading"]),
+                 ReviewItem.payload["existing_commitment_id"].as_string() == str(record.id)),
+            and_(ReviewItem.kind.in_(["commitment_acceptance", "commitment_update"]),
+                 ReviewItem.payload["commitment_id"].as_string() == str(record.id)),
+        ),
+    ).values(status="dismissed", decided_at=now, updated_at=now).execution_options(synchronize_session="fetch"))
+
+
 async def ensure_due_reminder(
     session: AsyncSession, commitment: Commitment, *, kind: str = "commitment_due",
     deep_link: str | None = None, payload: dict | None = None,
@@ -88,8 +130,6 @@ async def ensure_due_reminder(
     if fresh is None:
         return None
     commitment = fresh
-    if (commitment.data or {}).get("auto_activated") and not (commitment.data or {}).get("explicit_reminder_requested"):
-        return None
     scheduled = reminder_time(commitment)
     terminal = commitment.status in {"completed", "cancelled"}
     if (
@@ -101,10 +141,13 @@ async def ensure_due_reminder(
         ).values(status="cancelled"))
         if terminal:
             now = datetime.now(UTC).replace(tzinfo=None)
+            await _retire_open_decisions(session, commitment, now)
             await session.execute(update(PlanBlock).where(
                 PlanBlock.commitment_id == commitment.id, PlanBlock.status.in_(["suggested", "accepted"]),
                 PlanBlock.end_at > now,
             ).values(status="cancelled", updated_at=now))
+        return None
+    if (commitment.data or {}).get("auto_activated") and not (commitment.data or {}).get("explicit_reminder_requested"):
         return None
     deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
         f"date:{commitment.data['due_date']}:{commitment.data.get('deadline_timezone') or 'UTC'}"
@@ -248,6 +291,7 @@ async def confirm_source_obligation(
         capture_id = claim.data.get("capture_id")
         capture = await session.get(Capture, uuid.UUID(capture_id)) if capture_id else None
         if capture and capture.user_id == owner:
+            record.data = {**record.data, "capture_ids": [str(capture.id)]}
             context = await capture_hooks.note_context(session, capture,
                 f"{record.title}\n{proposal.context or ''}\n{claim.data.get('quote') or ''}")
             await capture_hooks.attach_task(session, capture, record, context)
@@ -288,6 +332,7 @@ async def reconcile_reading_commitment(
     from app.services.context import copy_context, copy_policy
     from app.services.date_phrases import resolve_obligation_deadline
     from app.services.inbox import upsert_review_item
+    from app.services.intake import _utcnow
     from app.services.reading_memory import _link_claim_to_commitment
 
     await lock_memory(session, capture.user_id)
@@ -300,13 +345,15 @@ async def reconcile_reading_commitment(
         timezone_name=capture.timezone or "UTC",
     )
     # Late imports preserve history; they cannot assert that old work is still open.
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = _utcnow()
     if (capture.captured_at < now - timedelta(days=90)
             and (due_at is None or due_at < now)
             and (due_date is None or due_date < now.date().isoformat())):
         return None
 
-    matches = await matching_capture_commitments(session, capture=capture, title=title)
+    matches = await matching_capture_commitments(
+        session, capture=capture, title=title, claim=claim, context=proposal.get("context"),
+    )
     if len(matches) > 1:
         active = [candidate for candidate in matches if candidate.status in {"suggested", "planned", "in_progress"}]
         if len(active) == 1:
@@ -317,8 +364,8 @@ async def reconcile_reading_commitment(
     if outcome_requested:
         if operation == "track" or proposal.get("intent") != "completed" or record is None:
             return None
-        quote = str(claim.data.get("quote") or "")
-        if re.search(r"\b(tried|attempted|maybe|might|think|need|will|haven't|didn't|not)\b", quote, re.I):
+        observed = record.data.get("observed_at")
+        if capture.captured_at < (datetime.fromisoformat(observed) if observed else record.created_at):
             return None
     resolved_again = bool(record and record.status in {"completed", "cancelled"})
     if resolved_again and capture.captured_at <= (record.completed_at or record.updated_at):
@@ -332,13 +379,39 @@ async def reconcile_reading_commitment(
     ))
     existing_observed = (record.data or {}).get("deadline_observed_at") if record else None
     older = bool(existing_observed and capture.captured_at < datetime.fromisoformat(existing_observed))
+    if older and changed_deadline:
+        return record
     requires_review = (
         force_review or outcome_requested or resolved_again or policy == "review" or len(matches) > 1
         or (bool(proposal.get("due_expression")) and precision == "unknown")
         or (changed_deadline and not older)
     )
     if requires_review and not approved:
-        # One coalesced Inbox item per reading, not one interruption per observation.
+        # Identical proposals in the same scope share one pending decision.
+        from app.models.context import ReviewItem
+        from app.services.context import target_visible
+
+        single = sum(bool(item.get("action")) for item in reading.observations) == 1
+        payload = {"reading_id": str(reading.id), "capture_id": str(capture.id)}
+        if single:
+            from app.services.derivations import fingerprint
+
+            identity = fingerprint({"proposal": proposal, "due": str(due_at or due_date),
+                                    "target": str(record.id) if record else None,
+                                    "quote": claim.data.get("quote"), "privacy": capture.privacy})
+            prior = await session.scalar(select(ReviewItem).where(
+                ReviewItem.user_id == capture.user_id, ReviewItem.kind == "note_actions",
+                ReviewItem.status == "pending", ReviewItem.payload["proposal_id"].as_string() == identity,
+            ))
+            if prior and await target_visible(session, user_id=capture.user_id, area_id=None,
+                                               target_type="capture", target_id=prior.capture_id):
+                claim.data = {**claim.data, "action_review_id": str(prior.id)}
+                session.add(claim)
+                return record
+            payload.update(proposal_id=identity, existing_commitment_id=str(record.id) if record else None,
+                           previous_due_date=record.data.get("due_date") if record else None,
+                           previous_due_at=record.due_at.isoformat() if record and record.due_at else None)
+
         item = await upsert_review_item(
             session, user_id=capture.user_id, kind="note_actions", source_type="memory_reading",
             source_id=reading.id, capture_id=capture.id, title="Review actions from your note",
@@ -350,7 +423,7 @@ async def reconcile_reading_commitment(
                   for item in reading.observations if item.get("action")],
             ]),
             consequential=True, priority="normal", confidence=claim.conclusion_confidence,
-            payload={"reading_id": str(reading.id), "capture_id": str(capture.id)},
+            payload=payload,
             choices=[{"id": "accept", "label": "Confirm reported outcomes and track clear proposals"},
                      {"id": "reject", "label": "Keep as memory"}],
         )
@@ -362,6 +435,7 @@ async def reconcile_reading_commitment(
         if str(claim.id) not in applied and record.status not in {"completed", "cancelled"}:
             if record.data.get("completion_capture_id") != str(capture.id):
                 await report_outcome(session, record, operation, capture.captured_at)
+                await ensure_due_reminder(session, record)
             record.data = {**record.data, "outcome_claim_ids": [*applied, str(claim.id)]}
             session.add(record)
         claim.data = {**claim.data, "independent_target": True}
@@ -398,8 +472,15 @@ async def reconcile_reading_commitment(
         source_verified=data.get("source_verified", False), auto_activated=data.get("auto_activated", created),
         independent_work=data.get("independent_work", independent),
         action_reading_ids=sorted(set(data.get("action_reading_ids", [])) | {str(reading.id)}),
-        observed_at=capture.captured_at.isoformat(),
+        observed_at=max(data.get("observed_at") or "", capture.captured_at.isoformat()),
     )
+    if created:
+        data["action_context"] = proposal.get("context")
+        data["evidence_span_id"] = str(reading.evidence_span_id)
+    if approved:
+        data["user_confirmed"] = True
+    if proposal.get("reminder_quote"):
+        data["explicit_reminder_requested"] = True
     if independent:
         data.pop("capture_ids", None)
     if proposal.get("fulfillment_action") and not data.get("fulfillment_action"):
@@ -439,11 +520,11 @@ async def reconcile_reading_commitment(
                       "capture_id": str(capture.id), "phase": step["phase"], "estimated_minutes_known": False})
     record.data = {**record.data, "action_steps": steps}
     session.add(record)
-    await record_schedule_change(session, record, previous_due, previous_not_before,
-                                 origin="capture", observed_at=capture.captured_at, previous_due_date=previous_due_date)
-    # Passive discovery does not bypass attention policy by creating explicit reminders.
-    # An existing explicit reminder is only adjusted when its known schedule changed.
-    if not created and previous_due != record.due_at and not record.data.get("auto_activated"):
+    if not created:
+        await record_schedule_change(session, record, previous_due, previous_not_before,
+                                     origin="user" if approved else "capture", observed_at=capture.captured_at,
+                                     previous_due_date=previous_due_date)
+    if record.data.get("explicit_reminder_requested") or (not created and not record.data.get("auto_activated")):
         await ensure_due_reminder(session, record)
     await session.flush()
     return record
@@ -469,18 +550,19 @@ async def report_outcome(
     session.add(record)
 
 
-def commitment_identity_tokens(value: str) -> set[str]:
+def commitment_identity_tokens(value: str) -> tuple[str, ...]:
+    """Mechanical title equivalence preserves word order, verbs and all languages."""
     import re
+    import unicodedata
 
-    return {word for word in re.findall(r"[^\W_]+", value.casefold())
-            if word not in {"the", "a", "my", "i", "need", "to", "do", "s", "project", "assignment",
-                            "write", "submit", "complete", "finish", "and"}}
+    return tuple(re.findall(r"\w+|[^\w\s]", unicodedata.normalize("NFC", value.casefold())))
 
 
 async def matching_capture_commitments(
-    session: AsyncSession, *, capture: object, title: str,
+    session: AsyncSession, *, capture: object, title: str, claim: object, context: str | None,
 ) -> list[Commitment]:
-    """Shared, privacy-preserving identity matching for fast and general intake."""
+    """An explicit reader reference or exact normalized title can identify work."""
+    from app.models.claims import MemoryClaim
     from app.models.context import MemoryPolicy
     from app.services.context import target_visible
 
@@ -501,6 +583,17 @@ async def matching_capture_commitments(
         from uuid import UUID
 
         area = UUID(str(area))
+    cited = None
+    if claim.data.get("relation") == "duplicates" and claim.data.get("related_reading_id"):
+        prior = await session.scalar(select(MemoryClaim).where(
+            MemoryClaim.owner_user_id == capture.user_id, MemoryClaim.invalidated_at.is_(None),
+            MemoryClaim.data["reading_id"].as_string() == claim.data["related_reading_id"],
+            MemoryClaim.data["observation_index"].as_integer() == claim.data["related_observation_index"],
+            MemoryClaim.canonical_target_type == "commitment",
+        ))
+        if prior and await target_visible(session, user_id=capture.user_id, target_type="memory_claim",
+                                          target_id=prior.id, area_id=area):
+            cited = prior.canonical_target_id
     wanted = commitment_identity_tokens(title)
     matches = []
     records = (await session.execute(select(Commitment).where(
@@ -512,8 +605,11 @@ async def matching_capture_commitments(
         if not await target_visible(session, user_id=capture.user_id, target_type="commitment",
                                     target_id=candidate.id, area_id=area):
             continue
-        existing = commitment_identity_tokens(candidate.title)
-        overlap = existing & wanted
-        if (wanted and existing == wanted) or (len(overlap) >= 2 and len(overlap) / len(existing | wanted) >= 0.7):
+        if cited == candidate.id:
+            return [candidate]
+        existing_context = candidate.data.get("action_context")
+        if context and existing_context and context.casefold() != existing_context.casefold():
+            continue
+        if wanted and commitment_identity_tokens(candidate.title) == wanted:
             matches.append(candidate)
     return matches

@@ -77,8 +77,8 @@ export default function LifeStream({ day, compact = false, recordsOnly = false }
   const start = new Date(`${day}T00:00:00`);
   const end = new Date(start); end.setDate(end.getDate() + 1);
   const valid = !Number.isNaN(start.getTime());
-  const history = useInfiniteQuery({ queryKey: ['life-stream', 'records', day], initialPageParam: null,
-    queryFn: ({ pageParam }) => historyAPI.list({ start_at: start.toISOString(), end_at: end.toISOString(), limit: 100, cursor: pageParam }),
+  const history = useInfiniteQuery({ queryKey: ['life-stream', 'records', day, compact], initialPageParam: null,
+    queryFn: ({ pageParam }) => historyAPI.list({ start_at: start.toISOString(), end_at: end.toISOString(), limit: 100, moments_only: compact, cursor: pageParam }),
     getNextPageParam: last => last.next_cursor || undefined, enabled: valid, refetchInterval: 20000 });
   const interpretation = useInfiniteQuery({ queryKey: ['life-stream', 'meaning', day], initialPageParam: 0,
     queryFn: ({ pageParam }) => timelineAPI.getTimeline({ start_date: start.toISOString(), end_date: end.toISOString(), limit: 50, offset: pageParam }),
@@ -101,6 +101,10 @@ export default function LifeStream({ day, compact = false, recordsOnly = false }
   moments.sort((a, b) => b.time.localeCompare(a.time) || a.key.localeCompare(b.key));
   const readable = compactSamples(moments);
   const visible = compact ? readable.slice(0, 5) : readable;
+  if (compact && !visible.some(item => item.record?.source_type === 'capture')) {
+    const saved = readable.find(item => item.record?.source_type === 'capture');
+    if (saved) visible[visible.length - 1] = saved;
+  }
   const groupedBackground = compactSamples(
     backgroundRecords
       .slice()
@@ -113,7 +117,8 @@ export default function LifeStream({ day, compact = false, recordsOnly = false }
     {loading && !moments.length && !backgroundRecords.length && <p role="status" className="text-stone-500 py-4">Bringing this day together…</p>}
     {history.isError && <p role="alert" className="text-sm text-amber-800">Original records couldn’t be loaded. <button className="underline" onClick={() => history.refetch()}>Try again</button></p>}
     {!recordsOnly && interpretation.isError && <p className="text-sm text-stone-500">Interpretations are unavailable right now. Your original records are still below.</p>}
-    {!loading && !history.isError && !moments.length && !backgroundRecords.length && <div className="memory-card border-dashed py-9"><h3 className="font-semibold">No moments recorded for this day yet</h3><p className="text-sm text-stone-500 mt-2">Connected sources and saved captures will appear here as they arrive.</p><Link className="inline-block mt-4 text-sm text-teal-800 underline" to="/sources">Connect a source</Link></div>}
+    {compact && !loading && !history.isError && !interpretation.isError && !moments.length && <p className="text-sm text-stone-600">Your notes, photos and visits will appear here as you go.</p>}
+    {!compact && !loading && !history.isError && !moments.length && !backgroundRecords.length && <div className="memory-card border-dashed py-9"><h3 className="font-semibold">No moments recorded for this day yet</h3><p className="text-sm text-stone-500 mt-2">Connected sources and saved captures will appear here as they arrive.</p><Link className="inline-block mt-4 text-sm text-teal-800 underline" to="/sources">Connect a source</Link></div>}
     {!recordsOnly && backgroundRecords.length > 0 && <details className="rounded-2xl border border-stone-200 bg-white/80 px-5 py-4 text-sm">
       <summary className="cursor-pointer list-none flex items-center gap-3 flex-wrap">
         <Activity size={16} className="text-teal-700 shrink-0" />
@@ -148,11 +153,15 @@ export default function LifeStream({ day, compact = false, recordsOnly = false }
           <h3 className="text-lg font-semibold mt-2 break-words">{label(moment.record)}</h3>
           {moment.record.text && moment.record.text.trim() !== label(moment.record).trim() && <p className="text-sm text-stone-600 mt-3 line-clamp-3 whitespace-pre-wrap">{moment.record.text}</p>}
           {moment.samples && <p className="text-xs text-stone-500 mt-2">Observed between {formatTime(moment.samples.at(-1).occurred_at)} and {formatTime(moment.time)}</p>}
-          <details className="text-sm mt-4"><summary className="cursor-pointer text-teal-800">Open recorded evidence</summary><div className="divide-y divide-stone-100">{(moment.samples || [moment.record]).map(record => <SourceRecord key={record.id} record={record} />)}</div></details>
+          {moment.record.source_type === 'capture' ? <Link className="inline-block mt-3 text-sm font-medium text-teal-800" to={`/captures/${moment.record.id}`}>Open original &amp; understanding</Link> :
+          <details className="text-sm mt-4"><summary className="cursor-pointer text-teal-800">Open recorded evidence</summary><div className="divide-y divide-stone-100">{(moment.samples || [moment.record]).map(record => <SourceRecord key={record.id} record={record} />)}</div></details>}
         </>}
-        <button className="quiet-button mt-3 text-xs" onClick={() => navigate('/ai-insights?new=1', { state: { draft: `Help me understand ${moment.entry?.activity || label(moment.record)} around ${formatDate(moment.time, 'MMMM d, yyyy p')}. Look up the evidence from this time and connect it to my other memories.` } })}>Ask about this moment <ArrowUpRight size={14} /></button>
+        <button className="quiet-button mt-3 text-xs" onClick={() => navigate('/ai-insights?new=1', { state: {
+          draft: 'What was happening here? Check the evidence and explain how this connects with my other memories.',
+          anchor: { type: moment.entry ? 'timeline' : moment.record.source_type, id: moment.entry?.id || moment.record.id },
+        } })}>Ask about this moment <ArrowUpRight size={14} /></button>
       </div>
     </article>)}
-    {compact ? <Link className="inline-block text-sm font-medium text-teal-800 mt-3" to={`/timeline?day=${day}`}>Explore this day →</Link> : (history.hasNextPage || (!recordsOnly && interpretation.hasNextPage)) && <button className="btn-secondary" disabled={history.isFetchingNextPage || interpretation.isFetchingNextPage} onClick={() => { if (history.hasNextPage) history.fetchNextPage(); if (!recordsOnly && interpretation.hasNextPage) interpretation.fetchNextPage(); }}>Load more of this day</button>}
+    {!compact && (history.hasNextPage || (!recordsOnly && interpretation.hasNextPage)) && <button className="btn-secondary" disabled={history.isFetchingNextPage || interpretation.isFetchingNextPage} onClick={() => { if (history.hasNextPage) history.fetchNextPage(); if (!recordsOnly && interpretation.hasNextPage) interpretation.fetchNextPage(); }}>Load more of this day</button>}
   </section>;
 }

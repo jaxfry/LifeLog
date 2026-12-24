@@ -1,8 +1,10 @@
+import { requestId } from '../utils/requestId';
 import { createElement, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Camera, Download, EyeOff, FileUp, Loader2, Mic, NotebookPen, RefreshCw, Trash2 } from 'lucide-react';
 import { capturesAPI, lifeAreasAPI } from '../services/api';
+import PendingFiles from '../components/PendingFiles';
 import CaptureUnderstanding from '../components/CaptureUnderstanding';
 import { formatDate } from '../utils/dateUtils';
 
@@ -10,7 +12,7 @@ const statusStyle = {
   ready: 'bg-emerald-100 text-emerald-700',
   awaiting_review: 'bg-amber-100 text-amber-800',
   failed: 'bg-red-100 text-red-700',
-  partially_ready: 'bg-blue-100 text-blue-700',
+  partially_ready: 'bg-teal-100 text-teal-700',
   processing: 'bg-violet-100 text-violet-700',
   preserved: 'bg-gray-100 text-gray-700',
 };
@@ -24,6 +26,9 @@ export default function Captures() {
   const [saved, setSaved] = useState(null);
   const [lifeAreaIds, setLifeAreaIds] = useState([]);
   const [visibility, setVisibility] = useState('global');
+  const [files, setFiles] = useState([]);
+  const noteRequest = useRef(null);
+  const uploadRequest = useRef(null);
   const inputRef = useRef(null);
   const client = useQueryClient();
   const { data: captures = [], isLoading } = useQuery({
@@ -34,15 +39,16 @@ export default function Captures() {
     visibility,
     allowed_area_ids: visibility === 'selected_areas' ? lifeAreaIds : [],
   });
-  const refresh = () => client.invalidateQueries({ queryKey: ['captures'] });
+  const refresh = () => ['question-links', 'captures', 'threads', 'current-work', 'life-stream', 'inbox', 'capture-understanding']
+    .forEach(key => client.invalidateQueries({ queryKey: [key] }));
   const noteMutation = useMutation({
     mutationFn: capturesAPI.createNote,
-    onSuccess: value => { setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setNote(''); setError(''); refresh(); },
+    onSuccess: value => { noteRequest.current = null; setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setNote(''); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
   const fileMutation = useMutation({
     mutationFn: capturesAPI.createFiles,
-    onSuccess: value => { setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setError(''); refresh(); },
+    onSuccess: value => { uploadRequest.current = null; setFiles([]); setContext(''); setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
   const retryMutation = useMutation({ mutationFn: capturesAPI.retry, onSuccess: refresh,
@@ -71,45 +77,50 @@ export default function Captures() {
 
   const submitNote = (event) => {
     event.preventDefault();
-    noteMutation.mutate({
+    const options = {
       text: note, intent: intent || null,
       context_hints: context ? { context } : {},
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       life_area_ids: lifeAreaIds,
       privacy: privacy(),
-    });
+    };
+    const fingerprint = JSON.stringify(options);
+    if (noteRequest.current?.fingerprint !== fingerprint) noteRequest.current = { fingerprint, id: requestId() };
+    noteMutation.mutate({ ...options, idempotency_key: noteRequest.current.id });
   };
-  const upload = (event) => {
-    const files = Array.from(event.target.files || []);
-    if (!files.length) return;
-    fileMutation.mutate({ files, kind: mode, intent, contextHints: context ? { context } : {}, lifeAreaIds, privacy: privacy() });
-    event.target.value = '';
+  const upload = () => {
+    const options = { kind: mode, intent, caption: context, lifeAreaIds, privacy: privacy() };
+    const fingerprint = JSON.stringify(options);
+    if (uploadRequest.current?.files !== files || uploadRequest.current?.fingerprint !== fingerprint) {
+      uploadRequest.current = { files, fingerprint, id: requestId() };
+    }
+    fileMutation.mutate({ ...options, files, idempotencyKey: uploadRequest.current.id });
   };
 
   return (
     <div className="max-w-6xl mx-auto space-y-7">
       <div>
-        <p className="text-sm font-semibold uppercase tracking-wider text-blue-600">Remember something</p>
+        <p className="text-sm font-semibold uppercase tracking-wider text-teal-600">Remember something</p>
         <h1 className="text-3xl font-bold text-gray-900">Capture</h1>
         <p className="text-gray-600 mt-1">Save it now. LifeLog can organize and understand it afterward.</p>
       </div>
 
-      <div className="card border border-gray-200 shadow-sm">
+      <fieldset disabled={fileMutation.isPending || noteMutation.isPending} className="card min-w-0 border border-stone-200 shadow-sm">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
           {[
             ['note', NotebookPen, 'Write note'], ['photo', Camera, 'Add photos'],
             ['audio', Mic, 'Add recording'], ['file', FileUp, 'Add files'],
           ].map(([value, Icon, label]) => (
-            <button key={value} onClick={() => setMode(value)}
-              className={`p-4 rounded-xl border text-left transition ${mode === value ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:border-gray-300'}`}>
-              {createElement(Icon, { size: 22, className: mode === value ? 'text-blue-600' : 'text-gray-500' })}
+            <button key={value} disabled={!!files.length && mode !== value} onClick={() => setMode(value)}
+              className={`p-4 rounded-xl border text-left transition ${mode === value ? 'border-teal-500 bg-teal-50' : 'border-gray-200 hover:border-gray-300'}`}>
+              {createElement(Icon, { size: 22, className: mode === value ? 'text-teal-600' : 'text-gray-500' })}
               <span className="block font-medium mt-2">{label}</span>
             </button>
           ))}
         </div>
         <div className="grid md:grid-cols-2 gap-4 mb-4">
           <input className="input-field" value={intent} onChange={(e) => setIntent(e.target.value)} placeholder="What is this? (optional)" />
-          <input className="input-field" value={context} onChange={(e) => setContext(e.target.value)} placeholder="Context, e.g. Calculus 12 (optional)" />
+          <input className="input-field" value={context} onChange={(e) => setContext(e.target.value)} aria-label={mode === 'note' ? 'Context' : 'Caption'} placeholder={mode === 'note' ? 'Context (optional)' : 'Add your own words to the files (optional)'} />
         </div>
         <div className="grid md:grid-cols-2 gap-4 mb-4">
           <label className="text-sm font-medium text-gray-700">Life Areas
@@ -133,21 +144,30 @@ export default function Captures() {
           </form>
         ) : (
           <div className="border-2 border-dashed border-gray-300 rounded-xl p-9 text-center">
-            <input ref={inputRef} type="file" multiple className="hidden" accept={mode === 'photo' ? 'image/*' : mode === 'audio' ? 'audio/*,video/*' : undefined} onChange={upload} />
-            <FileUp className="mx-auto text-blue-600" />
+            <input ref={inputRef} type="file" multiple className="hidden" accept={mode === 'photo' ? 'image/*' : mode === 'audio' ? 'audio/*,video/*' : undefined} onChange={event => {
+              setFiles([...files, ...event.target.files]);
+              setSaved(null);
+              setError('');
+              event.target.value = '';
+            }} />
+            <FileUp className="mx-auto text-teal-600" />
             <p className="font-medium mt-3">Choose {mode === 'photo' ? 'photos' : mode === 'audio' ? 'recordings' : 'files'}</p>
-            <p className="text-sm text-gray-500 mt-1">Originals are preserved before processing begins.</p>
-            <button className="btn-primary mt-4" onClick={() => inputRef.current?.click()} disabled={fileMutation.isPending}>Choose files</button>
+            <p className="text-sm text-gray-500 mt-1">Choose files, review visibility, then save.</p>
+            <PendingFiles files={files} onChange={setFiles} pending={fileMutation.isPending} />
+            <div className="mt-4 flex flex-wrap justify-center gap-3">
+              <button className="btn-secondary" onClick={() => inputRef.current?.click()}>Choose files</button>
+              {!!files.length && <button className="btn-primary" onClick={upload}>{fileMutation.isPending ? 'Saving…' : 'Save files'}</button>}
+            </div>
           </div>
         )}
-        {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
-      </div>
+        {error && <p role="alert" className="mt-4 text-sm text-red-600">{error}</p>}
+      </fieldset>
 
       {saved && <CaptureUnderstanding id={saved.id} areaId={saved.area} compact />}
       <section>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-xl font-semibold">Recent captures</h2>
-          <button onClick={refresh} className="text-gray-500 hover:text-blue-600"><RefreshCw size={18} /></button>
+          <button onClick={refresh} className="text-gray-500 hover:text-teal-600"><RefreshCw size={18} /></button>
         </div>
         {isLoading ? <Loader2 className="animate-spin" /> : captures.length === 0 ? (
           <div className="card text-center text-gray-500">Your captures will appear here.</div>

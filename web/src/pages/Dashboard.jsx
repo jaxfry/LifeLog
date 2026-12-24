@@ -6,8 +6,9 @@ import WorkItems from '../components/WorkItems';
 import CaptureComposer from '../components/CaptureComposer';
 import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
-import { ThreadCard } from '../components/MemoryCards';
+import ReturnPoints from '../components/ReturnPoints';
 import { experienceAPI, historyAPI, personalAPI } from '../services/api';
+import { dueLabel } from '../utils/commitmentDates';
 import { formatDate } from '../utils/dateUtils';
 
 const BAR_COLORS = ['bg-teal-600', 'bg-amber-500', 'bg-indigo-500', 'bg-emerald-500', 'bg-stone-400'];
@@ -34,25 +35,32 @@ function LiveDayPulse({ day }) {
     }),
     refetchInterval: 15000,
   });
+  if (pulse.isError) return <p role="alert" className="text-sm text-stone-600">
+    Couldn’t check app activity. <button className="underline" onClick={() => pulse.refetch()}>Try again</button>
+  </p>;
+  if (pulse.isLoading) return <p role="status" className="text-sm text-stone-500">Checking app activity…</p>;
   const data = pulse.data;
   const groups = (data?.groups || []).filter(group => group.seconds > 0 && group.label !== 'Unknown app');
   const top = groups.slice(0, 5);
   const sumTop = top.reduce((acc, item) => acc + item.seconds, 0) || 1;
-  const active = (data?.observation_count || 0) > 0;
+  if (!data?.observation_count) return <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-stone-600">
+    <span>No app activity recorded today.</span>
+    <Link to="/sources" className="text-teal-800 underline">Check sources</Link>
+  </div>;
   return <section className="rounded-2xl border border-stone-200 bg-white px-5 py-4 space-y-3" aria-label="Automatic activity today">
     <div className="flex items-center justify-between gap-3 flex-wrap">
       <div className="flex items-center gap-2.5">
-        <span className={`h-2.5 w-2.5 rounded-full ${active ? 'bg-emerald-500 animate-pulse' : 'bg-stone-300'}`} />
+        <Activity size={16} className="text-teal-700" />
         <p className="text-sm font-medium text-stone-800">
-          {active ? `${formatDuration(data.total_seconds)} tracked automatically today` : 'Automatic tracking ready'}
+          {`${formatDuration(data.total_seconds)} tracked automatically today`}
         </p>
       </div>
       <div className="flex items-center gap-3 text-xs text-stone-500">
-        {active && <span><Activity size={13} className="inline mr-1 text-teal-700" />{data.observation_count} observations</span>}
-        <Link className="text-teal-800 font-medium hover:underline" to={`/timeline?day=${day}`}>Live timeline →</Link>
+        <span>{data.observation_count} observations</span>
+        <Link className="text-teal-800 font-medium hover:underline" to={`/timeline?day=${day}`}>Timeline →</Link>
       </div>
     </div>
-    {top.length > 0 ? <>
+    {top.length > 0 && <>
       <div className="flex h-2 w-full overflow-hidden rounded-full bg-stone-100">
         {top.map((group, index) => (
           <div
@@ -72,9 +80,7 @@ function LiveDayPulse({ day }) {
           </span>
         ))}
       </div>
-    </> : <p className="text-xs text-stone-500">
-      {pulse.isLoading ? 'Checking today’s automatic observations…' : 'LifeLog records your apps, browser context, and connected sources automatically in the background.'}
-    </p>}
+    </>}
   </section>;
 }
 
@@ -96,37 +102,90 @@ export default function Dashboard({ workOnly = false }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [workOnly]);
   const workload = useQuery({ queryKey: ['current-work'], queryFn: personalAPI.workload, refetchInterval: 15000 });
-  const threads = useQuery({ queryKey: ['threads', 'home'], queryFn: () => experienceAPI.threads(), enabled: !workOnly, refetchInterval: 15000 });
-  const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(), enabled: !workOnly });
+  const threads = useQuery({ queryKey: ['threads', 'home'], queryFn: () => experienceAPI.threads({ highlights: true }), enabled: !workOnly, refetchInterval: 15000 });
+  const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(0, true), enabled: !workOnly });
   const next = workload.data?.next_action;
+  const tasks = workload.data?.items || [];
+  const decision = workload.data?.decisions?.[0];
+  const recentChats = conversations.data?.items.filter(item => item.memory_mode === 'contribute'
+    && !item.area_id && !item.memory_mode_changed_at).slice(0, 2);
+  const suggested = next && tasks.find(item => item.id === next.commitment_id);
+  const visibleTasks = workOnly ? tasks : tasks.filter(item => item !== suggested).slice(0, 2);
   const today = formatDate(new Date(), 'yyyy-MM-dd');
+  const step = next?.step?.grounded ? next.step : null;
   const work = <section className="space-y-4">
-    <div className="flex justify-between items-center gap-3"><h2 className="section-title">Things to move forward</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
-    {next && <article className="rounded-2xl bg-teal-900 text-white p-6"><p className="text-xs font-medium text-teal-200 uppercase tracking-widest">A possible next step · {next.start_minutes} min</p><h3 className="font-semibold text-xl mt-3">{next.step?.title || next.title}</h3><p className="text-sm text-teal-100 mt-3">{next.step?.uncertainty || next.reason}</p><Link className="inline-flex items-center gap-2 mt-5 text-sm font-medium" to={`/work/${next.commitment_id}`}>Pick this up <ArrowUpRight size={16} /></Link></article>}
-    {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={(workOnly ? workload.data?.items : workload.data?.items?.slice(0, 3)) || []} />}
-    {workload.isSuccess && !workload.data.items?.length && <p className="text-sm text-stone-500">No open commitments recorded. Ideas and moments can stay memories without becoming work.</p>}
-    {!!workload.data?.pending_decisions && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision(s) to review →</Link>}
+    <div className="flex justify-between items-center gap-3"><h2 className="section-title">{workOnly ? 'Open commitments' : 'Up next'}</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
+    {decision && <Link to={`/inbox?review=${decision.id}`} className="block rounded-xl border border-amber-200 bg-amber-50 p-4 break-words">
+      <p className="text-xs font-medium text-amber-900">Needs your input</p>
+      <p className="mt-1 font-medium text-stone-900">{decision.title}</p>
+      {decision.summary && <p className="mt-1 text-sm text-stone-600 line-clamp-2">{decision.summary}</p>}
+    </Link>}
+    {workload.data?.availability_warning && <p className="text-sm text-stone-600">{workload.data.availability_warning}</p>}
+    {next && <article className="rounded-2xl bg-teal-900 text-white p-6 break-words">
+      <p className="text-xs font-medium text-teal-200 uppercase tracking-widest">{step ? `Suggested start · ${next.start_minutes} min` : "Next on your list"}</p>
+      <h3 className="font-semibold text-xl mt-3">{step?.title || suggested?.title || next.title}</h3>
+      {suggested && step?.title && step.title !== suggested.title && <p className="mt-2 text-sm font-medium">{suggested.title}</p>}
+      {step?.evidence_quote && <blockquote className="mt-3 text-sm border-l-2 border-teal-400 pl-3 text-teal-50 line-clamp-3">“{step.evidence_quote}”</blockquote>}
+      {next.reason && <p className="text-sm text-teal-100 mt-3">{next.reason}</p>}
+      {suggested?.fulfillment_pending && <p className="text-sm text-teal-100 mt-2">Delivery or submission still needs confirmation.</p>}
+      {(suggested?.due_at || suggested?.due_date || suggested?.data?.due_date) && <p className="text-sm text-teal-100 mt-1">{dueLabel(suggested)}</p>}
+      <Link className="inline-flex items-center gap-2 mt-5 text-sm font-medium" to={`/work/${next.commitment_id}`}>Open task <ArrowUpRight size={16} /></Link>
+    </article>}
+    {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={visibleTasks} />}
+    {workload.isSuccess && !tasks.length && !next && <p className="text-sm text-stone-500">No open tasks.</p>}
+    {workload.data?.truncated && <p className="text-sm text-stone-500">Only part of your list is available here.</p>}
+    {workload.data?.pending_decisions > (decision ? 1 : 0) && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision{workload.data.pending_decisions === 1 ? '' : 's'} to review →</Link>}
   </section>;
   if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
-  return <div className="max-w-6xl mx-auto space-y-10">
-    <header className="flex justify-between items-end gap-5 flex-wrap"><div><p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p><h1 className="page-title mt-2">Your life, connected.</h1><p className="page-description">Automatically captured across your devices. Synthesized into one memory.</p></div><Link className="quiet-button" to="/sources">Connect your sources <ArrowUpRight size={16} /></Link></header>
-    <form onSubmit={event => { event.preventDefault(); if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`); }} className="flex gap-3 items-center rounded-2xl border border-stone-200 bg-white px-5 py-3"><Search size={19} className="text-stone-400 shrink-0" /><input ref={searchInput} className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life" placeholder="Find something from your life…" value={search} onChange={event => setSearch(event.target.value)} /><kbd className="hidden sm:inline-block rounded-md border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[11px] text-stone-400">⌘K</kbd><button className="text-sm text-teal-800 font-medium" disabled={!search.trim()}>Search</button></form>
-    <LiveDayPulse day={today} />
-    <div className="grid lg:grid-cols-[minmax(0,1fr)_320px] gap-8 xl:gap-12">
-      <div className="space-y-8">
-        <section><div className="flex items-center justify-between mb-5"><h2 className="section-title">Today’s story</h2><Link className="text-sm text-teal-800" to="/timeline">Your timeline →</Link></div><DayStory day={today} compact /><LifeStream day={today} compact /></section>
-        <CaptureComposer />
+  return <div className="max-w-6xl mx-auto space-y-7">
+    <header className="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <p className="eyebrow">{formatDate(new Date(), 'EEEE, MMMM d')}</p>
+        <h1 className="page-title mt-1">Today</h1>
       </div>
-      <aside className="space-y-8">
-        {work}
-        <section className="memory-card"><h2 className="section-title">A conversation that continues</h2><p className="text-sm text-stone-600 mt-3">Ask about a moment, make sense of a change, or think through what comes next.</p><Link className="btn-primary inline-block mt-4" to="/ai-insights">Talk with LifeLog</Link>{conversations.data?.items.slice(0, 2).map(item => <Link className="block border-t border-stone-100 mt-4 pt-3 text-sm text-stone-600 hover:text-teal-800 line-clamp-2" to={`/ai-insights?conversation=${item.id}`} key={item.id}>{item.title}</Link>)}</section>
+      <form role="search" onSubmit={event => {
+        event.preventDefault();
+        if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`);
+      }} className="flex w-full sm:w-80 lg:w-96 items-center gap-3 rounded-xl border border-stone-200 bg-white px-4 py-2 focus-within:ring-2 focus-within:ring-teal-600">
+        <Search size={18} className="text-stone-500 shrink-0" />
+        <input ref={searchInput} className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life"
+          placeholder="Search your memories" value={search} onChange={event => setSearch(event.target.value)} />
+        {search.trim() ? <button className="text-sm text-teal-800 font-medium">Search</button>
+          : <kbd className="hidden sm:block rounded border border-stone-200 px-2 text-xs text-stone-500">/</kbd>}
+      </form>
+    </header>
+    {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && <p className="max-w-2xl text-stone-600 leading-relaxed">
+      Save a thought, photo or question. If you write “Where did I put my passport?”, a later note about its location can bring the answer back here.
+    </p>}
+    <div className="grid gap-7 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-10">
+      <div className="contents lg:block lg:min-w-0 lg:space-y-8">
+        <CaptureComposer today />
+        <ReturnPoints query={threads} />
+        <section className="order-2 min-w-0">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="section-title">Today’s story</h2>
+            <Link className="text-sm text-teal-800" to="/timeline">Full timeline →</Link>
+          </div>
+          <DayStory day={today} compact />
+          <LifeStream day={today} compact />
+        </section>
+      </div>
+      <aside className="contents lg:block lg:min-w-0 lg:space-y-7">
+        <div className="order-1 min-w-0">{work}</div>
+        <section className="order-3 min-w-0 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="section-title">Ask LifeLog</h2>
+            <Link className="text-sm text-teal-800" to="/ai-insights?new=1">New chat →</Link>
+          </div>
+          <Link to="/ai-insights?new=1" state={{ draft: 'What changed since yesterday? Show me the evidence and flag anything still uncertain.' }}
+            className="block rounded-xl bg-white border border-stone-200 p-4 text-sm text-teal-900 hover:border-teal-400">
+            What changed since yesterday? ↗
+          </Link>
+          {recentChats?.map(item => <Link className="block text-sm text-stone-600 hover:text-teal-800 truncate"
+            to={`/ai-insights?conversation=${item.id}`} key={item.id}>{item.title}</Link>)}
+        </section>
+        <div className="order-4"><LiveDayPulse day={today} /></div>
       </aside>
     </div>
-    <section className="space-y-5"><div className="flex justify-between items-center gap-3"><div><h2 className="section-title">Pick up a thread</h2><p className="text-sm text-stone-500 mt-1">The people, projects, interests and questions taking shape in your memory.</p></div><Link className="text-sm text-teal-800 shrink-0" to="/memory">Explore all →</Link></div>
-      {threads.isLoading && <p className="text-sm text-stone-500">Loading your subjects…</p>}
-      {threads.isError && <p className="text-sm text-stone-500">Subjects are temporarily unavailable. <button className="underline" onClick={() => threads.refetch()}>Try again</button></p>}
-      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">{threads.data?.items.slice(0, 6).map(item => <ThreadCard item={item} key={item.thread_id} />)}</div>
-      {threads.isSuccess && !threads.data.items.length && <p className="memory-card text-stone-600">As your sources contribute and LifeLog understands them, ongoing subjects will appear here. Your original history is already available in the timeline.</p>}
-    </section>
   </div>;
 }

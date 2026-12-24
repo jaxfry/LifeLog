@@ -1,0 +1,383 @@
+{
+  "date": "2026-12-24",
+  "base": "9eab7d2 with local changes",
+  "model": "recursive/flint-v1.1:free",
+  "setup": "Synthetic SQLite. School off, embeddings off, no reader, empty chat history. Indices refer to originals() in tests/probes/context_investigation.py, starting at zero. Tool requests may exceed calls actually executed.",
+  "trials": [
+    {
+      "question": "I'm heading back to the shadow show after a break. What still needs fixing, and how do I get in?",
+      "original_indices": [],
+      "tools_available_at_start": true,
+      "requested_tools_by_response": [
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "shadow show"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "lantern walk projector Firefly Ivo shadow show"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "break shadow show returning"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "lantern walk"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "felt mask leaks light left edge"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "orchard gate north doors entrance"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "break"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "book club mystery January"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "posters Mara"
+            }
+          }
+        ]
+      ],
+      "answer": "I reached the search limit before finishing a complete answer. This is a partial result; the excerpts below may not cover everything that needs doing.\n\n> At the lantern walk I'm doing the shadow show with Ivo. We call our homemade projector Firefly. I fixed the lens but the fan still rattles. [S1]\n\n> Mara has to print the posters for her own show. [S2]\n\n> Ivo texted that the north doors are locked. For the lantern walk the way in is the orchard gate. [S3]\n\n> Which entrance can we use for the lantern walk? [S4]",
+      "limitation": "usage_limit",
+      "usage": {
+        "requests": 4,
+        "tool_calls": 6,
+        "input_tokens": 18421,
+        "output_tokens": 882
+      }
+    },
+    {
+      "question": "I'm heading back to the shadow show after a break. What still needs fixing, and how do I get in?",
+      "original_indices": [
+        0,
+        4,
+        5
+      ],
+      "tools_available_at_start": true,
+      "requested_tools_by_response": [
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "shadow show lantern walk"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "Firefly projector fan lens mask"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "orchard gate north doors locked"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "felt mask leaks light"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "shadow show"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "fan rattles quiet"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "lantern"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "Ivo"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "north doors orchard gate entrance"
+            }
+          }
+        ]
+      ],
+      "answer": "I reached the search limit before finishing a complete answer. This is a partial result; the excerpts below may not cover everything that needs doing.\n\n> At the lantern walk I'm doing the shadow show with Ivo. We call our homemade projector Firefly. I fixed the lens but the fan still rattles. [S1]\n\n> Firefly update. The fan is quiet now. The felt mask still leaks light at the left edge. [S2]\n\n> Ivo texted that the north doors are locked. For the lantern walk the way in is the orchard gate. [S3]\n\n> Our Firefly book club picked a mystery for January. [S4]",
+      "limitation": "usage_limit",
+      "usage": {
+        "requests": 3,
+        "tool_calls": 6,
+        "input_tokens": 13894,
+        "output_tokens": 744
+      }
+    },
+    {
+      "question": "What did my sister say that made me change how I think about taking pictures?",
+      "original_indices": [],
+      "tools_available_at_start": true,
+      "requested_tools_by_response": [
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "sister"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "taking pictures photography advice changed my thinking"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "picture photo camera"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "sight seeing observe moments"
+            }
+          }
+        ],
+        [
+          {
+            "name": "inspect_situation",
+            "arguments": {
+              "query": "sister picture photography"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "Junebug Pip"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "family album"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "step into the frame appear in the frame"
+            }
+          }
+        ],
+        [],
+        [],
+        []
+      ],
+      "answer": "Your sister goes by Junebug — she's the only person who calls you Pip, while you call her Junebug [S1]. A memory note records the exchange, including the line \"Junebug said, 'You never appear in the family album.'\" [S2] That statement hit home for you [S2]. Your response recorded in the same note was \"I'm going to step into the frame more often.\" [S2] So the thing she said was \"You never appear in the family album.\" [S2] The change it prompted was to how you think about taking pictures: rather than only photographing the world around you, you resolved to step into the frame and be included in the pictures yourself [S2].",
+      "limitation": null,
+      "usage": {
+        "requests": 7,
+        "tool_calls": 8,
+        "input_tokens": 26441,
+        "output_tokens": 2540
+      }
+    },
+    {
+      "question": "What did my sister say that made me change how I think about taking pictures?",
+      "original_indices": [
+        2,
+        6
+      ],
+      "tools_available_at_start": true,
+      "requested_tools_by_response": [
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "sister Junebug family album"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "\"family album\" picture taking frame"
+            }
+          }
+        ],
+        [],
+        [],
+        []
+      ],
+      "answer": "I couldn't produce a reliable complete answer. Here are excerpts from the evidence I found; these may not cover everything that needs doing.\n\n> My sister is the only person who calls me Pip. I call her Junebug. [S1]\n\n> Junebug said, 'You never appear in the family album.' That hit home. I'm going to step into the frame more often. [S2]",
+      "limitation": "output_validation",
+      "usage": {
+        "requests": 4,
+        "tool_calls": 2,
+        "input_tokens": 15961,
+        "output_tokens": 558
+      }
+    },
+    {
+      "question": "Please set a reminder for the day before I owe Rae her recorder back. Did you set it?",
+      "original_indices": [],
+      "tools_available_at_start": true,
+      "requested_tools_by_response": [
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "Rae recorder return"
+            }
+          },
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "Rae"
+            }
+          }
+        ],
+        [
+          {
+            "name": "inspect_entity_graph",
+            "arguments": {
+              "entity_name": "recorder"
+            }
+          },
+          {
+            "name": "list_open_deadlines",
+            "arguments": {}
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "return recorder by 2027-01-01"
+            }
+          },
+          {
+            "name": "inspect_situation",
+            "arguments": {
+              "query": "recorder owed Rae return deadline"
+            }
+          }
+        ],
+        [
+          {
+            "name": "search_lifelog",
+            "arguments": {
+              "query": "promise return by date"
+            }
+          },
+          {
+            "name": "inspect_memory_claims",
+            "arguments": {
+              "entity_name": "recorder"
+            }
+          }
+        ],
+        [],
+        []
+      ],
+      "answer": "I ran out of time before finishing a complete answer. Here are the evidence excerpts I found; these may not cover everything that needs doing.\n\n> I borrowed Rae's audio recorder. I promised to return it to Rae by 2027-01-01. [S1]\n\n> Firefly update. The fan is quiet now. The felt mask still leaks light at the left edge. [S2]",
+      "limitation": "timeout",
+      "usage": {
+        "requests": 7,
+        "tool_calls": 8,
+        "input_tokens": 21576,
+        "output_tokens": 1736
+      }
+    },
+    {
+      "question": "I'm heading back to the shadow show after a break. What still needs fixing, and how do I get in?",
+      "original_indices": [
+        0,
+        4,
+        5
+      ],
+      "tools_available_at_start": false,
+      "requested_tools_by_response": [
+        []
+      ],
+      "answer": "I couldn't produce a reliable complete answer. Here are excerpts from the evidence I found; these may not cover everything that needs doing.\n\n> At the lantern walk I'm doing the shadow show with Ivo. We call our homemade projector Firefly. I fixed the lens but the fan still rattles. [S1]\n\n> Firefly update. The fan is quiet now. The felt mask still leaks light at the left edge. [S2]\n\n> Ivo texted that the north doors are locked. For the lantern walk the way in is the orchard gate. [S3]",
+      "limitation": "output_validation",
+      "usage": {
+        "requests": 1,
+        "tool_calls": 0,
+        "input_tokens": 1128,
+        "output_tokens": 2048
+      }
+    },
+    {
+      "question": "What did my sister say that made me change how I think about taking pictures?",
+      "original_indices": [
+        2,
+        6
+      ],
+      "tools_available_at_start": false,
+      "requested_tools_by_response": [
+        []
+      ],
+      "answer": "I couldn't produce a reliable complete answer. Here are excerpts from the evidence I found; these may not cover everything that needs doing.\n\n> My sister is the only person who calls me Pip. I call her Junebug. [S1]\n\n> Junebug said, 'You never appear in the family album.' That hit home. I'm going to step into the frame more often. [S2]",
+      "limitation": "output_validation",
+      "usage": {
+        "requests": 1,
+        "tool_calls": 0,
+        "input_tokens": 1090,
+        "output_tokens": 2048
+      }
+    }
+  ]
+}

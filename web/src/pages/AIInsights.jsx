@@ -1,3 +1,4 @@
+import { requestId } from '../utils/requestId';
 import { useEffect, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
@@ -29,7 +30,7 @@ export default function AIInsights() {
         {conversations.isError && <p className="text-xs text-rose-700">Could not load conversations. <button className="underline" onClick={() => conversations.refetch()}>Retry</button></p>}
         {conversations.hasNextPage && <button className="quiet-button text-xs" disabled={conversations.isFetchingNextPage || busy} onClick={() => conversations.fetchNextPage()}>Older conversations</button>}
       </aside>
-      <ChatSession key={id || `new:${location.key}`} id={id} initialDraft={location.state?.draft || ''} initialArea={location.state?.areaId || ''} onBusy={setBusy} />
+      <ChatSession key={id || `new:${location.key}`} id={id} initialAnchor={location.state?.anchor} initialDraft={location.state?.draft || ''} initialArea={location.state?.areaId || ''} onBusy={setBusy} />
     </div>
   </div>;
 }
@@ -40,8 +41,20 @@ function ConversationList({ items, selected, busy, onSelect }) {
   </button>)}</nav>;
 }
 
-function ChatSession({ id, initialDraft, initialArea, onBusy }) {
+function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
+  const [anchor, setAnchor] = useState(id ? null : initialAnchor);
   const [input, setInput] = useState(initialDraft);
+  const original = anchor?.type && anchor.type !== 'memory_claim';
+  const selection = useQuery({
+    ...(original ? {
+      queryKey: ['selected-original', anchor.type, anchor.id, initialArea],
+      queryFn: () => experienceAPI.selection(anchor.type, anchor.id, initialArea || null),
+    } : {
+      queryKey: ['threads', 'detail', `claim:${anchor?.id}`, initialArea || null],
+      queryFn: () => experienceAPI.thread(`claim:${anchor.id}`, initialArea || null),
+    }),
+    enabled: !!anchor, staleTime: 0,
+  });
   const [area, setArea] = useState(initialArea);
   const [mode, setMode] = useState('contribute');
   const request = useRef(null);
@@ -74,38 +87,59 @@ function ChatSession({ id, initialDraft, initialArea, onBusy }) {
   const submit = event => {
     event.preventDefault();
     const text = input.trim();
-    if (!text || send.isPending || (id && !conversation)) return;
-    if (request.current?.message !== text) request.current = { message: text, id: crypto.randomUUID() };
+    if (!text || send.isPending || (anchor && !selection.isSuccess) || (id && !conversation)) return;
+    const signature = JSON.stringify([text, scope, memory, anchor?.id, anchor?.type]);
+    if (request.current?.signature !== signature) request.current = { signature, id: requestId() };
     onBusy(true);
-    send.mutate({ message: text, requestId: request.current.id, conversationId: id || null,
+    send.mutate({ message: text, anchorId: anchor?.id || null, anchorType: anchor?.type, requestId: request.current.id, conversationId: id || null,
       lifeAreaId: scope || null, memoryMode: memory, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
   };
   const unavailable = health.isSuccess && !health.data?.configured;
   return <section className="flex flex-col min-w-0 rounded-2xl border border-stone-200 bg-white overflow-hidden">
     <div className="flex flex-wrap gap-3 items-center px-5 py-3 border-b border-stone-100 text-xs text-stone-500">
-      <label className="flex gap-2 items-center">Scope <select aria-label="Conversation scope" className="bg-stone-50 rounded-lg p-2 text-stone-700 max-w-48" value={scope} disabled={!!id || send.isPending} onChange={event => setArea(event.target.value)}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+      <label className="flex gap-2 items-center">Scope <select aria-label="Conversation scope" className="bg-stone-50 rounded-lg p-2 text-stone-700 max-w-48" value={scope} disabled={!!id || !!anchor || send.isPending} onChange={event => setArea(event.target.value)}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <label className="flex gap-2 items-center">Memory <select aria-label="Conversation memory" className="bg-stone-50 rounded-lg p-2 text-stone-700" value={memoryChange.isPending ? memoryChange.variables : memory} disabled={send.isPending || memoryChange.isPending || (!!id && !conversation)} onChange={event => id ? memoryChange.mutate(event.target.value) : setMode(event.target.value)}><option value="contribute">Remember this conversation</option><option value="private">Keep it private</option></select></label>
       {memoryChange.isError && <p className="text-rose-700">Memory setting wasn’t changed. Please try again.</p>}
     </div>
+    {anchor && <div className="flex justify-between items-center gap-2 bg-teal-50 px-5 py-3 text-sm text-teal-900">
+      {original ? <span className="font-medium truncate">Using the selected {{ evidence_span: 'file passage', artifact_chunk: 'file passage', event: 'event', capture: 'original', timeline: 'timeline entry' }[anchor.type] || 'record'}</span> :
+        <Link className="font-medium truncate hover:underline" to={`/memory/claim:${anchor.id}${scope ? `?area=${scope}` : ''}`}>Using the history of {anchor.title}</Link>}
+      <button className="underline shrink-0" disabled={send.isPending} onClick={() => setAnchor(null)}>Remove</button>
+    </div>}
     <div className="overflow-y-auto px-5 sm:px-7 py-6 space-y-6 min-h-[360px] max-h-[62vh]" aria-live="polite">
       {history.isLoading && id && <p role="status">Restoring your conversation…</p>}
       {history.isError && <p role="alert">This conversation couldn’t be restored. <button className="underline" onClick={() => history.refetch()}>Try again</button></p>}
       {history.hasNextPage && <button className="quiet-button mx-auto" disabled={history.isFetchingNextPage} onClick={() => history.fetchNextPage()}>Load earlier messages</button>}
-      {!messages.length && !id && <div className="py-8"><MessageCircle className="text-teal-700" size={28} /><h2 className="text-2xl font-semibold mt-4">What would help right now?</h2><p className="text-stone-500 mt-3">We can look back, connect the dots, or work through what’s ahead.</p><div className="grid sm:grid-cols-2 gap-2 mt-6">{['What happened today?', 'What has changed with my projects?', 'What am I still trying to figure out?', 'Help me decide what to focus on next.'].map(question => <button className="rounded-xl border border-stone-200 p-3 text-left text-sm text-stone-600 hover:border-teal-400" key={question} onClick={() => setInput(question)}>{question}</button>)}</div></div>}
+      {anchor && !send.isPending && <section className="space-y-4">
+        <p className="eyebrow">From your memory</p>
+        {selection.isLoading && <p role="status">Checking this subject…</p>}
+        {selection.isError && <p role="alert">No readable evidence is available in this view. <button className="underline" onClick={() => selection.refetch()}>Try again</button></p>}
+        {original && selection.isSuccess && <blockquote className="border-l-2 border-teal-200 pl-4 text-sm text-stone-700">
+          <p className="font-medium">{selection.data.title} · {formatDate(selection.data.occurred_at, anchor.type === 'event' ? 'MMM d, yyyy · p' : 'MMM d, yyyy')}</p>
+          <p className="line-clamp-5 whitespace-pre-wrap break-words mt-1">{selection.data.content}</p>
+        </blockquote>}
+        {!selection.isError && selection.data?.observations?.slice(0, 2).map(item => <blockquote key={item.claim_id} className="border-l-2 border-teal-200 pl-4 text-sm text-stone-700">
+          <time className="text-xs text-stone-500">{formatDate(item.observed_at, 'MMM d, yyyy')}</time>
+          <p className="line-clamp-3 whitespace-pre-wrap break-words mt-1">{item.evidence?.[0]?.quote || String(item.statement)}</p>
+        </blockquote>)}
+      </section>}
+      {!messages.length && !id && !anchor && <div className="py-8"><MessageCircle className="text-teal-700" size={28} /><h2 className="text-2xl font-semibold mt-4">What would help right now?</h2><p className="text-stone-500 mt-3">We can look back, connect the dots, or work through what’s ahead.</p><div className="grid sm:grid-cols-2 gap-2 mt-6">{['What happened today?', 'What has changed with my projects?', 'What am I still trying to figure out?', 'Help me decide what to focus on next.'].map(question => <button className="rounded-xl border border-stone-200 p-3 text-left text-sm text-stone-600 hover:border-teal-400" key={question} onClick={() => setInput(question)}>{question}</button>)}</div></div>}
       {messages.map(message => <article key={message.id} className={message.role === 'user' ? 'ml-6 sm:ml-14 rounded-2xl bg-stone-100 px-5 py-4' : 'mr-2 sm:mr-8'}>
         <p className="eyebrow mb-2">{message.role === 'user' ? 'You' : 'LifeLog'}</p>
         {message.role === 'assistant' ? <MarkdownMessage content={message.content} /> : <p className="whitespace-pre-wrap break-words">{message.content}</p>}
-        {!!message.result?.citations?.length && <details className="mt-4 text-xs text-stone-500"><summary className="cursor-pointer">Sources used · {message.result.citations.length}</summary><div className="space-y-2 mt-3">{message.result.citations.map(citation => <div key={citation.id} className="rounded-lg border border-stone-200 px-3 py-2"><span className="font-medium text-teal-800">[{citation.id}]</span> {citation.filename || citation.title || citation.tool || citation.source_type}{citation.quote && <blockquote className="mt-2 whitespace-pre-wrap">{citation.quote}</blockquote>}</div>)}</div></details>}
+        {!!message.result?.citations?.length && <details className="mt-4 text-xs text-stone-500"><summary className="cursor-pointer">Sources used · {message.result.citations.length}</summary><div className="space-y-2 mt-3">{message.result.citations.map(citation => <div key={citation.id} className="rounded-lg border border-stone-200 px-3 py-2"><span className="font-medium text-teal-800">[{citation.id}]</span> {citation.source_type === 'capture' && citation.source_id ?
+          <Link className="underline text-teal-800" to={`/captures/${citation.source_id}${scope ? `?area=${scope}` : ''}`}>Open original →</Link>
+          : citation.source_type === 'memory_claim' && citation.source_id ? <Link className="underline text-teal-800" to={`/memory/claim:${citation.source_id}${scope ? `?area=${scope}` : ''}`}>{citation.title || 'Open memory'} →</Link> : citation.filename || citation.title || citation.tool || citation.fact_tool || citation.source_type}{citation.quote && <blockquote className="mt-2 whitespace-pre-wrap">{citation.quote}</blockquote>}</div>)}</div></details>}
       </article>)}
       {send.isPending && <><article className="ml-6 sm:ml-14 rounded-2xl bg-stone-100 px-5 py-4"><p className="eyebrow mb-2">You</p><p className="whitespace-pre-wrap">{send.variables.message}</p></article><p className="flex items-center gap-2 text-sm text-teal-800"><Loader2 size={16} className="animate-spin" /> Looking through the relevant context…</p></>}
       <div ref={bottom} />
     </div>
     {unavailable && <p className="px-5 py-3 text-sm text-amber-800">Configure an AI provider in <Link className="underline" to="/settings">Settings</Link> to continue. Your saved conversations are available above.</p>}
     {health.isError && <p className="px-5 text-xs text-stone-500">Provider status couldn’t be checked. You can still try sending your message.</p>}
-    {send.isError && <p role="alert" className="px-5 py-3 text-sm text-rose-700">{send.error.response?.data?.detail || 'The response didn’t arrive. Your message is still below; send it again to retry.'}</p>}
+    {send.isError && <p role="alert" className="px-5 py-3 text-sm text-rose-700">{send.error.response?.data?.detail || 'The response didn’t arrive. Your message is still below. Send it again to retry.'}</p>}
     <form onSubmit={submit} className="border-t border-stone-100 p-4">
-      <div className="flex gap-3 items-end"><textarea aria-label="Message LifeLog" maxLength={20000} value={input} disabled={send.isPending} onChange={event => setInput(event.target.value)} rows={3} placeholder="Ask, reflect, or pick up a thought…" className="flex-1 min-w-0 resize-y outline-none px-2 py-2" onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(event); } }} /><button aria-label="Send message" disabled={!input.trim() || send.isPending || unavailable || (!!id && !conversation)} className="btn-primary p-3"><ArrowUp size={19} /></button></div>
-      <p className="text-[11px] text-stone-400 mt-3 px-2">{memory === 'contribute' ? 'This conversation can inform your memory. Tasks and notifications aren’t created from conversation alone.' : 'Saved in this conversation, excluded from general memory. Your configured AI provider still processes messages.'}</p>
+      <div className="flex gap-3 items-end"><textarea aria-label="Message LifeLog" maxLength={20000} value={input} disabled={send.isPending} onChange={event => setInput(event.target.value)} rows={3} placeholder="Ask, reflect, or pick up a thought…" className="flex-1 min-w-0 resize-y outline-none px-2 py-2" onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(event); } }} /><button aria-label="Send message" disabled={!input.trim() || send.isPending || (anchor && !selection.isSuccess) || unavailable || (!!id && !conversation)} className="btn-primary p-3"><ArrowUp size={19} /></button></div>
+      <p className="text-xs text-stone-600 mt-3 px-2">{memory === 'contribute' ? 'This conversation can inform your memory. Tasks and notifications aren’t created from conversation alone.' : 'Saved in this conversation, excluded from general memory. Your configured AI provider still processes messages.'}</p>
     </form>
   </section>;
 }

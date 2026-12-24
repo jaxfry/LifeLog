@@ -320,13 +320,21 @@ async def _reconcile_work(
     current.data = {**current.data, "source_verified": verified, "supporting_sources": old_sources,
                     "acceptance_policy": policy, "source_connection_id": str(connection.id),
                     "external_key": observation.external_key}
-    if changed and not auto_accept and current.status in {"planned", "in_progress", "completed"}:
+    if changed and not auto_accept and current.status in {"completed", "cancelled"}:
+        # Preserve the source receipt without overwriting a closed task.
+        session.add(current)
+    elif changed and not auto_accept and current.status in {"planned", "in_progress"}:
         revision_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lifelog:commitment-update:{current.id}:{reference}")
         await upsert_review_item(
             session, user_id=connection.user_id, kind="commitment_update", source_type="source_revision",
-            source_id=revision_id, title=f"Review changed details: {title}", consequential=True,
-            summary="The existing accepted task remains in effect until you decide.",
+            source_id=revision_id, title=f"Change the details for {title}?", consequential=True,
+            summary="Your current details stay in place until you decide.",
             payload={"commitment_id": str(current.id), "source": reference,
+                     "previous_title": current.title,
+                     "previous_due_at": current.due_at.isoformat() if current.due_at else None,
+                     "previous_due_date": current.data.get("due_date"),
+                     "previous_description": current.description,
+                     "previous_not_before": current.not_before.isoformat() if current.not_before else None,
                      "changes": {"title": title, "description": description,
                                  "due_at": due.isoformat() if due else None,
                                  "not_before": before.isoformat() if before else None,

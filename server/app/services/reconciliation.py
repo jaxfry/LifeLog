@@ -291,8 +291,21 @@ async def _reconcile_correction(
             )
         return True
     if auto_apply and prior.canonical_target_type == "user_context":
-        # An explicit declaration has its own revision history. Do not silently
-        # attach a contradictory reading as support for it.
+        from app.services.reading_memory import remember_declaration
+
+        # A cited, later declaration can create a new version. Never attach the
+        # replacement as corroboration for the earlier version.
+        if (relation == "corrects" and prior.canonical_target_id
+                and await remember_declaration(session, claim, prior_claim=prior)):
+            prior.reconciliation_status = "superseded"
+            prior.invalidated_at = _now()
+            session.add(prior)
+            await _mark_claim_search_superseded(session, prior.id)
+            await _annotate_prior_reading(session, prior, claim, relation)
+            claim.reconciliation_status = "accepted"
+            claim.data = {**claim.data, "correction_applied": True}
+            session.add(claim)
+            return True
         claim.reconciliation_status = "conflicting"
         session.add(claim)
         if allow_review:

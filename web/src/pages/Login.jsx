@@ -27,14 +27,14 @@ const Login = () => {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-blue-50 to-indigo-100">
-      <div className="bg-white p-8 rounded-2xl shadow-xl w-full max-w-md">
+    <div className="min-h-screen flex items-center justify-center bg-[#f7f7f2] px-4">
+      <div className="bg-white p-8 rounded-2xl border border-stone-200 shadow-sm w-full max-w-md">
         <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-16 h-16 bg-blue-100 rounded-full mb-4">
-            <LogIn className="text-blue-600" size={32} />
+          <div className="inline-flex items-center justify-center w-16 h-16 bg-teal-100 rounded-full mb-4">
+            <LogIn className="text-teal-600" size={32} />
           </div>
-          <h1 className="text-3xl font-bold text-gray-900 mb-2">Welcome to LifeLog</h1>
-          <p className="text-gray-600">Your memories, plans and everyday life.</p>
+          <h1 className="text-3xl font-bold text-stone-900 mb-2">Welcome to LifeLog</h1>
+          <p className="text-stone-600">Your memories, plans and everyday life.</p>
         </div>
 
         {error && (
@@ -45,7 +45,7 @@ const Login = () => {
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label htmlFor="username" className="block text-sm font-medium text-gray-700 mb-2">
+            <label htmlFor="username" className="block text-sm font-medium text-stone-700 mb-2">
               Username
             </label>
             <input
@@ -61,7 +61,7 @@ const Login = () => {
           </div>
 
           <div>
-            <label htmlFor="password" className="block text-sm font-medium text-gray-700 mb-2">
+            <label htmlFor="password" className="block text-sm font-medium text-stone-700 mb-2">
               Password
             </label>
             <input
@@ -85,7 +85,7 @@ const Login = () => {
           </button>
         </form>
 
-        <div className="mt-6 text-center text-sm text-gray-600">
+        <div className="mt-6 text-center text-sm text-stone-600">
           <p>Use the account created for your LifeLog installation.</p>
         </div>
       </div>

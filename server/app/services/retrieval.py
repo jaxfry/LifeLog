@@ -239,6 +239,7 @@ async def retrieve(
     logical_from: str | None = None,
     logical_until: str | None = None,
     allow_semantic: bool = True,
+    match_any_term: bool = False,
     exclude_source_ids: set[uuid.UUID] | None = None,
 ) -> list[RecallHit]:
     """Hybrid lexical/semantic retrieval with reciprocal-rank fusion."""
@@ -255,6 +256,7 @@ async def retrieve(
         user_id=user_id,
         area_id=area_id,
         exclude_source_ids=exclude_source_ids,
+        match_any_term=match_any_term,
     )
     lexical = await _filter_scoped_documents(
         session,
@@ -270,11 +272,31 @@ async def retrieve(
     exact_phrase = len(query.split()) >= 2 and any(
         query.strip().casefold() in document.content.casefold() for document, _score in lexical
     )
-    if (
+    use_vectors = (
         allow_semantic and not exact_phrase and model_router.deployments_for(ModelRole.EMBEDDING)
         and session.bind is not None
         and session.bind.dialect.name == "postgresql"
-    ):
+    )
+    if use_vectors:
+        # Avoid disclosing a query to an embedding provider when this scope has
+        # no vectors to compare it with, including on a fresh installation.
+        eligible = select(SearchDocument.id).where(
+            SearchDocument.is_superseded == False,
+            or_(SearchDocument.embedding.is_not(None), select(EmbeddingRecord.id).where(
+                EmbeddingRecord.search_document_id == SearchDocument.id, EmbeddingRecord.is_current == True,
+            ).exists()),
+        )
+        if user_id is not None:
+            eligible = eligible.where(SearchDocument.owner_user_id == user_id,
+                disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
+        if source_types:
+            eligible = eligible.where(col(SearchDocument.source_type).in_(source_types))
+        if exclude_source_ids:
+            eligible = eligible.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
+        eligible = _apply_temporal_filter(eligible, occurred_from=occurred_from, occurred_until=occurred_until,
+                                          logical_from=logical_from, logical_until=logical_until)
+        use_vectors = await session.scalar(eligible.limit(1)) is not None
+    if use_vectors:
         try:
             query_embedding = await embedding_with_fallback(query, db_session=session, owner_user_id=user_id)
             distance = EmbeddingRecord.embedding.cosine_distance(query_embedding)
@@ -316,6 +338,8 @@ async def retrieve(
                 .order_by(legacy_distance)
                 .limit(limit * candidate_multiplier)
             )
+            if exclude_source_ids:
+                legacy_statement = legacy_statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
             if source_types:
                 legacy_statement = legacy_statement.where(
                     col(SearchDocument.source_type).in_(source_types)
@@ -649,6 +673,7 @@ async def _lexical_documents(
     user_id: uuid.UUID | None = None,
     area_id: uuid.UUID | None = None,
     exclude_source_ids: set[uuid.UUID] | None = None,
+    match_any_term: bool = False,
 ) -> list[tuple[SearchDocument, float]]:
     statement = select(SearchDocument).where(SearchDocument.is_superseded == False)
     if exclude_source_ids:
@@ -667,6 +692,13 @@ async def _lexical_documents(
     )
     if session.bind is not None and session.bind.dialect.name == "postgresql":
         vector = func.to_tsvector("english", SearchDocument.content)
+        # For similarity proposals a changed word should not eliminate a
+        # candidate before scoring. SQLite already uses any-term retrieval.
+        # Leave ordinary searches and the semantic query unchanged.
+        if match_any_term:
+            tokens = re.findall(r"\w{3,}", query)[:12]
+            if len(tokens) > 1:
+                query = " OR ".join(tokens)
         parsed_query = func.websearch_to_tsquery("english", query)
         rank = func.ts_rank_cd(vector, parsed_query)
         ranked_statement = (

@@ -1,12 +1,18 @@
 // Component-level interaction tests; these do not substitute for browser layout QA.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from '../contexts/AuthContext';
 import Layout from '../components/Layout';
+import Timeline from './Timeline';
 import Dashboard from './Dashboard';
+import Inbox from './Inbox';
+import Memory from './Memory';
+import MemoryDetail from './MemoryDetail';
+import Captures from './Captures';
+import DayStory from '../components/DayStory';
 import School from './School';
 import AIInsights from './AIInsights';
 import {
@@ -14,6 +20,7 @@ import {
   capturesAPI,
   experienceAPI,
   historyAPI,
+  inboxAPI,
   lifeAreasAPI,
   personalAPI,
   schoolAPI,
@@ -22,9 +29,10 @@ import {
 } from '../services/api';
 
 vi.mock('../services/api', () => ({
-  personalAPI: { features: vi.fn(), workload: vi.fn(), activeFocus: vi.fn() },
-  capturesAPI: { createNote: vi.fn(), createFiles: vi.fn(), get: vi.fn() },
-  experienceAPI: { threads: vi.fn(), conversations: vi.fn(), conversation: vi.fn(), understanding: vi.fn() },
+  inboxAPI: { list: vi.fn(), decide: vi.fn() },
+  personalAPI: { keepMemory: vi.fn(), features: vi.fn(), workload: vi.fn(), activeFocus: vi.fn() },
+  capturesAPI: { list: vi.fn(), createNote: vi.fn(), createFiles: vi.fn(), get: vi.fn() },
+  experienceAPI: { questionLinks: vi.fn(), decideLink: vi.fn(), selection: vi.fn(), separate: vi.fn(), thread: vi.fn(), threads: vi.fn(), conversations: vi.fn(), conversation: vi.fn(), understanding: vi.fn() },
   historyAPI: { list: vi.fn(), time: vi.fn() },
   timelineAPI: { getTimeline: vi.fn() },
   summariesAPI: { getSummaryByDate: vi.fn() },
@@ -50,7 +58,9 @@ beforeEach(() => {
   personalAPI.activeFocus.mockResolvedValue(null);
   personalAPI.features.mockResolvedValue({ school: true });
   personalAPI.workload.mockResolvedValue({ items: [], next_action: null });
+  capturesAPI.list.mockResolvedValue([]);
   capturesAPI.get.mockResolvedValue({ processing: { understanding: 'ready' } });
+  experienceAPI.questionLinks.mockResolvedValue({ items: [] });
   experienceAPI.threads.mockResolvedValue({ items: [] });
   experienceAPI.conversations.mockResolvedValue({ items: [], next_offset: null });
   experienceAPI.understanding.mockResolvedValue({ available: true, items: [], has_more: false });
@@ -73,7 +83,7 @@ beforeEach(() => {
 });
 function view(element, withLayout = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  return render(<QueryClientProvider client={client}><AuthProvider><MemoryRouter><Routes><Route path="/" element={withLayout ? <Layout>{element}</Layout> : element} /><Route path="/ai-insights" element={<AIInsights />} /></Routes></MemoryRouter></AuthProvider></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><AuthProvider><MemoryRouter><Routes><Route path="/" element={withLayout ? <Layout>{element}</Layout> : element} /><Route path="/ai-insights" element={<AIInsights />} /><Route path="/timeline" element={<Timeline />} /><Route path="/memory/:id" element={<MemoryDetail />} /></Routes></MemoryRouter></AuthProvider></QueryClientProvider>);
 }
 
 describe('First use without setup', () => {
@@ -124,11 +134,20 @@ describe('First use without setup', () => {
   it('hides School when disabled and starts with navigation closed on mobile', async () => {
     personalAPI.features.mockResolvedValue({ school: false });
     view(<Dashboard />, true);
-    await screen.findByText('No open commitments recorded. Ideas and moments can stay memories without becoming work.');
+    await screen.findByText('No open tasks.');
     expect(screen.queryByRole('link', { name: 'School' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Toggle navigation' }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.getByText('Explore & manage').parentElement.open).toBe(false);
+    const toggle = screen.getByRole('button', { name: 'Toggle navigation' });
+    const nav = screen.getByRole('navigation', { name: 'Main navigation' }).closest('aside');
+    expect(nav.hasAttribute('inert')).toBe(true);
+    await userEvent.click(toggle);
+    expect(nav.hasAttribute('inert')).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close navigation' }));
     expect(screen.getByRole('link', { name: 'Timeline' })).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
+    expect(nav.hasAttribute('inert')).toBe(true);
+    expect(document.activeElement).toBe(toggle);
   });
   it('does not request School data when the Life Area is disabled', async () => {
     personalAPI.features.mockResolvedValue({ school: false });
@@ -153,11 +172,69 @@ describe('First use without setup', () => {
     await waitFor(() => expect(capturesAPI.createNote).toHaveBeenCalledTimes(1));
     expect(capturesAPI.createNote.mock.calls[0][0].text).toBe('Finish calc worksheet tonight');
     const screenshot = new File(['png-bytes'], 'teams-assignment.png', { type: 'image/png' });
-    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true });
-    Object.defineProperty(pasteEvent, 'clipboardData', { value: { files: [screenshot] } });
-    input.dispatchEvent(pasteEvent);
+    await screen.findByText('Saved to your life log');
+    fireEvent.paste(input, { clipboardData: { files: [screenshot] } });
+    await screen.findByText('teams-assignment.png');
+    expect(capturesAPI.createFiles).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
     await waitFor(() => expect(capturesAPI.createFiles).toHaveBeenCalledTimes(1));
     expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({ kind: 'photo', files: [screenshot] });
+  });
+  it('keeps dropped files and context on failure and retries with the reviewed settings', async () => {
+    const user = userEvent.setup();
+    capturesAPI.createFiles.mockRejectedValueOnce(new Error('Offline')).mockResolvedValue({ capture: { id: 'ok' } });
+    view(<Dashboard />);
+    const input = screen.getByLabelText('Add something to your life log');
+    await user.type(input, 'Lab notes');
+    const file = new File(['report'], 'report.pdf', { type: 'application/pdf' });
+    fireEvent.drop(input, { dataTransfer: { files: [file, new File(['x'], 'remove.txt')] } });
+    await user.click(screen.getByRole('button', { name: 'Remove remove.txt' }));
+    await user.click(screen.getByText(/Whole-life memory/));
+    await user.click(screen.getByRole('checkbox'));
+    expect(capturesAPI.createFiles).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByRole('alert');
+    expect(input.value).toBe('Lab notes');
+    expect(screen.getByText('report.pdf')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText('Saved to your life log');
+    const [first, retry] = capturesAPI.createFiles.mock.calls;
+    expect(first[0]).toMatchObject({ files: [file], caption: 'Lab notes', contextHints: {}, privacy: { process: false } });
+    expect(retry[0].idempotencyKey).toBe(first[0].idempotencyKey);
+    expect(input.value).toBe('');
+    expect(screen.queryByText('report.pdf')).toBeNull();
+  });
+  it('waits for explicit confirmation on the full capture page', async () => {
+    const user = userEvent.setup();
+    capturesAPI.createFiles.mockResolvedValue({ capture: { id: 'file' } });
+    const { container } = view(<Captures />);
+    await user.click(screen.getByRole('button', { name: 'Add files' }));
+    const file = new File(['a'], 'private.txt');
+    await user.upload(container.querySelector('input[type=file]'), file);
+    await user.selectOptions(screen.getByLabelText(/Use in AI and recall/), 'private');
+    expect(capturesAPI.createFiles).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Save files' }));
+    await screen.findByText('Saved to your life log');
+    expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({ files: [file], privacy: { visibility: 'private' } });
+  });
+  it('opens a fresh evidence question without sending it or resuming a previous chat', async () => {
+    summariesAPI.getSummaryByDate.mockResolvedValue({ summary_text: 'Reading', episodes: [{ title: 'Project review', entry_ids: ['entry-1'] }] });
+    experienceAPI.conversations.mockResolvedValue({ items: [{ id: 'old', title: 'Old chat' }] });
+    view(<DayStory day="2026-10-20" />);
+    const link = await screen.findByRole('link', { name: /Explore the evidence/ });
+    expect(link.getAttribute('href')).toBe('/ai-insights?new=1');
+    await userEvent.click(link);
+    await screen.findByDisplayValue(/2026-10-20.*Project review.*entry-1/);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+  });
+  it('distinguishes an empty day from activity that failed to load', async () => {
+    historyAPI.time.mockRejectedValue(new Error('Offline'));
+    view(<Dashboard />);
+    await screen.findByText(/Couldn’t check app activity/);
+    historyAPI.time.mockResolvedValue({ observation_count: 0, groups: [] });
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByText('No app activity recorded today.');
+    expect(screen.queryByText('Automatic tracking ready')).toBeNull();
   });
   it('shows live automatic tracked time and top apps on Home without manual input', async () => {
     historyAPI.time.mockResolvedValue({
@@ -172,5 +249,202 @@ describe('First use without setup', () => {
     expect(await screen.findByText('1h 15m tracked automatically today')).toBeTruthy();
     expect(screen.getByText('VS Code')).toBeTruthy();
     expect(screen.getByText('Microsoft Teams')).toBeTruthy();
+  });
+});
+
+describe('Coming back to a memory', () => {
+  const lead = {
+    thread_id: 'entity:project', claim_id: 'later', title: 'Planters', quote: 'Half built.',
+    observed_at: '2026-10-20T18:00:00', previous: { observed_at: '2026-04-15T17:00:00', quote: 'We made a sketch.' },
+    change: { property: 'progress', before: 'not_started', after: 'half_complete' },
+  };
+
+  it('shows what changed and carries that subject into a draft with its scope intact', async () => {
+    experienceAPI.threads.mockResolvedValue({ items: [lead] });
+    experienceAPI.conversations.mockResolvedValue({ items: [
+      { id: 'private', memory_mode: 'private', title: 'Secret' },
+      { id: 'scoped', memory_mode: 'contribute', area_id: 'school', title: 'Exam draft' },
+    ] });
+    experienceAPI.thread.mockResolvedValue({ observations: [{ claim_id: 'later', statement: lead.quote }] });
+    aiChatAPI.sendMessage.mockImplementation(() => new Promise(() => {}));
+    view(<Dashboard />);
+    await screen.findByText('“We made a sketch.”');
+    expect(screen.getByText('half complete')).toBeTruthy();
+    expect(experienceAPI.threads).toHaveBeenCalledWith({ highlights: true });
+    expect(historyAPI.list.mock.calls[0][0].moments_only).toBe(true);
+    expect(experienceAPI.conversations).toHaveBeenCalledWith(0, true);
+    expect(screen.queryByText('Secret')).toBeNull();
+    expect(screen.queryByText('Exam draft')).toBeNull();
+    await userEvent.click(screen.getByRole('link', { name: 'Ask about this' }));
+    await screen.findByText(lead.quote);
+    expect(screen.getByLabelText('Conversation scope').disabled).toBe(true);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(aiChatAPI.sendMessage.mock.calls[0][0].anchorId).toBe('later'));
+  });
+
+  it('carries a selected timeline original through chat by exact ID', async () => {
+    historyAPI.list.mockResolvedValue({ items: [
+      { id: 'blue', source_type: 'capture', event_type: 'note', occurred_at: '2026-12-18T20:00:00', text: 'The key.' },
+    ] });
+    experienceAPI.selection.mockResolvedValue({ title: 'Key', content: 'The key fits the blue box.' });
+    aiChatAPI.sendMessage.mockImplementation(() => new Promise(() => {}));
+    view(<Dashboard />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Ask about this moment' }));
+    await screen.findByText('The key fits the blue box.');
+    expect(experienceAPI.selection).toHaveBeenCalledWith('capture', 'blue', null);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(aiChatAPI.sendMessage.mock.calls[0][0]).toMatchObject({ anchorType: 'capture', anchorId: 'blue' }));
+  });
+
+  it('adds an update in the original words and allows a mistaken connection to be separated', async () => {
+    experienceAPI.threads.mockResolvedValue({ items: [lead] });
+    experienceAPI.thread.mockResolvedValue({ ...lead, observations: [{ claim_id: 'later', statement: lead.quote,
+      continuity: { status: 'linked' } }] });
+    experienceAPI.separate.mockResolvedValue({ thread_id: 'claim:later' });
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'added' } });
+    view(<Dashboard />);
+    await userEvent.click(await screen.findByRole('link', { name: 'See the story' }));
+    await userEvent.type(await screen.findByLabelText('What changed with Planters?'), 'Moved it into the sun.');
+    await userEvent.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText('Saved to your life log');
+    expect(capturesAPI.createNote.mock.calls[0][0]).toMatchObject({
+      text: 'Moved it into the sun.', context_hints: { subject_claim_id: 'later' },
+    });
+    await userEvent.click(screen.getByText('Wrong connection?'));
+    await userEvent.click(screen.getByRole('button', { name: 'Separate this observation' }));
+    await waitFor(() => expect(experienceAPI.separate).toHaveBeenCalledWith('later', null));
+  });
+
+  it('shows the actual reminder and removes a mistaken task without deleting the memory', async () => {
+    const task = { id: 'task', status: 'planned', title: 'Renew passport', due_date: '2026-12-18',
+      reminder_at: '2026-12-18T17:00:00', can_keep_as_memory: true };
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'note' } });
+    experienceAPI.understanding.mockResolvedValue({ available: true, items: [], work: [task] });
+    personalAPI.keepMemory.mockImplementation(async () => {
+      const done = { ...task, status: 'cancelled', kept_as_memory: true, reminder_at: null };
+      experienceAPI.understanding.mockResolvedValue({ available: true, items: [], work: [done] });
+      return done;
+    });
+    view(<Dashboard />);
+    await userEvent.type(screen.getByLabelText('Add something to your life log'), 'Renew passport due Friday');
+    await userEvent.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText(/Reminder set for/);
+    await userEvent.click(screen.getByRole('button', { name: 'Keep as memory only' }));
+    await screen.findByText(/Kept as a memory/);
+    expect(personalAPI.keepMemory).toHaveBeenCalledWith('task');
+    expect(screen.queryByText(/Reminder set for/)).toBeNull();
+    expect(screen.getByRole('link', { name: /Open original/ }).getAttribute('href')).toBe('/captures/note');
+  });
+
+  it('distinguishes an unavailable Inbox from an empty one and compares dates before agreeing', async () => {
+    inboxAPI.list.mockRejectedValueOnce(new Error('Offline')).mockResolvedValue([{
+      id: 'rev', kind: 'commitment_update', title: 'Review date', payload: {
+        previous_due_date: '2026-12-18', changes: { due_date: '2026-12-21' },
+      },
+    }]);
+    view(<Inbox />);
+    await screen.findByRole('alert');
+    expect(screen.queryByText('You’re all caught up.')).toBeNull();
+    await userEvent.click(screen.getByText('Try again'));
+    await screen.findByText(/Dec 18/);
+    expect(screen.getByText(/Dec 21/)).toBeTruthy();
+    expect(inboxAPI.decide).not.toHaveBeenCalled();
+  });
+});
+
+describe('Something I saved might answer a question', () => {
+  const match = {
+    token: 'link', question_id: 'q1', source_id: 'n1', capture_id: 'n1', kind: 'note',
+    question: 'Where did I leave the mailbox key?', quote: 'Mailbox key is inside the tea tin.',
+    asked_at: '2025-02-01T12:00:00', occurred_at: '2026-10-01T12:00:00',
+  };
+
+  it('shows one connection when the answer is saved and lets me correct it', async () => {
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'n1' } });
+    let hidden = false;
+    experienceAPI.questionLinks.mockImplementation(async id => ({ items: id && !hidden ? [match] : [] }));
+    experienceAPI.decideLink.mockImplementation(async (_, choice) => { hidden = choice === 'dismiss'; });
+    view(<Dashboard />);
+    await userEvent.type(screen.getByLabelText('Add something to your life log'), match.quote);
+    await userEvent.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText(match.question);
+    expect(screen.getAllByText(/tea tin/)).toHaveLength(1);
+    expect(screen.getByRole('link', { name: /You asked/ }).getAttribute('href')).toBe('/captures/q1');
+    await userEvent.click(screen.getByRole('button', { name: 'Not related' }));
+    await waitFor(() => expect(screen.queryByText(match.question)).toBeNull());
+    expect(experienceAPI.decideLink).toHaveBeenCalledWith(match, 'dismiss', null);
+    await userEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await screen.findByText(match.question);
+    expect(experienceAPI.decideLink).toHaveBeenCalledWith(match, 'undo', null);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('can keep an answer on Today and undo it without losing the originals', async () => {
+    let kept = false;
+    experienceAPI.questionLinks.mockImplementation(async () => ({ items: kept ? [] : [match] }));
+    experienceAPI.decideLink.mockImplementation(async (_, choice) => { kept = choice === 'keep'; });
+    view(<Dashboard />);
+    await userEvent.click(await screen.findByRole('button', { name: 'That’s it' }));
+    await screen.findByText('Kept with your question');
+    await waitFor(() => expect(screen.queryByText(match.question)).toBeNull());
+    await userEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await screen.findByText(match.question);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('compares a later change with a kept answer before replacing anything', async () => {
+    const later = { ...match, token: 'new', capture_id: 'new', source_id: 'new', quote: 'Mailbox key is under the blue pot.' };
+    experienceAPI.questionLinks.mockResolvedValue({ items: [later], previous: { ...match, choice: 'keep' } });
+    experienceAPI.decideLink.mockResolvedValue({});
+    view(<Dashboard />);
+    await screen.findByText('A possible update');
+    expect(screen.getByText(/tea tin/)).toBeTruthy();
+    expect(screen.getByText(/blue pot/)).toBeTruthy();
+    expect(experienceAPI.decideLink).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole('button', { name: 'Keep previous' }));
+    expect(experienceAPI.decideLink).toHaveBeenCalledWith(later, 'dismiss', null);
+  });
+
+  it('finds a kept answer again even before a subject exists', async () => {
+    experienceAPI.questionLinks.mockResolvedValue({ items: [{ ...match, choice: 'keep' }] });
+    view(<Memory />);
+    await screen.findByText('Answers you kept');
+    expect(experienceAPI.questionLinks).toHaveBeenCalledWith(null, null, true);
+    expect(screen.getByRole('link', { name: /tea tin/ }).getAttribute('href')).toBe('/captures/q1');
+    expect(screen.queryByText('Your subjects will take shape here')).toBeNull();
+  });
+
+  it('keeps the question open when nothing matches yet', async () => {
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'q1' } });
+    experienceAPI.questionLinks.mockImplementation(async id => ({ items: [], open_question: id ? match.question : null }));
+    view(<Dashboard />);
+    await userEvent.type(screen.getByLabelText('Add something to your life log'), match.question);
+    await userEvent.click(screen.getByRole('button', { name: 'Remember' }));
+    await screen.findByText(/No answer linked yet/);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('opens the precise scheduled event, including its original time', async () => {
+    const event = { ...match, question: 'When is the pottery studio induction?', kind: 'calendar',
+      capture_id: null, source_id: 'calendar-one', quote: 'Pottery studio induction' };
+    experienceAPI.questionLinks.mockResolvedValue({ items: [event] });
+    experienceAPI.selection.mockResolvedValue({ content: event.quote, occurred_at: event.occurred_at });
+    view(<Dashboard />);
+    await userEvent.click(await screen.findByRole('link', { name: /Scheduled/ }));
+    await screen.findByText('Pottery studio induction');
+    expect(experienceAPI.selection).toHaveBeenCalledWith('event', 'calendar-one', null);
+    expect(screen.getByRole('link', { name: /See the whole day/ }).getAttribute('href')).toMatch(/^\/timeline\?day=/);
+  });
+
+  it('offers a draft with the actual answering source and no implicit model call', async () => {
+    experienceAPI.questionLinks.mockResolvedValue({ items: [match] });
+    experienceAPI.selection.mockResolvedValue({ title: 'Note', content: match.quote });
+    view(<Dashboard />);
+    await userEvent.click(await screen.findByRole('link', { name: /Talk it through/ }));
+    await screen.findByDisplayValue(match.question);
+    expect(experienceAPI.selection).toHaveBeenCalledWith('capture', 'n1', null);
+    expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
   });
 });

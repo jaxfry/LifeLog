@@ -15,8 +15,12 @@ from app.models.planning import PlannerRun, WorkSession
 async def test_task_edits_preserve_reminder_receipts_and_shared_identity(
     session, mock_user, async_client: AsyncClient, receipt_status: str,
 ) -> None:
-    response = await async_client.post("/api/v1/input", json={"text": "Renew passport due tomorrow at 3 PM"})
+    words = "Remind me to renew passport due tomorrow at 3 PM"
+    response = await async_client.post("/api/v1/input", json={"text": words})
     assert response.status_code == 201, response.text
+    from tests.reader_fixtures import obligation, read_batch
+
+    await read_batch(session, obligation(words, "Renew passport", "tomorrow at 3 PM", remind=True))
     record = (await session.execute(select(Commitment))).scalars().one()
     notification = (await session.execute(select(Notification))).scalars().one()
     response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={"description": "Bring photo"})

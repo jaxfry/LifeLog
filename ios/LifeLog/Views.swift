@@ -568,6 +568,7 @@ struct SchoolMobileView: View {
             if let summary = item.summary {
                 Text(summary).font(.subheadline).foregroundStyle(.secondary)
             }
+            if let context = item.decisionContext { Text(context).font(.subheadline) }
             HStack {
                 if item.choices.isEmpty {
                     Button("Confirm") { Task { await model.decideSchoolReview(item, decision: "accept") } }

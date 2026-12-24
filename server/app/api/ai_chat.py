@@ -16,7 +16,8 @@ from app.models.assistant_context import ConversationTurn
 from app.models.auth import User
 from app.services.assistant_context import begin_turn, conversation_history, finish_turn
 from app.services.context import get_owned_area
-from app.services.intelligence import run_interactive_assistant
+from app.services.experience import OriginalKind
+from app.services.intelligence import UnavailableAnchor, run_interactive_assistant
 from app.services.model_router import ModelRole, model_router
 from app.services.retrieval import semantic_recall_available
 
@@ -33,6 +34,8 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=20_000)
     life_area_id: uuid.UUID | None = None
     conversation_id: uuid.UUID | None = None
+    anchor_id: uuid.UUID | None = None
+    anchor_type: OriginalKind | Literal["memory_claim"] = "memory_claim"
     request_id: str | None = Field(default=None, min_length=1, max_length=200)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
     timezone: str = Field(default="UTC", min_length=1, max_length=100)
@@ -68,6 +71,7 @@ async def chat_with_ai(
                 db_session, owner_user_id=current_user.id, area_id=request.life_area_id,
                 conversation_id=request.conversation_id, request_id=request.request_id or uuid.uuid4().hex,
                 message=request.message, timezone=request.timezone, memory_mode=request.memory_mode,
+                anchor_id=request.anchor_id, anchor_type=request.anchor_type,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -92,7 +96,7 @@ async def chat_with_ai(
                     scope_name=area.name if area else "Whole life",
                     timezone=request.timezone,
                     history=history,
-                    message=request.message,
+                    message=request.message, anchor_id=request.anchor_id, anchor_type=request.anchor_type,
                 )
         except Exception as exc:
             await db_session.rollback()
@@ -100,7 +104,9 @@ async def chat_with_ai(
             stored_turn = await db_session.get(ConversationTurn, turn_id)
             if stored_turn is not None and stored_turn.result.get("attempt_token") == attempt_token:
                 stored_turn.status = "failed"
-                stored_turn.result = {"error_type": type(exc).__name__}
+                stored_turn.result = {"error_type": type(exc).__name__,
+                                      "anchor_id": stored_turn.result.get("anchor_id"),
+                                      "anchor_type": stored_turn.result.get("anchor_type")}
                 db_session.add(stored_turn)
                 await db_session.commit()
             raise
@@ -130,6 +136,8 @@ async def chat_with_ai(
         return response
     except HTTPException:
         raise
+    except UnavailableAnchor as exc:
+        raise HTTPException(status_code=404, detail="The selected memory is unavailable in this scope") from exc
     except TimeoutError as exc:
         raise HTTPException(
             status_code=503, detail="The assistant timed out; your question is saved and can retry"

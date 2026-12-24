@@ -1,5 +1,4 @@
 """School tools registered only by the enabled domain's composition."""
-import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -12,25 +11,9 @@ from app.services.intelligence import (
     IntelligenceDeps,
     _run_fact_tool,
     _run_read_tool,
-    register_domain_pack,
 )
 
 DOMAIN = "school"
-
-# The pack is offered when the user is actually asking about coursework.
-# Generic commitments belong to the shared base tools. A passing mention inside an obligation
-# (for example, finding a worksheet's deadline through an authorized source)
-# must not pull in the whole catalog.
-_RELEVANCE = re.compile(
-    r"\b(school|schoolwork|course|courses|class|classes|professor|teacher|"
-    r"semester|grade|grades|gpa|assignment|assignments|homework|syllabus|"
-    r"lecture|exam|exams|midterm|midterms|quiz|quizzes)\b"
-)
-
-
-def relevant(prompt: str, retrieval_steps: set[str]) -> bool:
-    return bool(_RELEVANCE.search(prompt))
-
 
 
 async def get_school_today(
@@ -181,7 +164,6 @@ def register_tools(agent: Agent) -> None:
     if _registered:
         return
     _registered = True
-    register_domain_pack(DOMAIN, relevant)
     for tool in (
         get_school_today,
         inspect_course_evidence,

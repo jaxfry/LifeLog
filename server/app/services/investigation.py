@@ -240,7 +240,8 @@ async def _retain_finding(
                   "quote": finding.quote, "observed_at": _now().isoformat(),
                   "source_type": "evidence_document", "source_id": str(document.id),
                   "subject": {"name": finding.subject_name, "context": finding.context},
-                  "verified": isinstance(finding, DateFinding), "answer_kind": "date" if isinstance(finding, DateFinding) else "text"},
+                  "verified": isinstance(finding, DateFinding),
+                  "answer_kind": "date" if isinstance(finding, DateFinding) else "text"},
         )
         session.add(answer)
         await session.flush()

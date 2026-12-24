@@ -33,6 +33,7 @@ export default function CaptureDetail() {
     <Link className="text-sm text-teal-800" to="/timeline">← Your timeline</Link>
     <header><p className="eyebrow">{capture.kind} · {formatDate(capture.captured_at, 'MMM d, yyyy · p')}</p><h1 className="page-title mt-2">{capture.intent || 'A moment you kept'}</h1></header>
     <section className="memory-card"><h2 className="section-title mb-4">The original</h2>{capture.text_content && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.text_content}</p>}
+      {typeof capture.context_hints?.context === 'string' && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.context_hints.context}</p>}
       {detail.data.artifacts.map(file => <div key={file.id} className="py-3"><div className="flex gap-4 justify-between items-center"><p className="break-all">{file.filename}</p><button className="quiet-button shrink-0" onClick={() => download(file)}>Download original</button></div><MediaPreview file={file} /></div>)}
       {error && <p role="alert" className="text-rose-700">{error}</p>}
     </section>

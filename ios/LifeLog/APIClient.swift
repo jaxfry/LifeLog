@@ -716,6 +716,32 @@ extension LifeLogAPI {
         detail.capture.processing = detail.processing
         return detail
     }
+    func questionMatches(capture: UUID? = nil, kept: Bool = false) async throws -> QuestionMatches {
+        var query = capture.map { [URLQueryItem(name: "capture_id", value: $0.uuidString)] } ?? []
+        if kept { query.append(URLQueryItem(name: "kept", value: "true")) }
+        return try await read("/api/v1/experience/question-links", query: query)
+    }
+
+    func decideMatch(_ match: QuestionMatch, choice: MatchChoice) async throws {
+        struct Body: Encodable {
+            let kind: String
+            let source_id: UUID
+            let token: String
+            let choice: MatchChoice
+        }
+        var value = try authenticatedRequest(path: "/api/v1/experience/question-links/\(match.questionID)", method: "POST")
+        value.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        value.httpBody = try encoder.encode(Body(kind: match.kind, source_id: match.sourceID, token: match.token, choice: choice))
+        _ = try await perform(value)
+    }
+
+    func recentSubjects() async throws -> [SubjectUpdate] {
+        let page: RecentSubjects = try await read("/api/v1/experience/threads", query: [.init(name: "highlights", value: "true")])
+        return page.items
+    }
+    func keepMemory(_ id: UUID) async throws {
+        _ = try await perform(authenticatedRequest(path: "/api/v1/commitments/\(id)/keep-memory", method: "POST"))
+    }
     func workOverview() async throws -> WorkOverview { try await read("/api/v1/workload") }
     func lifeAreas() async throws -> [LifeAreaLens] { try await read("/api/v1/life-areas") }
     func dayUsage(_ day: Date) async throws -> ProcessingDay {
@@ -748,20 +774,21 @@ extension LifeLogAPI {
     func conversation(_ id: UUID) async throws -> [ConversationMessage] {
         try await read("/api/v1/assistant/conversations/\(id)")
     }
-    func ask(_ message: String, conversation: UUID?, area: UUID?, requestID: String, memoryMode: String) async throws -> AssistantReply {
+    func ask(_ message: String, conversation: UUID?, area: UUID?, requestID: String, memoryMode: String, anchorID: UUID? = nil) async throws -> AssistantReply {
         struct Body: Encodable {
             let message: String
             let conversation_id: UUID?
             let life_area_id: UUID?
             let request_id: String
             let memory_mode: String
+            let anchor_id: UUID?
             let timezone: String
         }
         var value = try authenticatedRequest(path: "/api/v1/ai/chat", method: "POST")
         value.setValue("application/json", forHTTPHeaderField: "Content-Type")
         value.timeoutInterval = 120
         value.httpBody = try encoder.encode(Body(message: message, conversation_id: conversation, life_area_id: area,
-                                               request_id: requestID, memory_mode: memoryMode, timezone: TimeZone.current.identifier))
+                                               request_id: requestID, memory_mode: memoryMode, anchor_id: anchorID, timezone: TimeZone.current.identifier))
         return try decoder.decode(AssistantReply.self, from: try await perform(value))
     }
     func filePassages(_ id: UUID) async throws -> [ExtractedPassage] { try await read("/api/v1/files/\(id)/content") }

@@ -1,19 +1,25 @@
 # LifeLog
 
+LifeLog is a self-hosted personal memory that helps you **pick up where you
+left off**. Save a thought or a file, or let connected sources bring in the
+evidence. Come back to see what changed, check the original and ask a question
+without reconstructing the whole story. You can correct a connection or keep a
+memory without carrying an unwanted task. Save a question now and a later
+note, document or calendar entry can bring a possible answer back to Today.
+
+Start with [the LifeLog experience](docs/LIFELOG_EXPERIENCE.md) for the product
+direction, examples and limits. The [product model](docs/PRODUCT_MODEL.md)
+explains how one memory serves projects, relationships, school and work.
+
+Try the [homework photo and Solace pilots](docs/CONTINUITY_PILOTS.md).
+One checks whether you can track a deadline and get back to the photo.
+The other lets a separate, read-only client show a possible answer to one
+question, then lose access when you revoke its grant. Both demos run locally
+with synthetic data.
+
+## Try LifeLog locally
+
 **Local web pilot (canonical boot path):** start the full `pgvector/pgvector:pg16` + Redis + Alembic migrate + FastAPI + ARQ worker + built nginx web stack via `uv run --no-project python scripts/pilot.py start` (backed by [compose.pilot.yml](compose.pilot.yml) and `.pilot/config.env`), then open http://127.0.0.1:18080 and follow the [pilot quick start](docs/PILOT_QUICKSTART.md) for login, manual Teams assignments, start/stop commands, and backups. For hot-reload development, both root [docker-compose.yml](docker-compose.yml) and [server/docker-compose.yml](server/docker-compose.yml) run the same `pgvector/pgvector:pg16` + Redis + migrate + server + worker + web topology (plus the `testing` profile `test_db`).
-
-LifeLog is a self-hosted, evidence-first personal memory platform: FastAPI and
-PostgreSQL/pgvector on the server, a React/Vite web app, a Python collector,
-and an iOS capture client. It preserves source evidence first, then derives
-owner-scoped timelines, claims, retrieval projections, and inspectable AI help.
-
-The current direction is lifetime memory with one shared workload. School is the
-first daily use case: quickly type an announcement, preserve the original, inspect
-the task/deadline receipt, see current work and report completion. Photos, files and
-optional personal dictation use the same capture capability. Lesson recording is
-not required. Original-time rewind, deterministic recorded-time totals, durable
-conversations, explicit user context and quiet reminder policies support life
-outside School as well. Canvas and Google Classroom remain narrow sources.
 
 ## Current shape
 
@@ -88,5 +94,6 @@ See the [quick capture runbook](docs/QUICK_CAPTURE_RUNBOOK.md) and
 For product boundaries, see [PRODUCT_MODEL.md](docs/PRODUCT_MODEL.md),
 [INTELLIGENCE_LAYER.md](docs/INTELLIGENCE_LAYER.md) and [architecture.md](docs/architecture.md).
 The [reliability plan](docs/RELIABILITY_PLAN.md) defines the current work and
-remaining real-use checks. A future MCP interface will use the shared services;
-the web UI has not been changed in this reliability work.
+remaining real-use checks. The [wake brief](docs/CONTINUITY_PILOTS.md#try-the-wake-brief)
+exposes only two permitted note excerpts and their references. General
+assistant tools remain behind owner authentication.

@@ -1,7 +1,8 @@
 from app.models.accounting import AIUsage
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
-from app.models.attention import AttentionPolicy
+from app.models.attention import AttentionPolicy, QuestionEvidence, QuestionLinkDecision
 from app.models.auth import Device, User
+from app.models.brief import BriefGrant
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import (
     ClaimEvidence,
@@ -47,6 +48,7 @@ __all__ = [
     "AIUsage",
     "AttentionPolicy",
     "AvailabilityWindow",
+    "BriefGrant",
     "Capture",
     "CaptureArtifact",
     "CaptureTombstone",
@@ -89,6 +91,8 @@ __all__ = [
     "ProcessingFailure",
     "ProcessingJob",
     "Prompt",
+    "QuestionEvidence",
+    "QuestionLinkDecision",
     "RawLog",
     "Relation",
     "ReviewDecision",

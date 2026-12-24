@@ -244,3 +244,16 @@ async def test_fresh_exact_memory_outranks_unrelated_embedded_history(
     hits = await retrieve(session, "Cedar recovery 6dc1c562", limit=3)
     assert hits[0].source_id == exact.source_id
     embed.assert_awaited_once()  # Verbatim multiword names use immediate lexical recall.
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_no_query_sent_to_embedding_provider_until_owner_has_searchable_vectors(session, mock_user, monkeypatch):
+    if session.bind.dialect.name != "postgresql":
+        pytest.skip("requires PostgreSQL with pgvector")
+
+    monkeypatch.setattr("app.services.retrieval.settings.HACK_CLUB_AI_API_KEY", "test-key")
+    embed = AsyncMock(return_value=[1.0, *([0.0] * 767)])
+    monkeypatch.setattr("app.services.retrieval.embedding_with_fallback", embed)
+    await retrieve(session, "first thought", user_id=mock_user.id)
+    embed.assert_not_awaited()

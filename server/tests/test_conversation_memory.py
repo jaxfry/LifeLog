@@ -539,7 +539,7 @@ async def test_conversation_correction_cannot_mutate_a_note_commitment(
     mock_user: User,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.intake import interpret_quick_note
+    from tests.reader_fixtures import existing_capture_task
 
     note_text = "Chemistry lab is due Friday."
     note = Capture(
@@ -552,7 +552,7 @@ async def test_conversation_correction_cannot_mutate_a_note_commitment(
     )
     session.add(note)
     await session.commit()
-    await interpret_quick_note(session, note)
+    await existing_capture_task(session, note, "Chemistry lab", "Friday")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
     original_due = commitment.due_at
@@ -662,7 +662,7 @@ async def test_quick_intake_never_links_a_conversation_claim_to_a_new_task(
     session: AsyncSession,
     mock_user: User,
 ) -> None:
-    from app.services.intake import interpret_quick_note
+    from tests.reader_fixtures import existing_capture_task
 
     conversation = await _conversation(session, mock_user)
     claim = MemoryClaim(
@@ -703,7 +703,7 @@ async def test_quick_intake_never_links_a_conversation_claim_to_a_new_task(
     )
     session.add(note)
     await session.commit()
-    await interpret_quick_note(session, note)
+    await existing_capture_task(session, note, "Renew passport", "tomorrow")
     await session.commit()
 
     commitment = (await session.execute(select(Commitment))).scalars().one()

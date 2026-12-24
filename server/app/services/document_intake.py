@@ -54,10 +54,12 @@ async def queue_document_interpretation(
         ))
         area = (uuid.UUID(sorted(policy.allowed_area_ids)[0]) if policy and policy.visibility == "selected_areas"
                 and policy.allowed_area_ids else None)
+        sources = [("capture", capture.id)] if capture.text_content else []
+        sources.extend(("evidence_document", source.id) for source in documents)
         scope = await request_reconsideration(session, owner=owner, area=area,
-            sources=[("evidence_document", source.id) for source in documents], mode="incremental",
+            sources=sources, mode="incremental",
             request_key=f"document-bundle:{capture.id}:{fingerprint([str(source.id) for source in documents])}")
-        order = {str(source.id): index for index, source in enumerate(documents)}
+        order = {str(identifier): index for index, (_, identifier) in enumerate(sources)}
         scope.source_refs = sorted(scope.source_refs, key=lambda ref: order[ref["id"]])
         session.add(scope)
         capture.classification = {**capture.classification, "reading": {

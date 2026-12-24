@@ -15,6 +15,7 @@ from app.models.files import Commitment, Notification, PlanBlock
 from app.models.school import AcademicWork
 from app.services.academic_dates import resolve_academic_date_phrase
 from app.services.school import create_course_section, create_term
+from tests.reader_fixtures import obligation, observation, read_batch
 
 
 @pytest.fixture(autouse=True)
@@ -36,11 +37,14 @@ async def test_quick_note_tracks_work_without_taxonomy_and_deduplicates(
     await _course(session, mock_user)
     for key in ("first-observation", "repeated-observation"):
         response = await async_client.post("/api/v1/captures/notes", json={
-            "text": "Math worksheet questions 1 to 6 due Friday", "timezone": "America/Vancouver",
+            "text": "Remind me about Math worksheet questions 1 to 6 due Friday", "timezone": "America/Vancouver",
             "captured_at": "2026-09-03T08:30:00-07:00", "idempotency_key": key,
         })
         assert response.status_code == 201, response.text
         assert response.json()["capture"]["status"] == "ready"
+    assert not await session.scalar(select(Commitment))
+    await read_batch(session, obligation("Remind me about Math worksheet questions 1 to 6 due Friday",
+                                         "Math worksheet questions 1 to 6", "Friday", remind=True))
     work = (await session.execute(select(AcademicWork))).scalars().one()
     commitment = await session.get(Commitment, work.commitment_id)
     assert commitment.due_at is None
@@ -49,7 +53,7 @@ async def test_quick_note_tracks_work_without_taxonomy_and_deduplicates(
     assert len((await session.execute(select(Notification))).scalars().all()) == 1
     assert not (await session.execute(select(ReviewItem))).scalars().all()
     evidence = await session.get(EvidenceSpan, uuid.UUID(commitment.data["evidence_span_id"]))
-    assert evidence.text == "Math worksheet questions 1 to 6 due Friday"
+    assert evidence.text == "Remind me about Math worksheet questions 1 to 6 due Friday"
 
 
 @pytest.mark.integration
@@ -76,8 +80,9 @@ async def test_uncertain_deadline_produces_one_decision_and_no_guessed_task(
             "timezone": "America/Vancouver",
         })
         assert response.status_code == 201, response.text
+    await read_batch(session, obligation("Math worksheet due Friday maybe?", "Math worksheet", "Friday", review=True))
     item = (await session.execute(select(ReviewItem))).scalars().one()
-    assert item.summary == "Math worksheet due Friday maybe?"
+    assert "Math worksheet due Friday maybe?" in item.summary
     assert not (await session.execute(select(Commitment))).scalars().all()
 
 
@@ -114,14 +119,16 @@ async def test_interpretation_failure_never_loses_note(
 async def test_changed_deadlines_repeat_reviews_and_completion_cancel_stale_actions(
     session: AsyncSession, async_client: AsyncClient, mock_user: User,
 ) -> None:
-    async def capture(text: str) -> dict:
+    async def capture(text: str, due: str | None, *, remind: bool = False) -> dict:
         response = await async_client.post("/api/v1/input", json={
             "text": text, "captured_at": "2026-09-03T15:30:00Z", "timezone": "America/Vancouver",
         })
         assert response.status_code == 201, response.text
-        return response.json()
+        await read_batch(session, obligation(text, "Math worksheet", due, remind=remind, finished=due is None))
+        saved = await session.get(Capture, uuid.UUID(response.json()["capture"]["id"]))
+        return saved.classification["actions"]
 
-    await capture("Math worksheet due Friday")
+    await capture("Remind me about Math worksheet due Friday", "Friday", remind=True)
     record = (await session.execute(select(Commitment))).scalars().one()
     block = PlanBlock(owner_user_id=mock_user.id, commitment_id=record.id,
                       start_at=datetime(2027, 1, 1), end_at=datetime(2027, 1, 1, 0, 15), status="accepted")
@@ -129,8 +136,8 @@ async def test_changed_deadlines_repeat_reviews_and_completion_cancel_stale_acti
     await session.commit()
     for phrase in ("Monday", "Tuesday"):
         for _ in range(2):
-            receipt = await capture(f"Math worksheet due {phrase}")
-        review_id = receipt["capture"]["classification"]["intake"][0]["review_id"]
+            receipt = await capture(f"Math worksheet due {phrase}", phrase)
+        review_id = receipt["review_ids"][0]
         accepted = await async_client.post(f"/api/v1/inbox/{review_id}/decision", json={"decision": "accept"})
         assert accepted.status_code == 200, accepted.text
     assert len((await session.execute(select(ReviewItem))).scalars().all()) == 2
@@ -141,10 +148,14 @@ async def test_changed_deadlines_repeat_reviews_and_completion_cancel_stale_acti
     assert block.status == "cancelled"
     notices = (await session.execute(select(Notification))).scalars().all()
     assert sum(notice.status == "pending" for notice in notices) == 1
-    receipt = await capture("Finished Math worksheet")
-    assert receipt["capture"]["classification"]["intake"][0]["status"] == "marked_completed"
-    assert receipt["capture"]["classification"]["intake"][0]["submission_verified"] is False
+    receipt = await capture("Finished Math worksheet", None)
     await session.refresh(record)
+    assert record.status == "planned"
+    review_id, = receipt["review_ids"]
+    accepted = await async_client.post(f"/api/v1/inbox/{review_id}/decision", json={"decision": "accept"})
+    assert accepted.status_code == 200, accepted.text
+    await session.refresh(record)
+    assert record.data["completion_verification"]["verified"] is False
     assert record.status == "completed"
     assert record.completed_at == datetime(2026, 9, 3, 15, 30)
     assert not (await session.execute(select(Notification).where(Notification.status == "pending"))).scalars().all()
@@ -158,6 +169,7 @@ async def test_universal_input_understands_reading_and_keeps_past_observations_a
     for text in ("The lab was interesting today", "We discussed homework", "English: read chapter 5 tomorrow"):
         response = await async_client.post("/api/v1/input", json={"text": text})
         assert response.status_code == 201, response.text
+    await read_batch(session, obligation("English: read chapter 5 tomorrow", "English: read chapter 5", "tomorrow"))
     records = (await session.execute(select(Commitment))).scalars().all()
     assert len(records) == 1
     assert records[0].title == "English: read chapter 5"
@@ -198,7 +210,11 @@ async def test_importing_old_notes_does_not_create_a_lifetime_of_overdue_chores(
         "text": "Math homework due Friday\nI prefer 60-minute study blocks", "captured_at": "2010-09-02T15:30:00Z",
     })
     assert response.status_code == 201, response.text
-    assert response.json()["capture"]["classification"]["intake"][0]["status"] == "saved_historical_memory"
+    await read_batch(session, obligation("Math homework due Friday", "Math homework", "Friday"),
+                     observation("I prefer 60-minute study blocks", "preference", preferred_block_minutes=60))
+    from app.models.assistant_context import UserContext
+
+    assert not await session.scalar(select(UserContext))
     assert not (await session.execute(select(Commitment))).scalars().all()
     assert not (await session.execute(select(Notification))).scalars().all()
 
@@ -211,7 +227,7 @@ async def test_old_announcement_with_an_explicit_future_deadline_is_still_tracke
         "text": "Research assignment due 2027-03-01", "captured_at": "2020-09-02T15:30:00Z", "timezone": "UTC",
     })
     assert response.status_code == 201, response.text
-    assert response.json()["capture"]["classification"]["intake"][0]["status"] == "tracked"
+    await read_batch(session, obligation("Research assignment due 2027-03-01", "Research assignment", "2027-03-01"))
     record = (await session.execute(select(Commitment))).scalars().one()
     assert record.due_at is None
     assert record.data["due_date"] == "2027-03-01"
@@ -221,23 +237,25 @@ async def test_old_announcement_with_an_explicit_future_deadline_is_still_tracke
 async def test_late_notes_cannot_finish_new_work_or_reopen_old_deadline_decisions(
     session: AsyncSession, async_client: AsyncClient, mock_user: User,
 ) -> None:
-    async def capture(text: str, at: str) -> dict:
+    async def capture(text: str, at: str, due: str | None) -> dict:
         response = await async_client.post("/api/v1/input", json={
             "text": text, "captured_at": at, "timezone": "UTC",
         })
         assert response.status_code == 201, response.text
-        return response.json()["capture"]["classification"]["intake"][0]
+        await read_batch(session, obligation(text, "Math worksheet", due, finished=due is None))
+        saved = await session.get(Capture, uuid.UUID(response.json()["capture"]["id"]))
+        return saved.classification["actions"]
 
-    await capture("Math worksheet due Friday", "2026-10-22T15:00:00Z")
-    receipt = await capture("Finished Math worksheet", "2026-10-21T15:00:00Z")
-    assert receipt["status"] == "completion_unmatched"
+    await capture("Math worksheet due Friday", "2026-10-22T15:00:00Z", "Friday")
+    receipt = await capture("Finished Math worksheet", "2026-10-21T15:00:00Z", None)
+    assert receipt["completion_unmatched"] and not receipt["review_ids"]
     record = (await session.execute(select(Commitment))).scalars().one()
     assert record.status == "planned"
-    receipt = await capture("Math worksheet due Monday", "2026-10-23T15:00:00Z")
-    review = await async_client.post(f"/api/v1/inbox/{receipt['review_id']}/decision", json={"decision": "accept"})
+    receipt = await capture("Math worksheet due Monday", "2026-10-23T15:00:00Z", "Monday")
+    review = await async_client.post(f"/api/v1/inbox/{receipt['review_ids'][0]}/decision", json={"decision": "accept"})
     assert review.status_code == 200, review.text
-    receipt = await capture("Math worksheet due Thursday", "2026-10-20T15:00:00Z")
-    assert receipt["status"] == "saved_older_task_observation"
+    receipt = await capture("Math worksheet due Thursday", "2026-10-20T15:00:00Z", "Thursday")
+    assert not receipt["review_ids"]
     assert len((await session.execute(select(ReviewItem))).scalars().all()) == 1
     await session.refresh(record)
     assert record.due_at is None
@@ -252,7 +270,8 @@ async def test_postgres_concurrent_intake_deduplicates_without_fk_lock_upgrade_d
         pytest.skip("Requires PostgreSQL row locks and foreign-key KEY SHARE semantics")
     owner_id = mock_user.id
 
-    async def save() -> list[dict]:
+    async def save() -> None:
+        from app.services.incremental import record_evidence_change
         from app.services.intake import interpret_quick_note
 
         async with AsyncSession(session.bind, expire_on_commit=False) as independent:
@@ -261,12 +280,14 @@ async def test_postgres_concurrent_intake_deduplicates_without_fk_lock_upgrade_d
             independent.add(capture)
             # The FK acquires KEY SHARE before reconciliation takes its lock.
             await independent.flush()
-            result = await interpret_quick_note(independent, capture)
+            assert not await interpret_quick_note(independent, capture)
+            await record_evidence_change(independent, owner=owner_id, kind="capture", identifier=capture.id,
+                                         occurred_at=capture.captured_at, immediate=True)
             await independent.commit()
-            return result
 
-    receipts = await asyncio.wait_for(asyncio.gather(*(save() for _ in range(5))), timeout=10)
-    assert sum(receipt[0]["status"] == "tracked" for receipt in receipts) == 1
+    await asyncio.wait_for(asyncio.gather(*(save() for _ in range(5))), timeout=10)
+    await read_batch(session, obligation("Remind me to send document due Friday", "Send document", "Friday",
+                                         remind=True))
     records = (await session.execute(select(Commitment).where(Commitment.owner_user_id == owner_id))).scalars().all()
     assert len(records) == 1
     assert len(records[0].data["capture_ids"]) == 5
@@ -283,3 +304,27 @@ def test_relative_dates_use_observation_time_and_do_not_silently_replace_bad_tim
     assert resolve_academic_date_phrase(
         "tomorrow at 25:30", observed_at=datetime(2026, 9, 3, 15, 30), timezone_name="America/Vancouver",
     ) == (None, "unknown")
+
+
+@pytest.mark.integration
+async def test_action_identity_uses_grounded_reference_and_keeps_distinct_verbs(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    from app.models.intelligence import MemoryReading
+
+    first = "Je dois rédiger le rapport."
+    again = "That write-up is still on my list."
+    other = "I still have to submit the report separately."
+    await async_client.post("/api/v1/input", json={"text": first})
+    await read_batch(session, obligation(first, "Write the report"))
+    prior = await session.scalar(select(MemoryReading))
+    await async_client.post("/api/v1/input", json={"text": again})
+    await async_client.post("/api/v1/input", json={"text": other})
+    await read_batch(session, {
+        **obligation(again, "Rédiger le rapport"), "relation": "duplicates",
+        "related_reading_id": str(prior.id), "related_observation_index": 0,
+    }, obligation(other, "Submit the report"))
+    tasks = {row.title: row for row in await session.scalars(select(Commitment))}
+    assert set(tasks) == {"Write the report", "Submit the report"}
+    assert len(tasks["Write the report"].data["capture_ids"]) == 2
+    assert len(tasks["Submit the report"].data["capture_ids"]) == 1

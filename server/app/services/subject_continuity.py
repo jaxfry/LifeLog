@@ -157,7 +157,9 @@ async def reject_subject_continuity(
     mention = await session.get(EntityMention, claim.subject_mention_id)
     decisions = (await session.execute(select(EntityResolutionDecision).where(
         EntityResolutionDecision.mention_id == mention.id,
-        EntityResolutionDecision.method.in_(["explicit_context_reference", "shared_subject_url", "confirmed_subject_reference"]),
+        EntityResolutionDecision.method.in_([
+            "explicit_context_reference", "shared_subject_url", "confirmed_subject_reference",
+        ]),
     ))).scalars().all()
     for decision in decisions:
         decision.outcome = "superseded"

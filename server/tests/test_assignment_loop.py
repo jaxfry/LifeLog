@@ -111,6 +111,10 @@ async def test_trusted_discovery_to_grounded_start_progress_revision_and_verifie
     assert not (await session.execute(select(ReviewItem).where(ReviewItem.status == "pending"))).scalars().all()
     personal = await async_client.post("/api/v1/input", json={"text": "Remember to renew passport due in 5 days"})
     assert personal.status_code == 201, personal.text
+    from tests.reader_fixtures import obligation, read_batch
+
+    await read_batch(session, obligation("Remember to renew passport due in 5 days", "Renew passport",
+                                         "in 5 days", remind=True))
     work = (await async_client.get("/api/v1/workload")).json()
     assert len(work["items"]) == 2
     step = work["next_action"]["step"]

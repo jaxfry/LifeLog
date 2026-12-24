@@ -44,6 +44,9 @@ async def test_ios_quick_note_reaches_searchable_capture_and_workload(
     capture = (await session.execute(select(Capture))).scalars().one()
     assert capture.text_content == "Math worksheet due Friday"
     assert capture.captured_at == datetime(2026, 9, 3, 15, 30)
+    from tests.reader_fixtures import obligation, read_batch
+
+    await read_batch(session, obligation(capture.text_content, "Math worksheet", "Friday"))
     commitment = (await session.execute(select(Commitment))).scalars().one()
     assert commitment.due_at is None
     assert commitment.data["due_date"] == "2026-09-04"

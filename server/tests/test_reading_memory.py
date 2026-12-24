@@ -17,10 +17,10 @@ from app.models.intelligence import MemoryReading
 from app.models.retrieval import SearchDocument
 from app.models.school import AcademicWork  # noqa: F401  (registers school tables for test DB cleanup)
 from app.services.claims import index_claim
-from app.services.intake import interpret_quick_note
 from app.services.note_reading import read_note
 from app.services.reading_memory import supersede_reading_claims
 from app.services.reconciliation import decide_claim_confirmation, decide_claim_conflict
+from tests.reader_fixtures import existing_capture_task
 
 
 def _observation(
@@ -222,9 +222,8 @@ async def test_quick_intake_and_reading_share_one_commitment(
 ) -> None:
     text = "Chemistry lab is due tomorrow."
     capture = await _capture(session, mock_user, text)
-    quick_results = await interpret_quick_note(session, capture)
+    await existing_capture_task(session, capture, "Chemistry lab", "tomorrow")
     await session.commit()
-    assert quick_results[0]["status"] == "tracked"
     commitments = (await session.execute(select(Commitment))).scalars().all()
     assert len(commitments) == 1
     commitment = commitments[0]
@@ -281,9 +280,11 @@ async def test_quick_intake_declaration_and_reading_claim_share_one_context(
 ) -> None:
     text = "I prefer 25 minute study blocks."
     capture = await _capture(session, mock_user, text)
-    quick_results = await interpret_quick_note(session, capture)
+    from app.services.assistant_context import declare_user_context
+
+    await declare_user_context(session, owner_user_id=mock_user.id, kind="preference", key="study_block_minutes",
+                               content=text, source_capture_id=capture.id, observed_at=capture.captured_at)
     await session.commit()
-    assert quick_results[0]["status"] == "remembered"
     contexts = (await session.execute(select(UserContext))).scalars().all()
     assert len(contexts) == 1
     context = contexts[0]
@@ -392,7 +393,7 @@ async def test_reported_deadline_correction_updates_commitment_without_verificat
         original_text,
         captured_at=datetime(2026, 10, 20, 18, 30),
     )
-    await interpret_quick_note(session, original_capture)
+    await existing_capture_task(session, original_capture, "Chemistry lab", "tomorrow")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
 
@@ -507,6 +508,7 @@ async def test_low_confidence_task_asks_for_confirmation_not_a_fake_conflict(
                     text,
                     confidence=0.55,
                     consequence="high",
+                    time_expression="this weekend",
                     value={"commitment_title": "chemistry lab"},
                 )
             ],
@@ -569,7 +571,7 @@ async def test_acknowledged_low_confidence_correction_updates_instead_of_cancell
         "Chemistry lab is due tomorrow.",
         captured_at=datetime(2026, 10, 20, 9, 0),
     )
-    await interpret_quick_note(session, original_capture)
+    await existing_capture_task(session, original_capture, "Chemistry lab", "tomorrow")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
 
@@ -814,7 +816,7 @@ async def test_late_arriving_older_correction_does_not_override_newer_deadline(
         "Chemistry lab is due tomorrow.",
         captured_at=datetime(2026, 10, 20, 9, 0),
     )
-    await interpret_quick_note(session, original_capture)
+    await existing_capture_task(session, original_capture, "Chemistry lab", "tomorrow")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
 
@@ -1035,7 +1037,7 @@ async def test_reported_correction_does_not_silently_overwrite_verified_source_r
         "Chemistry lab is due tomorrow.",
         captured_at=datetime(2026, 10, 20, 9, 0),
     )
-    await interpret_quick_note(session, original_capture)
+    await existing_capture_task(session, original_capture, "Chemistry lab", "tomorrow")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
     commitment.data = {
@@ -1132,7 +1134,7 @@ async def test_negative_correction_without_replacement_does_not_write_denied_dat
         "Chemistry lab is due tomorrow.",
         captured_at=datetime(2026, 10, 20, 9, 0),
     )
-    await interpret_quick_note(session, original_capture)
+    await existing_capture_task(session, original_capture, "Chemistry lab", "tomorrow")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
     original_due = commitment.due_at

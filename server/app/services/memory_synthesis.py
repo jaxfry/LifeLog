@@ -68,7 +68,9 @@ async def validate_synthesis(ctx: RunContext[dict], result: Synthesis) -> Synthe
                 days.add(claim["observed_at"][:10])
         sources.discard((None, None))
         if insight.kind == "hypothesis" and (len(sources) < 2 or len(days) < 2):
-            raise ModelRetry("Patterns require two independent sources on different dates; omit unsupported hypotheses.")
+            raise ModelRetry(
+                "Patterns require two independent sources on different dates. Omit unsupported hypotheses."
+            )
     return result
 
 

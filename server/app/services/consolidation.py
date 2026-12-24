@@ -107,7 +107,9 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
             statement = statement.where(MemoryClaim.valid_from >= scope.occurred_from)
         if scope.occurred_until:
             statement = statement.where(MemoryClaim.valid_from <= scope.occurred_until)
-    claims = (await session.execute(statement.order_by(MemoryClaim.learned_at.desc(), MemoryClaim.id).limit(500))).scalars().all()
+    claims = (await session.execute(
+        statement.order_by(MemoryClaim.learned_at.desc(), MemoryClaim.id).limit(500)
+    )).scalars().all()
     claims = [claim for claim in claims if await target_visible(
         session, user_id=scope.owner_user_id, target_type="memory_claim", target_id=claim.id, area_id=None,
     )]
@@ -215,13 +217,15 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
             raise RuntimeError("Synthesis evidence changed")
     scope_type = "entity" if len(entity_ids) == 1 else "period"
     scope_id = next(iter(entity_ids)) if len(entity_ids) == 1 else None
+    summary_text = "\n".join(f"{item['kind']}: {item['text']}" for item in insights)
+    summary_text = summary_text or _summary_text(scope, observations)
     summary = existing or MemorySummary(
         owner_user_id=scope.owner_user_id,
         scope_type=scope_type,
         scope_id=scope_id,
         period_from=scope.occurred_from,
         period_until=scope.occurred_until,
-        summary_text="\n".join(f"{item['kind']}: {item['text']}" for item in insights) or _summary_text(scope, observations),
+        summary_text=summary_text,
         observations=insights,
         evidence_refs=[{"type": "memory_claim", "id": str(claim.id)} for claim in claims],
         dependency_hash=dependency_hash,
@@ -230,7 +234,7 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
                   "exhaustive": False, "claim_limit": 100, "interpretation": "revisable_synthesis"},
     )
     if existing:
-        summary.summary_text = "\n".join(f"{item['kind']}: {item['text']}" for item in insights) or _summary_text(scope, observations)
+        summary.summary_text = summary_text
         summary.observations = insights
         summary.is_superseded, summary.invalidated_at, summary.superseded_by = False, None, None
     previous = (
@@ -281,6 +285,10 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
 def _summary_text(scope: DirtyScope, observations: list[dict]) -> str:
     if not observations:
         return f"No reconciled claims currently support the {scope.reason} scope."
-    return "\n".join(f"{item.get('observed_at') or 'Undated'}: "
-                     f"{item.get('statement') or item['quote'] or (str(item['predicate']) + ': ' + json.dumps(item.get('value'), default=str))}"
-                     for item in observations[:20])
+    lines = []
+    for item in observations[:20]:
+        text = item.get("statement") or item["quote"] or (
+            str(item["predicate"]) + ": " + json.dumps(item.get("value"), default=str)
+        )
+        lines.append(f"{item.get('observed_at') or 'Undated'}: {text}")
+    return "\n".join(lines)

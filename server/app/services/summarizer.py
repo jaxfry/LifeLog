@@ -99,7 +99,9 @@ async def generate_daily_summary(
         await _index_summary(session, summary)
         await session.commit()
         return summary
-    fingerprint = hashlib.sha256((entries_text + "\n" + captures_text + claims_text + "day-story-v3").encode()).hexdigest()
+    fingerprint = hashlib.sha256(
+        (entries_text + "\n" + captures_text + claims_text + "day-story-v3").encode()
+    ).hexdigest()
     if existing and existing.status == "completed" and not force:
         from app.models.retrieval import SearchDocument
 

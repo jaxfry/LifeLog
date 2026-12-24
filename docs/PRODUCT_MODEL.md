@@ -2,20 +2,23 @@
 
 ## One life, one memory
 
-The [situational-memory contract](SITUATIONAL_MEMORY.md) applies these principles
-to a real rambling capture: preserve subjects before they become actionable,
-remember useful unknowns, and provide assistance through the shared Core.
+The [LifeLog experience](LIFELOG_EXPERIENCE.md) defines the everyday problem.
+People put something down and later need to recover the context. The
+[situational-memory contract](SITUATIONAL_MEMORY.md) covers how a rambling
+capture can hold several subjects, unknowns and obligations.
 
-LifeLog is one application and one coherent, provenance-backed memory of a
-person's life. School, work, health, relationships, projects, and other parts
-of life must not become separate databases, assistants, or incompatible plugin
-silos.
+Design from that return journey inward.
 
-The product should be designed from the user's experience inward:
+1. **Leave a trace.** Preserve the original, its time and who said what.
+   Keep ordinary memories quiet. Organization can happen progressively.
+2. **Recover your place.** Show what changed across interruptions and where
+   the evidence came from. Respect uncertainty, scope and missing coverage.
+3. **Continue or correct.** Let a person ask, add context, take an explicit
+   action or repair a mistaken interpretation without losing the original.
 
-1. **Capture** something happening now.
-2. **See** what matters now.
-3. **Ask** about anything LifeLog remembers.
+LifeLog has one assistant and one shared memory across school, work, health,
+relationships and projects. Each view should save the user from having to
+reconstruct context somewhere else.
 
 Implementation boundaries exist to make those experiences dependable. Users
 should not need to understand Events, fact mappings, graph predicates,

@@ -155,12 +155,13 @@ async def test_longitudinal_synthesis_is_grounded_and_rechecks_privacy(
 async def test_day_story_connects_batches_and_includes_source_observations(
     session: AsyncSession, mock_user: User, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.summarizer import generate_daily_summary
     from app.models.retrieval import SearchDocument
+    from app.services.summarizer import generate_daily_summary
 
     rows = [TimelineEntry(owner_user_id=mock_user.id, start_time=datetime(2026, 10, 20, 9, minute),
         end_time=datetime(2026, 10, 20, 9, minute) + timedelta(minutes=10), logical_date="2026-10-20",
-        activity=title, timezone="UTC") for minute, title in [(0, "Writing the lab report"), (20, "Editing lab graphs")]]
+        activity=title, timezone="UTC")
+        for minute, title in [(0, "Writing the lab report"), (20, "Editing lab graphs")]]
     session.add_all(rows)
     await evidence_claim(session, mock_user, "The rubric requires error bars on the graph.", "2026-10-20T10:00:00")
     await session.commit()

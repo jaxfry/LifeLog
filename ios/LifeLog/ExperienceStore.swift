@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 final class LifeLogExperience: ObservableObject {
     @Published private(set) var captures: [SavedCapture] = []
+    @Published private(set) var returningSubject: SubjectUpdate?
     @Published private(set) var work: [LifeCommitment] = []
     @Published private(set) var reviews: [SchoolReviewItem] = []
     @Published private(set) var areas: [LifeAreaLens] = []
@@ -15,6 +16,8 @@ final class LifeLogExperience: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var localAccessAllowed = true
     @Published private(set) var lastRefreshed: Date?
+    @Published private(set) var questionRevision = UUID()
+    func questionChoiceChanged() { questionRevision = UUID() }
     let store: ConfigurationStore
     let vault: LocalVault
     private let session: URLSession
@@ -37,6 +40,7 @@ final class LifeLogExperience: ObservableObject {
 
     func clearRemoteState() {
         generation = UUID()
+        returningSubject = nil
         captures = []; work = []; reviews = []; areas = []; day = nil; nextAction = nil
         failures = [:]; lastRefreshed = nil
     }
@@ -118,6 +122,17 @@ final class LifeLogExperience: ObservableObject {
             guard ticket == generation else { return }
             day = value; failures["Processing"] = nil
         } catch { if ticket == generation { failures["Processing"] = error.localizedDescription } }
+        do {
+            let subjects = try await client.recentSubjects()
+            guard ticket == generation else { return }
+            returningSubject = subjects.first
+            failures["Recent memories"] = nil
+        } catch {
+            if ticket == generation {
+                returningSubject = nil
+                failures["Recent memories"] = error.localizedDescription
+            }
+        }
         if ticket == generation { lastRefreshed = .now }
     }
 }

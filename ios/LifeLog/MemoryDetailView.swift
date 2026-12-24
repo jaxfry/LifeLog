@@ -26,6 +26,9 @@ struct SavedMemoryView: View {
                 Text(item.date.formatted(date: .long, time: .shortened)).font(.subheadline).foregroundStyle(.secondary)
                 StageLabel(stage: stage)
                 if let content = detail?.capture.textContent ?? item.text { Text(content).textSelection(.enabled) }
+                if life.signedIn, let id = item.serverID, detail != nil {
+                    QuestionConnections(capture: id).id(life.scopeIdentity + id.uuidString + (detail?.processing["understanding"].string ?? ""))
+                }
                 if let processing = detail?.processing {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("What's happened so far").font(.headline)
@@ -147,5 +150,129 @@ struct SavedMemoryView: View {
             if operation == "delete" { detail = nil; error = "This capture has been deleted." }
             else { await load() }
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+/// Optional, account-only recall. Never persist a second copy of the passage on device.
+struct QuestionConnections: View {
+    @EnvironmentObject private var life: LifeLogExperience
+    let capture: UUID?
+    @State private var matches: QuestionMatches?
+    @State private var undo: QuestionMatch?
+    @State private var kept = false
+    @State private var busy = false
+    @State private var failed = false
+    @State private var generation = UUID()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let undo {
+                HStack {
+                    Text(kept ? "Kept with your question" : "Match hidden").font(.subheadline)
+                    Spacer()
+                    Button("Undo") { decide(undo, .undo) }.disabled(busy)
+                }
+            }
+            if let items = matches?.items, let first = items.first {
+                VStack(alignment: .leading, spacing: 12) {
+                    let heading = first.choice == "keep" ? "Kept with your question" : items.count > 1 ? "Two possible answers" : "A possible answer"
+                    Label(matches?.previous == nil ? heading : "A possible update",
+                          systemImage: "link").font(.headline).foregroundStyle(.indigo)
+                    original(first.questionID, label: "You asked", date: first.askedAt, kind: "note")
+                    Text(first.question).font(.headline)
+                    if let previous = matches?.previous {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let id = previous.captureID {
+                                original(id, label: "You kept", date: previous.occurredAt, kind: previous.kind)
+                            } else {
+                                Text("Scheduled · " + previous.occurredAt.formatted()).font(.caption)
+                            }
+                            Text("“\(previous.quote)”").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(items) { item in
+                        Divider()
+                        Text("“\(item.quote)”").font(.system(.body, design: .serif)).textSelection(.enabled)
+                        if let id = item.captureID {
+                            original(id, label: sourceLabel(item), date: item.occurredAt, kind: item.kind)
+                        } else if item.kind == "calendar" || item.kind == "event" {
+                            let label = item.kind == "calendar" ? "Scheduled" : "Recorded"
+                            NavigationLink("\(label) · \(item.occurredAt.formatted(date: .abbreviated, time: .shortened))") {
+                                DayTimelineView(day: item.occurredAt, area: nil)
+                            }.font(.subheadline)
+                        }
+                        if item.choice == "keep" {
+                            Button("Undo") { decide(item, .undo) }.disabled(busy)
+                        } else {
+                            ViewThatFits(in: .horizontal) {
+                                HStack { choices(item).fixedSize() }
+                                VStack(alignment: .leading) { choices(item) }
+                            }
+                        }
+                    }
+                }.memoryPaper()
+            } else if let open = matches?.openQuestion {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(open).font(.headline)
+                    Text("No answer linked yet. If something you save helps answer this, you’ll see the source here.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }.memoryPaper()
+            }
+            if failed {
+                Text("Couldn’t save this choice. Check the originals and try again.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: life.lastRefreshed) { await load() }
+        .onChange(of: life.questionRevision) { _, _ in Task { await load() } }
+    }
+
+    private func sourceLabel(_ item: QuestionMatch) -> String {
+        if let page = item.page { return "Document · p. \(page)" }
+        if let seconds = item.seconds { return String(format: "Recording · %d:%02d", Int(seconds) / 60, Int(seconds) % 60) }
+        return item.kind == "file" ? "File" : "Note"
+    }
+
+    @ViewBuilder private func original(_ id: UUID, label: String, date: Date, kind: String) -> some View {
+        let text = label + " · " + date.formatted(date: .abbreviated, time: .omitted)
+        if id == capture {
+            Text(text).font(.subheadline).foregroundStyle(.secondary)
+        } else {
+            NavigationLink(text) {
+                SavedMemoryView(item: MemoryCard(id: "server:\(id)", title: "Original", text: nil,
+                    kind: kind, date: date, stage: .uploaded, serverID: id, artifact: nil))
+            }.font(.subheadline)
+        }
+    }
+
+    @ViewBuilder private func choices(_ item: QuestionMatch) -> some View {
+        Button(matches?.previous == nil ? "That’s it" : "Use this instead") { decide(item, .keep) }.buttonStyle(.borderedProminent).disabled(busy)
+        Button(matches?.previous == nil ? "Not related" : "Keep previous") { decide(item, .dismiss) }.buttonStyle(.bordered).disabled(busy)
+    }
+
+    private func load() async {
+        let ticket = UUID()
+        generation = ticket
+        let result = try? await life.api.questionMatches(capture: capture)
+        guard generation == ticket, !Task.isCancelled else { return }
+        matches = result
+    }
+
+    private func decide(_ item: QuestionMatch, _ choice: MatchChoice) {
+        let api = life.api
+        busy = true
+        failed = false
+        Task {
+            defer { busy = false }
+            do {
+                try await api.decideMatch(item, choice: choice)
+                kept = choice == .keep
+                undo = choice == .dismiss || (kept && capture == nil) ? item : nil
+                life.questionChoiceChanged()
+            } catch {
+                failed = true
+                await load()
+            }
+        }
     }
 }

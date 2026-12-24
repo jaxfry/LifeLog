@@ -77,6 +77,12 @@ Tools enforce ownership and disclosure policy internally. The model never gets
 raw SQL, unrestricted filesystem access, arbitrary server shell access, source
 secrets, or unbounded query results.
 
+The model selects retrieval intents from the full request. Planning maps
+those typed intents to deterministic capabilities. The shared tools stay
+available across languages and mixed requests while the budget permits.
+A model can select additional tool catalogs by name from those enabled for
+the run. Selection changes tool visibility only. It cannot expand data access.
+
 The exposed interactive tools are owner-scoped memory search, typed query
 planning, exact evidence inspection, accepted/conflicting claim history, entity
 graph inspection, duration and measurement aggregation, period comparison,

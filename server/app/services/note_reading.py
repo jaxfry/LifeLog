@@ -97,6 +97,7 @@ class ReadingAction(BaseModel):
     intent: Literal["obligation", "possibility", "completed", "context"]
     operation: Literal["track", "finished", "submitted", "delivered", "paid"] = "track"
     due_expression: str | None = Field(default=None, max_length=200)
+    reminder_quote: str | None = Field(default=None, max_length=4000)
     deadline_quote: str | None = Field(default=None, max_length=4000)
     fulfillment_action: Literal["submit", "send", "deliver", "pay"] | None = None
     fulfillment_quote: str | None = Field(default=None, max_length=4000)
@@ -104,6 +105,8 @@ class ReadingAction(BaseModel):
 
 
 class ReadingObservation(BaseModel):
+    worth_revisiting: bool = False
+    preferred_block_minutes: int | None = Field(default=None, ge=5, le=120)
     action: ReadingAction | None = None
     subject: ReadingSubject | None = None
     information_gap: ReadingInformationGap | None = None
@@ -397,6 +400,8 @@ def _grounded_observation(
                                    "char_start": chunk_offset + matched.char_start,
                                    "char_end": chunk_offset + matched.char_end})
         action["steps"] = grounded_steps
+        if action.get("reminder_quote") and action["reminder_quote"] not in match.matched_text:
+            action["reminder_quote"] = None
         for field in ("deadline_quote", "fulfillment_quote"):
             quote_value = action.get(field)
             if quote_value:

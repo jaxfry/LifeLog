@@ -17,6 +17,7 @@ async def _run(
     monkeypatch: pytest.MonkeyPatch,
     mock_user: User,
     model_function: Callable[..., Awaitable[ModelResponse]],
+    message: str = "What do I need to do for school?",
 ) -> tuple[intelligence.IntelligenceResult, MagicMock]:
     monkeypatch.setattr(intelligence, "_configured_model", lambda: (FunctionModel(model_function), "test", "test"))
     monkeypatch.setattr(intelligence, "_assistant_model_settings", lambda: {})
@@ -31,7 +32,7 @@ async def _run(
         scope_name="Whole life",
         timezone="UTC",
         history=[],
-        message="What do I need to do for school?",
+        message=message,
     )
     return result, session
 
@@ -178,25 +179,13 @@ async def test_current_work_query_uses_relevant_tools_without_hiding_complex_que
         seen.append({tool.name for tool in info.function_tools})
         return ModelResponse(parts=[TextPart("I need more evidence to answer.")])
 
-    await _run(monkeypatch, mock_user, model_function)
-    assert seen[0] <= {
-        "inspect_current_work",
-        "search_lifelog",
-        "inspect_exact_evidence",
-        "inspect_declared_context",
-        "inspect_commitment_work",
-        "inspect_schoolwork",
-        "inspect_situation",
-        "investigate_information_gap",
-    }
-    assert {"inspect_current_work", "search_lifelog"} <= seen[0]
-    from app.services.query_planning import plan_query
-
-    assert (
-        "current_work"
-        not in plan_query("What do I need to do, and how has my sleep changed over time?").retrieval_steps
-    )
-    assert "current_work" not in plan_query("Why do my assignment deadlines conflict?").retrieval_steps
+    for message in ("What do I need to do for school?", "前の学期と比較して、今週は何をすればいい",
+                    "Lo de ayer, ¿cómo cambia mis planes?"):
+        await _run(monkeypatch, mock_user, model_function, message)
+    assert seen[0] == seen[1] == seen[2]
+    assert {"inspect_current_work", "search_lifelog", "compare_recorded_periods",
+            "plan_memory_query", "inspect_entity_graph"} <= seen[0]
+    assert "inspect_schoolwork" not in seen[0]
 
 
 @pytest.mark.asyncio
@@ -238,34 +227,31 @@ async def test_token_budget_reserves_room_for_a_cited_final_answer(
 
 
 @pytest.mark.unit
-def test_domain_packs_are_only_offered_for_their_own_questions() -> None:
+async def test_tool_catalog_is_selected_by_the_model_and_limited_to_enabled_tools(
+    monkeypatch: pytest.MonkeyPatch, mock_user: User,
+) -> None:
     from pydantic_ai.tools import ToolDefinition
 
-    intelligence.register_domain_pack("garden", lambda prompt, steps: "garden" in prompt)
-    tools = [
-        ToolDefinition(name="search_lifelog"),
-        ToolDefinition(name="plant_today", metadata={"domain": "garden"}),
-    ]
-    active = intelligence._active_domains("tend the garden", {"hybrid_recall"})
-    assert [tool.name for tool in intelligence._filter_domain_tools(tools, active)] == [
-        "search_lifelog",
-        "plant_today",
-    ]
-    idle = intelligence._active_domains("write a note", {"hybrid_recall"})
-    assert [tool.name for tool in intelligence._filter_domain_tools(tools, idle)] == ["search_lifelog"]
+    monkeypatch.setattr(intelligence.settings, "SCHOOL_ENABLED", True)
+    seen = []
 
+    async def model_function(messages: list[Any], info: AgentInfo) -> ModelResponse:
+        seen.append({tool.name for tool in info.function_tools})
+        if len(seen) == 1:
+            plan = next(tool for tool in info.function_tools if tool.name == "plan_memory_query")
+            assert "school" in plan.description
+            return ModelResponse(parts=[ToolCallPart("plan_memory_query", {
+                "intents": ["commitment_or_planning", "temporal_reconstruction"],
+                "domains": ["school", "disabled"],
+            })])
+        return ModelResponse(parts=[TextPart("I need more evidence to answer.")])
 
-@pytest.mark.unit
-def test_school_pack_stays_hidden_for_a_source_lookup() -> None:
-    from app.services.school_intelligence import relevant
-
-    assert not relevant(
-        "Check the authorized source for the missing date that the worksheets depend on.",
-        {"hybrid_recall", "claim_and_source_history"},
-    )
-    assert relevant("What do I need to do for school?", {"hybrid_recall", "current_work"})
-    assert relevant("Show me my courses", {"hybrid_recall"})
-    assert not relevant("What do I still need to do for Cedar?", {"current_work", "commitment_state"})
+    await _run(monkeypatch, mock_user, model_function, "¿Qué me falta para el semestre?")
+    assert "inspect_schoolwork" not in seen[0] and "inspect_schoolwork" in seen[1]
+    assert "inspect_current_work" in seen[1]
+    deps = intelligence.IntelligenceDeps(MagicMock(), mock_user.id, None, "Whole life", "UTC", [])
+    tools = [ToolDefinition(name="search_lifelog"), ToolDefinition(name="plant_today", metadata={"domain": "garden"})]
+    assert [tool.name for tool in intelligence._offer_tools(deps, tools)] == ["search_lifelog"]
 
 
 @pytest.mark.unit

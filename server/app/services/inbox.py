@@ -98,6 +98,8 @@ async def decide_review_item(
         record = await session.get(Commitment, uuid.UUID(str(item.payload["commitment_id"])))
         if record is None or record.owner_user_id != item.user_id:
             raise ValueError("Commitment no longer exists")
+        if record.status in {"completed", "cancelled"}:
+            raise ValueError("This task is already closed")
         if decision == "accept":
             old_due, old_before = record.due_at, record.not_before
             changes = item.payload.get("changes", {}) if item.kind == "commitment_update" else {}
@@ -106,6 +108,8 @@ async def decide_review_item(
             }}}
             for key, field in changes.items():
                 if key in {"title", "description", "status", "due_at", "not_before"}:
+                    if key == "status" and field != "cancelled":
+                        continue  # A source revision must not reset the user's progress.
                     setattr(record, key, _parse_action_datetime(field) if field and key in {
                         "due_at", "not_before",
                     } else field)

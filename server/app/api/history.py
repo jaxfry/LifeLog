@@ -18,13 +18,13 @@ router = APIRouter()
 async def rewind_history(
     start_at: datetime, end_at: datetime, area_id: uuid.UUID | None = None,
     event_types: list[str] | None = Query(default=None), limit: int = Query(default=100, ge=1, le=500),
-    cursor: str | None = None, session: AsyncSession = Depends(get_session),
+    moments_only: bool = False, cursor: str | None = None, session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict:
     try:
         return await recorded_history(
             session, owner_user_id=user.id, start_at=start_at, end_at=end_at,
-            area_id=area_id, event_types=event_types, limit=limit, cursor=cursor,
+            area_id=area_id, event_types=event_types, limit=limit, cursor=cursor, moments_only=moments_only,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

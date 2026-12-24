@@ -1,25 +1,77 @@
 import { useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Inbox as InboxIcon, Loader2, X } from 'lucide-react';
+import { Inbox as InboxIcon, Loader2 } from 'lucide-react';
 import { inboxAPI } from '../services/api';
+import { dueLabel } from '../utils/commitmentDates';
+import { formatDate } from '../utils/dateUtils';
+
+function Comparison({ earlier, proposed, before = 'Current', after = 'Proposed' }) {
+  return <dl className="grid gap-3 sm:grid-cols-2 mt-4">
+    {[[before, earlier], [after, proposed]].map(([label, content], index) => <div key={label}
+      className={`min-w-0 p-4 rounded-xl ${index ? 'bg-teal-50' : 'bg-stone-50'}`}>
+      <dt className="eyebrow">{label}</dt>
+      <dd className="mt-1 text-sm whitespace-pre-wrap text-stone-800">{content}</dd>
+    </div>)}
+  </dl>;
+}
+
+function DecisionContext({ item }) {
+  const data = item.payload || {};
+  if (data.current_quote && data.prior_quote) return <Comparison before="Earlier" after="Later"
+    earlier={data.prior_quote} proposed={data.current_quote} />;
+  const revision = ['commitment_update', 'commitment_revision'].includes(item.kind);
+  const quick = item.source_type === 'quick_intake';
+  if (!revision && !quick) return null;
+  const changes = data.changes || data;
+  const proposed = changes.status === 'cancelled' ? 'Task cancelled by source'
+    : dueLabel({ due_at: changes.due_at ?? data.new_due_at, due_date: changes.due_date });
+  if (quick && !data.existing_commitment_id) return <p className="mt-3 font-medium text-sm">{proposed}</p>;
+  const available = value => value ? formatDate(value, 'MMM d, yyyy · p') : 'No start time';
+  return <>
+    <Comparison earlier={dueLabel({ due_at: data.previous_due_at, due_date: data.previous_due_date })} proposed={proposed} />
+    {data.previous_title && data.previous_title !== changes.title && <Comparison earlier={data.previous_title} proposed={changes.title} />}
+    {'previous_not_before' in data && data.previous_not_before !== changes.not_before &&
+      <Comparison before="Available from" after="New start" earlier={available(data.previous_not_before)} proposed={available(changes.not_before)} />}
+    {'previous_description' in data && data.previous_description !== changes.description &&
+      <Comparison before="Instructions" after="New instructions" earlier={data.previous_description || 'None'} proposed={changes.description || 'None'} />}
+  </>;
+}
 
 export default function Inbox() {
   const client = useQueryClient();
+  const [params] = useSearchParams();
   const [labels, setLabels] = useState({});
-  const [error, setError] = useState('');
-  const { data: items = [], isLoading } = useQuery({ queryKey: ['inbox', 'pending'], queryFn: () => inboxAPI.list('pending'), refetchInterval: 15000 });
+  const selected = params.get('review');
+  const query = useQuery({ queryKey: ['inbox', 'pending'], queryFn: () => inboxAPI.list('pending'), refetchInterval: 15000 });
+  const items = [...(query.data || [])].sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
   const decide = useMutation({
-    mutationFn: ({ item, decision }) => inboxAPI.decide(item.id, decision, item.kind === 'classification' ? { label: labels[item.id] || item.payload?.suggested_label } : {}),
-    onSuccess: () => { setError(''); client.invalidateQueries({ queryKey: ['inbox'] }); client.invalidateQueries({ queryKey: ['captures'] }); client.invalidateQueries({ queryKey: ['current-work'] }); client.invalidateQueries({ queryKey: ['school-workload'] }); },
-    onError: (e) => setError(e.response?.data?.detail || e.message),
+    mutationFn: ({ item, decision }) => inboxAPI.decide(item.id, decision,
+      item.kind === 'classification' ? { label: labels[item.id] || item.payload?.suggested_label } : {}),
+    onSuccess: () => Promise.all(['inbox', 'captures', 'capture-understanding', 'current-work', 'commitment', 'threads',
+      'school-workload', 'school-work', 'school-today'].map(key => client.invalidateQueries({ queryKey: [key] }))),
+    onError: () => query.refetch(),
   });
-  return <div className="max-w-5xl mx-auto space-y-7">
-    <div><p className="text-sm font-semibold uppercase tracking-wider text-blue-600">Corrections and decisions</p><h1 className="text-3xl font-bold">Inbox</h1><p className="text-gray-600 mt-1 whitespace-pre-wrap">LifeLog stays quiet unless uncertainty or a consequential change needs you.</p></div>
-    {error && <p className="bg-red-50 text-red-700 p-3 rounded-lg">{error}</p>}
-    {isLoading ? <Loader2 className="animate-spin" /> : items.length === 0 ? <div className="card text-center text-gray-500"><InboxIcon className="mx-auto mb-3" /><p>You’re all caught up.</p></div> : <div className="space-y-4">{items.map((item) => <article key={item.id} className={`bg-white border rounded-xl p-5 ${item.consequential ? 'border-amber-400' : 'border-gray-200'}`}>
-      <div className="flex justify-between gap-4"><div><div className="flex items-center gap-2"><h2 className="font-semibold text-lg">{item.title}</h2>{item.consequential && <span className="text-xs bg-amber-100 text-amber-800 rounded-full px-2 py-1">Consequential</span>}</div>{item.summary && <p className="text-gray-600 mt-1 whitespace-pre-wrap">{item.summary}</p>}</div><span className="text-xs text-gray-500 whitespace-nowrap">{item.kind.replaceAll('_', ' ')}</span></div>
-      {item.kind === 'classification' && <input className="input-field mt-4" value={labels[item.id] ?? item.payload?.suggested_label ?? ''} onChange={(e) => setLabels({ ...labels, [item.id]: e.target.value })} aria-label="Classification label" />}
-      <div className="flex flex-wrap gap-2 mt-4">{(item.choices?.length ? item.choices : [{ id: 'accept', label: 'Accept' }, { id: 'reject', label: 'Reject' }]).map((choice) => <button key={choice.id} className={choice.id === 'accept' ? 'btn-primary flex items-center gap-2' : 'btn-secondary flex items-center gap-2'} onClick={() => decide.mutate({ item, decision: choice.id })}>{choice.id === 'accept' && <Check size={16} />}{choice.id === 'reject' && <X size={16} />}{choice.label || choice.id}</button>)}</div>
-    </article>)}</div>}
+  return <div className="max-w-3xl mx-auto space-y-6">
+    <header><p className="eyebrow">Decisions</p><h1 className="page-title mt-2">Inbox</h1>
+      <p className="page-description">Check the evidence before changing what LifeLog remembers or tracks.</p>
+    </header>
+    {decide.isError && <p role="alert" className="text-rose-700">{decide.error.response?.data?.detail || 'Couldn’t save your decision. Try again.'}</p>}
+    {decide.isSuccess && <p role="status" className="text-teal-800">Decision saved.</p>}
+    {query.isLoading ? <Loader2 aria-label="Loading decisions" className="animate-spin" /> : query.isError ?
+      <p role="alert" className="memory-card">Couldn’t check for decisions. <button className="underline" onClick={() => query.refetch()}>Try again</button></p>
+      : !items.length ? <div className="memory-card text-center text-stone-600">
+        <InboxIcon className="mx-auto mb-3" /><p>You’re all caught up.</p><Link className="text-teal-800 inline-block mt-4" to="/">Back to today →</Link>
+      </div> : items.map(item => <article key={item.id} className={`memory-card break-words ${item.id === selected ? 'ring-2 ring-teal-700' : ''}`}>
+        <h2 className="section-title">{item.title}</h2>
+        {item.summary && <p className="text-stone-600 mt-2 whitespace-pre-wrap">{item.summary}</p>}
+        <DecisionContext item={item} />
+        {item.capture_id && <Link className="text-sm text-teal-800 underline mt-4 inline-block" to={`/captures/${item.capture_id}`}>Read original</Link>}
+        {item.kind === 'classification' && <input className="input-field mt-4" value={labels[item.id] ?? item.payload?.suggested_label ?? ''}
+          onChange={event => setLabels({ ...labels, [item.id]: event.target.value })} aria-label="Classification label" />}
+        <div className="flex flex-wrap gap-2 mt-5">{(item.choices?.length ? item.choices : [{ id: 'accept', label: 'Accept' }, { id: 'reject', label: 'Reject' }]).map(choice =>
+          <button key={choice.id} className={choice.id === 'accept' ? 'btn-primary' : 'btn-secondary'}
+            disabled={decide.isPending} onClick={() => decide.mutate({ item, decision: choice.id })}>{choice.label || choice.id}</button>)}</div>
+      </article>)}
   </div>;
 }

@@ -133,6 +133,7 @@ struct TodayView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var life: LifeLogExperience
     @State private var inbox = false
+    @State private var selectedSubject: SubjectUpdate?
     private var cards: [MemoryCard] { MemoryCard.merged(captures: life.captures, snapshot: model.snapshot) }
     var body: some View {
         NavigationStack {
@@ -141,7 +142,7 @@ struct TodayView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(Date.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
                             .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                        Text("A little more\nspace for life.").font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
+                        Text("Today").font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
                         ConnectionStatus()
                     }.padding(.top, 8)
                     if model.audio.isRecording { ActiveRecordingCard() }
@@ -152,6 +153,26 @@ struct TodayView: View {
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Button("Connect LifeLog") { model.showingSettings = true }.buttonStyle(.borderedProminent)
                         }.memoryPaper()
+                    }
+                    if life.signedIn {
+                        QuestionConnections(capture: nil).id(life.scopeIdentity)
+                    }
+                    if life.signedIn, let subject = life.returningSubject {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Pick up where you left off").font(.subheadline.weight(.medium)).foregroundStyle(.teal)
+                            Text(subject.title).font(.title2.bold())
+                            if let context = subject.context { Text(context).font(.caption).foregroundStyle(.secondary) }
+                            if let earlier = subject.previous {
+                                Text(earlier.observedAt.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
+                                Text(earlier.quote ?? earlier.statement).foregroundStyle(.secondary).lineLimit(3)
+                            }
+                            Text(subject.observedAt.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
+                            Text(subject.quote ?? subject.statement).lineLimit(5)
+                            if subject.status == "conflicting" { Text("Accounts disagree").foregroundStyle(.orange) }
+                            Button("Ask about this") { selectedSubject = subject }.buttonStyle(.bordered)
+                        }.memoryPaper()
+                    } else if let error = life.failures["Recent memories"] {
+                        ExperienceError(message: error) { Task { await life.refresh() } }
                     }
                     if let title = life.nextAction?["title"].string {
                         VStack(alignment: .leading, spacing: 10) {
@@ -222,6 +243,9 @@ struct TodayView: View {
                     }
                 }
                 .refreshable { await life.refresh(); await model.refreshSnapshot(); await model.syncEngine.syncNow() }
+                .sheet(item: $selectedSubject) { subject in
+                    AssistantView(anchor: subject).presentationDragIndicator(.visible)
+                }
                 .sheet(isPresented: $inbox) { InboxView() }
                 .overlay { if life.isRefreshing && cards.isEmpty && life.work.isEmpty { ProgressView().allowsHitTesting(false) } }
         }
@@ -256,6 +280,37 @@ struct MemoryCardRow: View {
             }
             Spacer(minLength: 0); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
         }.contentShape(Rectangle())
+    }
+}
+
+private struct KeptAnswers: View {
+    @EnvironmentObject private var life: LifeLogExperience
+    @State private var answers: [QuestionMatch] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !answers.isEmpty {
+                Text("Answers you kept").font(.headline)
+                ForEach(answers) { answer in
+                    NavigationLink {
+                        SavedMemoryView(item: MemoryCard(id: "server:\(answer.questionID)", title: "Question",
+                            text: nil, kind: "note", date: answer.askedAt, stage: .uploaded,
+                            serverID: answer.questionID, artifact: nil))
+                    } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(answer.question).font(.subheadline.weight(.medium))
+                            Text("“\(answer.quote)”").font(.system(.body, design: .serif)).lineLimit(2)
+                            if answer.kind == "calendar" {
+                                Text("Scheduled · \(answer.occurredAt.formatted())").font(.caption)
+                            }
+                        }.memoryPaper()
+                    }.buttonStyle(.plain)
+                }
+            }
+        }.task(id: life.lastRefreshed) {
+            let page = try? await life.api.questionMatches(kept: true)
+            if !Task.isCancelled { answers = page?.items ?? [] }
+        }
     }
 }
 
@@ -296,6 +351,7 @@ struct MemoriesView: View {
                             Text("Saved").tag("Saved"); Text("Timeline").tag("Timeline")
                         }.pickerStyle(.segmented)
                         if mode == "Saved" {
+                            if life.signedIn { KeptAnswers().id(life.scopeIdentity + life.questionRevision.uuidString) }
                             if let error = life.failures["Saved captures"] { ExperienceError(message: error) { Task { await life.refresh() } } }
                             Text("Photos, recordings, notes and files, together. Status tells you what is saved and what has been processed.")
                                 .font(.subheadline).foregroundStyle(.secondary)
@@ -511,18 +567,35 @@ struct CommitmentDetailView: View {
                         confirmation = true
                     }.buttonStyle(.bordered).disabled(saving)
                 }
+                if commitment.canKeepAsMemory == true {
+                    Button("Keep as memory only") {
+                        outcome = "memory"
+                        confirmation = true
+                    }.disabled(saving)
+                }
                 if saving { ProgressView("Saving your update…") }
             }.padding(20)
         }.background(LifeLogStyle.canvas).lifeLogPage("Commitment")
             .confirmationDialog("Update this commitment?", isPresented: $confirmation, titleVisibility: .visible) {
-                Button(outcome == "finished" ? "Mark work finished" : "Confirm \(outcome ?? "outcome")") { Task { await save() } }
-            } message: { Text("This records your confirmation. LifeLog won't send or submit anything for you.") }
+                if outcome == "memory" {
+                    Button("Remove task and pending reminders") { Task { await save() } }
+                } else {
+                    Button(outcome == "finished" ? "Mark work finished" : "Confirm \(outcome ?? "outcome")") { Task { await save() } }
+                }
+            } message: {
+                Text(outcome == "memory" ? "Your original stays in LifeLog." : "This records your confirmation. LifeLog won't send or submit anything for you.")
+            }
     }
     private func save() async {
         guard let outcome else { return }
         saving = true; error = nil
         defer { saving = false }
-        do { try await life.api.recordOutcome(commitment.id, state: outcome); await life.refresh(); dismiss() }
+        do {
+            if outcome == "memory" { try await life.api.keepMemory(commitment.id) }
+            else { try await life.api.recordOutcome(commitment.id, state: outcome) }
+            await life.refresh()
+            dismiss()
+        }
         catch { self.error = error.localizedDescription }
     }
 }
@@ -549,7 +622,11 @@ struct InboxView: View {
                     Section {
                         Text(item.title).font(.headline)
                         if let summary = item.summary { Text(summary).font(.subheadline).foregroundStyle(.secondary) }
-                        ForEach(item.choices, id: \.id) { value in
+                        if let context = item.decisionContext { Text(context).font(.subheadline) }
+                        ForEach(item.choices.isEmpty && item.kind == "commitment_revision" ? [
+                            SchoolReviewChoice(id: "accept", label: "Use the new details"),
+                            SchoolReviewChoice(id: "reject", label: "Keep current"),
+                        ] : item.choices, id: \.id) { value in
                             Button(value.label) { pendingItem = item; choice = value; confirm = true }.disabled(saving)
                         }
                     }
@@ -558,7 +635,7 @@ struct InboxView: View {
                 .refreshable { await life.refresh() }
                 .confirmationDialog(choice?.label ?? "Review change", isPresented: $confirm, titleVisibility: .visible) {
                     Button(choice?.label ?? "Confirm") { Task { await decide() } }
-                } message: { Text(pendingItem?.summary ?? pendingItem?.title ?? "Confirm this change to saved understanding.") }
+                } message: { Text(pendingItem?.decisionContext ?? pendingItem?.summary ?? pendingItem?.title ?? "Confirm this change to saved understanding.") }
         }
     }
     private func decide() async {

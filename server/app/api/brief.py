@@ -1,0 +1,90 @@
+import uuid
+from datetime import UTC, datetime
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from app.core.database import get_session
+from app.core.dependencies import get_current_user
+from app.core.rate_limit import limiter
+from app.models.auth import User
+from app.models.brief import BriefGrant
+from app.services import brief
+
+router = APIRouter()
+bearer = HTTPBearer(auto_error=False, scheme_name="WakeBrief")
+NO_STORE = {"Cache-Control": "private, no-store"}
+
+
+class GrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    area_id: uuid.UUID
+    question_id: uuid.UUID
+
+
+class GrantInfo(GrantRequest):
+    id: uuid.UUID
+    expires_at: datetime
+
+
+class IssuedGrant(GrantInfo):
+    token: str
+
+
+def _info(grant: BriefGrant) -> GrantInfo:
+    return GrantInfo(id=grant.id, area_id=grant.area_id, question_id=grant.question_id,
+                     expires_at=grant.expires_at.replace(tzinfo=UTC))
+
+
+@router.post("/brief/grants", status_code=201)
+@limiter.limit("20/minute")
+async def issue_grant(
+    request: Request, response: Response, body: GrantRequest,
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> IssuedGrant:
+    issued = await brief.issue(session, owner=user.id, area=body.area_id, question=body.question_id)
+    if issued is None:
+        raise HTTPException(status_code=404, detail="No shareable question note in this area")
+    grant, token = issued
+    response.headers.update(NO_STORE)
+    return IssuedGrant(**_info(grant).model_dump(), token=token)
+
+
+@router.get("/brief/grants")
+async def list_grants(
+    response: Response, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> list[GrantInfo]:
+    response.headers.update(NO_STORE)
+    grants = await session.scalars(select(BriefGrant).where(
+        BriefGrant.owner_user_id == user.id, BriefGrant.expires_at > datetime.now(UTC).replace(tzinfo=None),
+    ).order_by(BriefGrant.created_at.desc()))
+    return [_info(grant) for grant in grants]
+
+
+@router.delete("/brief/grants/{grant_id}", status_code=204)
+async def revoke_grant(
+    grant_id: uuid.UUID, session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> None:
+    grant = await session.get(BriefGrant, grant_id)
+    if grant is None or grant.owner_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Grant not found")
+    await session.delete(grant)
+    await session.commit()
+
+
+@router.get("/brief", response_model=brief.WakeBrief)
+@limiter.limit("60/minute")
+async def wake_brief(
+    request: Request, moment: Literal["wake"], credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    grant = await brief.authenticate(session, credentials.credentials if credentials else None)
+    if not grant:
+        raise HTTPException(status_code=401, detail="Invalid or expired brief grant",
+                            headers={**NO_STORE, "WWW-Authenticate": "Bearer"})
+    result = await brief.compile_wake(session, grant)
+    return Response(result.model_dump_json(), media_type="application/json", headers=NO_STORE)

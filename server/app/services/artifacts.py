@@ -664,7 +664,7 @@ async def classify_artifact(
         "needs_review": confidence < 0.7,
     }
     if capture is not None:
-        capture.classification = result
+        capture.classification = {**capture.classification, **result}
         capture.updated_at = _utcnow()
         session.add(capture)
         if result["needs_review"] and capture.user_id is not None:

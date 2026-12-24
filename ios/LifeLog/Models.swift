@@ -457,6 +457,39 @@ struct SchoolReviewItem: Identifiable, Codable, Sendable, Hashable {
     let priority: String
     let status: String
     let choices: [SchoolReviewChoice]
+    let payload: ReviewEvidence?
+
+    var decisionContext: String? {
+        guard let payload else { return nil }
+        if let earlier = payload.prior_quote, let later = payload.current_quote {
+            return "Earlier\n“\(earlier)”\n\nLater\n“\(later)”"
+        }
+        guard kind == "commitment_update" || kind == "commitment_revision" || payload.existing_commitment_id != nil
+        else { return nil }
+        let before = payload.previous_due_at.flatMap(LifeLogDates.parse)?
+            .formatted(date: .abbreviated, time: .shortened) ?? payload.previous_due_date ?? "No deadline"
+        let after = (payload.changes?.due_at ?? payload.new_due_at ?? payload.due_at).flatMap(LifeLogDates.parse)?
+            .formatted(date: .abbreviated, time: .shortened) ?? payload.due_date ?? "No deadline"
+        var lines = ["Current · \(before)", payload.changes?.status == "cancelled" ? "Proposed cancellation" : "Proposed · \(after)"]
+        if let changes = payload.changes {
+            if let title = payload.previous_title, title != changes.title { lines.append("Previously · \(title)") }
+            if changes.description != payload.previous_description {
+                lines.append("Earlier instructions\n\(payload.previous_description ?? "None")")
+                lines.append("New instructions\n\(changes.description ?? "None")")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct ReviewEvidence: Codable, Hashable, Sendable {
+    struct Changes: Codable, Hashable, Sendable {
+        let title, description, due_at, status: String?
+    }
+    let prior_quote, current_quote: String?
+    let previous_due_at, previous_due_date, previous_title, previous_description: String?
+    let existing_commitment_id, new_due_at, due_at, due_date: String?
+    let changes: Changes?
 }
 
 struct SchoolReviewChoice: Codable, Sendable, Hashable {

@@ -205,6 +205,67 @@ struct LifeAreaLens: Decodable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey { case id, slug, name, description; case isActive = "is_active" }
 }
 
+struct QuestionMatches: Decodable, Sendable {
+    let items: [QuestionMatch]
+    let openQuestion: String?
+    let previous: QuestionMatch?
+    enum CodingKeys: String, CodingKey {
+        case items, previous
+        case openQuestion = "open_question"
+    }
+}
+
+enum MatchChoice: String, Encodable, Sendable { case keep, dismiss, undo }
+
+struct QuestionMatch: Decodable, Identifiable, Sendable {
+    let token: String
+    var id: String { token }
+    let questionID: UUID
+    let question: String
+    let askedAt: Date
+    let kind: String
+    let sourceID: UUID
+    let captureID: UUID?
+    let occurredAt: Date
+    let quote: String
+    let page: Int?
+    let seconds: Double?
+    let choice: String?
+    enum CodingKeys: String, CodingKey {
+        case token, question, kind, quote, page, seconds, choice
+        case questionID = "question_id", askedAt = "asked_at", sourceID = "source_id"
+        case captureID = "capture_id", occurredAt = "occurred_at"
+    }
+}
+
+struct RecentSubjects: Decodable, Sendable {
+    let items: [SubjectUpdate]
+}
+
+struct SubjectUpdate: Decodable, Sendable, Identifiable {
+    struct Earlier: Decodable, Sendable {
+        let statement: String
+        let quote: String?
+        let observedAt: Date
+        enum CodingKeys: String, CodingKey {
+            case statement, quote
+            case observedAt = "observed_at"
+        }
+    }
+    let id: UUID
+    let title: String
+    let context: String?
+    let statement: String
+    let quote: String?
+    let observedAt: Date
+    let status: String
+    let previous: Earlier?
+    enum CodingKeys: String, CodingKey {
+        case title, context, statement, quote, status, previous
+        case id = "claim_id", observedAt = "observed_at"
+    }
+}
+
 struct WorkOverview: Decodable, Sendable {
     let items: [LifeCommitment]
     let nextAction: WireValue?
@@ -220,12 +281,14 @@ struct LifeCommitment: Decodable, Identifiable, Sendable {
     let deadlineTimezone: String?
     let isOverdue: Bool
     let blockers: [String]
+    let canKeepAsMemory: Bool?
     let sourceCaptureIDs: [UUID]
     let fulfillmentAction: String?
     let fulfillmentPending: Bool
     enum CodingKeys: String, CodingKey {
         case id, title, status, blockers
         case dueAt = "due_at", dueDate = "due_date", deadlineTimezone = "deadline_timezone", isOverdue = "is_overdue"
+        case canKeepAsMemory = "can_keep_as_memory"
         case sourceCaptureIDs = "source_capture_ids", fulfillmentAction = "fulfillment_action", fulfillmentPending = "fulfillment_pending"
     }
     var deadline: String {

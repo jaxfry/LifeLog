@@ -51,14 +51,77 @@ struct APIExperienceTests {
         assertEqual(values[0].stage, .processing)
     }
 
+    @Test func test_questionLinksPairOriginalsAndSendOnlyTheDecision() async throws {
+        let question = UUID(), answer = UUID()
+        let (configuration, session) = makeClient { request in
+            assertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-account-token")
+            if request.httpMethod == "GET" {
+                assertEqual(request.url?.path, "/api/v1/experience/question-links")
+                assertEqual(request.url?.query, "capture_id=\(answer)")
+                return (200, Data("""
+                {"items":[{"token":"proof","kind":"note","question_id":"\(question)","source_id":"\(answer)",
+                "capture_id":"\(answer)","question":"Where is the spare key?","quote":"Spare key in the tin.",
+                "asked_at":"2026-04-02T12:00:00","occurred_at":"2026-10-01T14:10:00.000123"}]}
+                """.utf8))
+            }
+            assertEqual(request.httpMethod, "POST")
+            assertEqual(request.url?.path, "/api/v1/experience/question-links/\(question)")
+            let body = try JSONDecoder().decode([String: String].self, from: try bodyData(request))
+            assertEqual(body, ["kind": "note", "source_id": answer.uuidString, "token": "proof", "choice": "keep"])
+            return (200, Data("{}".utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let client = LifeLogAPI(configuration: configuration, session: session)
+        let page = try await client.questionMatches(capture: answer)
+        let link = try require(page.items.first)
+        assertEqual(link.captureID, answer)
+        assertEqual(link.questionID, question)
+        try await client.decideMatch(link, choice: .keep)
+    }
+
+    @Test func test_resumeAndCorrectUsingSharedEvidence() async throws {
+        let id = UUID()
+        let (configuration, session) = makeClient { request in
+            if request.url?.path == "/api/v1/experience/threads" {
+                assertEqual(request.url?.query, "highlights=true")
+                return (200, Data("""
+                    {"items":[{"claim_id":"\(id)","title":"Balcony","statement":"Half done","quote":"Halfway.",
+                    "observed_at":"2026-10-23T14:30:00","status":"supported",
+                    "previous":{"statement":"Sketch planned","observed_at":"2026-04-04T16:00:00"}}]}
+                    """.utf8))
+            }
+            assertEqual(request.httpMethod, "POST")
+            assertEqual(request.url?.path, "/api/v1/commitments/\(id)/keep-memory")
+            return (200, Data("{}".utf8))
+        }
+        defer { session.invalidateAndCancel() }
+        let client = LifeLogAPI(configuration: configuration, session: session)
+        let subjects = try await client.recentSubjects()
+        assertEqual(subjects.first?.id, id)
+        assertEqual(subjects.first?.previous?.statement, "Sketch planned")
+        try await client.keepMemory(id)
+    }
+
+    @Test func test_dateChangeDisplaysBothCalendarDates() throws {
+        let data = Data("""
+            {"id":"\(UUID())","kind":"proposed_action","title":"Renew passport",
+             "consequential":true,"priority":"normal","status":"pending","choices":[],
+             "payload":{"existing_commitment_id":"\(UUID())","previous_due_date":"2026-10-12","due_date":"2026-10-16"}}
+            """.utf8)
+        let item = try LifeLogDates.decoder.decode(SchoolReviewItem.self, from: data)
+        assertEqual(item.decisionContext, "Current · 2026-10-12\nProposed · 2026-10-16")
+    }
+
     @Test func test_askSendsStableRetryIdentityAndExplicitMemoryPrivacy() async throws {
         let conversation = UUID(); let area = UUID()
+        let anchor = UUID()
         let (configuration, session) = makeClient { request in
             assertEqual(request.url?.path, "/api/v1/ai/chat")
             let body = try require(try JSONSerialization.jsonObject(with: bodyData(request)) as? [String: Any])
             assertEqual(body["request_id"] as? String, "retry-keeps-this-id")
             assertEqual(body["conversation_id"] as? String, conversation.uuidString)
             assertEqual(body["life_area_id"] as? String, area.uuidString)
+            assertEqual(body["anchor_id"] as? String, anchor.uuidString)
             assertEqual(body["memory_mode"] as? String, "private")
             assertNil(body["history"])
             return (200, Data("{\"response\":\"The deadline is still unknown [S1].\",\"citations\":[{\"id\":\"S1\",\"content\":\"Friday or Monday?\"}],\"conversation_id\":\"\(conversation)\"}".utf8))
@@ -66,7 +129,7 @@ struct APIExperienceTests {
         defer { session.invalidateAndCancel() }
         let client = LifeLogAPI(configuration: configuration, session: session)
         for _ in 0..<2 {
-            let reply = try await client.ask("When is it due?", conversation: conversation, area: area, requestID: "retry-keeps-this-id", memoryMode: "private")
+            let reply = try await client.ask("When is it due?", conversation: conversation, area: area, requestID: "retry-keeps-this-id", memoryMode: "private", anchorID: anchor)
             assertEqual(reply.conversationID, conversation)
             assertEqual(reply.citations[0]["id"].string, "S1")
         }

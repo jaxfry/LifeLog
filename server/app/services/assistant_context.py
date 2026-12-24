@@ -1,6 +1,5 @@
 """Persistent continuity is separate from source evidence and accepted facts."""
 
-import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -20,27 +19,6 @@ from app.services.retrieval import upsert_search_document
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
-
-
-async def resolve_declaration_key(
-    session: AsyncSession, owner: uuid.UUID, kind: str, content: str, fallback: str,
-) -> str:
-    """Resolve explicit corrections only when their subject uniquely matches.
-
-    Unknown or ambiguous subjects remain distinct evidence; the reader/review
-    path can resolve them rather than guessing which unrelated goal changed.
-    """
-    if not re.match(r"^(?:actually\b|i now\b|my goal is now\b)", content, re.I):
-        return fallback
-    ignored = {"i", "my", "is", "am", "the", "a", "an", "in", "at", "to", "for", "now",
-               "actually", "prefer", "goal", "decided", "morning", "evening", "night", "afternoon"}
-    def subject(value: str) -> set[str]:
-        return set(re.findall(r"[a-z]+", value.casefold())) - ignored
-    current = await current_user_context(session, owner, kind=kind, limit=100, enforce_policy=True)
-    tokens = subject(content)
-    matches = [record for record in current if tokens and subject(record.content) and
-               len(tokens & subject(record.content)) / max(len(tokens | subject(record.content)), 1) >= 0.6]
-    return matches[0].key if len(matches) == 1 else fallback
 
 
 async def current_user_context(
@@ -183,7 +161,8 @@ async def conversation_history(
 async def begin_turn(
     session: AsyncSession, *, owner_user_id: uuid.UUID, area_id: uuid.UUID | None,
     conversation_id: uuid.UUID | None, request_id: str, message: str,
-    timezone: str = "UTC", memory_mode: str = "contribute",
+    timezone: str = "UTC", memory_mode: str = "contribute", anchor_id: uuid.UUID | None = None,
+    anchor_type: str = "memory_claim",
 ) -> tuple[Conversation, ConversationTurn, dict | None]:
     if area_id is not None and await get_owned_area(session, area_id, owner_user_id) is None:
         raise ValueError("Unknown Life Area")
@@ -216,8 +195,12 @@ async def begin_turn(
         ConversationTurn.conversation_id == conversation.id, ConversationTurn.request_id == request_id,
         ConversationTurn.role == "user",
     ))).scalars().first()
+    attempt = {"attempt_token": uuid.uuid4().hex, "started_at": _now().isoformat(),
+               "anchor_id": str(anchor_id) if anchor_id else None, "anchor_type": anchor_type if anchor_id else None}
     if existing:
-        if existing.content != message:
+        if existing.content != message or any(
+            existing.result.get(key) != attempt[key] for key in ("anchor_id", "anchor_type")
+        ):
             raise ValueError("request_id already belongs to another message")
         if existing.status == "pending":
             started = (existing.result or {}).get("started_at")
@@ -232,14 +215,26 @@ async def begin_turn(
             ConversationTurn.role == "assistant", ConversationTurn.status == "completed",
         ))).scalars().first()
         if response:
+            if response.retracted_at is not None:
+                raise ValueError("This answer was withdrawn because its evidence changed")
+            if anchor_id:
+                from app.services.context import target_visible
+
+                for citation in response.result.get("citations", []):
+                    kind, identifier = citation.get("source_type"), citation.get("source_id")
+                    if kind and identifier and not await target_visible(
+                        session, user_id=owner_user_id, target_type=kind,
+                        target_id=uuid.UUID(str(identifier)), area_id=area_id,
+                    ):
+                        raise ValueError("This answer is no longer available in this scope")
             return conversation, existing, response.result
         existing.status = "pending"
-        existing.result = {"attempt_token": uuid.uuid4().hex, "started_at": _now().isoformat()}
+        existing.result = attempt
         session.add(existing)
         return conversation, existing, None
     turn = ConversationTurn(conversation_id=conversation.id, request_id=request_id,
                             role="user", content=message, status="pending",
-                            result={"attempt_token": uuid.uuid4().hex, "started_at": _now().isoformat()})
+                            result=attempt)
     session.add(turn)
     await session.flush()
     return conversation, turn, None

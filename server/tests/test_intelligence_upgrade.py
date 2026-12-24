@@ -440,7 +440,7 @@ async def test_accepting_new_conflicting_deadline_updates_commitment_only_after_
 @pytest.mark.asyncio
 @pytest.mark.unit
 async def test_query_plan_uses_deterministic_aggregate_for_longitudinal_question():
-    plan = plan_query("How has my sleep changed over the past month?")
+    plan = plan_query([QueryIntent.AGGREGATE, QueryIntent.TEMPORAL, QueryIntent.LONGITUDINAL])
     assert QueryIntent.AGGREGATE in plan.intents
     assert QueryIntent.TEMPORAL in plan.intents
     assert plan.needs_deterministic_computation is True

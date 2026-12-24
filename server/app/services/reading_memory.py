@@ -9,7 +9,7 @@ keeps the interpretation; the claim layer owns shared knowledge and history.
 import hashlib
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,66 +25,6 @@ from app.services.ontology import ontology_registry
 
 READING_EXTRACTOR = "core.note_reader"
 READING_EXTRACTION_VERSION = 6
-
-_STOPWORDS = {
-    "a",
-    "about",
-    "actually",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "been",
-    "being",
-    "but",
-    "by",
-    "did",
-    "do",
-    "does",
-    "due",
-    "for",
-    "from",
-    "had",
-    "has",
-    "have",
-    "he",
-    "her",
-    "him",
-    "his",
-    "i",
-    "in",
-    "is",
-    "it",
-    "its",
-    "me",
-    "my",
-    "need",
-    "needs",
-    "not",
-    "of",
-    "on",
-    "or",
-    "she",
-    "should",
-    "that",
-    "the",
-    "their",
-    "them",
-    "they",
-    "this",
-    "to",
-    "today",
-    "tomorrow",
-    "want",
-    "wanted",
-    "was",
-    "we",
-    "were",
-    "with",
-    "you",
-}
 
 
 async def persist_reading_claims(
@@ -110,7 +50,6 @@ async def persist_reading_claims(
         time_expression = observation.get("time_expression")
         from app.services.date_phrases import (
             deadline_phrase_is_negated,
-            find_deadline_phrase,
             resolve_obligation_deadline,
         )
 
@@ -118,15 +57,8 @@ async def persist_reading_claims(
             # "I haven't done anything on it yet today" is progress commentary,
             # not a deadline. A negated mention must not become a due date.
             time_expression = None
-        if not time_expression:
-            detected = find_deadline_phrase(quote)
-            if detected is not None:
-                time_expression, start, end = detected
-                observation = {
-                    **observation,
-                    "time_expression_source": "deterministic",
-                    "deadline_quote": quote[start:end],
-                }
+        if not time_expression and (observation.get("action") or {}).get("due_expression"):
+            time_expression = observation["action"]["due_expression"]
         if time_expression:
             instant, day, precision = resolve_obligation_deadline(
                 time_expression, observed_at=observed_at, timezone_name=timezone_name,
@@ -210,8 +142,8 @@ async def link_reading_claims_to_commitment(
 ) -> int:
     """Attach an already-created reading claim to the canonical obligation.
 
-    Fast intake and the general reader share commitment identity. Either path
-    can create the obligation; the other must converge on the same row.
+    Older pending intake decisions can still be approved after the reader
+    has already attached claims to the original.
     """
     if commitment.owner_user_id is None:
         return 0
@@ -269,8 +201,8 @@ async def link_reading_claims_to_user_context(
             continue
         if _context_kind(claim.data.get("observation_kind")) != context.kind:
             continue
-        hint = str(claim.data.get("statement") or claim.data.get("quote") or "")
-        if _commitment_similarity(hint, context.content) < 0.6:
+        if (claim.data.get("capture_id") != str(context.source_capture_id)
+                or claim.data.get("quote") != context.content):
             continue
         await _link_claim_to_user_context(session, claim, context)
         linked += 1
@@ -348,6 +280,8 @@ async def _claim_for_observation(
         "attribution": observation.get("attribution"),
         "consequence": observation.get("consequence"),
         "requires_review": observation.get("requires_review"),
+        "preferred_block_minutes": observation.get("preferred_block_minutes"),
+        "worth_revisiting": observation.get("worth_revisiting", False),
         "time_expression": observation.get("time_expression"),
         "resolved_date": observation.get("resolved_date"), "resolved_time": observation.get("resolved_time"),
         "time_precision": observation.get("time_precision"),
@@ -385,7 +319,7 @@ async def _claim_for_observation(
             owner_user_id=reading.owner_user_id,
             span_id=subject_span.id,
             surface_text=subject["name"],
-            normalized_text=" ".join(re.findall(r"[a-z0-9]+", subject["name"].casefold())),
+            normalized_text=" ".join(re.findall(r"\w+", subject["name"].casefold())),
             entity_type=entity_type,
             attributes={"context": subject.get("context"), "quote": subject["quote"],
                         "reading_id": str(reading.id), "ontology_type_known": known_type,
@@ -483,6 +417,7 @@ async def _claim_for_observation(
         allow_projection
         and (claim.conclusion_confidence or 0.0) >= 0.8
         and kind == "commitment"
+        and not observation.get("action")
         and related_claim is None
     ):
         commitment = await _find_commitment(session, reading.owner_user_id, observation, None)
@@ -494,7 +429,7 @@ async def _claim_for_observation(
         and kind == "classification"
         and observation.get("relation") in {"unrelated", "supports", "duplicates"}
     ):
-        context = await _find_user_context(session, reading.owner_user_id, observation)
+        context = await _find_user_context(session, reading, observation)
         if context is not None:
             await _link_claim_to_user_context(session, claim, context)
 
@@ -701,36 +636,21 @@ async def _link_claim_to_commitment(
 
 
 async def _find_user_context(
-    session: AsyncSession,
-    owner_user_id: uuid.UUID,
-    observation: dict[str, Any],
+    session: AsyncSession, reading: MemoryReading, observation: dict[str, Any],
 ) -> Any | None:
-    kind = _context_kind(observation.get("kind"))
-    if kind is None:
-        return None
+    """Only the exact declaration supports an existing profile revision."""
     from app.models.assistant_context import UserContext
 
-    contexts = (
-        await session.execute(
-            select(UserContext)
-            .where(
-                UserContext.owner_user_id == owner_user_id,
-                UserContext.kind == kind,
-                UserContext.is_current == True,
-                UserContext.withdrawn_at.is_(None),
-            )
-            .order_by(UserContext.observed_at.desc())
-            .limit(100)
-        )
-    ).scalars().all()
-    hint = str(observation.get("statement") or observation.get("quote") or "")
-    best: Any | None = None
-    best_score = 0.0
-    for context in contexts:
-        score = _commitment_similarity(hint, context.content)
-        if score > best_score:
-            best, best_score = context, score
-    return best if best_score >= 0.6 else None
+    kind = _context_kind(observation.get("kind"))
+    if not kind or not reading.capture_id:
+        return None
+    return await session.scalar(select(UserContext).where(
+        UserContext.owner_user_id == reading.owner_user_id,
+        UserContext.source_capture_id == reading.capture_id,
+        UserContext.content == observation.get("quote"),
+        UserContext.kind == kind, UserContext.is_current == True,
+        UserContext.withdrawn_at.is_(None),
+    ))
 
 
 async def _link_claim_to_user_context(
@@ -903,11 +823,7 @@ def _infer_gap_subjects(observations: list[dict[str, Any]]) -> None:
 
 
 def _tokens(value: str) -> set[str]:
-    return {
-        token
-        for token in re.findall(r"[a-z0-9]+", value.casefold())
-        if len(token) >= 3 and token not in _STOPWORDS
-    }
+    return set(re.findall(r"\w+", value.casefold()))
 
 
 def _slug(value: str) -> str:
@@ -924,6 +840,65 @@ def _hash_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+async def remember_declaration(
+    session: AsyncSession, claim: MemoryClaim, *, prior_claim: MemoryClaim | None = None,
+) -> bool:
+    """Version only direct, grounded declarations. Corrections must cite their predecessor."""
+    from app.models.assistant_context import UserContext
+    from app.models.captures import Capture
+    from app.models.planning import PlanningProfile
+    from app.services.assistant_context import declare_user_context
+    from app.services.commitments import action_policy
+    from app.services.context import capture_processable, target_visible
+    from app.services.intake import _utcnow
+
+    data = claim.data
+    kind = _context_kind(data.get("observation_kind"))
+    if (not kind or data.get("source_type") != "capture" or not data.get("capture_id")
+            or not data.get("projection_allowed") or data.get("requires_review")
+            or claim.modality != "asserted" or data.get("attribution") or claim.polarity != "positive"
+            or claim.authority_class != "direct_user" or not data.get("grounding_exact")
+            or claim_conclusion_confidence(claim) < 0.8 or not data.get("quote")):
+        return False
+    capture = await session.get(Capture, uuid.UUID(data["capture_id"]))
+    if (not capture or capture.user_id != claim.owner_user_id or not capture_processable(capture)
+            or capture.captured_at < _utcnow() - timedelta(days=90)
+            or await action_policy(session, capture.user_id) != "automatic"
+            or not await target_visible(session, user_id=capture.user_id, area_id=None,
+                                        target_type="capture", target_id=capture.id)):
+        return False
+    quote = data["quote"]
+    minutes = data.get("preferred_block_minutes") if kind == "preference" else None
+    if minutes and str(minutes) not in re.findall(r"\d+", quote):
+        minutes = None
+    key = "study_block_minutes" if minutes else hashlib.sha256(quote.encode()).hexdigest()[:24]
+    if prior_claim:
+        prior = await session.get(UserContext, prior_claim.canonical_target_id)
+        if (not prior or prior.owner_user_id != capture.user_id or prior.kind != kind
+                or prior.area_id is not None or prior.visibility != "global" or not prior.is_current
+                or prior_claim.invalidated_at or prior.observed_at >= capture.captured_at
+                or str(prior.source_capture_id) != prior_claim.data.get("capture_id")
+                or not await target_visible(session, user_id=capture.user_id, area_id=None,
+                                            target_type="capture", target_id=prior.source_capture_id)):
+            return False
+        key = prior.key
+    record = await declare_user_context(
+        session, owner_user_id=capture.user_id, kind=kind, key=key, content=quote,
+        source_capture_id=capture.id, observed_at=capture.captured_at,
+    )
+    await _link_claim_to_user_context(session, claim, record)
+    if record.is_current and minutes:
+        profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == capture.user_id))
+        profile = profile or PlanningProfile(owner_user_id=capture.user_id, timezone=capture.timezone or "UTC")
+        profile.data = {**profile.data, "block_preference_context_id": str(record.id),
+                        "block_preference_baseline": profile.data.get(
+                            "block_preference_baseline", profile.preferred_block_minutes)}
+        profile.preferred_block_minutes = [minutes]
+        profile.updated_at = _utcnow()
+        session.add(profile)
+    return True
+
+
 async def reconcile_reading_actions(
     session: AsyncSession, *, reading: MemoryReading, capture: Any, approved: bool = False,
 ) -> dict[str, Any]:
@@ -937,7 +912,8 @@ async def reconcile_reading_actions(
     if (not capture_processable(capture)
             or not await lineage_permits(session, capture.user_id, "capture", capture.id, None, processing=True)
             or reading.is_superseded
-            or reading.source_type != "capture" or reading.owner_user_id != capture.user_id):
+            or reading.source_type != "capture" or reading.capture_id != capture.id
+            or reading.owner_user_id != capture.user_id):
         return {"status": "skipped", "commitment_ids": []}
     from app.services.commitments import action_policy
 
@@ -956,45 +932,26 @@ async def reconcile_reading_actions(
     linked = []
     observations = [dict(item) for item in reading.observations]
     for index, observation in enumerate(observations):
+        if (observation.get("modality") not in {"asserted", "requested", "planned"}
+                or observation.get("attribution") or observation.get("polarity") == "negative"
+                or observation.get("authority_class") != "direct_user"
+                or not observation.get("grounding_exact")
+                or _conclusion_confidence(observation) < 0.8):
+            continue
+        if not observation.get("claim_id"):
+            continue
+        claim = await session.get(MemoryClaim, uuid.UUID(observation["claim_id"]))
+        if claim is None or claim.invalidated_at or claim.reconciliation_status not in {"accepted", "corroborating"}:
+            continue
+        if observation.get("kind") in {"preference", "decision", "goal"}:
+            if not claim.data.get("correction_applied"):
+                await remember_declaration(session, claim)
+            continue
         action = observation.get("action")
         if not action or action.get("intent") not in {"obligation", "completed"}:
             continue
         if (observation.get("kind") in {"event", "idea", "question", "plan"}
                 and action.get("intent") != "completed"):
-            continue
-        quote = str(observation.get("quote") or "")
-        if action.get("intent") == "obligation" and not action.get("due_expression"):
-            # The reader sometimes omits a phrase it did read. Recover only a
-            # grounded, non-negated deadline from the same quote.
-            from app.services.date_phrases import find_deadline_phrase
-
-            detected = find_deadline_phrase(quote)
-            if detected is not None:
-                phrase, start, end = detected
-                action = {
-                    **action,
-                    "due_expression": phrase,
-                    "deadline_quote": quote[start:end],
-                    "deadline_source": "deterministic",
-                }
-            elif observation.get("time_expression"):
-                action = {
-                    **action,
-                    "due_expression": observation["time_expression"],
-                    "deadline_quote": quote,
-                    "deadline_source": "reading_observation",
-                }
-            if action.get("due_expression"):
-                observation = {**observation, "action": action}
-                observations[index] = observation
-        if (observation.get("modality") not in {"asserted", "requested", "planned"}
-                or observation.get("polarity") == "negative"
-                or observation.get("authority_class") != "direct_user"
-                or not observation.get("grounding_exact")
-                or _conclusion_confidence(observation) < 0.8):
-            continue
-        claim = await session.get(MemoryClaim, uuid.UUID(observation["claim_id"]))
-        if claim is None or claim.invalidated_at or claim.reconciliation_status not in {"accepted", "corroborating"}:
             continue
         record = await reconcile_reading_commitment(
             session, capture=capture, reading=reading, claim=claim, proposal=action,
@@ -1012,13 +969,16 @@ async def reconcile_reading_actions(
             )
             await capture_hooks.attach_task(session, capture, record, context)
     reading.observations = observations
-    review_required = False
+    review_ids = set()
     for observation in observations:
         if observation.get("claim_id"):
             claim = await session.get(MemoryClaim, uuid.UUID(observation["claim_id"]))
-            review_required = review_required or bool(claim and claim.data.get("action_review_id"))
-    result = {"status": "completed", "commitment_ids": sorted(set(linked)),
-              "review_required": review_required and not approved}
+            if claim and claim.data.get("action_review_id") and not approved:
+                review_ids.add(claim.data["action_review_id"])
+    unmatched = any((item.get("action") or {}).get("intent") == "completed"
+                    and not item.get("commitment_id") for item in observations)
+    result = {"status": "completed", "commitment_ids": sorted(set(linked)), "completion_unmatched": unmatched,
+              "review_required": bool(review_ids), "review_ids": sorted(review_ids)}
     if linked and (approved or reading.coverage.get("actions", {}).get("status") != "completed"):
         from app.services.planning import regenerate_current_plan
 

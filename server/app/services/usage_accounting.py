@@ -6,6 +6,7 @@ when validation or a later database write fails.
 """
 
 import copy
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -15,6 +16,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.wrapper import WrapperModel
@@ -36,9 +38,11 @@ class AccountedModel(WrapperModel):
     also lets Pydantic AI enforce its existing cost limits for uncatalogued models.
     """
 
-    def __init__(self, model: Model, provider: str) -> None:
+    def __init__(self, model: Model, provider: str, *, request_limit: int | None = None) -> None:
         super().__init__(model)
         self.accounting_provider = provider
+        self.request_limit = request_limit
+        self.output_limit: int | None = None
         self.request_latencies: list[int] = []
         self.responses: list[ModelResponse] = []
         self.attempts: list[dict[str, Any]] = []
@@ -47,8 +51,34 @@ class AccountedModel(WrapperModel):
         self, messages: list[ModelMessage], model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
+        if self.request_limit is not None and len(self.attempts) >= self.request_limit:
+            raise UsageLimitExceeded("Model request budget exhausted")
+        maximum = (model_settings or {}).get("max_tokens")
+        if maximum and self.output_limit:
+            model_settings = {**model_settings, "max_tokens": min(maximum, self.output_limit)}
+        try:
+            return await self._attempt(messages, model_settings, model_request_parameters)
+        except ModelHTTPError as exc:
+            # OpenRouter can refuse the requested output reservation before
+            # inference. Retry once only for its explicit lower token offer.
+            if (self.accounting_provider != "openrouter" or exc.status_code != 402
+                    or not maximum or self.output_limit or self.request_limit is None
+                    or len(self.attempts) >= self.request_limit or not isinstance(exc.body, dict)):
+                raise
+            offer = re.search(r"can only afford (\d{1,6})(?: tokens)?(?:\.|$)", str(exc.body.get("message", "")))
+            if not offer or not 1024 <= int(offer[1]) < maximum:
+                raise
+            self.output_limit = int(offer[1])
+            return await self._attempt(messages, {**model_settings, "max_tokens": self.output_limit},
+                                       model_request_parameters)
+
+    async def _attempt(
+        self, messages: list[ModelMessage], model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
         started = time.monotonic()
         attempt: dict[str, Any] = {"response": None, "error_type": None,
+                                   "max_tokens": (model_settings or {}).get("max_tokens"),
                                    "started_at": datetime.now(UTC).replace(tzinfo=None)}
         self.attempts.append(attempt)
         try:

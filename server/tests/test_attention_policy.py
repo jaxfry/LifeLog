@@ -21,8 +21,8 @@ from app.services.attention import (
     set_attention_settings,
     surface_discovery,
 )
-from app.services.intake import interpret_quick_note
 from app.services.note_reading import read_note
+from tests.reader_fixtures import existing_capture_task
 
 
 def _observation(
@@ -176,7 +176,7 @@ async def test_verified_consequential_change_surfaces_under_interrupt_policy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original = await _capture(session, mock_user, "Chemistry lab is due Friday.")
-    await interpret_quick_note(session, original)
+    await existing_capture_task(session, original, "Chemistry lab", "Friday")
     await session.commit()
     commitment = (await session.execute(select(Commitment))).scalars().one()
 
@@ -245,7 +245,12 @@ async def test_off_policy_keeps_explicit_reminders_and_suppresses_discoveries(
     await session.commit()
 
     note = await _capture(session, mock_user, "Remember to renew passport due tomorrow.")
-    await interpret_quick_note(session, note)
+    from app.services.incremental import record_evidence_change
+    from tests.reader_fixtures import obligation, read_batch
+
+    await record_evidence_change(session, immediate=True, owner=mock_user.id, kind="capture", identifier=note.id,
+                                 occurred_at=note.captured_at)
+    await read_batch(session, obligation(note.text_content, "Renew passport", "tomorrow", remind=True))
     await session.commit()
     reminders = (
         await session.execute(select(Notification).where(Notification.kind.in_(["reminder", "commitment_due"])))

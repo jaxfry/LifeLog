@@ -150,7 +150,7 @@ async def setup_test_database():
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         if os.getenv("LIFELOG_TEST_MIGRATED_SCHEMA") == "1":
             revision = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-            assert revision == "034", "Run Alembic on the isolated test database first"
+            assert revision == "037", "Run Alembic on the isolated test database first"
         else:
             await conn.run_sync(SQLModel.metadata.create_all)
 

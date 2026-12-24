@@ -3,7 +3,9 @@
 import uuid
 from datetime import UTC, datetime
 
+from sqlalchemy import String, cast, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import select
 
 from app.models.claims import ClaimEvidence, MemoryClaim
@@ -11,6 +13,15 @@ from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.services.context import disclosure_clause, scoped_targets_query, target_visible
 from app.services.retrieval import retrieve
 from app.services.subject_continuity import key
+
+
+def observation_time() -> ColumnElement[str]:
+    """Compare normalized UTC instants, including claims learned in a later import."""
+    return func.coalesce(
+        MemoryClaim.data["observed_at"].as_string(),
+        func.replace(cast(MemoryClaim.valid_from, String), " ", "T"),
+        func.replace(cast(MemoryClaim.learned_at, String), " ", "T"),
+    )
 
 
 async def inspect_situation(
@@ -23,6 +34,7 @@ async def inspect_situation(
     if entity_id is not None or claim_id is not None:
         statement = select(MemoryClaim).where(
             MemoryClaim.owner_user_id == user_id, MemoryClaim.invalidated_at.is_(None),
+            MemoryClaim.reconciliation_status.notin_(["rejected", "superseded"]),
             disclosure_clause(user_id, "memory_claim", MemoryClaim.id, area_id),
         )
         statement = statement.where(MemoryClaim.subject_entity_id == entity_id) if entity_id else statement.where(
@@ -33,7 +45,7 @@ async def inspect_situation(
                 area_id=area_id, user_id=user_id, target_type="memory_claim",
             )))
         candidates = list((await session.execute(statement.order_by(
-            MemoryClaim.learned_at.desc(), MemoryClaim.id,
+            observation_time().desc(), MemoryClaim.id,
         ).limit(101))).scalars())
         at_limit = len(candidates) > 100
         candidates = candidates[:100]
@@ -107,13 +119,21 @@ async def inspect_situation(
             "kind": claim.data.get("observation_kind") or claim.kind,
             "canonical_target_type": claim.canonical_target_type,
             "canonical_target_id": str(claim.canonical_target_id) if claim.canonical_target_id else None,
-            "continuity": {
-                "status": claim.data.get("continuity_status"), "reading_id": claim.data.get("related_reading_id"),
-                "observation_index": claim.data.get("related_observation_index"),
-                "statement": claim.data.get("related_statement"),
-            } if claim.data.get("continuity_status") else None,
+            "continuity": {"status": claim.data["continuity_status"]}
+            if claim.data.get("continuity_status") not in {None, "rejected"} else None,
             "evidence": evidence,
         })
+    # An older reference can become restricted independently. Resolve the link
+    # from this view's authorized observations instead of replaying stored text.
+    visible = {item["claim_id"]: item for item in observations}
+    for claim in candidates:
+        item = visible.get(str(claim.id)) if claim else None
+        if not item or not item["continuity"]:
+            continue
+        prior = visible.get(claim.data.get("prior_claim_id"))
+        if prior:
+            item["continuity"].update(statement=prior["statement"], reading_id=claim.data.get("related_reading_id"),
+                                      observation_index=claim.data.get("related_observation_index"))
     return {
         "observations": observations,
         "subjects": _subject_history(observations),

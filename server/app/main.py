@@ -15,6 +15,7 @@ from app.api import (
     assistant_context,
     attention,
     auth,
+    brief,
     captures,
     client,
     commitments,
@@ -361,6 +362,7 @@ app.include_router(health.router, prefix="/api/v1", tags=["health"])
 app.include_router(inbox.router, prefix="/api/v1", tags=["inbox"])
 app.include_router(attention.router, prefix="/api/v1", tags=["attention"])
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
+app.include_router(brief.router, prefix="/api/v1", tags=["brief"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["ingestion"])
 app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])

@@ -32,12 +32,17 @@ async def recorded_history(
     event_types: list[str] | None = None,
     limit: int = 100,
     cursor: str | None = None,
+    moments_only: bool = False,
 ) -> dict:
     """Rewind by occurrence time; upload time never determines the historical window."""
     start_at, end_at = _window(start_at, end_at)
     if not 1 <= limit <= 500:
         raise ValueError("limit must be between 1 and 500")
     events = await _statement(session, owner_user_id, start_at, end_at, area_id, event_types)
+    if moments_only:
+        events = events.where(Event.event_type.notin_([
+            "app_usage", "browsing", "device_status", "desktop_context", "browser_context", "media_playback",
+        ]))
     events = events.with_only_columns(
         Event.id.label("id"), Event.start_time.label("occurred_at"), Event.end_time.label("ended_at"),
         Event.event_type.label("event_type"), Event.data.label("data"), literal(None).label("text"),

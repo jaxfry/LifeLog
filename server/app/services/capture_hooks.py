@@ -20,7 +20,6 @@ from app.models.ingest import Event, RawLog
 class NoteContext:
     key: str = "general"
     timezone: str | None = None
-    task_cue: bool = False
     data: dict = field(default_factory=dict)
 
 

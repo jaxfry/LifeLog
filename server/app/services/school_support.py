@@ -143,7 +143,6 @@ class SchoolCaptureObserver:
         term = await session.get(AcademicTerm, course.term_id) if course else None
         return NoteContext(
             key=str(course.id) if course else "general", timezone=term.timezone if term else None,
-            task_cue=bool(course and re.search(r"\b(?:q\s*\d|questions?|exercises?|pages?|chapter)\b", text, re.I)),
             data={"course_section_id": str(course.id) if course else None, "life_area_id": str(area.id)},
         )
 
