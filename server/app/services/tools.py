@@ -22,7 +22,7 @@ from app.models.ingest import Event, RawLog
 from app.models.kernel import Entity
 from app.models.planning import PlannerRun
 from app.models.sources import SourceConnection, SourceRecord
-from app.services.context import scoped_target_ids, target_visible
+from app.services.context import disclosure_clause, scoped_target_ids, target_visible
 from app.services.inbox import upsert_review_item
 from app.services.kernel import aggregate_duration, get_current_entity_by_name, get_entity_graph
 from app.services.measurements import aggregate_measurements
@@ -473,19 +473,37 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
+        disclosure_clause(user_id, "commitment", Commitment.id, area_id),
     )
     if area_id is not None:
-        from app.services.context import scoped_target_ids
-
         scoped = await scoped_target_ids(
             session, area_id=area_id, user_id=user_id, target_type="commitment"
         )
         if not scoped:
             return {"deadlines": [], "truncated": False, "total_matching": 0}
         statement = statement.where(Commitment.id.in_(list(scoped)))
-    commitments, total_matching = await earliest_commitments(
-        session, statement, limit=args.limit, due_from=args.due_from, due_until=args.due_until,
+    fetch_limit = max(args.limit * 2, 500)
+    raw_commitments, raw_total = await earliest_commitments(
+        session, statement, limit=fetch_limit, due_from=args.due_from, due_until=args.due_until,
     )
+    visible_commitments = [
+        item
+        for item in raw_commitments
+        if await target_visible(
+            session,
+            user_id=user_id,
+            target_type="commitment",
+            target_id=item.id,
+            area_id=area_id,
+        )
+    ]
+    hidden_in_sample = len(raw_commitments) - len(visible_commitments)
+    if raw_total <= len(raw_commitments):
+        total_matching = len(visible_commitments)
+    else:
+        total_matching = max(len(visible_commitments), raw_total - hidden_in_sample)
+    commitments = visible_commitments[: args.limit]
+    truncated = total_matching > len(commitments) or raw_total > len(raw_commitments)
     return {
         "deadlines": [
             {
@@ -498,7 +516,7 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
             }
             for item in commitments
         ],
-        "truncated": total_matching > len(commitments),
+        "truncated": truncated,
         "total_matching": total_matching,
     }
 

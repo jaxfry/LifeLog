@@ -3,14 +3,40 @@
 import asyncio
 import os
 import sys
+from zoneinfo import ZoneInfo
 
 import httpx
 
 
-async def wake(client: httpx.AsyncClient, token: str) -> str | None:
+def _local_iana_timezone() -> str | None:
+    for candidate in (os.getenv("LIFELOG_TIMEZONE"), os.getenv("TZ")):
+        if candidate:
+            cleaned = candidate.lstrip(":").strip()
+            try:
+                ZoneInfo(cleaned)
+                return cleaned
+            except Exception:
+                continue
+    try:
+        resolved = os.path.realpath("/etc/localtime")
+        marker = "/zoneinfo/"
+        if marker in resolved:
+            candidate = resolved.split(marker, 1)[1]
+            ZoneInfo(candidate)
+            return candidate
+    except Exception:
+        pass
+    return None
+
+
+async def wake(client: httpx.AsyncClient, token: str, *, timezone: str | None = None) -> str | None:
     headers = {"Authorization": f"Bearer {token}"}
     if token.startswith("llg_"):
-        response = await client.get("/api/v1/clients/brief", params={"moment": "wake"}, headers=headers)
+        params: dict[str, str] = {"moment": "wake"}
+        tz = timezone or _local_iana_timezone()
+        if tz:
+            params["timezone"] = tz
+        response = await client.get("/api/v1/clients/brief", params=params, headers=headers)
         response.raise_for_status()
         data = response.json()
         if data.get("silent"):

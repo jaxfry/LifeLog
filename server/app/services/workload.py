@@ -1,20 +1,151 @@
 """One current-work contract over shared commitments, independent of the UI."""
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.core.utils.intervals import naive_utc
 from app.models.context import ReviewItem
 from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
+from app.models.ingest import Event
 from app.models.planning import AvailabilityWindow, PlanningProfile, WorkBreakdownItem
-from app.services.commitments import can_keep_as_memory, deadline_boundary, earliest_commitments
-from app.services.context import get_owned_area, scoped_target_ids
+from app.services.commitments import can_keep_as_memory, earliest_commitments
+from app.services.context import (
+    disclosure_clause,
+    get_owned_area,
+    scoped_target_ids,
+    scoped_targets_query,
+    target_visible,
+)
 from app.services.planning_inputs import collect_inputs
+
+
+def resolve_zone(name: str | None, fallback: str | None = None) -> ZoneInfo:
+    """Resolve an IANA timezone safely, falling back to fallback then UTC."""
+    for candidate in (name, fallback, "UTC"):
+        if candidate:
+            try:
+                return ZoneInfo(candidate)
+            except Exception:
+                continue
+    return ZoneInfo("UTC")
+
+
+def _deadline_boundary(record: Commitment, fallback_tz: str | None = None) -> datetime | None:
+    if record.due_at is not None:
+        return record.due_at
+    data = record.data or {}
+    if not data.get("due_date"):
+        return None
+    day = date.fromisoformat(str(data["due_date"])[:10]) + timedelta(days=1)
+    zone = resolve_zone(data.get("deadline_timezone"), fallback_tz)
+    return datetime.combine(day, time(), zone).astimezone(UTC).replace(tzinfo=None)
+
+
+def _is_due_today(
+    record: Commitment,
+    *,
+    is_overdue: bool,
+    local_today: date,
+    fallback_tz: str | None = None,
+) -> bool:
+    if is_overdue:
+        return False
+    data = record.data or {}
+    if record.due_at is not None:
+        item_zone = resolve_zone(data.get("deadline_timezone"), fallback_tz)
+        return record.due_at.replace(tzinfo=UTC).astimezone(item_zone).date() == local_today
+    if data.get("due_date"):
+        return str(data["due_date"])[:10] == local_today.isoformat()
+    return False
+
+
+async def calendar_events_for_day(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    area_id: uuid.UUID | None,
+    current: datetime,
+    zone: ZoneInfo,
+) -> list[dict]:
+    """Query non-cancelled scheduled calendar events overlapping the local calendar day."""
+    local_today = current.replace(tzinfo=UTC).astimezone(zone).date()
+    day_start_utc = datetime.combine(local_today, time.min, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+    day_end_utc = datetime.combine(
+        local_today + timedelta(days=1), time.min, tzinfo=zone
+    ).astimezone(UTC).replace(tzinfo=None)
+
+    # Fetch a 1-day margin around local day boundaries so UTC-midnight all-day events
+    # are never missed in east-of-UTC zones or leaked from tomorrow in west-of-UTC zones.
+    query_start = day_start_utc - timedelta(days=1)
+    query_end = day_end_utc + timedelta(days=1)
+    statement = select(Event).where(
+        Event.owner_user_id == owner_user_id,
+        Event.is_superseded == False,
+        Event.event_type.in_(["calendar", "calendar_event"]),
+        Event.start_time < query_end,
+        or_(
+            and_(Event.end_time.is_not(None), Event.end_time > query_start),
+            Event.start_time >= query_start,
+        ),
+        disclosure_clause(owner_user_id, "event", Event.id, area_id),
+    )
+    if area_id is not None:
+        statement = statement.where(
+            Event.id.in_(scoped_targets_query(area_id=area_id, user_id=owner_user_id, target_type="event"))
+        )
+    statement = statement.order_by(Event.start_time, Event.id)
+    rows = list((await session.execute(statement)).scalars())
+    events: list[dict] = []
+    for ev in rows:
+        data = ev.data or {}
+        if (
+            data.get("cancelled")
+            or data.get("canceled")
+            or str(data.get("status") or "").casefold() in {"canceled", "cancelled"}
+        ):
+            continue
+        is_all_day = bool(data.get("all_day") or data.get("allDay"))
+        if is_all_day and ev.start_time.time() == time.min and (ev.end_time is None or ev.end_time.time() == time.min):
+            start_day = ev.start_time.date()
+            end_day = ev.end_time.date() if ev.end_time is not None else start_day + timedelta(days=1)
+            if not (start_day <= local_today < end_day):
+                continue
+        else:
+            if not (
+                ev.start_time < day_end_utc
+                and (
+                    (ev.end_time is not None and ev.end_time > day_start_utc)
+                    or (ev.end_time is None and ev.start_time >= day_start_utc)
+                )
+            ):
+                continue
+        if not await target_visible(
+            session,
+            user_id=owner_user_id,
+            target_type="event",
+            target_id=ev.id,
+            area_id=area_id,
+        ):
+            continue
+        title = str(data.get("title") or data.get("summary") or "Calendar event").strip() or "Calendar event"
+        raw_location = data.get("location")
+        location = str(raw_location).strip() if raw_location else None
+        events.append(
+            {
+                "id": str(ev.id),
+                "title": title,
+                "start_at": ev.start_time.isoformat() + "Z",
+                "end_at": ev.end_time.isoformat() + "Z" if ev.end_time else None,
+                "all_day": is_all_day,
+                "location": location or None,
+            }
+        )
+    return events
 
 
 async def current_workload(
@@ -25,8 +156,11 @@ async def current_workload(
     current = naive_utc(now) if now else datetime.now(UTC).replace(tzinfo=None)
     if not 1 <= available_minutes <= 240:
         raise ValueError("available_minutes must be between 1 and 240")
-    statement = select(Commitment).where(Commitment.owner_user_id == owner_user_id,
-                                        Commitment.status.in_(["suggested", "planned", "in_progress"]))
+    statement = select(Commitment).where(
+        Commitment.owner_user_id == owner_user_id,
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
+        disclosure_clause(owner_user_id, "commitment", Commitment.id, area_id),
+    )
     if area_id is not None:
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Unknown Life Area")
@@ -34,11 +168,17 @@ async def current_workload(
         statement = statement.where(Commitment.id.in_(visible))
     rows, count = await earliest_commitments(session, statement, limit=500)
     truncated = count > len(rows)
-    from app.services.context import target_visible
-
     rows = [record for record in rows if await target_visible(
         session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
     )]
+    profile = (await session.execute(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == owner_user_id,
+    ))).scalars().first()
+    profile_tz = profile.timezone if profile and profile.timezone else "UTC"
+    zone = resolve_zone(profile_tz)
+    local = current.replace(tzinfo=UTC).astimezone(zone)
+    local_today = local.date()
+
     from app.services.commitments import outstanding_notifications
 
     scheduled = dict((await session.execute(select(
@@ -119,6 +259,11 @@ async def current_workload(
         )
         if remaining == 0 and not data.get("fulfillment_pending"):
             blockers.append("Estimated work complete; confirm the outcome")
+        boundary = _deadline_boundary(record, fallback_tz=profile_tz)
+        is_overdue = bool(boundary and (boundary < current if record.due_at is not None else boundary <= current))
+        is_due_today = _is_due_today(
+            record, is_overdue=is_overdue, local_today=local_today, fallback_tz=profile_tz
+        )
         item = {"id": str(record.id), "title": record.title, "status": record.status,
                 "source_verified": bool(data.get("source_verified")),
                 "user_confirmed": bool(data.get("user_confirmed") or data.get("confirmed_via")),
@@ -129,7 +274,8 @@ async def current_workload(
                 "due_date": data.get("due_date"), "deadline_timezone": data.get("deadline_timezone"),
                 "fulfillment_action": data.get("fulfillment_action"),
                 "date_precision": data.get("date_precision", "specified" if record.due_at else "unknown"),
-                "is_overdue": bool(deadline_boundary(record) and deadline_boundary(record) < current),
+                "is_overdue": is_overdue,
+                "is_due_today": is_due_today,
                 "blockers": sorted(set(blockers)),
                 "can_keep_as_memory": can_keep_as_memory(record),
                 "source_capture_ids": data.get("capture_ids", []),
@@ -143,11 +289,6 @@ async def current_workload(
         items.append(item)
         if not blockers:
             eligible.append(item)
-    profile = (await session.execute(select(PlanningProfile).where(
-        PlanningProfile.owner_user_id == owner_user_id,
-    ))).scalars().first()
-    zone = ZoneInfo(profile.timezone if profile else "UTC")
-    local = current.replace(tzinfo=UTC).astimezone(zone)
     windows = list((await session.execute(select(AvailabilityWindow).where(
         AvailabilityWindow.owner_user_id == owner_user_id,
     ))).scalars())
@@ -183,7 +324,7 @@ async def current_workload(
             available_minutes = min(available_minutes, max(gap, 0))
     for item in eligible:
         item["priority_score"], item["priority_reasons"] = _priority(
-            item, current=current, available_minutes=available_minutes
+            item, current=current, available_minutes=available_minutes, default_timezone=profile_tz,
         )
     eligible.sort(key=lambda value: (-value["priority_score"], value["due_at"] or "9999", value["id"]))
     next_action = None
@@ -227,7 +368,16 @@ async def current_workload(
             if allowed:
                 visible_decisions.append(item)
         pending = visible_decisions
+    calendar_today = await calendar_events_for_day(
+        session, owner_user_id=owner_user_id, area_id=area_id, current=current, zone=zone,
+    )
+    overdue_count = sum(1 for item in items if item["is_overdue"])
+    due_today_count = sum(1 for item in items if item["is_due_today"])
     return {"generated_at": current.isoformat(), "items": items, "next_action": next_action,
+            "calendar_today": calendar_today,
+            "overdue_count": overdue_count,
+            "due_today_count": due_today_count,
+            "total_items": len(items),
             "pending_decisions": len(pending), "truncated": truncated, "complete_coverage": False,
             "decisions": [{"id": str(item.id), "title": item.title, "summary": item.summary,
                            "choices": item.choices} for item in pending[:20]],
@@ -237,23 +387,25 @@ async def current_workload(
             "coverage_warning": "Only work from your saved memories and connected sources is included."}
 
 
-def _priority(item: dict, *, current: datetime, available_minutes: int) -> tuple[float, list[str]]:
+def _priority(
+    item: dict, *, current: datetime, available_minutes: int, default_timezone: str = "UTC",
+) -> tuple[float, list[str]]:
     """Deterministic ranking over deadline urgency, progress, effort and fit."""
     score = 0.0
     reasons: list[str] = []
     if item.get("due_at") or item.get("due_date"):
+        zone = resolve_zone(item.get("deadline_timezone"), default_timezone)
         due = datetime.fromisoformat(item["due_at"]) if item.get("due_at") else (
             datetime.combine(datetime.fromisoformat(item["due_date"]).date() + timedelta(days=1),
-                             datetime.min.time(), ZoneInfo(item.get("deadline_timezone") or "UTC"))
+                             datetime.min.time(), zone)
             .astimezone(UTC).replace(tzinfo=None)
         )
-        if due < current:
+        if due < current or (not item.get("due_at") and due <= current):
             score += 1000
             reasons.append("Overdue")
         else:
             hours = max((due - current).total_seconds() / 3600, 0)
             score += 300 / (1 + hours / 24)
-            zone = ZoneInfo(item.get("deadline_timezone") or "UTC")
             deadline_day = (datetime.fromisoformat(item["due_date"]).date() if item.get("due_date")
                             else due.replace(tzinfo=UTC).astimezone(zone).date())
             days = (deadline_day - current.replace(tzinfo=UTC).astimezone(zone).date()).days

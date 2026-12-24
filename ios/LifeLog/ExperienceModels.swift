@@ -220,9 +220,11 @@ struct QuestionMatches: Decodable, Sendable {
     let items: [QuestionMatch]
     let openQuestion: String?
     let previous: QuestionMatch?
+    let moreQuestionsCount: Int?
     enum CodingKeys: String, CodingKey {
         case items, previous
         case openQuestion = "open_question"
+        case moreQuestionsCount = "more_questions_count"
     }
 }
 
@@ -277,11 +279,44 @@ struct SubjectUpdate: Decodable, Sendable, Identifiable {
     }
 }
 
+struct CalendarTodayItem: Decodable, Identifiable, Sendable {
+    let id: UUID
+    let title: String
+    let startAt: Date
+    let endAt: Date?
+    let allDay: Bool
+    let location: String?
+    enum CodingKeys: String, CodingKey {
+        case id, title, location
+        case startAt = "start_at", endAt = "end_at", allDay = "all_day"
+    }
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        startAt = try container.decode(Date.self, forKey: .startAt)
+        endAt = try container.decodeIfPresent(Date.self, forKey: .endAt)
+        allDay = try container.decodeIfPresent(Bool.self, forKey: .allDay) ?? false
+        location = try container.decodeIfPresent(String.self, forKey: .location)
+    }
+}
+
 struct WorkOverview: Decodable, Sendable {
     let items: [LifeCommitment]
     let nextAction: WireValue?
     let truncated: Bool
-    enum CodingKeys: String, CodingKey { case items, truncated; case nextAction = "next_action" }
+    let calendarToday: [CalendarTodayItem]?
+    let overdueCount: Int?
+    let dueTodayCount: Int?
+    let totalItems: Int?
+    enum CodingKeys: String, CodingKey {
+        case items, truncated
+        case nextAction = "next_action"
+        case calendarToday = "calendar_today"
+        case overdueCount = "overdue_count"
+        case dueTodayCount = "due_today_count"
+        case totalItems = "total_items"
+    }
 }
 struct LifeCommitment: Decodable, Identifiable, Sendable {
     let id: UUID
@@ -294,6 +329,7 @@ struct LifeCommitment: Decodable, Identifiable, Sendable {
     let reminderDefault: String?
     let reminderDisabled: Bool?
     let isOverdue: Bool
+    let isDueToday: Bool?
     let blockers: [String]
     let canKeepAsMemory: Bool?
     let sourceCaptureIDs: [UUID]
@@ -301,10 +337,24 @@ struct LifeCommitment: Decodable, Identifiable, Sendable {
     let fulfillmentPending: Bool
     enum CodingKeys: String, CodingKey {
         case id, title, status, blockers
-        case dueAt = "due_at", dueDate = "due_date", deadlineTimezone = "deadline_timezone", isOverdue = "is_overdue"
+        case dueAt = "due_at", dueDate = "due_date", deadlineTimezone = "deadline_timezone"
+        case isOverdue = "is_overdue", isDueToday = "is_due_today"
         case reminderAt = "reminder_at", reminderDefault = "reminder_default", reminderDisabled = "reminder_disabled"
         case canKeepAsMemory = "can_keep_as_memory"
         case sourceCaptureIDs = "source_capture_ids", fulfillmentAction = "fulfillment_action", fulfillmentPending = "fulfillment_pending"
+    }
+    var dueToday: Bool {
+        if let isDueToday { return isDueToday }
+        if isOverdue { return false }
+        let today = LifeLogDates.localDay(.now)
+        if let dueDate { return String(dueDate.prefix(10)) == today }
+        if let dueAt {
+            let zone = deadlineTimezone.flatMap(TimeZone.init(identifier:)) ?? .current
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            return calendar.isDate(dueAt, inSameDayAs: .now)
+        }
+        return false
     }
     var deadline: String {
         if let dueAt { return dueAt.formatted(date: .abbreviated, time: .shortened) }

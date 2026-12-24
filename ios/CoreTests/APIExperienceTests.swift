@@ -334,6 +334,118 @@ struct APIExperienceTests {
         assertNotNil(life.failures["Inbox"])
         assertFalse(life.isRefreshing)
     }
+
+    @Test @MainActor func test_workloadDecodesDueTodayCalendarTodayAndMultiQuestionCount() async throws {
+        let taskToday = UUID(), taskLater = UUID(), eventID = UUID(), questionID = UUID(), answerID = UUID()
+        let (configuration, session) = makeClient { request in
+            switch request.url?.path {
+            case "/api/v1/workload":
+                return (200, Data("""
+                    {
+                      "items": [
+                        {
+                          "id": "\(taskToday)",
+                          "title": "Return borrowed tripod",
+                          "status": "planned",
+                          "due_at": null,
+                          "due_date": "2026-12-24",
+                          "deadline_timezone": "America/Vancouver",
+                          "is_overdue": false,
+                          "is_due_today": true,
+                          "blockers": [],
+                          "source_capture_ids": [],
+                          "fulfillment_pending": false
+                        },
+                        {
+                          "id": "\(taskLater)",
+                          "title": "Next month renewal",
+                          "status": "planned",
+                          "due_at": null,
+                          "due_date": "2027-01-20",
+                          "deadline_timezone": "America/Vancouver",
+                          "is_overdue": false,
+                          "is_due_today": false,
+                          "blockers": [],
+                          "source_capture_ids": [],
+                          "fulfillment_pending": false
+                        }
+                      ],
+                      "calendar_today": [
+                        {
+                          "id": "\(eventID)",
+                          "title": "Dentist appointment",
+                          "start_at": "2026-12-24T19:30:00Z",
+                          "end_at": "2026-12-24T20:15:00Z",
+                          "all_day": false,
+                          "location": "Main St Dental"
+                        }
+                      ],
+                      "overdue_count": 0,
+                      "due_today_count": 1,
+                      "total_items": 2,
+                      "next_action": null,
+                      "truncated": false
+                    }
+                    """.utf8))
+            case "/api/v1/experience/question-links":
+                return (200, Data("""
+                    {
+                      "items": [
+                        {
+                          "token": "proof",
+                          "kind": "note",
+                          "question_id": "\(questionID)",
+                          "source_id": "\(answerID)",
+                          "capture_id": "\(answerID)",
+                          "question": "Where is the spare key?",
+                          "quote": "Spare key in the tin.",
+                          "asked_at": "2026-12-20T12:00:00Z",
+                          "occurred_at": "2026-12-23T12:00:00Z"
+                        }
+                      ],
+                      "more_questions_count": 2
+                    }
+                    """.utf8))
+            case "/api/v1/captures", "/api/v1/inbox", "/api/v1/life-areas":
+                return (200, Data("[]".utf8))
+            case "/api/v1/experience/threads":
+                return (200, Data(#"{"items":[]}"#.utf8))
+            default:
+                if request.url?.path.hasPrefix("/api/v1/processing") == true {
+                    return (200, Data(#"{"usage":{"known_or_estimated_cad":0,"cost_complete":true,"requests":0},"coverage":{}}"#.utf8))
+                }
+                return (404, Data())
+            }
+        }
+        defer { session.invalidateAndCancel() }
+        let client = LifeLogAPI(configuration: configuration, session: session)
+        let overview = try await client.workOverview()
+        assertEqual(overview.items.count, 2)
+        expect(overview.items[0].dueToday)
+        assertFalse(overview.items[1].dueToday)
+        assertEqual(overview.dueTodayCount, 1)
+        assertEqual(overview.totalItems, 2)
+        let cal = try require(overview.calendarToday?.first)
+        assertEqual(cal.id, eventID)
+        assertEqual(cal.title, "Dentist appointment")
+        assertEqual(cal.location, "Main St Dental")
+        assertFalse(cal.allDay)
+
+        let matches = try await client.questionMatches()
+        assertEqual(matches.moreQuestionsCount, 2)
+
+        // Verify LifeLogExperience.refresh() stores calendarToday cleanly
+        let suite = UUID().uuidString; let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConfigurationStore(preferences: preferences, read: { _ in nil }, write: { _, _ in })
+        store.configuration = configuration
+        let life = LifeLogExperience(store: store, vault: LocalVault(rootURL: root, encryptionKey: SymmetricKey(size: .bits256)), session: session)
+        await life.refresh()
+        assertEqual(life.calendarToday.count, 1)
+        assertEqual(life.calendarToday[0].title, "Dentist appointment")
+    }
 }
 
 

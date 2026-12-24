@@ -145,6 +145,12 @@ struct TodayView: View {
     @State private var inbox = false
     @State private var selectedSubject: SubjectUpdate?
     private var cards: [MemoryCard] { MemoryCard.merged(captures: life.captures, snapshot: model.snapshot) }
+    private var shownWork: [LifeCommitment] {
+        let urgent = life.work.filter { $0.isOverdue || $0.dueToday }
+        let upcoming = life.work.filter { !$0.isOverdue && !$0.dueToday }
+        if urgent.count >= 3 { return urgent }
+        return urgent + Array(upcoming.prefix(3 - urgent.count))
+    }
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -156,6 +162,12 @@ struct TodayView: View {
                         ConnectionStatus()
                     }.padding(.top, 8)
                     if model.audio.isRecording { ActiveRecordingCard() }
+                    if let reminderWarning = model.reminderWarning {
+                        Label(reminderWarning, systemImage: "bell.slash")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .memoryPaper()
+                    }
                     if !life.signedIn {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("Your life, connected").font(.headline)
@@ -193,6 +205,28 @@ struct TodayView: View {
                             }
                         }.memoryPaper()
                     }
+                    if life.signedIn && !life.calendarToday.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Label("On your calendar today", systemImage: "calendar")
+                                .font(.headline)
+                                .foregroundStyle(.teal)
+                            ForEach(life.calendarToday) { event in
+                                HStack(alignment: .top, spacing: 12) {
+                                    Text(event.allDay ? "All day" : event.startAt.formatted(date: .omitted, time: .shortened))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.teal)
+                                        .frame(width: 68, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(event.title).font(.subheadline.weight(.medium))
+                                        if let location = event.location, !location.isEmpty {
+                                            Text(location).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }.memoryPaper()
+                    }
                     if life.signedIn {
                         HStack {
                             Text("Commitments").font(.title2.bold())
@@ -203,10 +237,22 @@ struct TodayView: View {
                         else if life.work.isEmpty && !life.isRefreshing {
                             ExperienceEmptyState(title: "Room to breathe", message: "No open commitments in the information LifeLog has processed. Capture something to keep it in mind.", symbol: "checkmark.circle")
                         } else {
-                            VStack(spacing: 16) {
-                                ForEach(life.work.prefix(4)) { item in
+                            VStack(alignment: .leading, spacing: 16) {
+                                ForEach(shownWork) { item in
                                     NavigationLink { CommitmentDetailView(commitment: item) } label: { CommitmentRow(item: item) }
                                         .buttonStyle(.plain)
+                                }
+                                if life.work.count > shownWork.count {
+                                    Divider()
+                                    NavigationLink { CommitmentsView() } label: {
+                                        HStack {
+                                            Text("+ \(life.work.count - shownWork.count) more upcoming")
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.teal)
+                                            Spacer()
+                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                                        }
+                                    }.buttonStyle(.plain)
                                 }
                             }.memoryPaper()
                         }

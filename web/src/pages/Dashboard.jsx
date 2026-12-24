@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { Activity, ArrowUpRight, Search } from 'lucide-react';
+import { Activity, ArrowUpRight, Calendar, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import WorkItems from '../components/WorkItems';
 import CaptureComposer from '../components/CaptureComposer';
@@ -25,6 +25,28 @@ function formatDuration(seconds) {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+function isDueTodayOrOverdue(item, todayStr) {
+  if (item.is_overdue || item.is_due_today) return true;
+  if (item.is_overdue === false && item.is_due_today === false) return false;
+  const dueDate = item.due_date || item.data?.due_date;
+  if (dueDate) return String(dueDate).slice(0, 10) <= todayStr;
+  if (item.due_at) {
+    const raw = String(item.due_at);
+    const parsed = new Date(/(?:[zZ]|[+-]\d{2}:\d{2})$/.test(raw) ? raw : `${raw}Z`);
+    if (!Number.isNaN(parsed.getTime())) return formatDate(parsed, 'yyyy-MM-dd') <= todayStr;
+  }
+  return false;
+}
+
+function formatCalendarTime(item) {
+  if (item.all_day) return 'All day';
+  if (!item.start_at) return '';
+  const raw = String(item.start_at);
+  const parsed = new Date(/(?:[zZ]|[+-]\d{2}:\d{2})$/.test(raw) ? raw : `${raw}Z`);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
 function LiveDayPulse({ day }) {
@@ -112,17 +134,30 @@ export default function Dashboard({ workOnly = false }) {
   const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(0, true), enabled: !workOnly });
   const next = workload.data?.next_action;
   const tasks = workload.data?.items || [];
+  const calendarToday = workload.data?.calendar_today || [];
   const decision = workload.data?.decisions?.[0];
   const recentChats = conversations.data?.items.filter(item => item.memory_mode === 'contribute'
     && !item.area_id && !item.memory_mode_changed_at).slice(0, 2);
-  const suggested = next && tasks.find(item => item.id === next.commitment_id);
-  const visibleTasks = workOnly ? tasks : tasks.filter(item => item !== suggested).slice(0, 2);
   const today = formatDate(new Date(), 'yyyy-MM-dd');
+  const suggested = next && tasks.find(item => item.id === next.commitment_id);
+  const remainingTasks = tasks.filter(item => item !== suggested);
+  const urgentTasks = remainingTasks.filter(item => isDueTodayOrOverdue(item, today));
+  const laterTasks = remainingTasks.filter(item => !isDueTodayOrOverdue(item, today));
+  const visibleTasks = workOnly
+    ? tasks
+    : urgentTasks.length >= 2
+      ? urgentTasks
+      : [...urgentTasks, ...laterTasks.slice(0, 2 - urgentTasks.length)];
+  const hiddenTaskCount = workOnly ? 0 : Math.max(0, tasks.length - (suggested ? 1 : 0) - visibleTasks.length);
   const step = next?.step?.grounded ? next.step : null;
   const work = <section className="space-y-4">
     <div className="flex justify-between items-center gap-3"><h2 className="section-title">{workOnly ? 'Open commitments' : 'Up next'}</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
     {decision && <Link to={`/inbox?review=${decision.id}`} className="block rounded-xl border border-amber-200 bg-amber-50 p-4 break-words">
-      <p className="text-xs font-medium text-amber-900">Needs your input</p>
+      <p className="text-xs font-medium text-amber-900">
+        {workload.data?.pending_decisions > 1
+          ? `Needs your input · ${workload.data.pending_decisions} waiting`
+          : 'Needs your input'}
+      </p>
       <p className="mt-1 font-medium text-stone-900">{decision.title}</p>
       {decision.summary && <p className="mt-1 text-sm text-stone-600 line-clamp-2">{decision.summary}</p>}
     </Link>}
@@ -138,6 +173,7 @@ export default function Dashboard({ workOnly = false }) {
       <Link className="inline-flex items-center gap-2 mt-5 text-sm font-medium" to={`/work/${next.commitment_id}`}>Open task <ArrowUpRight size={16} /></Link>
     </article>}
     {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={visibleTasks} />}
+    {hiddenTaskCount > 0 && <Link className="inline-block text-sm font-medium text-teal-800 hover:underline" to="/work">+ {hiddenTaskCount} more upcoming →</Link>}
     {workload.isSuccess && !tasks.length && !next && <p className="text-sm text-stone-500">No open tasks.</p>}
     {workload.data?.truncated && <p className="text-sm text-stone-500">Only part of your list is available here.</p>}
     {workload.data?.pending_decisions > (decision ? 1 : 0) && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision{workload.data.pending_decisions === 1 ? '' : 's'} to review →</Link>}
@@ -160,7 +196,7 @@ export default function Dashboard({ workOnly = false }) {
           : <kbd className="hidden sm:block rounded border border-stone-200 px-2 text-xs text-stone-500">/</kbd>}
       </form>
     </header>
-    {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && (
+    {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && !calendarToday.length && (
       <div className="rounded-2xl border border-stone-200/80 bg-white/80 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-sm text-stone-600 leading-relaxed">
           Save a thought, photo, voice note, or question above. If you write “Where did I put my passport?”, a later note can bring the answer back here automatically.
@@ -185,6 +221,30 @@ export default function Dashboard({ workOnly = false }) {
       </div>
       <aside className="contents lg:block lg:min-w-0 lg:space-y-7">
         <div className="order-1 min-w-0">{work}</div>
+        {calendarToday.length > 0 && (
+          <section className="order-1 min-w-0 space-y-3" aria-label="On your calendar today">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="section-title inline-flex items-center gap-2">
+                <Calendar size={16} className="text-teal-700" />
+                On your calendar today
+              </h2>
+              <Link className="text-sm text-teal-800" to="/timeline">Timeline →</Link>
+            </div>
+            <div className="rounded-2xl border border-stone-200 bg-white divide-y divide-stone-100">
+              {calendarToday.map(event => (
+                <div key={event.id} className="px-4 py-3 flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-stone-900 break-words">{event.title}</p>
+                    {event.location && <p className="text-xs text-stone-500 mt-0.5 truncate">{event.location}</p>}
+                  </div>
+                  <span className="text-xs font-medium text-teal-800 shrink-0 tabular-nums">
+                    {formatCalendarTime(event)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
         <section className="order-3 min-w-0 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="section-title">Ask LifeLog</h2>

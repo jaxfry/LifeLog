@@ -154,6 +154,7 @@ async def get_client_brief(
     request: Request,
     moment: str = Query(default="wake", min_length=1, max_length=60),
     area_id: uuid.UUID | None = Query(default=None),
+    timezone: str | None = Query(default=None, max_length=100),
     max_chars: int = Query(default=4000, ge=500, le=16000),
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
@@ -171,7 +172,7 @@ async def get_client_brief(
             detail="Grant does not include read capability",
         )
     brief = await compile_context_brief(
-        session, grant, area_id=area_id, moment=moment, max_chars=max_chars
+        session, grant, area_id=area_id, moment=moment, max_chars=max_chars, timezone=timezone,
     )
     if brief.get("error"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(brief["error"]))

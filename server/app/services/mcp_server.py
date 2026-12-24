@@ -14,8 +14,9 @@ Design invariants:
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -23,9 +24,11 @@ from sqlmodel import col, select
 from app.models.captures import Capture
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ReviewItem
+from app.models.planning import PlanningProfile
 from app.services.attention import AttentionLevel, get_attention_settings
 from app.services.client_grants import record_grant_usage, resolve_grant_areas
 from app.services.tools import execute_tool
+from app.services.workload import calendar_events_for_day, resolve_zone
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 SERVER_INFO = {"name": "lifelog", "version": "1.0.0"}
@@ -76,6 +79,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "area_id": {
                         "type": "string",
                         "description": "Optional Life Area UUID to narrow the brief.",
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": (
+                            "Optional IANA timezone (e.g. America/Vancouver) for today's schedule and deadlines."
+                        ),
                     },
                     "max_chars": {
                         "type": "integer",
@@ -290,6 +299,58 @@ async def _run_across_areas(
     return [await fn(area_id) for area_id in areas]
 
 
+def _format_local_time(iso_utc: str, zone: ZoneInfo) -> str:
+    dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    local = dt.astimezone(zone)
+    hour = local.hour % 12 or 12
+    ampm = "AM" if local.hour < 12 else "PM"
+    return f"{hour}:{local.minute:02d} {ampm}"
+
+
+def _format_local_date(iso_utc: str, zone: ZoneInfo) -> str:
+    dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(zone).date().isoformat()
+
+
+def _classify_commitment_urgency(
+    item: dict[str, Any],
+    *,
+    now: datetime,
+    local_today: date,
+    fallback_tz: str,
+) -> tuple[str, bool, bool]:
+    """Return (urgency, is_overdue, is_due_today) without inventing clock times."""
+    item_zone = resolve_zone(item.get("deadline_timezone"), fallback_tz)
+    due_at_raw = item.get("due_at")
+    due_date_raw = item.get("due_date")
+    if due_at_raw:
+        due_dt = _parse_optional_datetime(due_at_raw)
+        if due_dt is None:
+            return "no_deadline", False, False
+        if due_dt < now:
+            return "overdue", True, False
+        due_day = due_dt.replace(tzinfo=UTC).astimezone(item_zone).date()
+    elif due_date_raw:
+        due_day = date.fromisoformat(str(due_date_raw)[:10])
+        boundary = datetime.combine(due_day + timedelta(days=1), time.min, tzinfo=item_zone).astimezone(
+            UTC
+        ).replace(tzinfo=None)
+        if boundary <= now:
+            return "overdue", True, False
+    else:
+        return "no_deadline", False, False
+
+    if due_day <= local_today:
+        return "today", False, True
+    if due_day == local_today + timedelta(days=1):
+        return "tomorrow", False, False
+    return "upcoming", False, False
+
+
 async def compile_context_brief(
     session: AsyncSession,
     grant: ClientAccessGrant,
@@ -297,11 +358,26 @@ async def compile_context_brief(
     area_id: uuid.UUID | None = None,
     moment: str = "general",
     max_chars: int = 6000,
+    timezone: str | None = None,
 ) -> dict[str, Any]:
     """Compile a fast, deterministic, token-budgeted context brief with zero LLM calls."""
     areas, err = await resolve_grant_areas(session, grant, area_id)
     if err:
         return {"error": err}
+
+    profile_tz = await session.scalar(
+        select(PlanningProfile.timezone).where(PlanningProfile.owner_user_id == grant.owner_user_id)
+    )
+    resolved_tz_name = "UTC"
+    for candidate in (timezone, profile_tz, "UTC"):
+        if candidate:
+            try:
+                ZoneInfo(candidate)
+                resolved_tz_name = candidate
+                break
+            except Exception:
+                continue
+    user_zone = ZoneInfo(resolved_tz_name)
 
     attention = await get_attention_settings(session, grant.owner_user_id)
     scope_label = "whole_life" if areas is None else f"areas:{','.join(str(a) for a in areas)}"
@@ -309,10 +385,22 @@ async def compile_context_brief(
         silent = {
             "moment": moment,
             "scope": scope_label,
+            "timezone": resolved_tz_name,
             "silent": True,
+            "truncated": False,
             "reason": "Owner attention policy is off.",
             "headline": None,
             "highlights": [],
+            "summary": {
+                "overdue_count": 0,
+                "due_today_count": 0,
+                "calendar_today_count": 0,
+                "upcoming_count": 0,
+                "total_open_commitments": 0,
+                "answered_questions_count": 0,
+                "pending_inbox_count": 0,
+            },
+            "calendar_today": [],
             "user_context": [],
             "open_commitments": [],
             "answered_questions": [],
@@ -332,6 +420,7 @@ async def compile_context_brief(
     from app.services.question_recall import question_links
 
     now = _utcnow()
+    local_today = now.replace(tzinfo=UTC).astimezone(user_zone).date()
 
     # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
     seen_ctx: set[str] = set()
@@ -358,9 +447,11 @@ async def compile_context_brief(
                 }
             )
 
-    # 2. Open commitments & deadlines (date-only safe)
+    # 2. Open commitments & deadlines (date-only safe, tagged with urgency)
     seen_tasks: set[str] = set()
     open_commitments: list[dict[str, Any]] = []
+    commitments_truncated = False
+    reported_total_open = 0
     for res in await _run_across_areas(
         session,
         owner_user_id=grant.owner_user_id,
@@ -370,13 +461,19 @@ async def compile_context_brief(
             user_id=grant.owner_user_id,
             area_id=aid,
             name="list_deadlines",
-            arguments={"limit": 10},
+            arguments={"limit": 50},
         ),
     ):
+        commitments_truncated = commitments_truncated or bool(res.get("truncated"))
+        if areas is None:
+            reported_total_open = max(reported_total_open, int(res.get("total_matching") or 0))
         for item in res.get("deadlines", []):
             if item["id"] in seen_tasks:
                 continue
             seen_tasks.add(item["id"])
+            urgency, is_overdue, is_due_today = _classify_commitment_urgency(
+                item, now=now, local_today=local_today, fallback_tz=resolved_tz_name,
+            )
             open_commitments.append(
                 {
                     "id": item["id"],
@@ -385,8 +482,42 @@ async def compile_context_brief(
                     "due_at": item.get("due_at"),
                     "due_date": item.get("due_date"),
                     "deadline_timezone": item.get("deadline_timezone"),
+                    "urgency": urgency,
+                    "is_overdue": is_overdue,
+                    "is_due_today": is_due_today,
                 }
             )
+    urgency_rank = {"overdue": 0, "today": 1, "tomorrow": 2, "upcoming": 3, "no_deadline": 4}
+    open_commitments.sort(
+        key=lambda item: (
+            urgency_rank.get(item["urgency"], 4),
+            item.get("due_at") or item.get("due_date") or "9999-12-31",
+            item["id"],
+        )
+    )
+    total_open_commitments = max(len(open_commitments), reported_total_open)
+
+    # 2b. Today's scheduled non-cancelled calendar events within scope
+    seen_cal: set[str] = set()
+    calendar_today: list[dict[str, Any]] = []
+    for cal_rows in await _run_across_areas(
+        session,
+        owner_user_id=grant.owner_user_id,
+        areas=areas,
+        fn=lambda aid: calendar_events_for_day(
+            session,
+            owner_user_id=grant.owner_user_id,
+            area_id=aid,
+            current=now,
+            zone=user_zone,
+        ),
+    ):
+        for ev in cal_rows:
+            if ev["id"] in seen_cal:
+                continue
+            seen_cal.add(ev["id"])
+            calendar_today.append(ev)
+    calendar_today.sort(key=lambda ev: (ev["start_at"], ev["id"]))
 
     # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
     # in answered_questions, active_threads, or recent_captures (while remaining searchable).
@@ -425,6 +556,7 @@ async def compile_context_brief(
     # 3. Recently answered open questions (within scope)
     seen_q: set[str] = set()
     answered_questions: list[dict[str, Any]] = []
+    extra_answered_questions = 0
     for res in await _run_across_areas(
         session,
         owner_user_id=grant.owner_user_id,
@@ -433,6 +565,7 @@ async def compile_context_brief(
             session, owner=grant.owner_user_id, area=aid, capture_id=None, kept=False
         ),
     ):
+        extra_answered_questions = max(extra_answered_questions, int(res.get("more_questions_count") or 0))
         for item in res.get("items", []):
             q_id = str(item.get("question_id") or "")
             a_id = str(item.get("capture_id") or "")
@@ -552,35 +685,147 @@ async def compile_context_brief(
             "top_apps": top_apps,
         }
 
-    # 7. Pending Inbox count in scope (no restricted text leaked)
+    # 7. Pending Inbox count in scope (no restricted/private capture counts leaked)
     review_stmt = select(ReviewItem).where(
         ReviewItem.user_id == grant.owner_user_id,
         ReviewItem.status == "pending",
     )
-    if areas is not None:
+    if areas is None:
+        review_stmt = review_stmt.where(ReviewItem.life_area_id.is_(None))
+    else:
         review_stmt = review_stmt.where(col(ReviewItem.life_area_id).in_(areas))
-    pending_inbox_count = len(list((await session.execute(review_stmt.limit(100))).scalars()))
+    raw_reviews = list((await session.execute(review_stmt.limit(100))).scalars())
+    pending_inbox_count = 0
+    for rev in raw_reviews:
+        if rev.capture_id is None:
+            pending_inbox_count += 1
+            continue
+        if areas is None:
+            visible = await target_visible(
+                session,
+                user_id=grant.owner_user_id,
+                target_type="capture",
+                target_id=rev.capture_id,
+                area_id=None,
+            )
+        else:
+            visible = False
+            for aid in areas:
+                if await target_visible(
+                    session,
+                    user_id=grant.owner_user_id,
+                    target_type="capture",
+                    target_id=rev.capture_id,
+                    area_id=aid,
+                ):
+                    visible = True
+                    break
+        if visible:
+            pending_inbox_count += 1
 
-    # 8. Deterministic, zero-LLM headline & highlights for ambient clients (e.g. Solace)
+    # 8. Complete, honest zero-LLM headline & highlights for ambient clients (e.g. Solace)
+    overdue_items = [item for item in open_commitments if item["is_overdue"]]
+    due_today_items = [item for item in open_commitments if item["is_due_today"]]
+    upcoming_items = [item for item in open_commitments if not item["is_overdue"] and not item["is_due_today"]]
+
+    overdue_count = len(overdue_items)
+    due_today_count = len(due_today_items)
+    upcoming_count = max(len(upcoming_items), total_open_commitments - overdue_count - due_today_count)
+    distinct_answered = len({ans.get("question_id") for ans in answered_questions if ans.get("question_id")})
+    answered_questions_count = distinct_answered + extra_answered_questions
+
+    remaining_calendar: list[dict[str, Any]] = []
+    for ev in calendar_today:
+        if ev["all_day"]:
+            remaining_calendar.append(ev)
+            continue
+        end_dt = _parse_optional_datetime(ev.get("end_at"))
+        start_dt = _parse_optional_datetime(ev.get("start_at"))
+        if (end_dt is not None and end_dt > now) or (end_dt is None and start_dt is not None and start_dt >= now):
+            remaining_calendar.append(ev)
+
+    today_lines: list[str] = []
+    for item in overdue_items:
+        item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
+        due_txt = item.get("due_date") or (
+            _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
+        )
+        today_lines.append(f"Overdue: {item['title']} (due {due_txt})" if due_txt else f"Overdue: {item['title']}")
+    for item in due_today_items:
+        if item.get("due_at"):
+            today_lines.append(f"Due today at {_format_local_time(item['due_at'], user_zone)}: {item['title']}")
+        else:
+            today_lines.append(f"Due today: {item['title']}")
+    for ev in remaining_calendar:
+        loc_suffix = f" ({ev['location']})" if ev.get("location") else ""
+        if ev["all_day"]:
+            today_lines.append(f"All day: {ev['title']}{loc_suffix}")
+        else:
+            today_lines.append(f"{_format_local_time(ev['start_at'], user_zone)} — {ev['title']}{loc_suffix}")
+
     highlights: list[str] = []
-    for item in open_commitments[:2]:
-        due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
-        highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
-    for ans in answered_questions[:1]:
+    if len(today_lines) > 8:
+        highlights.extend(today_lines[:8])
+        highlights.append(f"+ {len(today_lines) - 8} more scheduled or due today")
+    else:
+        highlights.extend(today_lines)
+
+    shown_answers = answered_questions[:2]
+    for ans in shown_answers:
         highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
-    if not highlights and active_threads:
-        highlights.append(f"Active thread: {active_threads[0]['title']}")
+    shown_q_ids = {ans.get("question_id") for ans in shown_answers if ans.get("question_id")}
+    more_q = max(0, distinct_answered - len(shown_q_ids)) + extra_answered_questions
+    if more_q > 0:
+        highlights.append(f"+ {more_q} more answered question{'s' if more_q != 1 else ''}")
+
+    if pending_inbox_count > 0:
+        noun = "item" if pending_inbox_count == 1 else "items"
+        highlights.append(f"{pending_inbox_count} {noun} waiting for confirmation in Inbox")
+
+    if not today_lines:
+        if upcoming_items:
+            for item in upcoming_items[:3]:
+                item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
+                due_txt = item.get("due_date") or (
+                    _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
+                )
+                highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+            extra_upcoming = upcoming_count - min(3, len(upcoming_items))
+            if extra_upcoming > 0:
+                highlights.append(f"+ {extra_upcoming} more upcoming")
+        elif not highlights and active_threads:
+            highlights.append(f"Active thread: {active_threads[0]['title']}")
+    elif upcoming_count > 0:
+        highlights.append(f"+ {upcoming_count} more upcoming")
+
     headline = highlights[0] if highlights else "All clear — nothing urgent right now."
+
+    summary = {
+        "overdue_count": overdue_count,
+        "due_today_count": due_today_count,
+        "calendar_today_count": len(calendar_today),
+        "upcoming_count": upcoming_count,
+        "total_open_commitments": total_open_commitments,
+        "answered_questions_count": answered_questions_count,
+        "pending_inbox_count": pending_inbox_count,
+    }
+
+    kept_commitments = open_commitments[: max(15, overdue_count + due_today_count)]
+    truncated = commitments_truncated or (len(open_commitments) > len(kept_commitments))
 
     brief: dict[str, Any] = {
         "moment": moment,
         "generated_at": now.isoformat() + "Z",
         "scope": scope_label,
+        "timezone": resolved_tz_name,
+        "truncated": truncated,
         "capabilities": list(grant.capabilities or []),
         "headline": headline,
-        "highlights": highlights[:4],
+        "highlights": highlights,
+        "summary": summary,
+        "calendar_today": calendar_today,
         "user_context": user_context[:10],
-        "open_commitments": open_commitments[:8],
+        "open_commitments": kept_commitments,
         "answered_questions": answered_questions[:3],
         "active_threads": active_threads[:5],
         "recent_captures": recent_captures[:6],
@@ -589,10 +834,22 @@ async def compile_context_brief(
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
     }
 
-    # Strictly enforce max_chars budget by trimming lowest-priority sections first
-    for section in ("recent_captures", "active_threads", "answered_questions", "open_commitments", "user_context"):
+    # Strictly enforce max_chars budget by trimming lowest-priority sections first.
+    # Never silently drop overdue/today responsibilities without marking truncated=True.
+    for section in (
+        "recent_captures",
+        "active_threads",
+        "answered_questions",
+        "user_context",
+        "open_commitments",
+        "calendar_today",
+    ):
         while len(json.dumps(brief, ensure_ascii=False, default=str)) > max_chars and brief[section]:
-            brief[section].pop()
+            popped = brief[section].pop()
+            if section in {"open_commitments", "calendar_today"} or (
+                isinstance(popped, dict) and (popped.get("is_overdue") or popped.get("is_due_today"))
+            ):
+                brief["truncated"] = True
 
     encoded = json.dumps(brief, ensure_ascii=False, default=str).encode("utf-8")
     brief["budget"] = {
@@ -633,12 +890,14 @@ async def _call_tool(
             max_chars = max(500, min(16000, int(arguments.get("max_chars") or 6000)))
         except (ValueError, TypeError):
             return {"error": "max_chars must be an integer."}, True
+        tz_arg = str(arguments["timezone"]).strip()[:100] if arguments.get("timezone") else None
         result = await compile_context_brief(
             session,
             grant,
             area_id=requested_area,
             moment=str(arguments.get("moment") or "general")[:60],
             max_chars=max_chars,
+            timezone=tz_arg,
         )
         return result, bool(result.get("error"))
 
