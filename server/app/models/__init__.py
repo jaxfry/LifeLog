@@ -11,6 +11,7 @@ from app.models.claims import (
     FactEvidence,
     MemoryClaim,
 )
+from app.models.client_grants import ClientAccessGrant
 from app.models.config import Extension, Prompt, SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewDecision, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
@@ -53,6 +54,7 @@ __all__ = [
     "CaptureArtifact",
     "CaptureTombstone",
     "ClaimEvidence",
+    "ClientAccessGrant",
     "Commitment",
     "CommitmentProgress",
     "ContentChunk",

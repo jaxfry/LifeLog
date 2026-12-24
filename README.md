@@ -1,21 +1,17 @@
 # LifeLog
 
-LifeLog is a self-hosted personal memory that helps you **pick up where you
-left off**. Save a thought or a file, or let connected sources bring in the
-evidence. Come back to see what changed, check the original and ask a question
-without reconstructing the whole story. You can correct a connection or keep a
-memory without carrying an unwanted task. Save a question now and a later
-note, document or calendar entry can bring a possible answer back to Today.
+LifeLog is a self-hosted, owner-controlled **personal context system**—so every
+device, AI assistant, and future version of you starts already knowing your life
+instead of starting from zero. Save a thought, voice note, photo, or file, or let
+connected sources bring in evidence across school, work, projects, and everyday
+life. Come back to see what changed, inspect the exact original, confirm proposed
+reminders or tasks with one click, and share scoped context with any MCP-capable
+AI client under instant revocation.
 
-Start with [the LifeLog experience](docs/LIFELOG_EXPERIENCE.md) for the product
-direction, examples and limits. The [product model](docs/PRODUCT_MODEL.md)
-explains how one memory serves projects, relationships, school and work.
-
-Try the [homework photo and Solace pilots](docs/CONTINUITY_PILOTS.md).
-One checks whether you can track a deadline and get back to the photo.
-The other lets a separate, read-only client show a possible answer to one
-question, then lose access when you revoke its grant. Both demos run locally
-with synthetic data.
+- [The LifeLog experience](docs/LIFELOG_EXPERIENCE.md) — product direction, examples and limits.
+- [Product model](docs/PRODUCT_MODEL.md) — how one memory serves projects, relationships, school and work without domain silos.
+- [LifeLog MCP server & scoped clients](docs/LIFELOG_MCP.md) — plug Claude, Cursor, Gemini, T3 Code, or custom devices into your authorized LifeLog context over MCP with instant revocation.
+- [Continuity pilots](docs/CONTINUITY_PILOTS.md) — end-to-end homework photo tracking (with reminders and clean erasure) and the Solace wake brief.
 
 ## Try LifeLog locally
 

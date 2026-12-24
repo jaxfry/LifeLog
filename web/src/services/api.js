@@ -490,6 +490,14 @@ export const historyAPI = {
   day: async (params) => (await api.get('/intelligence/day', { params })).data,
 };
 
+export const clientGrantsAPI = {
+  list: async () => (await api.get('/clients/grants')).data,
+  create: async (payload) => (await api.post('/clients/grants', payload)).data,
+  revoke: async (id) => {
+    await api.delete(`/clients/grants/${id}`);
+  },
+};
+
 export const experienceAPI = {
   questionLinks: async (captureId, areaId, kept = false) => (
     await api.get('/experience/question-links', { params: { capture_id: captureId, area_id: areaId, kept } })

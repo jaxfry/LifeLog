@@ -30,6 +30,7 @@ from app.api import (
     ingest,
     kernel,
     life_areas,
+    mcp,
     search,
     sources,
     summaries,
@@ -157,11 +158,13 @@ async def _run_workflow_outbox() -> None:
 
 
 async def _run_consolidation() -> None:
-    """Resolve mature dirty scopes into inspectable deterministic summaries."""
+    """Run scheduled gap checks and optional LLM memory synthesis when enabled."""
     async with async_session_factory() as session:
         from app.services.consolidation import consolidate_dirty_scopes
 
-        count = await consolidate_dirty_scopes(session)
+        count = await consolidate_dirty_scopes(
+            session, allow_llm_synthesis=settings.AUTOMATIC_MEMORY_SYNTHESIS_ENABLED
+        )
         await session.commit()
         from app.services.investigation import investigate_pending_gaps
 
@@ -363,6 +366,7 @@ app.include_router(inbox.router, prefix="/api/v1", tags=["inbox"])
 app.include_router(attention.router, prefix="/api/v1", tags=["attention"])
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(brief.router, prefix="/api/v1", tags=["brief"])
+app.include_router(mcp.router, prefix="/api/v1", tags=["mcp"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["ingestion"])
 app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])

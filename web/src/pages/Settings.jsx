@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI } from '../services/api';
-import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell } from 'lucide-react';
+import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug } from 'lucide-react';
+import ConnectedClientsTab from '../components/ConnectedClientsTab';
 
 const Settings = () => {
   const [activeTab, setActiveTab] = useState('devices');
@@ -90,6 +91,7 @@ const Settings = () => {
 
   const tabs = [
     { id: 'devices', name: 'Devices', icon: Monitor },
+    { id: 'clients', name: 'Connected AI (MCP)', icon: Plug },
     { id: 'attention', name: 'Attention', icon: Bell },
     { id: 'config', name: 'Configuration', icon: SettingsIcon },
     { id: 'health', name: 'System Health', icon: Activity },
@@ -407,6 +409,9 @@ const Settings = () => {
               )}
             </div>
           )}
+
+          {/* Connected AI (MCP) Tab */}
+          {activeTab === 'clients' && <ConnectedClientsTab />}
 
           {/* Scheduler Tab */}
           {activeTab === 'scheduler' && (
