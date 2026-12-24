@@ -1,13 +1,15 @@
 # LifeLog
 
-LifeLog is a self-hosted, Python-native platform for personal data aggregation, timeline generation, and AI-driven insights.
+LifeLog is the system that holds your context, so every device, agent, and future version of you starts already knowing your life instead of starting from zero. It collects data from life itself (iOS/HealthKit/location/motion, ActivityWatch, captures) — not just chats — and serves it back as scoped, cited context to clients like Solace (alarm clock) and agents. Anti-lock-in is core identity: scoped revocable tokens, export, and forget are mechanisms, not posture.
+
+See [docs/AGENT_FIRST.md](docs/AGENT_FIRST.md) for the agent-first layer (brief compiler, client tokens, homework photo loop) and a runnable demo.
 
 ## Architecture
 
 - **Server**: FastAPI-based backend for data ingestion, processing, and AI timeline generation
 - **Web Dashboard**: Modern React-based UI for viewing timeline, analytics, and managing settings
 - **Client**: Python client for collecting data from local sources
-- **Extensions**: Modular collectors for different data sources (ActivityWatch, GPS, etc.)
+- **Extensions**: Source extensions (currently ActivityWatch and iOS)
 
 See [docs/architecture.md](docs/architecture.md) for detailed architecture documentation.
 
@@ -41,13 +43,9 @@ See [docs/architecture.md](docs/architecture.md) for detailed architecture docum
 
 ## Documentation
 
-📖 **[Complete Documentation Index](docs/INDEX.md)** - Start here for all documentation
 
 Key documents:
-- **[Quick Start Improvements](docs/QUICK_START_IMPROVEMENTS.md)** - Actionable checklist with time estimates
-- **[Development Roadmap](docs/DEVELOPMENT_ROADMAP.md)** - Comprehensive analysis and 12-14 week plan
 - **[Architecture Guide](docs/architecture.md)** - System design and technical details
-- **[Authentication Guide](docs/guides/IMPLEMENTING_AUTHENTICATION.md)** - Critical security implementation
 
 ## Project Structure
 
