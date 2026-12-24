@@ -4,19 +4,27 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
+from app.core.rate_limit import limiter
 from app.models.auth import User
 from app.models.client_grants import ClientAccessGrant
-from app.services.client_grants import authenticate_grant, issue_grant, list_grants, revoke_grant
+from app.services.client_grants import (
+    authenticate_grant,
+    issue_grant,
+    list_grants,
+    record_grant_usage,
+    revoke_grant,
+)
 from app.services.mcp_server import (
     MCP_PROTOCOL_VERSION,
     SERVER_INFO,
+    compile_context_brief,
     handle_mcp_rpc,
     mcp_resources_for_grant,
     mcp_tools_for_grant,
@@ -85,6 +93,15 @@ def _bearer_token(authorization: str | None) -> str | None:
     return parts[1].strip() or None
 
 
+def _public_origin(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc)
+    host = host.split(",")[0].strip()
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
 @router.get("/clients/grants", response_model=list[ClientGrantView])
 async def get_client_grants(
     session: AsyncSession = Depends(get_session),
@@ -95,6 +112,7 @@ async def get_client_grants(
 
 
 @router.post("/clients/grants", response_model=ClientGrantIssued, status_code=status.HTTP_201_CREATED)
+@limiter.limit("20/minute")
 async def create_client_grant(
     request: Request,
     body: ClientGrantCreate,
@@ -114,7 +132,7 @@ async def create_client_grant(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    mcp_url = str(request.base_url).rstrip("/") + "/api/v1/mcp"
+    mcp_url = _public_origin(request) + "/api/v1/mcp"
     return ClientGrantIssued(grant=_view(grant), token=token, mcp_url=mcp_url)
 
 
@@ -130,8 +148,41 @@ async def delete_client_grant(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.get("/clients/brief")
+@limiter.limit("60/minute")
+async def get_client_brief(
+    request: Request,
+    moment: str = Query(default="wake", min_length=1, max_length=60),
+    area_id: uuid.UUID | None = Query(default=None),
+    max_chars: int = Query(default=4000, ge=500, le=16000),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> JSONResponse:
+    """Fast, zero-LLM REST context brief for ambient devices (e.g. Solace) and CLIs."""
+    grant = await authenticate_grant(session, _bearer_token(authorization))
+    if grant is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or revoked LifeLog token",
+        )
+    if "read" not in (grant.capabilities or []):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Grant does not include read capability",
+        )
+    brief = await compile_context_brief(
+        session, grant, area_id=area_id, moment=moment, max_chars=max_chars
+    )
+    if brief.get("error"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(brief["error"]))
+    await record_grant_usage(session, grant)
+    return JSONResponse(content=brief, headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/mcp")
+@limiter.limit("60/minute")
 async def mcp_metadata(
+    request: Request,
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
@@ -160,7 +211,9 @@ async def mcp_metadata(
 
 
 @router.post("/mcp")
+@limiter.limit("120/minute")
 async def mcp_rpc_endpoint(
+    request: Request,
     payload: dict[str, Any],
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),

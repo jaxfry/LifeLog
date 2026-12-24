@@ -56,7 +56,10 @@ class UserContext(SQLModel, table=True):
     __tablename__ = "user_context"
     __table_args__ = (
         UniqueConstraint("owner_user_id", "kind", "key", "revision", name="uq_user_context_revision"),
-        CheckConstraint("kind IN ('goal','preference','decision')", name="ck_user_context_kind"),
+        CheckConstraint(
+            "kind IN ('background','goal','instruction','preference','decision')",
+            name="ck_user_context_kind",
+        ),
         CheckConstraint("visibility IN ('global','private')", name="ck_user_context_visibility"),
         CheckConstraint("revision > 0", name="ck_user_context_revision"),
     )

@@ -517,7 +517,7 @@ async def inspect_data_coverage(
 async def inspect_declared_context(
     ctx: RunContext[IntelligenceDeps], kind: str | None = None, key: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect current user-declared goals, preferences and decisions rather than guessing a personality."""
+    """Inspect user-declared About Me entries (background, goals, instructions, preferences, decisions)."""
     return await _run_fact_tool(ctx, "inspect_user_context", {"kind": kind, "key": key})
 
 
@@ -587,7 +587,8 @@ async def propose_lifelog_action(
     - set_reminder: {commitment_id? or commitment_title, reminder_at?, reminder_lead_days?,
       reminder_lead_minutes?, reminder_local_hour?, reminder_phrase?, deadline_timezone?}
     - reschedule_commitment: {commitment_id? or commitment_title, new_due_at? or new_due_date, deadline_timezone?}
-    - save_user_context: {kind: "preference"|"goal"|"decision", key, content, visibility?: "global"|"private"}
+    - save_user_context: {kind: "background"|"goal"|"instruction"|"preference"|"decision",
+      key, content, visibility?: "global"|"private"}
     - cancel_commitment: {commitment_id? or commitment_title}
     """
     payload = {**action, "type": action_type}
@@ -643,8 +644,16 @@ def _requires_personal_citation(
     sentence: str,
     citations: list[dict[str, Any]],
 ) -> bool:
-    """Conservatively distinguish personal assertions from standalone advice."""
+    """Conservatively distinguish personal assertions from standalone advice or workflow meta."""
     lowered = sentence.casefold()
+    # Workflow/confirmation meta-sentences and explicit absence notices do not assert
+    # a personal memory fact and should not trigger spurious citation retries.
+    if re.search(
+        r"\b(nothing has changed|until you confirm|confirm it below|awaiting your confirmation|"
+        r"let me know if you'?d like|happy to help|no recorded|didn'?t find any|could not find any)\b",
+        lowered,
+    ):
+        return False
     advisory = bool(re.search(r"\b(you (?:could|should|might|can)|consider|try|one option)\b", lowered))
     evidence_language = bool(
         re.search(

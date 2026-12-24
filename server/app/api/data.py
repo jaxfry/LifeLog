@@ -1,11 +1,15 @@
 from datetime import UTC, datetime
+from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
+from starlette.background import BackgroundTask
 
 from app.core.database import get_session
 from app.core.dependencies import Pagination, get_current_user
+from app.core.rate_limit import limiter
 from app.models.auth import User
 from app.models.ingest import Event, RawLog
 from app.models.processing import Session
@@ -116,3 +120,29 @@ async def get_events(
     stmt = stmt.offset(pagination.offset).limit(pagination.limit)
     result = await db_session.execute(stmt)
     return result.scalars().all()
+
+
+def _cleanup_export(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+@router.get("/account/export")
+@limiter.limit("3/minute")
+async def export_account_archive(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_session),
+) -> FileResponse:
+    """Stream a full portable open-format ZIP of the owner's LifeLog from disk."""
+    from app.services.account_export import build_account_export_file
+
+    zip_path = await build_account_export_file(db_session, current_user)
+    stamp = datetime.now(UTC).strftime("%Y%m%d")
+    filename = f"lifelog-export-{stamp}.zip"
+    return FileResponse(
+        path=zip_path,
+        media_type="application/zip",
+        filename=filename,
+        headers={"Cache-Control": "private, no-store"},
+        background=BackgroundTask(_cleanup_export, zip_path),
+    )

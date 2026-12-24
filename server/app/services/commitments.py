@@ -85,6 +85,15 @@ def parse_reminder_spec(phrase: str | None) -> dict[str, int]:
     return {}
 
 
+def _safe_zone(name: str | None) -> ZoneInfo:
+    if not name:
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def reminder_time(commitment: Commitment) -> datetime | None:
     """Apply explicit reminder timing or base reminder policy while respecting availability."""
     data = commitment.data or {}
@@ -103,15 +112,27 @@ def reminder_time(commitment: Commitment) -> datetime | None:
         if isinstance(lead_days, int) and 0 <= lead_days <= 60:
             day = day - timedelta(days=lead_days)
         hour = local_hour if isinstance(local_hour, int) and 0 <= local_hour <= 23 else 9
-        scheduled = datetime.combine(day, time(hour), ZoneInfo(
-            data.get("deadline_timezone") or "UTC"
+        scheduled = datetime.combine(day, time(hour), _safe_zone(
+            data.get("deadline_timezone")
         )).astimezone(UTC).replace(tzinfo=None)
         if isinstance(lead_minutes, int) and lead_minutes > 0 and lead_days is None:
             scheduled = scheduled - timedelta(minutes=lead_minutes)
     else:
         lead_minutes = data.get("reminder_lead_minutes")
         lead_days = data.get("reminder_lead_days")
-        if isinstance(lead_minutes, int) and lead_minutes >= 0:
+        local_hour = data.get("reminder_local_hour")
+        if (
+            isinstance(lead_days, int)
+            and 0 <= lead_days <= 60
+            and isinstance(local_hour, int)
+            and 0 <= local_hour <= 23
+        ):
+            tz = _safe_zone(data.get("deadline_timezone"))
+            due_local = commitment.due_at.replace(tzinfo=UTC).astimezone(tz)
+            target_day = due_local.date() - timedelta(days=lead_days)
+            candidate = datetime.combine(target_day, time(local_hour), tz).astimezone(UTC).replace(tzinfo=None)
+            scheduled = min(candidate, commitment.due_at)
+        elif isinstance(lead_minutes, int) and lead_minutes >= 0:
             scheduled = commitment.due_at - timedelta(minutes=lead_minutes)
         elif isinstance(lead_days, int) and lead_days >= 0:
             scheduled = commitment.due_at - timedelta(days=lead_days)
@@ -279,10 +300,11 @@ async def ensure_due_reminder(
             session.add(previous)
         await session.flush()
         return None
+    resolved_deep_link = deep_link or f"lifelog://commitments/{commitment.id}"
     notification = previous or Notification(
         owner_user_id=commitment.owner_user_id, commitment_id=commitment.id, kind=kind,
         idempotency_key=key, throttle_key=f"commitment:{commitment.id}", scheduled_for=scheduled,
-        title=commitment.title, body=commitment.description, deep_link=deep_link, payload=payload or {},
+        title=commitment.title, body=commitment.description, deep_link=resolved_deep_link, payload=payload or {},
     )
     notification.status = "pending"
     if previous is not None and previous.idempotency_key != key and not any(

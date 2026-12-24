@@ -47,6 +47,8 @@ def _iso(value: datetime | None) -> str | None:
 class SearchMemoriesArgs(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     limit: int = Field(default=10, ge=1, le=30)
+    occurred_from: datetime | None = None
+    occurred_until: datetime | None = None
     allow_semantic: bool = True
     exclude_source_ids: list[uuid.UUID] = Field(default_factory=list, max_length=4096)
 
@@ -117,6 +119,7 @@ class ProposeActionArgs(BaseModel):
     summary: str = Field(min_length=1, max_length=1000)
     action: dict = Field(default_factory=dict)
     consequential: bool = False
+    proposed_by: str | None = Field(default=None, max_length=120)
 
 
 class PlanQueryArgs(BaseModel):
@@ -279,7 +282,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "inspect_evidence": "Inspect exact spans and locators for one owner-scoped source.",
     "inspect_claim_history": "Inspect grounded accepted, conflicting, and historical claims.",
     "inspect_coverage": "Measure which owner-scoped sources have data in a period.",
-    "inspect_user_context": "Inspect explicit current goals, preferences and decisions with revision lineage.",
+    "inspect_user_context": (
+        "Inspect user-declared background, goals, instructions, preferences, and decisions."
+    ),
     "search_conversations": "Recall scoped past conversations; assistant text is continuity, not proof of life facts.",
     "current_workload": "Current shared obligations and a bounded feasible start; uncaptured work stays unknown.",
     "school_today": "Exact current School dashboard: next class, open work, and overdue count.",
@@ -368,6 +373,8 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         user_id=user_id,
         area_id=area_id,
         require_owner_metadata=True,
+        occurred_from=args.occurred_from,
+        occurred_until=args.occurred_until,
         allow_semantic=args.allow_semantic,
         exclude_source_ids=set(args.exclude_source_ids),
     )
@@ -1018,12 +1025,18 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
     if action_type is not None and action_type not in SUPPORTED_PROPOSED_ACTIONS:
         supported = sorted(SUPPORTED_PROPOSED_ACTIONS)
         return {"error": f"unsupported proposed action type: {action_type!r}. Supported: {supported}"}
-    if (
-        area_id is not None
-        and "life_area_id" not in action
-        and action_type in {"create_commitment", "save_user_context"}
-    ):
+    if area_id is not None and action_type in {"create_commitment", "save_user_context"}:
+        # Never allow a scoped caller to override its authorized Life Area.
         action["life_area_id"] = str(area_id)
+    proposer = (args.proposed_by or "").strip()
+    summary = (
+        f"Suggested by {proposer}. Nothing changes until you confirm it."
+        if proposer
+        else "Suggested by LifeLog. Nothing changes until you confirm it."
+    )
+    payload: dict = {"action": action}
+    if proposer:
+        payload["proposed_by"] = proposer
     item = await upsert_review_item(
         session,
         user_id=user_id,
@@ -1031,8 +1044,8 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
         source_type="proposed_action",
         source_id=uuid.uuid4(),
         title=args.summary,
-        summary="A confirmable action prepared by the assistant. Nothing changes until you confirm it.",
-        payload={"action": action},
+        summary=summary,
+        payload=payload,
         consequential=args.consequential,
         confidence=0.9,
         priority="high" if args.consequential else "normal",
@@ -1049,6 +1062,7 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
         "title": item.title,
         "action_type": action_type,
         "action": action,
+        "proposed_by": proposer or None,
         "consequential": args.consequential,
         "explanation": "Staged for your confirmation. Nothing has changed until you confirm it.",
     }
@@ -1065,7 +1079,9 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
         MemoryClaim.owner_user_id == user_id, MemoryClaim.invalidated_at.is_(None),
         MemoryClaim.reconciliation_status.in_(["accepted", "corroborating"]),
         MemoryClaim.authority_class == "direct_user",
-        MemoryClaim.predicate.in_([f"reading.{kind}" for kind in ("preference", "goal", "decision")]),
+        MemoryClaim.predicate.in_(
+            [f"reading.{kind}" for kind in ("background", "goal", "instruction", "preference", "decision")]
+        ),
         disclosure_clause(user_id, "memory_claim", MemoryClaim.id, area_id),
     )
     if args.kind:

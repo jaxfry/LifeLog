@@ -14,7 +14,7 @@ Design invariants:
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -154,7 +154,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "end_at": {"type": "string", "description": "ISO-8601 end timestamp."},
                     "group_by": {
                         "type": "string",
-                        "enum": ["app", "event_type", "source", "category"],
+                        "enum": ["app", "event_type", "device"],
                         "default": "app",
                     },
                     "area_id": {"type": "string", "description": "Optional Life Area UUID."},
@@ -172,7 +172,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["goal", "preference", "decision"]},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["background", "goal", "instruction", "preference", "decision"],
+                    },
                     "key": {"type": "string"},
                     "area_id": {"type": "string", "description": "Optional Life Area UUID."},
                 },
@@ -182,14 +185,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "lifelog_remember",
             "capability": "capture",
             "description": (
-                "Save a new durable note or thought into LifeLog's capture store so it is preserved, "
-                "searchable, and attributed to this connected client."
+                "Save a new durable note, thought, or clipped excerpt (e.g. from MS Teams or a web "
+                "page) into LifeLog's capture store so it is preserved, searchable, and attributed "
+                "to this connected client."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "minLength": 1, "maxLength": 20000},
                     "intent": {"type": "string", "maxLength": 200},
+                    "source_url": {"type": "string", "maxLength": 2000},
+                    "source_app": {"type": "string", "maxLength": 120},
                     "timezone": {"type": "string", "default": "UTC"},
                     "area_id": {"type": "string", "description": "Optional Life Area UUID to link this note to."},
                 },
@@ -250,6 +256,14 @@ def mcp_resources_for_grant(grant: ClientAccessGrant) -> list[dict[str, Any]]:
             "mimeType": "application/json",
         },
         {
+            "uri": "lifelog://life-md",
+            "name": "LIFE.md",
+            "description": (
+                "Portable Markdown rendering of owner-declared context, goals, preferences, and instructions."
+            ),
+            "mimeType": "text/markdown",
+        },
+        {
             "uri": "lifelog://user-context",
             "name": "Owner Declared Context",
             "description": "Explicit owner goals, preferences, and standing instructions within grant scope.",
@@ -297,10 +311,14 @@ async def compile_context_brief(
             "scope": scope_label,
             "silent": True,
             "reason": "Owner attention policy is off.",
+            "headline": None,
+            "highlights": [],
             "user_context": [],
             "open_commitments": [],
+            "answered_questions": [],
             "active_threads": [],
             "recent_captures": [],
+            "activity_recent": None,
             "pending_inbox_count": 0,
         }
         raw = json.dumps(silent, ensure_ascii=False, default=str).encode()
@@ -310,8 +328,12 @@ async def compile_context_brief(
     from app.services.assistant_context import current_user_context
     from app.services.context import target_visible
     from app.services.experience import list_threads
+    from app.services.history import recorded_time
+    from app.services.question_recall import question_links
 
-    # 1. Explicit owner declarations (goals, preferences, decisions)
+    now = _utcnow()
+
+    # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
     seen_ctx: set[str] = set()
     user_context: list[dict[str, Any]] = []
     for rows in await _run_across_areas(
@@ -336,7 +358,7 @@ async def compile_context_brief(
                 }
             )
 
-    # 2. Open commitments & deadlines (using fixed date-only-safe list_deadlines)
+    # 2. Open commitments & deadlines (date-only safe)
     seen_tasks: set[str] = set()
     open_commitments: list[dict[str, Any]] = []
     for res in await _run_across_areas(
@@ -366,7 +388,70 @@ async def compile_context_brief(
                 }
             )
 
-    # 3. Active threads / return points (non-task continuity across projects & life)
+    # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
+    # in answered_questions, active_threads, or recent_captures (while remaining searchable).
+    muted_captures = {
+        str(cid)
+        for cid in (
+            await session.execute(
+                select(Capture.id).where(
+                    Capture.user_id == grant.owner_user_id,
+                    Capture.privacy["suppress_from_brief"].as_boolean() == True,
+                )
+            )
+        ).scalars()
+    }
+    muted_claim_ids: set[str] = set()
+    if muted_captures:
+        from app.models.claims import ClaimEvidence
+        from app.models.evidence import EvidenceDocument, EvidenceSpan
+
+        muted_uuids = [uuid.UUID(cid) for cid in muted_captures]
+        muted_claim_ids = {
+            str(claim_id)
+            for claim_id in (
+                await session.execute(
+                    select(ClaimEvidence.claim_id)
+                    .join(EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id)
+                    .join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id)
+                    .where(
+                        EvidenceDocument.owner_user_id == grant.owner_user_id,
+                        col(EvidenceDocument.capture_id).in_(muted_uuids),
+                    )
+                )
+            ).scalars()
+        }
+
+    # 3. Recently answered open questions (within scope)
+    seen_q: set[str] = set()
+    answered_questions: list[dict[str, Any]] = []
+    for res in await _run_across_areas(
+        session,
+        owner_user_id=grant.owner_user_id,
+        areas=areas,
+        fn=lambda aid: question_links(
+            session, owner=grant.owner_user_id, area=aid, capture_id=None, kept=False
+        ),
+    ):
+        for item in res.get("items", []):
+            q_id = str(item.get("question_id") or "")
+            a_id = str(item.get("capture_id") or "")
+            if q_id in muted_captures or a_id in muted_captures:
+                continue
+            key = f"{q_id}:{a_id}"
+            if key in seen_q:
+                continue
+            seen_q.add(key)
+            answered_questions.append(
+                {
+                    "question": str(item.get("question") or "")[:180],
+                    "quote": str(item.get("quote") or "")[:220],
+                    "question_id": item.get("question_id"),
+                    "answer_id": item.get("capture_id"),
+                }
+            )
+
+    # 4. Active threads / return points (non-task continuity across projects & life)
     seen_threads: set[str] = set()
     active_threads: list[dict[str, Any]] = []
     for res in await _run_across_areas(
@@ -376,7 +461,10 @@ async def compile_context_brief(
         fn=lambda aid: list_threads(session, owner=grant.owner_user_id, area=aid, highlights=True),
     ):
         for item in res.get("items", []):
-            tid = str(item.get("id") or item.get("claim_id") or "")
+            claim_id = str(item.get("claim_id") or "")
+            if claim_id and claim_id in muted_claim_ids:
+                continue
+            tid = str(item.get("thread_id") or item.get("id") or claim_id)
             if not tid or tid in seen_threads:
                 continue
             seen_threads.add(tid)
@@ -384,17 +472,27 @@ async def compile_context_brief(
                 {
                     "id": tid,
                     "title": str(item.get("title") or "")[:140],
-                    "summary": str(item.get("latest_statement") or item.get("summary") or "")[:240],
-                    "updated_at": item.get("updated_at") or item.get("observed_at"),
+                    "summary": str(
+                        item.get("statement")
+                        or item.get("latest_statement")
+                        or item.get("quote")
+                        or item.get("summary")
+                        or ""
+                    )[:240],
+                    "updated_at": item.get("observed_at") or item.get("updated_at"),
                 }
             )
 
-    # 4. Recent non-excluded captures visible in scope (snippets only — pull full via lifelog_inspect_evidence)
+    # 5. Recent non-excluded, non-suppressed captures with 14-day salience decay
+    salience_cutoff = now - timedelta(days=14)
     capture_rows = list(
         (
             await session.execute(
                 select(Capture)
-                .where(Capture.user_id == grant.owner_user_id)
+                .where(
+                    Capture.user_id == grant.owner_user_id,
+                    Capture.captured_at >= salience_cutoff,
+                )
                 .order_by(col(Capture.captured_at).desc())
                 .limit(24)
             )
@@ -402,7 +500,8 @@ async def compile_context_brief(
     )
     recent_captures: list[dict[str, Any]] = []
     for cap in capture_rows:
-        if (cap.privacy or {}).get("excluded"):
+        privacy = cap.privacy or {}
+        if privacy.get("excluded") or privacy.get("suppress_from_brief"):
             continue
         if areas is None:
             visible = await target_visible(
@@ -430,7 +529,30 @@ async def compile_context_brief(
         if len(recent_captures) >= 6:
             break
 
-    # 5. Pending Inbox count in scope (no restricted text leaked)
+    # 6. Compact last-24h recorded foreground activity (zero double counting)
+    activity_recent: dict[str, Any] | None = None
+    act_start = now - timedelta(hours=24)
+    act = await recorded_time(
+        session,
+        owner_user_id=grant.owner_user_id,
+        area_ids=areas,
+        start_at=act_start,
+        end_at=now,
+        group_by="app",
+    )
+    if act.get("observation_count"):
+        top_apps = [
+            {"app": g["label"], "minutes": round(float(g["seconds"]) / 60, 1)}
+            for g in (act.get("groups") or [])[:3]
+            if g.get("seconds", 0) > 0 and g.get("label") != "Unknown app"
+        ]
+        activity_recent = {
+            "window_hours": 24,
+            "total_minutes": round(float(act.get("total_seconds") or 0) / 60, 1),
+            "top_apps": top_apps,
+        }
+
+    # 7. Pending Inbox count in scope (no restricted text leaked)
     review_stmt = select(ReviewItem).where(
         ReviewItem.user_id == grant.owner_user_id,
         ReviewItem.status == "pending",
@@ -439,21 +561,36 @@ async def compile_context_brief(
         review_stmt = review_stmt.where(col(ReviewItem.life_area_id).in_(areas))
     pending_inbox_count = len(list((await session.execute(review_stmt.limit(100))).scalars()))
 
+    # 8. Deterministic, zero-LLM headline & highlights for ambient clients (e.g. Solace)
+    highlights: list[str] = []
+    for item in open_commitments[:2]:
+        due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
+        highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+    for ans in answered_questions[:1]:
+        highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
+    if not highlights and active_threads:
+        highlights.append(f"Active thread: {active_threads[0]['title']}")
+    headline = highlights[0] if highlights else "All clear — nothing urgent right now."
+
     brief: dict[str, Any] = {
         "moment": moment,
-        "generated_at": _utcnow().isoformat() + "Z",
+        "generated_at": now.isoformat() + "Z",
         "scope": scope_label,
         "capabilities": list(grant.capabilities or []),
+        "headline": headline,
+        "highlights": highlights[:4],
         "user_context": user_context[:10],
         "open_commitments": open_commitments[:8],
+        "answered_questions": answered_questions[:3],
         "active_threads": active_threads[:5],
         "recent_captures": recent_captures[:6],
+        "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
     }
 
     # Strictly enforce max_chars budget by trimming lowest-priority sections first
-    for section in ("recent_captures", "active_threads", "open_commitments", "user_context"):
+    for section in ("recent_captures", "active_threads", "answered_questions", "open_commitments", "user_context"):
         while len(json.dumps(brief, ensure_ascii=False, default=str)) > max_chars and brief[section]:
             brief[section].pop()
 
@@ -492,7 +629,10 @@ async def _call_tool(
     owner = grant.owner_user_id
 
     if name == "lifelog_context_brief":
-        max_chars = max(500, min(16000, int(arguments.get("max_chars") or 6000)))
+        try:
+            max_chars = max(500, min(16000, int(arguments.get("max_chars") or 6000)))
+        except (ValueError, TypeError):
+            return {"error": "max_chars must be an integer."}, True
         result = await compile_context_brief(
             session,
             grant,
@@ -506,12 +646,15 @@ async def _call_tool(
         query = str(arguments.get("query") or "").strip()
         if not query:
             return {"error": "query is required."}, True
-        limit = max(1, min(20, int(arguments.get("limit") or 8)))
-        tool_args: dict[str, Any] = {"query": query, "limit": limit}
-        if arguments.get("occurred_from"):
-            tool_args["occurred_from"] = _parse_optional_datetime(arguments["occurred_from"])
-        if arguments.get("occurred_until"):
-            tool_args["occurred_until"] = _parse_optional_datetime(arguments["occurred_until"])
+        try:
+            limit = max(1, min(20, int(arguments.get("limit") or 8)))
+            tool_args: dict[str, Any] = {"query": query, "limit": limit}
+            if arguments.get("occurred_from"):
+                tool_args["occurred_from"] = _parse_optional_datetime(arguments["occurred_from"])
+            if arguments.get("occurred_until"):
+                tool_args["occurred_until"] = _parse_optional_datetime(arguments["occurred_until"])
+        except (ValueError, TypeError):
+            return {"error": "Invalid limit, occurred_from, or occurred_until value."}, True
 
         results = await _run_across_areas(
             session,
@@ -521,23 +664,22 @@ async def _call_tool(
                 session, user_id=owner, area_id=aid, name="search_memories", arguments=tool_args
             ),
         )
-        seen: set[tuple[str | None, str | None]] = set()
-        merged_hits: list[dict[str, Any]] = []
+        best_by_key: dict[tuple[str | None, str | None], dict[str, Any]] = {}
         for res in results:
             for hit in res.get("hits", []):
                 key = (hit.get("source_type"), hit.get("source_id"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                merged_hits.append(hit)
+                prev = best_by_key.get(key)
+                if prev is None or float(hit.get("score") or 0) > float(prev.get("score") or 0):
+                    best_by_key[key] = hit
+        merged_hits = sorted(best_by_key.values(), key=lambda h: float(h.get("score") or 0), reverse=True)
         return {"hits": merged_hits[:limit], "total_returned": len(merged_hits[:limit])}, False
 
     if name == "lifelog_inspect_evidence":
         try:
             source_id = uuid.UUID(str(arguments.get("source_id")))
+            limit = max(1, min(30, int(arguments.get("limit") or 12)))
         except (ValueError, TypeError):
-            return {"error": "Valid source_id UUID is required."}, True
-        limit = max(1, min(30, int(arguments.get("limit") or 12)))
+            return {"error": "Valid source_id UUID and integer limit are required."}, True
         results = await _run_across_areas(
             session,
             owner_user_id=owner,
@@ -579,12 +721,15 @@ async def _call_tool(
         return {"error": "No authorized evidence found for that source_id."}, True
 
     if name == "lifelog_commitments":
-        limit = max(1, min(100, int(arguments.get("limit") or 25)))
-        tool_args = {"limit": limit}
-        if arguments.get("due_from"):
-            tool_args["due_from"] = _parse_optional_datetime(arguments["due_from"])
-        if arguments.get("due_until"):
-            tool_args["due_until"] = _parse_optional_datetime(arguments["due_until"])
+        try:
+            limit = max(1, min(100, int(arguments.get("limit") or 25)))
+            tool_args = {"limit": limit}
+            if arguments.get("due_from"):
+                tool_args["due_from"] = _parse_optional_datetime(arguments["due_from"])
+            if arguments.get("due_until"):
+                tool_args["due_until"] = _parse_optional_datetime(arguments["due_until"])
+        except (ValueError, TypeError):
+            return {"error": "Invalid limit, due_from, or due_until value."}, True
         results = await _run_across_areas(
             session,
             owner_user_id=owner,
@@ -603,6 +748,7 @@ async def _call_tool(
                     continue
                 seen_ids.add(item["id"])
                 merged.append(item)
+        merged.sort(key=lambda item: (item.get("due_at") or item.get("due_date") or "9999-12-31", item["id"]))
         return {"deadlines": merged[:limit], "truncated": truncated or len(merged) > limit}, False
 
     if name == "lifelog_timeline":
@@ -616,31 +762,17 @@ async def _call_tool(
         group_by = str(arguments.get("group_by") or "app")
         from app.services.history import recorded_time
 
-        primary_area = areas[0] if areas and len(areas) == 1 else None
-        if areas is not None and len(areas) > 1:
-            # Aggregate strictly across authorized areas
-            combined_groups: dict[str, float] = {}
-            total_seconds = 0.0
-            total_obs = 0
-            for aid in areas:
-                part = await recorded_time(
-                    session, owner_user_id=owner, area_id=aid, start_at=start_at, end_at=end_at, group_by=group_by
-                )
-                total_seconds += float(part.get("total_seconds") or 0)
-                total_obs += int(part.get("observation_count") or 0)
-                for grp in part.get("groups", []):
-                    combined_groups[grp["label"]] = combined_groups.get(grp["label"], 0.0) + float(grp["seconds"])
-            return {
-                "total_seconds": round(total_seconds, 2),
-                "observation_count": total_obs,
-                "groups": [
-                    {"label": label, "seconds": round(sec, 2)}
-                    for label, sec in sorted(combined_groups.items(), key=lambda x: x[1], reverse=True)
-                ],
-            }, False
-        result = await recorded_time(
-            session, owner_user_id=owner, area_id=primary_area, start_at=start_at, end_at=end_at, group_by=group_by
-        )
+        try:
+            result = await recorded_time(
+                session,
+                owner_user_id=owner,
+                area_ids=areas,
+                start_at=start_at,
+                end_at=end_at,
+                group_by=group_by,
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}, True
         return result, False
 
     if name == "lifelog_user_context":
@@ -678,6 +810,15 @@ async def _call_tool(
             return {"error": "text is required."}, True
         target_area = requested_area or (areas[0] if areas is not None else None)
         now = _utcnow()
+        hints: dict[str, Any] = {
+            "source": "mcp_client",
+            "grant_id": str(grant.id),
+            "client_name": grant.name,
+        }
+        if arguments.get("source_url"):
+            hints["source_url"] = str(arguments["source_url"]).strip()[:2000]
+        if arguments.get("source_app"):
+            hints["source_app"] = str(arguments["source_app"]).strip()[:120]
         capture = Capture(
             user_id=owner,
             kind="note",
@@ -686,14 +827,24 @@ async def _call_tool(
             captured_at=now,
             timezone=str(arguments.get("timezone") or "UTC")[:100],
             intent=(str(arguments["intent"]).strip()[:200] if arguments.get("intent") else None),
-            context_hints={"source": "mcp_client", "grant_id": str(grant.id), "client_name": grant.name},
+            context_hints=hints,
         )
         session.add(capture)
         await session.flush()
         if target_area is not None:
-            from app.services.context import link_target
+            from app.services.context import link_target, set_policy
 
             await link_target(session, target_area, "capture", capture.id, source="mcp_client")
+            if areas is not None:
+                # Scoped client notes stay restricted to the authorized area so they don't leak globally.
+                await set_policy(
+                    session,
+                    owner,
+                    "capture",
+                    capture.id,
+                    visibility="selected_areas",
+                    allowed_area_ids=[str(target_area)],
+                )
         from app.services.note_reading import ensure_note_reading_job
         from app.services.retrieval import upsert_search_document
 
@@ -724,6 +875,44 @@ async def _call_tool(
             return {"error": "summary and action_type are required."}, True
         action["type"] = action_type
         target_area = requested_area or (areas[0] if areas is not None else None)
+        if areas is not None:
+            # Enforce grant scope: prevent cross-area writes or mutations of out-of-scope commitments.
+            if "life_area_id" in action:
+                try:
+                    raw_area = uuid.UUID(str(action["life_area_id"]))
+                except (ValueError, TypeError):
+                    return {"error": "Invalid life_area_id in action payload."}, True
+                if raw_area not in areas:
+                    return {"error": "Action life_area_id is outside this connected app's authorized areas."}, True
+                target_area = raw_area
+            if action_type in {"set_reminder", "reschedule_commitment", "cancel_commitment"}:
+                from app.services.context import target_visible
+                from app.services.inbox import _find_active_commitment
+
+                try:
+                    target_commitment = await _find_active_commitment(
+                        session,
+                        owner,
+                        commitment_id=action.get("commitment_id"),
+                        commitment_title=action.get("commitment_title"),
+                    )
+                except ValueError as exc:
+                    return {"error": str(exc)}, True
+                visible_in_scope = False
+                for aid in areas:
+                    if await target_visible(
+                        session,
+                        user_id=owner,
+                        target_type="commitment",
+                        target_id=target_commitment.id,
+                        area_id=aid,
+                    ):
+                        visible_in_scope = True
+                        break
+                if not visible_in_scope:
+                    return {"error": "Target commitment is outside this connected app's authorized areas."}, True
+                action["commitment_id"] = str(target_commitment.id)
+                action.setdefault("commitment_title", target_commitment.title)
         res = await execute_tool(
             session,
             user_id=owner,
@@ -733,6 +922,7 @@ async def _call_tool(
                 "summary": summary,
                 "action": action,
                 "consequential": bool(arguments.get("consequential", False)),
+                "proposed_by": grant.name,
             },
         )
         if res.get("error"):
@@ -805,6 +995,17 @@ async def handle_mcp_rpc(
         uri = str(params.get("uri") or "")
         if "read" not in (grant.capabilities or []):
             return fail(-32603, "Grant does not allow reading resources.")
+        if uri == "lifelog://life-md":
+            from app.services.assistant_context import render_life_markdown
+
+            areas, err = await resolve_grant_areas(session, grant, None)
+            if err:
+                return fail(-32603, err)
+            md = await render_life_markdown(
+                session, grant.owner_user_id, area_ids=areas, enforce_policy=True
+            )
+            await record_grant_usage(session, grant)
+            return ok({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": md}]})
         if uri == "lifelog://brief/ambient":
             data = await compile_context_brief(session, grant)
         elif uri == "lifelog://user-context":

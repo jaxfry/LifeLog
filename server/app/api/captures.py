@@ -339,7 +339,7 @@ async def create_note_capture(
         session,
         actor.user,
         kind="note",
-        captured_at=body.captured_at,
+        captured_at=body.captured_at or _now(),
         timezone=body.timezone,
         intent=body.intent,
         context_hints=body.context_hints,
@@ -626,6 +626,84 @@ async def list_captures(
         capture, [job for job in jobs if job.capture_id == capture.id],
         progress.get(capture.id),
     )} for capture in captures]
+
+
+class ClipCaptureCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=200)
+    text: str = Field(min_length=1, max_length=20000)
+    url: str | None = Field(default=None, max_length=2000)
+    source_app: str | None = Field(default=None, max_length=120)
+    captured_at: datetime | None = None
+    timezone: str = Field(default="UTC", max_length=100)
+    life_area_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
+    privacy: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = Field(default=None, max_length=200)
+
+
+class BriefVisibilityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    suppress_from_brief: bool
+
+
+@router.post("/captures/clip", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
+async def create_clip_capture(
+    request: Request,
+    body: ClipCaptureCreate,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> CaptureDetail:
+    """Save a clipped excerpt (e.g. from MS Teams, browser, or shortcut) with full attribution."""
+    hints: dict[str, Any] = {"source": "clip"}
+    if body.url:
+        hints["source_url"] = body.url.strip()
+    if body.source_app:
+        hints["source_app"] = body.source_app.strip()
+    if body.title:
+        hints["source_title"] = body.title.strip()
+    capture, created = await _new_capture(
+        session,
+        actor.user,
+        kind="note",
+        captured_at=body.captured_at or _now(),
+        timezone=body.timezone,
+        intent=(body.title.strip() if body.title else (body.source_app.strip() if body.source_app else "Clip")),
+        context_hints=hints,
+        privacy=body.privacy,
+        idempotency_key=body.idempotency_key,
+        source_connection_id=None,
+        device_id=actor.device.id if actor.device else None,
+        life_area_ids=body.life_area_ids,
+        text_content=body.text,
+    )
+    from app.services.context import capture_processable
+
+    if created and not capture_processable(capture):
+        capture.status = "cancelled" if (capture.privacy or {}).get("excluded") else "preserved"
+        session.add(capture)
+        await session.commit()
+        return await _detail(session, capture)
+    if created:
+        await _save_authored_text(request, session, capture, standalone=True)
+    return await _detail(session, capture)
+
+
+@router.patch("/captures/{capture_id}/brief-visibility", response_model=CaptureDetail)
+async def update_capture_brief_visibility(
+    capture_id: uuid.UUID,
+    body: BriefVisibilityUpdate,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> CaptureDetail:
+    """Mute or unmute a capture from ambient briefs without deleting or hiding it from search."""
+    capture = await _owned_capture(session, capture_id, actor.user)
+    capture.privacy = {**(capture.privacy or {}), "suppress_from_brief": body.suppress_from_brief}
+    capture.updated_at = _now()
+    session.add(capture)
+    await session.commit()
+    return await _detail(session, capture)
 
 
 @router.get("/captures/{capture_id}", response_model=CaptureDetail)

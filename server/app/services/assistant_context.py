@@ -23,12 +23,18 @@ def _now() -> datetime:
 
 async def current_user_context(
     session: AsyncSession, owner_user_id: uuid.UUID, *, area_id: uuid.UUID | None = None,
+    area_ids: list[uuid.UUID] | None = None,
     include_history: bool = False, limit: int = 50,
     kind: str | None = None, key: str | None = None,
     enforce_policy: bool = False,
 ) -> list[UserContext]:
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
+    effective_areas: list[uuid.UUID] | None = None
+    if area_ids is not None:
+        effective_areas = list(dict.fromkeys(area_ids))
+    elif area_id is not None:
+        effective_areas = [area_id]
     statement = select(UserContext).join(Capture, Capture.id == UserContext.source_capture_id).where(
         UserContext.owner_user_id == owner_user_id, Capture.user_id == owner_user_id,
         or_(Capture.privacy["excluded"].as_boolean().is_(None),
@@ -36,24 +42,30 @@ async def current_user_context(
     )
     if not include_history:
         statement = statement.where(UserContext.is_current == True)
+    if enforce_policy:
+        statement = statement.where(UserContext.visibility == "global")
     if kind is not None:
         statement = statement.where(UserContext.kind == kind)
     if key is not None:
         statement = statement.where(UserContext.key == key)
-    if area_id is not None:
-        if await get_owned_area(session, area_id, owner_user_id) is None:
-            raise ValueError("Unknown Life Area")
+    if effective_areas is not None:
+        for aid in effective_areas:
+            if await get_owned_area(session, aid, owner_user_id) is None:
+                raise ValueError("Unknown Life Area")
         statement = statement.where(
             UserContext.visibility == "global",
-            or_(UserContext.area_id == area_id, UserContext.area_id.is_(None)),
+            or_(UserContext.area_id.in_(effective_areas), UserContext.area_id.is_(None)),
         )
+        area_clauses = [
+            cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{aid}"')
+            for aid in effective_areas
+        ]
         statement = statement.outerjoin(MemoryPolicy, (
             (MemoryPolicy.user_id == owner_user_id) & (MemoryPolicy.target_type == "capture")
             & (MemoryPolicy.target_id == Capture.id)
         )).where(or_(MemoryPolicy.id.is_(None), MemoryPolicy.visibility == "global", (
-            (MemoryPolicy.visibility == "selected_areas")
-            & cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area_id}"')
-        )))
+            (MemoryPolicy.visibility == "selected_areas") & or_(*area_clauses)
+        ) if area_clauses else False))
     records = list((await session.execute(statement.order_by(
         UserContext.observed_at.desc(), UserContext.created_at.desc(), UserContext.id
     ).limit(limit))).scalars())
@@ -61,9 +73,88 @@ async def current_user_context(
         return records
     from app.services.context import lineage_permits
 
-    return [record for record in records if await lineage_permits(
-        session, owner_user_id, "capture", record.source_capture_id, area_id,
-    )]
+    if effective_areas is None:
+        return [record for record in records if await lineage_permits(
+            session, owner_user_id, "capture", record.source_capture_id, None,
+        )]
+    permitted: list[UserContext] = []
+    for record in records:
+        for aid in effective_areas:
+            if await lineage_permits(session, owner_user_id, "capture", record.source_capture_id, aid):
+                permitted.append(record)
+                break
+    return permitted
+
+
+VALID_CONTEXT_KINDS = ("background", "goal", "instruction", "preference", "decision")
+
+_KIND_HEADINGS = {
+    "background": "My life right now",
+    "goal": "Goals",
+    "instruction": "How LifeLog should help",
+    "preference": "Preferences",
+    "decision": "Decisions",
+}
+
+
+def _human_context_label(key: str) -> str:
+    cleaned = key.replace("_", " ").replace("-", " ").strip()
+    if not cleaned:
+        return key
+    return cleaned[0].upper() + cleaned[1:]
+
+
+async def render_life_markdown(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    area_id: uuid.UUID | None = None,
+    area_ids: list[uuid.UUID] | None = None,
+    enforce_policy: bool = False,
+) -> str:
+    """Render active owner-declared context as clean, portable Markdown."""
+    from app.models.context import LifeArea
+
+    records = await current_user_context(
+        session,
+        owner_user_id,
+        area_id=area_id,
+        area_ids=area_ids,
+        limit=100,
+        enforce_policy=enforce_policy,
+    )
+    areas = {
+        row.id: row.name
+        for row in (
+            await session.execute(select(LifeArea).where(LifeArea.user_id == owner_user_id))
+        ).scalars()
+    }
+    lines = [
+        "# About Me",
+        "",
+        "Personal context, goals, preferences, and instructions written by you.",
+        "",
+    ]
+    if not records:
+        lines.append("_Nothing added yet._")
+        return "\n".join(lines) + "\n"
+
+    grouped: dict[str, list[UserContext]] = {kind: [] for kind in VALID_CONTEXT_KINDS}
+    for record in records:
+        grouped.setdefault(record.kind, []).append(record)
+
+    for kind in VALID_CONTEXT_KINDS:
+        items = grouped.get(kind) or []
+        if not items:
+            continue
+        lines.append(f"## {_KIND_HEADINGS.get(kind, kind.title())}")
+        lines.append("")
+        for item in items:
+            scope = f" _({areas[item.area_id]})_" if item.area_id and item.area_id in areas else ""
+            privacy = " _(private)_" if item.visibility == "private" else ""
+            lines.append(f"- **{_human_context_label(item.key)}**{scope}{privacy}: {item.content}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
 
 async def declare_user_context(
@@ -73,7 +164,7 @@ async def declare_user_context(
     observed_at: datetime | None = None,
 ) -> UserContext:
     """Append an explicit user declaration, preserving previous revisions and its original."""
-    if kind not in {"goal", "preference", "decision"} or visibility not in {"global", "private"}:
+    if kind not in VALID_CONTEXT_KINDS or visibility not in {"global", "private"}:
         raise ValueError("Invalid context kind or visibility")
     if not key.strip() or len(key) > 100 or not content.strip() or len(content) > 8000:
         raise ValueError("Context needs a key (1-100 characters) and content (1-8000 characters)")

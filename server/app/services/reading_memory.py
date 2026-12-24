@@ -694,7 +694,7 @@ async def _link_claim_to_user_context(
 
 def _context_kind(value: Any) -> str | None:
     kind = str(value or "")
-    return kind if kind in {"goal", "preference", "decision"} else None
+    return kind if kind in {"background", "goal", "instruction", "preference", "decision"} else None
 
 
 def _claim_shape(observation: dict[str, Any]) -> tuple[str, str]:

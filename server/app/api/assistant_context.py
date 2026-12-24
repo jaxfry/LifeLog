@@ -2,6 +2,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -16,6 +17,7 @@ from app.services.assistant_context import (
     declare_user_context,
     delete_conversation,
     owned_conversation,
+    render_life_markdown,
     retire_user_context,
 )
 from app.services.conversation_memory import (
@@ -30,8 +32,11 @@ class ConversationMemoryMode(BaseModel):
     mode: Literal["contribute", "private"]
 
 
+ContextKind = Literal["background", "goal", "instruction", "preference", "decision"]
+
+
 class ContextDeclaration(BaseModel):
-    kind: Literal["goal", "preference", "decision"]
+    kind: ContextKind
     key: str = Field(min_length=1, max_length=100)
     content: str = Field(min_length=1, max_length=8000)
     area_id: uuid.UUID | None = None
@@ -40,10 +45,27 @@ class ContextDeclaration(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
 
 
+@router.get("/assistant/context/markdown")
+async def export_life_markdown(
+    area_id: uuid.UUID | None = None,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> PlainTextResponse:
+    try:
+        markdown = await render_life_markdown(session, user.id, area_id=area_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return PlainTextResponse(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @router.get("/assistant/context", response_model=list[UserContext])
 async def list_context(
     area_id: uuid.UUID | None = None, include_history: bool = False,
-    kind: Literal["goal", "preference", "decision"] | None = None, key: str | None = None,
+    kind: ContextKind | None = None, key: str | None = None,
     session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
 ) -> list[UserContext]:
     try:

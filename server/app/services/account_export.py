@@ -1,0 +1,528 @@
+"""Full-account portable open-format ZIP export (anti-lock-in guarantee).
+
+Produces a self-contained, human-readable archive on disk (streaming-friendly so
+large media vaults never OOM the API worker):
+- LIFE.md (rendered owner-declared About Me entries)
+- COMMITMENTS.md + commitments.json (tasks, deadlines, reminders, outcomes)
+- captures/index.json + captures/notes/*.md + captures/files/* (all owned originals!)
+- memories.json (derived interpretations, kept separate from raw originals)
+- conversations.json (chat continuity)
+- life_areas.json + connected_clients.json (metadata only; zero secrets/hashes)
+- manifest.json (format version, counts, truncation flags, SHA-256 digests)
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import tempfile
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+from fastapi.encoders import jsonable_encoder
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.core.files import UPLOAD_DIR
+from app.models.assistant_context import Conversation, ConversationTurn
+from app.models.auth import User
+from app.models.captures import Capture, CaptureArtifact
+from app.models.claims import MemoryClaim
+from app.models.client_grants import ClientAccessGrant
+from app.models.context import ContextLink, LifeArea
+from app.models.files import Commitment, FileAttachment
+from app.models.planning import WorkBreakdownItem
+from app.services.assistant_context import render_life_markdown
+
+_CLAIMS_LIMIT = 5000
+_PRECOMPRESSED_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".gif",
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".mp4", ".mov", ".webm",
+    ".pdf", ".zip", ".gz", ".7z",
+})
+_UNSAFE_FILENAME_CHARS = re.compile(r"[^\w.\- ()]+")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _safe_filename(raw: str | None, fallback: str) -> str:
+    # Strip both POSIX and Windows path separators before cleaning.
+    leaf = (raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", leaf).strip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned[:160]
+
+
+def _render_commitments_markdown(commitments: list[Commitment]) -> str:
+    lines = [
+        "# COMMITMENTS.md",
+        "",
+        "Tracked commitments, deadlines, reminder preferences, and user-reported outcomes.",
+        "",
+    ]
+    if not commitments:
+        lines.append("_No commitments recorded._")
+        return "\n".join(lines) + "\n"
+
+    active = [c for c in commitments if c.status in {"suggested", "planned", "in_progress"}]
+    closed = [c for c in commitments if c.status not in {"suggested", "planned", "in_progress"}]
+
+    def append_section(heading: str, rows: list[Commitment]) -> None:
+        if not rows:
+            return
+        lines.append(f"## {heading}")
+        lines.append("")
+        for item in rows:
+            data = item.data or {}
+            due = item.due_at.isoformat() if item.due_at else data.get("due_date") or "No deadline"
+            check = "x" if item.status == "completed" else " "
+            lines.append(f"- [{check}] **{item.title}** (`{item.status}` · due: {due})")
+            if item.description:
+                excerpt = " ".join(item.description.split())[:240]
+                lines.append(f"  > {excerpt}")
+        lines.append("")
+
+    append_section("Open", active)
+    append_section("Completed & Closed", closed)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_capture_markdown(capture: Capture, area_names: list[str]) -> str:
+    hints = capture.context_hints or {}
+    frontmatter = [
+        "---",
+        f"id: {capture.id}",
+        f"kind: {json.dumps(capture.kind)}",
+        f"captured_at: {json.dumps(capture.captured_at.isoformat() + 'Z')}",
+        f"timezone: {json.dumps(capture.timezone or 'UTC')}",
+        f"status: {json.dumps(capture.status)}",
+    ]
+    if capture.intent:
+        frontmatter.append(f"intent: {json.dumps(capture.intent)}")
+    if hints.get("source_url"):
+        frontmatter.append(f"source_url: {json.dumps(str(hints['source_url']))}")
+    if hints.get("source_app"):
+        frontmatter.append(f"source_app: {json.dumps(str(hints['source_app']))}")
+    if area_names:
+        frontmatter.append(f"life_areas: {json.dumps(area_names)}")
+    frontmatter.append("---")
+    body = (capture.text_content or "").strip() or f"_{capture.kind} capture (see attached files if present)._"
+    return "\n".join(frontmatter) + "\n\n" + body + "\n"
+
+
+def _write_export_zip_sync(
+    *,
+    zip_path: Path,
+    storage_root: Path,
+    exported_at: datetime,
+    owner_id: str,
+    owner_username: str,
+    life_md: str,
+    commitments_md: str,
+    captures_index: list[dict],
+    capture_notes: list[tuple[str, str]],
+    binary_sources: list[tuple[str, Path]],
+    commitments_payload: dict,
+    claims_payload: dict,
+    conversations_payload: list[dict],
+    areas_payload: list[dict],
+    grants_payload: list[dict],
+    truncated: dict[str, bool],
+) -> None:
+    """Write the archive to disk off the async event loop, streaming media files."""
+    file_checksums: dict[str, dict[str, object]] = {}
+    used_arcnames: set[str] = set()
+
+    def unique_arcname(candidate: str) -> str:
+        if candidate not in used_arcnames:
+            used_arcnames.add(candidate)
+            return candidate
+        stem, dot, ext = candidate.rpartition(".")
+        prefix = stem if dot else candidate
+        suffix = f".{ext}" if dot else ""
+        index = 2
+        while True:
+            alt = f"{prefix}-{index}{suffix}"
+            if alt not in used_arcnames:
+                used_arcnames.add(alt)
+                return alt
+            index += 1
+
+    def write_bytes(archive: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        name = unique_arcname(arcname)
+        archive.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+        file_checksums[name] = {
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    def write_json(archive: zipfile.ZipFile, arcname: str, payload: object) -> None:
+        encoded = json.dumps(jsonable_encoder(payload), indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        write_bytes(archive, arcname, encoded)
+
+    exported_files = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        write_bytes(archive, "LIFE.md", life_md.encode("utf-8"))
+        write_bytes(archive, "COMMITMENTS.md", commitments_md.encode("utf-8"))
+        write_json(archive, "captures/index.json", captures_index)
+        for md_path, md_content in capture_notes:
+            write_bytes(archive, md_path, md_content.encode("utf-8"))
+
+        for desired_arcname, source in binary_sources:
+            resolved = source.resolve()
+            if not (resolved.is_file() and resolved.is_relative_to(storage_root)):
+                continue
+            arcname = unique_arcname(desired_arcname)
+            compress = (
+                zipfile.ZIP_STORED
+                if resolved.suffix.lower() in _PRECOMPRESSED_EXTENSIONS
+                else zipfile.ZIP_DEFLATED
+            )
+            digest = hashlib.sha256()
+            size = 0
+            zinfo = zipfile.ZipInfo(arcname)
+            zinfo.compress_type = compress
+            with resolved.open("rb") as src, archive.open(zinfo, "w") as dst:
+                while chunk := src.read(65536):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    dst.write(chunk)
+            file_checksums[arcname] = {"bytes": size, "sha256": digest.hexdigest()}
+            exported_files += 1
+
+        write_json(archive, "commitments.json", commitments_payload)
+        write_json(archive, "memories.json", claims_payload)
+        write_json(archive, "conversations.json", conversations_payload)
+        write_json(archive, "life_areas.json", areas_payload)
+        write_json(archive, "connected_clients.json", grants_payload)
+
+        manifest = {
+            "format": "lifelog-account-export-v1",
+            "exported_at": exported_at.isoformat() + "Z",
+            "owner": {"id": owner_id, "username": owner_username},
+            "counts": {
+                "captures": len(captures_index),
+                "binary_files": exported_files,
+                "commitments": len(commitments_payload["commitments"]),
+                "claims": len(claims_payload["claims"]),
+                "conversations": len(conversations_payload),
+                "life_areas": len(areas_payload),
+                "connected_clients": len(grants_payload),
+            },
+            "truncated": truncated,
+            "files": file_checksums,
+        }
+        archive.writestr(
+            "manifest.json",
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+
+
+async def build_account_export_file(session: AsyncSession, user: User) -> Path:
+    """Assemble a verified portable ZIP export on disk and return its temp file path.
+
+    Caller is responsible for deleting the returned temporary file after streaming it.
+    """
+    exported_at = _utcnow()
+
+    areas = list(
+        (
+            await session.execute(
+                select(LifeArea).where(LifeArea.user_id == user.id).order_by(LifeArea.name)
+            )
+        ).scalars()
+    )
+    area_by_id = {area.id: area.name for area in areas}
+
+    captures = list(
+        (
+            await session.execute(
+                select(Capture)
+                .where(Capture.user_id == user.id)
+                .order_by(col(Capture.captured_at).desc())
+            )
+        ).scalars()
+    )
+
+    # Use SQL JOINs on owner instead of `.in_(capture_ids)` to avoid bind-parameter ceilings.
+    area_links_by_capture: dict[str, list[str]] = {}
+    link_rows = list(
+        (
+            await session.execute(
+                select(ContextLink)
+                .join(Capture, Capture.id == ContextLink.target_id)
+                .where(
+                    ContextLink.target_type == "capture",
+                    Capture.user_id == user.id,
+                )
+            )
+        ).scalars()
+    )
+    for link in link_rows:
+        name = area_by_id.get(link.life_area_id)
+        if name:
+            area_links_by_capture.setdefault(str(link.target_id), []).append(name)
+
+    # Export ALL owner-controlled files: both capture-linked artifacts AND standalone /files uploads.
+    capture_attachments = list(
+        (
+            await session.execute(
+                select(FileAttachment)
+                .join(CaptureArtifact, CaptureArtifact.file_id == FileAttachment.id)
+                .join(Capture, Capture.id == CaptureArtifact.capture_id)
+                .where(
+                    Capture.user_id == user.id,
+                    (FileAttachment.owner_user_id == user.id) | (FileAttachment.owner_user_id.is_(None)),
+                )
+                .order_by(CaptureArtifact.capture_id, CaptureArtifact.sequence)
+            )
+        ).scalars()
+    )
+    owned_attachments = list(
+        (
+            await session.execute(
+                select(FileAttachment)
+                .where(FileAttachment.owner_user_id == user.id)
+                .order_by(col(FileAttachment.created_at).desc())
+            )
+        ).scalars()
+    )
+    binary_sources: list[tuple[str, Path]] = []
+    seen_file_ids: set[str] = set()
+    for attachment in [*capture_attachments, *owned_attachments]:
+        fid = str(attachment.id)
+        if fid in seen_file_ids or not attachment.stored_path:
+            continue
+        seen_file_ids.add(fid)
+        safe_name = _safe_filename(attachment.filename, f"file-{fid[:8]}")
+        binary_sources.append((f"captures/files/{fid[:8]}-{safe_name}", UPLOAD_DIR / attachment.stored_path))
+
+    commitments = list(
+        (
+            await session.execute(
+                select(Commitment)
+                .where(Commitment.owner_user_id == user.id)
+                .order_by(col(Commitment.created_at).desc())
+            )
+        ).scalars()
+    )
+    breakdown_rows = list(
+        (
+            await session.execute(
+                select(WorkBreakdownItem)
+                .where(WorkBreakdownItem.owner_user_id == user.id)
+                .order_by(WorkBreakdownItem.commitment_id, WorkBreakdownItem.position)
+            )
+        ).scalars()
+    )
+
+    claims_rows = list(
+        (
+            await session.execute(
+                select(MemoryClaim)
+                .where(
+                    MemoryClaim.owner_user_id == user.id,
+                    MemoryClaim.invalidated_at.is_(None),
+                )
+                .order_by(col(MemoryClaim.learned_at).desc())
+                .limit(_CLAIMS_LIMIT + 1)
+            )
+        ).scalars()
+    )
+    claims_truncated = len(claims_rows) > _CLAIMS_LIMIT
+    claims = claims_rows[:_CLAIMS_LIMIT]
+
+    conversations = list(
+        (
+            await session.execute(
+                select(Conversation)
+                .where(Conversation.owner_user_id == user.id)
+                .order_by(col(Conversation.updated_at).desc())
+            )
+        ).scalars()
+    )
+    turns = list(
+        (
+            await session.execute(
+                select(ConversationTurn)
+                .join(Conversation, Conversation.id == ConversationTurn.conversation_id)
+                .where(
+                    Conversation.owner_user_id == user.id,
+                    ConversationTurn.retracted_at.is_(None),
+                )
+                .order_by(ConversationTurn.conversation_id, ConversationTurn.created_at)
+            )
+        ).scalars()
+    )
+    turns_by_conv: dict[str, list[dict]] = {}
+    for turn in turns:
+        turns_by_conv.setdefault(str(turn.conversation_id), []).append(
+            {
+                "id": str(turn.id),
+                "role": turn.role,
+                "content": turn.content,
+                "status": turn.status,
+                "created_at": turn.created_at.isoformat(),
+            }
+        )
+
+    grants = list(
+        (
+            await session.execute(
+                select(ClientAccessGrant)
+                .where(ClientAccessGrant.owner_user_id == user.id)
+                .order_by(col(ClientAccessGrant.created_at).desc())
+            )
+        ).scalars()
+    )
+
+    life_md = await render_life_markdown(session, user.id)
+    commitments_md = _render_commitments_markdown(commitments)
+
+    captures_index = [
+        {
+            "id": str(cap.id),
+            "kind": cap.kind,
+            "captured_at": cap.captured_at.isoformat(),
+            "timezone": cap.timezone,
+            "status": cap.status,
+            "intent": cap.intent,
+            "text_content": cap.text_content,
+            "context_hints": cap.context_hints,
+            "privacy": cap.privacy,
+            "life_areas": area_links_by_capture.get(str(cap.id), []),
+        }
+        for cap in captures
+    ]
+    capture_notes = [
+        (
+            f"captures/notes/{cap.captured_at.date().isoformat()}-{str(cap.id)[:8]}.md",
+            _render_capture_markdown(cap, area_links_by_capture.get(str(cap.id), [])),
+        )
+        for cap in captures
+    ]
+    commitments_payload = {
+        "commitments": [
+            {
+                "id": str(c.id),
+                "title": c.title,
+                "description": c.description,
+                "status": c.status,
+                "due_at": c.due_at.isoformat() if c.due_at else None,
+                "not_before": c.not_before.isoformat() if c.not_before else None,
+                "completed_at": c.completed_at.isoformat() if c.completed_at else None,
+                "data": c.data,
+                "created_at": c.created_at.isoformat(),
+            }
+            for c in commitments
+        ],
+        "steps": [
+            {
+                "id": str(s.id),
+                "commitment_id": str(s.commitment_id),
+                "title": s.title,
+                "status": s.status,
+                "position": s.position,
+            }
+            for s in breakdown_rows
+        ],
+    }
+    claims_payload = {
+        "note": "Derived interpretations kept separate from raw originals in captures/.",
+        "truncated": claims_truncated,
+        "claims": [
+            {
+                "id": str(claim.id),
+                "kind": claim.kind,
+                "predicate": claim.predicate,
+                "value": claim.value,
+                "polarity": claim.polarity,
+                "modality": claim.modality,
+                "status": claim.reconciliation_status,
+                "authority_class": claim.authority_class,
+                "learned_at": claim.learned_at.isoformat(),
+                "data": claim.data,
+            }
+            for claim in claims
+        ],
+    }
+    conversations_payload = [
+        {
+            "id": str(conv.id),
+            "timezone": conv.timezone,
+            "memory_mode": conv.memory_mode,
+            "area_id": str(conv.area_id) if conv.area_id else None,
+            "created_at": conv.created_at.isoformat(),
+            "updated_at": conv.updated_at.isoformat(),
+            "turns": turns_by_conv.get(str(conv.id), []),
+        }
+        for conv in conversations
+    ]
+    areas_payload = [
+        {
+            "id": str(area.id),
+            "slug": area.slug,
+            "name": area.name,
+            "description": area.description,
+            "is_active": area.is_active,
+        }
+        for area in areas
+    ]
+    grants_payload = [
+        {
+            "id": str(grant.id),
+            "name": grant.name,
+            "client_type": grant.client_type,
+            "token_prefix": grant.token_prefix,
+            "scope_all_areas": grant.scope_all_areas,
+            "area_ids": grant.area_ids,
+            "capabilities": grant.capabilities,
+            "is_active": grant.is_active,
+            "use_count": grant.use_count,
+            "created_at": grant.created_at.isoformat(),
+        }
+        for grant in grants
+    ]
+
+    fd, tmp_name = tempfile.mkstemp(prefix="lifelog-export-", suffix=".zip")
+    os.close(fd)
+    zip_path = Path(tmp_name)
+    try:
+        await asyncio.to_thread(
+            _write_export_zip_sync,
+            zip_path=zip_path,
+            storage_root=UPLOAD_DIR.resolve(),
+            exported_at=exported_at,
+            owner_id=str(user.id),
+            owner_username=user.username,
+            life_md=life_md,
+            commitments_md=commitments_md,
+            captures_index=captures_index,
+            capture_notes=capture_notes,
+            binary_sources=binary_sources,
+            commitments_payload=commitments_payload,
+            claims_payload=claims_payload,
+            conversations_payload=conversations_payload,
+            areas_payload=areas_payload,
+            grants_payload=grants_payload,
+            truncated={"claims": claims_truncated},
+        )
+    except Exception:
+        zip_path.unlink(missing_ok=True)
+        raise
+    return zip_path
+
+
+async def build_account_export_zip(session: AsyncSession, user: User) -> bytes:
+    """Convenience helper returning the archive bytes (for callers/tests expecting bytes)."""
+    path = await build_account_export_file(session, user)
+    try:
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)

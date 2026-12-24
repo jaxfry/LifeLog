@@ -121,6 +121,7 @@ async def recorded_time(
     start_at: datetime,
     end_at: datetime,
     area_id: uuid.UUID | None = None,
+    area_ids: list[uuid.UUID] | None = None,
     event_types: list[str] | None = None,
     group_by: str = "app",
 ) -> dict:
@@ -131,11 +132,16 @@ async def recorded_time(
     event_types = event_types if event_types is not None else ["app_usage"]
     if set(event_types) & {"calendar", "calendar_event"}:
         raise ValueError("Calendar plans are not observed activity; inspect them in history instead")
-    statement = await _statement(session, owner_user_id, start_at, end_at, area_id, event_types)
+    effective_areas = list(dict.fromkeys(area_ids)) if area_ids is not None else (
+        [area_id] if area_id is not None else None
+    )
+    statement = await _statement(
+        session, owner_user_id, start_at, end_at, area_id, event_types, area_ids=effective_areas
+    )
     idle_statement = await _statement(
         session, owner_user_id, start_at, end_at, None, ["device_status"]
     )
-    if area_id is not None:
+    if effective_areas is not None:
         # Neutral device availability applies to every activity lens without
         # needing an artificial School/Work classification on each AFK sample.
         # Explicitly restricted observations still require scoped permission.
@@ -143,11 +149,11 @@ async def recorded_time(
             MemoryPolicy.user_id == owner_user_id, MemoryPolicy.target_type == "event",
             MemoryPolicy.visibility != "global",
         )
-        idle_statement = idle_statement.where(or_(
-            Event.id.notin_(restricted), Event.id.in_(scoped_targets_query(
-                area_id=area_id, user_id=owner_user_id, target_type="event",
-            )),
-        ))
+        scoped_clauses = [
+            Event.id.in_(scoped_targets_query(area_id=aid, user_id=owner_user_id, target_type="event"))
+            for aid in effective_areas
+        ]
+        idle_statement = idle_statement.where(or_(Event.id.notin_(restricted), *scoped_clauses))
     # Read only normalized interval fields, never the potentially large raw
     # payload repeated on every joined event. No row cap may turn a year total
     # into the first few days while still calling it a total.
@@ -252,7 +258,11 @@ def _window(start_at: datetime, end_at: datetime) -> tuple[datetime, datetime]:
 async def _statement(
     session: AsyncSession, owner_user_id: uuid.UUID, start_at: datetime,
     end_at: datetime, area_id: uuid.UUID | None, event_types: list[str] | None,
+    area_ids: list[uuid.UUID] | None = None,
 ) -> Select:
+    effective_areas = list(dict.fromkeys(area_ids)) if area_ids is not None else (
+        [area_id] if area_id is not None else None
+    )
     statement = select(Event, RawLog).join(RawLog, Event.source_log_id == RawLog.id).where(
         Event.owner_user_id == owner_user_id, Event.is_superseded == False,
         or_(RawLog.owner_user_id == owner_user_id, RawLog.owner_user_id.is_(None)),
@@ -262,14 +272,20 @@ async def _statement(
     )
     from app.services.context import has_restrictions
 
-    if await has_restrictions(session, owner_user_id, area_id):
-        statement = statement.where(disclosure_clause(owner_user_id, "event", Event.id, area_id))
+    if effective_areas is None:
+        if await has_restrictions(session, owner_user_id, None):
+            statement = statement.where(disclosure_clause(owner_user_id, "event", Event.id, None))
+    else:
+        area_filters = [
+            and_(
+                disclosure_clause(owner_user_id, "event", Event.id, aid),
+                Event.id.in_(scoped_targets_query(area_id=aid, user_id=owner_user_id, target_type="event")),
+            )
+            for aid in effective_areas
+        ]
+        statement = statement.where(or_(*area_filters) if area_filters else False)
     if event_types is not None:
         statement = statement.where(Event.event_type.in_(event_types))
-    if area_id is not None:
-        statement = statement.where(Event.id.in_(scoped_targets_query(
-            area_id=area_id, user_id=owner_user_id, target_type="event"
-        )))
     return statement
 
 

@@ -508,6 +508,17 @@ def _extract_reminder_fields(action: dict) -> dict:
     return fields
 
 
+def _validate_timezone(value: object) -> str:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    tz_name = str(value or "UTC").strip() or "UTC"
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"Unknown timezone: {tz_name!r}") from exc
+    return tz_name
+
+
 async def _create_commitment(
     session: AsyncSession,
     action: dict,
@@ -534,7 +545,7 @@ async def _create_commitment(
     data: dict = {
         "source": "proposed_action",
         "user_confirmed": True,
-        "deadline_timezone": str(action.get("deadline_timezone") or "UTC"),
+        "deadline_timezone": _validate_timezone(action.get("deadline_timezone")),
         **reminder_fields,
     }
     if due_date and due_at is None:
@@ -589,13 +600,19 @@ async def _set_reminder(
     ):
         raise ValueError("Commitment has no deadline; specify an exact reminder_at timestamp")
     data = dict(commitment.data or {})
-    for key in ("reminder_at", "reminder_lead_days", "reminder_lead_minutes", "reminder_local_hour"):
+    for key in (
+        "reminder_at",
+        "reminder_lead_days",
+        "reminder_lead_minutes",
+        "reminder_local_hour",
+        "reminder_quote",
+    ):
         data.pop(key, None)
     data.update(reminder_fields)
     data["explicit_reminder_requested"] = True
     data["user_confirmed"] = True
     if action.get("deadline_timezone"):
-        data["deadline_timezone"] = str(action["deadline_timezone"])
+        data["deadline_timezone"] = _validate_timezone(action["deadline_timezone"])
     commitment.data = data
     commitment.updated_at = _now()
     session.add(commitment)
@@ -677,7 +694,7 @@ async def _reschedule_commitment(
         data["due_date"] = parsed_date
         data["date_precision"] = "date"
         if action.get("deadline_timezone"):
-            data["deadline_timezone"] = str(action["deadline_timezone"])
+            data["deadline_timezone"] = _validate_timezone(action["deadline_timezone"])
     if commitment.due_at and commitment.not_before and commitment.due_at < commitment.not_before:
         raise ValueError("Due time must be on or after the available time")
     commitment.data = data

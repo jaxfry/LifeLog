@@ -274,6 +274,101 @@ async def update_commitment(
     return commitment
 
 
+class CommitmentReminderUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reminder_phrase: str | None = Field(default=None, max_length=200)
+    reminder_lead_days: int | None = Field(default=None, ge=0, le=60)
+    reminder_lead_minutes: int | None = Field(default=None, ge=0, le=60 * 24 * 60)
+    reminder_local_hour: int | None = Field(default=None, ge=0, le=23)
+    reminder_at: datetime | None = None
+    deadline_timezone: str | None = Field(default=None, max_length=100)
+    clear: bool = False
+
+
+@router.patch("/commitments/{commitment_id}/reminder")
+async def update_commitment_reminder(
+    commitment_id: uuid.UUID,
+    body: CommitmentReminderUpdate,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Configure or clear explicit reminder timing for an open commitment."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from sqlalchemy import update as sa_update
+
+    from app.services.commitments import parse_reminder_spec
+
+    commitment = await _owned_commitment(db_session, commitment_id, current_user.id)
+    if commitment is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    if commitment.status in {"completed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="Cannot schedule a reminder on a closed commitment")
+
+    data = dict(commitment.data or {})
+    for key in ("reminder_at", "reminder_lead_days", "reminder_lead_minutes", "reminder_local_hour", "reminder_quote"):
+        data.pop(key, None)
+
+    if body.clear:
+        data["explicit_reminder_requested"] = False
+        commitment.data = data
+        commitment.updated_at = _utcnow()
+        db_session.add(commitment)
+        await db_session.execute(
+            sa_update(Notification)
+            .where(Notification.commitment_id == commitment.id, Notification.status == "pending")
+            .values(status="cancelled")
+        )
+        await db_session.commit()
+        return {"commitment_id": str(commitment.id), "scheduled_for": None, "cleared": True}
+
+    if body.deadline_timezone:
+        try:
+            ZoneInfo(body.deadline_timezone)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=422, detail="Unknown timezone") from exc
+        data["deadline_timezone"] = body.deadline_timezone
+    if body.reminder_phrase:
+        parsed = parse_reminder_spec(body.reminder_phrase)
+        data["reminder_quote"] = body.reminder_phrase
+        if "lead_days" in parsed:
+            data["reminder_lead_days"] = parsed["lead_days"]
+        if "lead_minutes" in parsed:
+            data["reminder_lead_minutes"] = parsed["lead_minutes"]
+        if "local_hour" in parsed:
+            data["reminder_local_hour"] = parsed["local_hour"]
+    if body.reminder_lead_days is not None:
+        data["reminder_lead_days"] = body.reminder_lead_days
+    if body.reminder_lead_minutes is not None:
+        data["reminder_lead_minutes"] = body.reminder_lead_minutes
+    if body.reminder_local_hour is not None:
+        data["reminder_local_hour"] = body.reminder_local_hour
+    if body.reminder_at is not None:
+        data["reminder_at"] = _normalize_dt(body.reminder_at).isoformat()
+
+    if commitment.due_at is None and not data.get("due_date") and not data.get("reminder_at"):
+        raise HTTPException(status_code=400, detail="Set a deadline or exact reminder_at timestamp first")
+
+    data["explicit_reminder_requested"] = True
+    data["user_confirmed"] = True
+    commitment.data = data
+    commitment.updated_at = _utcnow()
+    db_session.add(commitment)
+    notice = await ensure_due_reminder(
+        db_session, commitment, deep_link=f"lifelog://commitments/{commitment.id}"
+    )
+    await db_session.commit()
+    return {
+        "commitment_id": str(commitment.id),
+        "scheduled_for": notice.scheduled_for.isoformat() if notice else None,
+        "cleared": False,
+        "reminder_lead_days": data.get("reminder_lead_days"),
+        "reminder_lead_minutes": data.get("reminder_lead_minutes"),
+        "reminder_local_hour": data.get("reminder_local_hour"),
+    }
+
+
 @router.get("/commitments/{commitment_id}/progress", response_model=list[CommitmentProgress])
 async def list_commitment_progress(
     commitment_id: uuid.UUID,
