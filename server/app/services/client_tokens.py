@@ -120,7 +120,7 @@ async def granted_area_ids(
             select(LifeArea.id).where(
                 LifeArea.user_id == token.user_id,
                 LifeArea.slug.in_(token.area_slugs),
-                LifeArea.is_active == True,  # noqa: E712
+                LifeArea.is_active == True,
             )
         )
     ).scalars().all()

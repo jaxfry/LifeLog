@@ -1,6 +1,6 @@
 # LifeLog
 
-LifeLog is the system that holds your context, so every device, agent, and future version of you starts already knowing your life instead of starting from zero. It collects data from life itself (iOS/HealthKit/location/motion, ActivityWatch, captures) — not just chats — and serves it back as scoped, cited context to clients like Solace (alarm clock) and agents. Anti-lock-in is core identity: scoped revocable tokens, export, and forget are mechanisms, not posture.
+LifeLog lets you stop remembering things without worrying that they'll be forgotten: it holds your context, so every device, agent, and future version of you starts already knowing your life instead of starting from zero. It collects data from life itself (iOS/HealthKit/location/motion, ActivityWatch, captures) — not just chats — and serves it back as scoped, cited context to clients like Solace (alarm clock) and agents. Anti-lock-in is core identity: scoped revocable tokens, export, and forget are mechanisms, not posture.
 
 See [docs/AGENT_FIRST.md](docs/AGENT_FIRST.md) for the agent-first layer (brief compiler, client tokens, homework photo loop) and a runnable demo.
 

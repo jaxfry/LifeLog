@@ -1,8 +1,9 @@
 # Agent-First Layer (experiment/agent-first-2026-12-24)
 
-LifeLog is the system that holds your context, so every device, agent, and
-future version of you starts already knowing your life instead of starting
-from zero. It is not a chat-memory layer (it collects from life itself),
+LifeLog lets you stop remembering things without worrying that they'll be
+forgotten. It is the system that holds your context, so every device, agent,
+and future version of you starts already knowing your life instead of
+starting from zero. It is not a chat-memory layer (it collects from life itself),
 not a productivity app. Usefulness = continuity. Anti-lock-in is core
 identity: incumbents can't build this because it breaks their lock-in
 business model. The agent is a client of LifeLog; Solace is the second
@@ -13,7 +14,7 @@ client. Two clients that both know you proves the knowing lives in LifeLog.
 - **Context compiler** — `GET /api/v1/brief?moment=wake` (client token) and
   `GET /api/v1/brief/owner` (owner JWT). Tiered relevance: ambient state,
   moment brief, pull tools. Default budget **800 tokens** (chars/4 estimate,
-  enforced by trimming lowest-salience items; demo brief measured 179).
+  enforced by trimming lowest-salience items; demo brief measured 103 tokens with two deadlines).
   Facts surface unprompted only above a salience bar; salience decays with a
   30-day half-life; suppressed facts never surface (the lemons guard).
   Every item cites its source (`[C:id]`, `[E:id]`, `[F:id]`).
@@ -26,7 +27,7 @@ client. Two clients that both know you proves the knowing lives in LifeLog.
   commitments + Inbox review items; accept (with corrections) in the Inbox
   plans them and schedules a nudge; they surface in the wake brief.
   `POST /api/v1/notifications/deliver-due` delivers the in-app outbox;
-  push/email/webhook are adapters behind that seam.
+  push/email/webhook are adapters behind that seam. Delivery is automatic: a 1-minute scheduler job delivers due in-app notifications, so accepting a homework deadline is the last administrative step.
 - **General agent tools** — `GET /api/v1/agent/tools`,
   `POST /api/v1/agent/tools/{name}`: `read_brief`, `search_context`,
   `write_commitment`, `suppress_fact`, `notify`. Few and powerful;

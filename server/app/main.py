@@ -60,6 +60,16 @@ async def _run_scheduled_timeline():
             logger.info("Timeline: generated %d entries", count)
 
 
+async def _run_scheduled_notification_delivery():
+    """APScheduler job: deliver due in-app notifications (homework nudges)."""
+    async with async_session_factory() as session:
+        from app.services.homework import deliver_all_due_notifications
+
+        delivered = await deliver_all_due_notifications(session)
+        await session.commit()
+        if delivered:
+            logger.info("Notification delivery: %d delivered", delivered)
+
 async def _run_scheduled_summary():
     """APScheduler job: generate an isolated daily summary for each owner."""
     async with async_session_factory() as session:
@@ -169,6 +179,15 @@ async def lifespan(app: FastAPI):
             "interval",
             minutes=5,
             id="retrieval_embeddings",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_scheduled_notification_delivery,
+            "interval",
+            minutes=1,
+            id="notification_delivery",
             replace_existing=True,
             max_instances=1,
             coalesce=True,

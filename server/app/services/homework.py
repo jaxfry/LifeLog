@@ -100,8 +100,8 @@ def parse_homework_lines(text: str, *, reference: datetime | None = None) -> lis
             confidence = 0.65
         if due_at is None:
             continue
-        title = re.sub(r"\bdue\b.*$", "", line, flags=re.IGNORECASE).strip(" -—–:|,")
-        title = _ISO.sub("", title).strip(" -—–:|,")
+        title = re.sub(r"\bdue\b.*$", "", line, flags=re.IGNORECASE).strip(" -—–:|,")  # noqa: RUF001 (intentional dash variants in OCR text)
+        title = _ISO.sub("", title).strip(" -—–:|,")  # noqa: RUF001 (intentional dash variants in OCR text)
         if not title:
             title = line
         class_name = None
@@ -109,7 +109,7 @@ def parse_homework_lines(text: str, *, reference: datetime | None = None) -> lis
             class_name, _, rest = title.partition(":")
             class_name, title = class_name.strip(), rest.strip() or title
         elif " - " in title or " — " in title:
-            parts = re.split(r"\s+[-—–]\s+", title, maxsplit=1)
+            parts = re.split(r"\s+[-—–]\s+", title, maxsplit=1)  # noqa: RUF001 (intentional dash variants in OCR text)
             if len(parts) == 2 and len(parts[0]) <= 40:
                 class_name, title = parts[0].strip(), parts[1].strip()
         results.append(
@@ -251,3 +251,30 @@ async def deliver_due_notifications(
             session.add(note)
     await session.flush()
     return [n for n in rows if n.status == "delivered"]
+
+
+async def deliver_all_due_notifications(
+    session: AsyncSession, *, now: datetime | None = None
+) -> int:
+    """Scheduler entry point: automatic reminder delivery for every user.
+
+    This closes the homework-loop gap where accepting a deadline scheduled
+    a reminder that nothing ever delivered.
+    """
+    now = now or _utcnow()
+    rows = (
+        await session.execute(
+            select(Notification).where(
+                Notification.status == "pending",
+                Notification.scheduled_for <= now,
+                Notification.channel == "in_app",
+            )
+        )
+    ).scalars().all()
+    for note in rows:
+        note.status = "delivered"
+        note.delivered_at = now
+        note.attempts += 1
+        session.add(note)
+    await session.flush()
+    return len(rows)

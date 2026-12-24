@@ -21,7 +21,7 @@ os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///" + os.path.join(
     tempfile.gettempdir(), f"lifelog_demo_{os.getpid()}.db"
 )
 
-import sqlalchemy.dialects.sqlite  # noqa: E402
+import sqlalchemy.dialects.sqlite
 
 _compiler = sqlalchemy.dialects.sqlite.base.SQLiteTypeCompiler
 _compiler.visit_JSONB = _compiler.visit_JSON
@@ -32,22 +32,22 @@ try:
 except ImportError:
     pass
 
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine  # noqa: E402
-from sqlalchemy.orm import sessionmaker  # noqa: E402
-from sqlmodel import SQLModel, select  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlmodel import SQLModel, select
 
-import app.models  # noqa: E402,F401  (register all tables)
-from app.models.auth import User  # noqa: E402
-from app.models.context import LifeArea, ReviewItem  # noqa: E402
-from app.services.brief import compile_brief  # noqa: E402
-from app.services.client_tokens import (  # noqa: E402
+import app.models  # noqa: F401  (register all tables)
+from app.models.auth import User
+from app.models.context import LifeArea, ReviewItem
+from app.services.brief import compile_brief
+from app.services.client_tokens import (
     authenticate_client_token,
     create_client_token,
     granted_area_ids,
     revoke_client_token,
 )
-from app.services.homework import ingest_homework_ocr  # noqa: E402
-from app.services.inbox import decide_review_item  # noqa: E402
+from app.services.homework import ingest_homework_ocr
+from app.services.inbox import decide_review_item
 
 
 async def main() -> None:

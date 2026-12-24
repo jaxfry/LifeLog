@@ -85,11 +85,9 @@ async def _visible_ids(
     visible: set[uuid.UUID] = set()
     for target_id, areas in linked_area.items():
         policy = by_target.get(target_id)
-        if policy is None or policy.visibility == "global":
-            visible.add(target_id)
-        elif policy.visibility == "selected_areas" and areas & {
+        if policy is None or policy.visibility == "global" or (policy.visibility == "selected_areas" and areas & {
             uuid.UUID(a) for a in policy.allowed_area_ids
-        }:
+        }):
             visible.add(target_id)
         # private: never visible to a scoped client
     return visible
@@ -172,8 +170,9 @@ async def compile_brief(
                     "due_at": c.due_at.isoformat() if c.due_at else None,
                     "status": c.status,
                     "overdue": bool(c.due_at and c.due_at < now),
-                    "citation": f"[C:{c.id}]",
-                    "source_capture_id": (c.data or {}).get("source_capture_id"),
+                    "citation": f"[C:{str(c.id)[:8]}]",
+                    **({"source_capture_id": (c.data or {})["source_capture_id"]}
+                       if (c.data or {}).get("source_capture_id") else {}),
                 }
             )
         due_soon = due_soon[:10]
@@ -188,7 +187,7 @@ async def compile_brief(
                 select(Event)
                 .where(
                     Event.owner_user_id == user_id,
-                    Event.is_superseded == False,  # noqa: E712
+                    Event.is_superseded == False,
                     Event.start_time >= now - timedelta(days=2),
                 )
                 .order_by(col(Event.start_time).desc())
@@ -206,7 +205,7 @@ async def compile_brief(
                     "event_type": e.event_type,
                     "label": label,
                     "start_time": e.start_time.isoformat(),
-                    "citation": f"[E:{e.id}]",
+                    "citation": f"[E:{str(e.id)[:8]}]",
                 }
             )
             if len(recent) >= 8:
@@ -246,7 +245,7 @@ async def compile_brief(
             scored.append((score, claim, text))
         scored.sort(key=lambda item: item[0], reverse=True)
         facts = [
-            {"text": text, "salience": round(score, 3), "citation": f"[F:{claim.id}]"}
+            {"text": text, "salience": round(score, 3), "citation": f"[F:{str(claim.id)[:8]}]"}
             for score, claim, text in scored[:8]
         ]
 
@@ -257,7 +256,6 @@ async def compile_brief(
         "ambient": {
             "areas": [a.slug for a in areas],
             "due_count": len(due_soon),
-            "next_due": due_soon[0] if due_soon else None,
         },
         "due_soon": due_soon,
         "recent": recent,
