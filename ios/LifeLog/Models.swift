@@ -457,7 +457,17 @@ struct SchoolReviewItem: Identifiable, Codable, Sendable, Hashable {
     let priority: String
     let status: String
     let choices: [SchoolReviewChoice]
+    let captureId: UUID?
     let payload: ReviewEvidence?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, summary, consequential, priority, status, choices, payload
+        case captureId = "capture_id"
+    }
+
+    var sourceCaptureID: UUID? {
+        captureId ?? payload?.capture_id.flatMap(UUID.init(uuidString:))
+    }
 
     var decisionContext: String? {
         guard let payload else { return nil }
@@ -488,7 +498,7 @@ struct ReviewEvidence: Codable, Hashable, Sendable {
     }
     let prior_quote, current_quote: String?
     let previous_due_at, previous_due_date, previous_title, previous_description: String?
-    let existing_commitment_id, new_due_at, due_at, due_date: String?
+    let existing_commitment_id, new_due_at, due_at, due_date, capture_id: String?
     let changes: Changes?
 }
 

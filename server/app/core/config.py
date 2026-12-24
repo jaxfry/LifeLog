@@ -97,6 +97,9 @@ class Settings(BaseSettings):
     AI_DAILY_BUDGET_USD: float | None = None
     # Background interpretation is a base capability, independent of Life Areas.
     INCREMENTAL_INTELLIGENCE_ENABLED: bool = True
+    # Periodic longitudinal LLM synthesis is opt-in so scheduled jobs never spend
+    # model budget unexpectedly.
+    AUTOMATIC_MEMORY_SYNTHESIS_ENABLED: bool = False
     INTELLIGENCE_QUIET_SECONDS: int = Field(default=60, ge=0, le=600)
     INTELLIGENCE_MAX_REQUESTS: int = Field(default=6, ge=1, le=12)
     INTELLIGENCE_MAX_TOOL_CALLS: int = Field(default=6, ge=0, le=10)

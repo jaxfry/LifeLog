@@ -283,9 +283,11 @@ async def decide_review_item(
                 if handler is None:
                     raise ValueError(f"unsupported proposed action: {action_type!r}")
                 corrected = {key: field for key, field in value.items() if key in {
-                    "title", "description", "due_at", "not_before", "kind", "course_section_id",
-                    "estimate_min_minutes", "estimate_max_minutes",
-                    "new_due_at", "commitment_title",
+                    "title", "description", "due_at", "due_date", "deadline_timezone", "not_before",
+                    "kind", "course_section_id", "estimate_min_minutes", "estimate_max_minutes",
+                    "new_due_at", "new_due_date", "commitment_title", "commitment_id",
+                    "reminder_at", "reminder_lead_days", "reminder_lead_minutes", "reminder_local_hour",
+                    "reminder_phrase", "content", "key",
                 }}
                 await handler(session, {**action, **corrected}, item.user_id)
             item.status = "accepted"
@@ -436,23 +438,30 @@ def _parse_action_datetime(value: object) -> datetime:
     return parsed
 
 
-async def _reschedule_commitment(
+async def _find_active_commitment(
     session: AsyncSession,
-    action: dict,
     owner_user_id: uuid.UUID,
-) -> None:
+    *,
+    commitment_id: object = None,
+    commitment_title: object = None,
+):
     from app.models.files import Commitment
-    from app.services.commitments import ensure_due_reminder, record_schedule_change
 
-    title = str(action.get("commitment_title") or "").strip()
-    new_due_at = action.get("new_due_at")
-    if not title or not new_due_at:
-        raise ValueError("reschedule_commitment requires commitment_title and new_due_at")
+    if commitment_id:
+        record = await session.get(Commitment, uuid.UUID(str(commitment_id)))
+        if record is None or record.owner_user_id != owner_user_id:
+            raise ValueError("Commitment no longer exists")
+        if record.status in {"completed", "cancelled"}:
+            raise ValueError("This commitment is already closed")
+        return record
+    title = str(commitment_title or "").strip()
+    if not title:
+        raise ValueError("Specify commitment_id or commitment_title")
     matches = (
         await session.execute(
             select(Commitment)
             .where(Commitment.owner_user_id == owner_user_id)
-            .where(Commitment.status.in_(["planned", "in_progress"]))
+            .where(Commitment.status.in_(["suggested", "planned", "in_progress"]))
             .where(Commitment.title.ilike(f"%{title}%"))
             .order_by(col(Commitment.created_at).desc())
             .limit(2)
@@ -461,16 +470,222 @@ async def _reschedule_commitment(
     if not matches:
         raise ValueError(f"no commitment matching {title!r}")
     if len(matches) != 1:
-        raise ValueError("More than one active task matches; choose an exact task before rescheduling")
-    commitment = matches[0]
-    previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
-    commitment.due_at = _parse_action_datetime(new_due_at)
-    if commitment.not_before and commitment.due_at < commitment.not_before:
+        raise ValueError("More than one active task matches; choose an exact task before updating")
+    return matches[0]
+
+
+def _extract_reminder_fields(action: dict) -> dict:
+    from app.services.commitments import parse_reminder_spec
+
+    fields: dict = {}
+    phrase = action.get("reminder_phrase") or action.get("reminder_quote")
+    if phrase:
+        parsed = parse_reminder_spec(str(phrase))
+        fields["reminder_quote"] = str(phrase)[:500]
+        if "lead_days" in parsed:
+            fields["reminder_lead_days"] = parsed["lead_days"]
+        if "lead_minutes" in parsed:
+            fields["reminder_lead_minutes"] = parsed["lead_minutes"]
+        if "local_hour" in parsed:
+            fields["reminder_local_hour"] = parsed["local_hour"]
+    if action.get("reminder_at"):
+        fields["reminder_at"] = _parse_action_datetime(action["reminder_at"]).isoformat()
+    if action.get("reminder_lead_days") is not None:
+        days = int(action["reminder_lead_days"])
+        if not 0 <= days <= 60:
+            raise ValueError("reminder_lead_days must be between 0 and 60")
+        fields["reminder_lead_days"] = days
+    if action.get("reminder_lead_minutes") is not None:
+        minutes = int(action["reminder_lead_minutes"])
+        if not 0 <= minutes <= 60 * 24 * 60:
+            raise ValueError("reminder_lead_minutes must be between 0 and 86400")
+        fields["reminder_lead_minutes"] = minutes
+    if action.get("reminder_local_hour") is not None:
+        hour = int(action["reminder_local_hour"])
+        if not 0 <= hour <= 23:
+            raise ValueError("reminder_local_hour must be between 0 and 23")
+        fields["reminder_local_hour"] = hour
+    return fields
+
+
+async def _create_commitment(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from datetime import date as date_type
+
+    from app.models.files import Commitment
+    from app.services.commitments import ensure_due_reminder
+    from app.services.context import get_owned_area, link_target
+    from app.services.planning import regenerate_current_plan
+
+    title = str(action.get("title") or "").strip()
+    if not title:
+        raise ValueError("create_commitment requires a title")
+    due_at = _parse_action_datetime(action["due_at"]) if action.get("due_at") else None
+    due_date = str(action["due_date"]).strip() if action.get("due_date") else None
+    if due_date:
+        date_type.fromisoformat(due_date)
+    not_before = _parse_action_datetime(action["not_before"]) if action.get("not_before") else None
+    if due_at and not_before and due_at < not_before:
         raise ValueError("Due time must be on or after the available time")
-    commitment.data = {**commitment.data, "requires_review": False, "rescheduled_by": "proposed_action"}
+    reminder_fields = _extract_reminder_fields(action)
+    data: dict = {
+        "source": "proposed_action",
+        "user_confirmed": True,
+        "deadline_timezone": str(action.get("deadline_timezone") or "UTC"),
+        **reminder_fields,
+    }
+    if due_date and due_at is None:
+        data["due_date"] = due_date
+        data["date_precision"] = "date"
+    elif due_at is not None:
+        data["date_precision"] = "datetime"
+    if action.get("fulfillment_action") in {"submit", "send", "deliver", "pay"}:
+        data["fulfillment_action"] = action["fulfillment_action"]
+    if reminder_fields:
+        data["explicit_reminder_requested"] = True
+    record = Commitment(
+        owner_user_id=owner_user_id,
+        title=title[:500],
+        description=str(action["description"]).strip()[:4000] if action.get("description") else None,
+        status="planned",
+        due_at=due_at,
+        not_before=not_before,
+        data=data,
+    )
+    session.add(record)
+    await session.flush()
+    if action.get("life_area_id"):
+        area_id = uuid.UUID(str(action["life_area_id"]))
+        if await get_owned_area(session, area_id, owner_user_id) is None:
+            raise ValueError("Life Area not found")
+        await link_target(session, area_id, "commitment", record.id, source="proposed_action")
+    await ensure_due_reminder(session, record)
+    await regenerate_current_plan(session, owner_user_id)
+
+
+async def _set_reminder(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from app.services.commitments import ensure_due_reminder
+
+    commitment = await _find_active_commitment(
+        session,
+        owner_user_id,
+        commitment_id=action.get("commitment_id"),
+        commitment_title=action.get("commitment_title"),
+    )
+    reminder_fields = _extract_reminder_fields(action)
+    if not reminder_fields and commitment.due_at is None and not (commitment.data or {}).get("due_date"):
+        raise ValueError("set_reminder requires a reminder time/offset or a commitment with a deadline")
+    if (
+        commitment.due_at is None
+        and not (commitment.data or {}).get("due_date")
+        and not reminder_fields.get("reminder_at")
+    ):
+        raise ValueError("Commitment has no deadline; specify an exact reminder_at timestamp")
+    data = dict(commitment.data or {})
+    for key in ("reminder_at", "reminder_lead_days", "reminder_lead_minutes", "reminder_local_hour"):
+        data.pop(key, None)
+    data.update(reminder_fields)
+    data["explicit_reminder_requested"] = True
+    data["user_confirmed"] = True
+    if action.get("deadline_timezone"):
+        data["deadline_timezone"] = str(action["deadline_timezone"])
+    commitment.data = data
     commitment.updated_at = _now()
     session.add(commitment)
-    await record_schedule_change(session, commitment, previous_due_at, previous_not_before)
+    await ensure_due_reminder(session, commitment)
+
+
+async def _save_user_context(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from app.services.assistant_context import declare_user_context
+
+    kind = str(action.get("kind") or "preference").strip()
+    key = str(action.get("key") or "").strip()
+    content = str(action.get("content") or "").strip()
+    visibility = str(action.get("visibility") or "global").strip()
+    area_id = uuid.UUID(str(action["life_area_id"])) if action.get("life_area_id") else None
+    await declare_user_context(
+        session,
+        owner_user_id=owner_user_id,
+        kind=kind,
+        key=key,
+        content=content,
+        area_id=area_id,
+        visibility=visibility,
+    )
+
+
+async def _cancel_commitment(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from app.services.commitments import ensure_due_reminder
+
+    commitment = await _find_active_commitment(
+        session,
+        owner_user_id,
+        commitment_id=action.get("commitment_id"),
+        commitment_title=action.get("commitment_title"),
+    )
+    commitment.status = "cancelled"
+    commitment.updated_at = _now()
+    session.add(commitment)
+    await ensure_due_reminder(session, commitment)
+
+
+async def _reschedule_commitment(
+    session: AsyncSession,
+    action: dict,
+    owner_user_id: uuid.UUID,
+) -> None:
+    from datetime import date as date_type
+
+    from app.services.commitments import ensure_due_reminder, record_schedule_change
+
+    new_due_at = action.get("new_due_at")
+    new_due_date = action.get("new_due_date")
+    if not new_due_at and not new_due_date:
+        raise ValueError("reschedule_commitment requires new_due_at or new_due_date")
+    commitment = await _find_active_commitment(
+        session,
+        owner_user_id,
+        commitment_id=action.get("commitment_id"),
+        commitment_title=action.get("commitment_title"),
+    )
+    previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
+    previous_due_date = (commitment.data or {}).get("due_date")
+    data = {**(commitment.data or {}), "requires_review": False, "rescheduled_by": "proposed_action"}
+    if new_due_at:
+        commitment.due_at = _parse_action_datetime(new_due_at)
+        data.pop("due_date", None)
+        data["date_precision"] = "datetime"
+    else:
+        parsed_date = str(new_due_date).strip()
+        date_type.fromisoformat(parsed_date)
+        commitment.due_at = None
+        data["due_date"] = parsed_date
+        data["date_precision"] = "date"
+        if action.get("deadline_timezone"):
+            data["deadline_timezone"] = str(action["deadline_timezone"])
+    if commitment.due_at and commitment.not_before and commitment.due_at < commitment.not_before:
+        raise ValueError("Due time must be on or after the available time")
+    commitment.data = data
+    commitment.updated_at = _now()
+    session.add(commitment)
+    await record_schedule_change(
+        session, commitment, previous_due_at, previous_not_before, previous_due_date=previous_due_date
+    )
     await ensure_due_reminder(session, commitment)
 
 
@@ -569,9 +784,15 @@ async def _create_schoolwork(
 
 
 _ACTION_HANDLERS: dict[str, object] = {
-    "create_schoolwork": _create_schoolwork,
+    "create_commitment": _create_commitment,
+    "set_reminder": _set_reminder,
     "reschedule_commitment": _reschedule_commitment,
+    "save_user_context": _save_user_context,
+    "cancel_commitment": _cancel_commitment,
+    "create_schoolwork": _create_schoolwork,
 }
+
+SUPPORTED_PROPOSED_ACTIONS: frozenset[str] = frozenset(_ACTION_HANDLERS)
 
 
 async def suggest_entity_merges(session: AsyncSession, user_id: uuid.UUID, limit: int = 25) -> int:

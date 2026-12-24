@@ -2,8 +2,8 @@ import { requestId } from '../utils/requestId';
 import { useEffect, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowUp, Loader2, MessageCircle, Plus } from 'lucide-react';
-import { aiChatAPI, experienceAPI, lifeAreasAPI } from '../services/api';
+import { ArrowUp, Check, Loader2, MessageCircle, Plus, X } from 'lucide-react';
+import { aiChatAPI, experienceAPI, inboxAPI, lifeAreasAPI } from '../services/api';
 import MarkdownMessage from '../components/MarkdownMessage';
 import { formatDate } from '../utils/dateUtils';
 
@@ -33,6 +33,80 @@ export default function AIInsights() {
       <ChatSession key={id || `new:${location.key}`} id={id} initialAnchor={location.state?.anchor} initialDraft={location.state?.draft || ''} initialArea={location.state?.areaId || ''} onBusy={setBusy} />
     </div>
   </div>;
+}
+
+const ACTION_LABELS = {
+  create_commitment: 'Track commitment',
+  set_reminder: 'Set reminder',
+  reschedule_commitment: 'Reschedule deadline',
+  save_user_context: 'Save standing preference',
+  cancel_commitment: 'Cancel commitment',
+};
+
+function ProposedActionCard({ proposal, onDecided }) {
+  const [status, setStatus] = useState(proposal.status || 'pending');
+  const [error, setError] = useState('');
+  const decide = useMutation({
+    mutationFn: (decision) => inboxAPI.decide(proposal.review_item_id, decision),
+    onSuccess: (data) => {
+      setStatus(data?.status || 'accepted');
+      setError('');
+      onDecided?.();
+    },
+    onError: (err) => {
+      const detail = err?.response?.data?.detail || 'Could not update this proposal.';
+      if (detail.toLowerCase().includes('already been decided')) {
+        setStatus('decided');
+        setError('');
+        return;
+      }
+      setError(detail);
+    },
+  });
+  const detail = proposal.action || {};
+  const subtitle = [
+    detail.due_date && `Due ${detail.due_date}`,
+    detail.new_due_date && `New date ${detail.new_due_date}`,
+    detail.reminder_phrase && `Reminder: ${detail.reminder_phrase}`,
+    detail.reminder_lead_days != null && `${detail.reminder_lead_days} day${detail.reminder_lead_days === 1 ? '' : 's'} before`,
+    detail.content,
+  ].filter(Boolean).join(' · ');
+
+  return (
+    <div className="mt-3 rounded-xl border border-teal-200 bg-teal-50/60 p-4 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-teal-900">
+          {ACTION_LABELS[proposal.action_type] || 'Proposed action'}
+        </span>
+        {status !== 'pending' && (
+          <span className="text-xs font-medium text-teal-900 capitalize">{status}</span>
+        )}
+      </div>
+      <p className="text-sm font-medium text-stone-900">{proposal.title}</p>
+      {subtitle && <p className="text-xs text-stone-600">{subtitle}</p>}
+      {error && <p role="alert" className="text-xs text-rose-700">{error}</p>}
+      {status === 'pending' && (
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button
+            type="button"
+            disabled={decide.isPending}
+            onClick={() => decide.mutate('accept')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-teal-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-900 disabled:opacity-50"
+          >
+            <Check size={14} /> Confirm
+          </button>
+          <button
+            type="button"
+            disabled={decide.isPending}
+            onClick={() => decide.mutate('reject')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+          >
+            <X size={14} /> Decline
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function ConversationList({ items, selected, busy, onSelect }) {
@@ -127,6 +201,21 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
       {messages.map(message => <article key={message.id} className={message.role === 'user' ? 'ml-6 sm:ml-14 rounded-2xl bg-stone-100 px-5 py-4' : 'mr-2 sm:mr-8'}>
         <p className="eyebrow mb-2">{message.role === 'user' ? 'You' : 'LifeLog'}</p>
         {message.role === 'assistant' ? <MarkdownMessage content={message.content} /> : <p className="whitespace-pre-wrap break-words">{message.content}</p>}
+        {!!message.result?.proposed_actions?.length && (
+          <div className="space-y-2">
+            {message.result.proposed_actions.map((proposal) => (
+              <ProposedActionCard
+                key={proposal.review_item_id}
+                proposal={proposal}
+                onDecided={() => {
+                  client.invalidateQueries({ queryKey: ['inbox'] });
+                  client.invalidateQueries({ queryKey: ['current-work'] });
+                  client.invalidateQueries({ queryKey: ['threads'] });
+                }}
+              />
+            ))}
+          </div>
+        )}
         {!!message.result?.citations?.length && <details className="mt-4 text-xs text-stone-500"><summary className="cursor-pointer">Sources used · {message.result.citations.length}</summary><div className="space-y-2 mt-3">{message.result.citations.map(citation => <div key={citation.id} className="rounded-lg border border-stone-200 px-3 py-2"><span className="font-medium text-teal-800">[{citation.id}]</span> {citation.source_type === 'capture' && citation.source_id ?
           <Link className="underline text-teal-800" to={`/captures/${citation.source_id}${scope ? `?area=${scope}` : ''}`}>Open original →</Link>
           : citation.source_type === 'memory_claim' && citation.source_id ? <Link className="underline text-teal-800" to={`/memory/claim:${citation.source_id}${scope ? `?area=${scope}` : ''}`}>{citation.title || 'Open memory'} →</Link> : citation.filename || citation.title || citation.tool || citation.fact_tool || citation.source_type}{citation.quote && <blockquote className="mt-2 whitespace-pre-wrap">{citation.quote}</blockquote>}</div>)}</div></details>}
@@ -139,7 +228,7 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
     {send.isError && <p role="alert" className="px-5 py-3 text-sm text-rose-700">{send.error.response?.data?.detail || 'The response didn’t arrive. Your message is still below. Send it again to retry.'}</p>}
     <form onSubmit={submit} className="border-t border-stone-100 p-4">
       <div className="flex gap-3 items-end"><textarea aria-label="Message LifeLog" maxLength={20000} value={input} disabled={send.isPending} onChange={event => setInput(event.target.value)} rows={3} placeholder="Ask, reflect, or pick up a thought…" className="flex-1 min-w-0 resize-y outline-none px-2 py-2" onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit(event); } }} /><button aria-label="Send message" disabled={!input.trim() || send.isPending || (anchor && !selection.isSuccess) || unavailable || (!!id && !conversation)} className="btn-primary p-3"><ArrowUp size={19} /></button></div>
-      <p className="text-xs text-stone-600 mt-3 px-2">{memory === 'contribute' ? 'This conversation can inform your memory. Tasks and notifications aren’t created from conversation alone.' : 'Saved in this conversation, excluded from general memory. Your configured AI provider still processes messages.'}</p>
+      <p className="text-xs text-stone-600 mt-3 px-2">{memory === 'contribute' ? 'This conversation can inform your memory. Proposed reminders, tasks, and preferences wait for your confirmation.' : 'Saved in this conversation, excluded from general memory. Your configured AI provider still processes messages.'}</p>
     </form>
   </section>;
 }

@@ -426,9 +426,15 @@ Persist the important meanings as proposals; the summary is only a run synopsis.
 For EACH distinct explicit first-person obligation, include one observation with
 kind='commitment' or 'open_loop' and action={title, intent:'obligation', operation:'track'}.
 The action field is a proposal to validated services, not permission to execute.
-Preserve each obligation even when some details are unknown. Only include
-action.reminder_quote for a direct user request to be reminded, copying the
-request verbatim from the observation quote. Passive discoveries stay quiet.
+Preserve each obligation even when some details are unknown.
+Only include action.reminder_quote for a direct user request to be reminded,
+copying the request verbatim from the observation quote; set
+action.reminder_lead_days or action.reminder_lead_minutes when the quote or
+an applicable user_context preference specifies a lead time (for example,
+1 day before). Passive discoveries stay quiet.
+user_context contains explicit owner-declared goals, preferences, and standing
+context — use it to interpret references, never to invent obligations absent
+from current evidence.
 Group one project's subtasks into one action with grounded steps. Finishing work
 does not imply submitting it; use fulfillment_action plus fulfillment_quote when
 delivery is explicit. For self-reported outcomes use intent='completed' and the
@@ -892,6 +898,26 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
     prior_questions = await question_recall.recall_context(
         session, owner=deps.owner, area=area, known=known, disclosed=deps.disclosed, dependencies=deps.dependencies,
     )
+    from app.services.assistant_context import current_user_context
+
+    declared_rows = await current_user_context(
+        session, scope.owner_user_id, area_id=area, limit=15, enforce_policy=True,
+    )
+    user_context: list[dict[str, Any]] = []
+    user_context_chars = 0
+    for row in declared_rows:
+        entry = {
+            "kind": row.kind,
+            "key": row.key,
+            "content": row.content[:400],
+            "observed_at": row.observed_at.isoformat(),
+        }
+        entry_len = len(json.dumps(entry, ensure_ascii=False))
+        if user_context_chars + entry_len > 2500:
+            break
+        user_context.append(entry)
+        user_context_chars += entry_len
+        deps.dependencies.add(("capture", row.source_capture_id))
     document_context = None
     if whole_document:
         from app.services.document_context import whole_document_span
@@ -902,7 +928,7 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
             deps.dependencies.add(("evidence_span", whole.id))
             document_context = {"span_id": str(whole.id), "text_basis": "all supplied page texts in order"}
     prompt = json.dumps({"purpose": mode, "evidence": bundle, "known_context": known,
-                         "prior_questions": prior_questions,
+                         "prior_questions": prior_questions, "user_context": user_context,
                          "document_context": document_context, "deferred": deferred}, ensure_ascii=False, default=str)
     if whole_document:
         pages = {(item["document_id"], item["page_number"] or 1) for item in bundle}
@@ -926,7 +952,7 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session, owner_user_id=scope.owner_user_id, purpose="incremental_interpretation",
         target_type="dirty_scope", target_id=scope.id,
         inputs={"sources": scope.source_refs, "bundle_hash": fingerprint(bundle),
-                "context_hash": fingerprint([known, prior_questions]), "mode": mode},
+                "context_hash": fingerprint([known, prior_questions, user_context]), "mode": mode},
         processor=PROCESSOR, processor_version=VERSION, prompt_version=VERSION,
         model_role=ModelRole.EXTRACTION.value, provider=provider, model=model_name,
         policy_snapshot={"area_id": str(area) if area else None, "consequential_writes": "validated_services",

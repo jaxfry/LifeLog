@@ -49,6 +49,7 @@ class ChatResponse(BaseModel):
     context_used: bool
     citations: list[dict] = Field(default_factory=list)
     retrieval: dict = Field(default_factory=dict)
+    proposed_actions: list[dict] = Field(default_factory=list)
     conversation_id: uuid.UUID | None = None
     conversation_memory_mode: Literal["contribute", "private"] | None = None
 
@@ -115,6 +116,7 @@ async def chat_with_ai(
             response=result.response,
             context_used=bool(result.citations),
             citations=result.citations,
+            proposed_actions=result.proposed_actions,
             conversation_id=conversation_id,
             conversation_memory_mode=conversation.memory_mode,
             retrieval={

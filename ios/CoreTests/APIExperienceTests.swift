@@ -103,13 +103,16 @@ struct APIExperienceTests {
     }
 
     @Test func test_dateChangeDisplaysBothCalendarDates() throws {
+        let captureID = UUID()
         let data = Data("""
             {"id":"\(UUID())","kind":"proposed_action","title":"Renew passport",
              "consequential":true,"priority":"normal","status":"pending","choices":[],
+             "capture_id":"\(captureID)",
              "payload":{"existing_commitment_id":"\(UUID())","previous_due_date":"2026-10-12","due_date":"2026-10-16"}}
             """.utf8)
         let item = try LifeLogDates.decoder.decode(SchoolReviewItem.self, from: data)
         assertEqual(item.decisionContext, "Current · 2026-10-12\nProposed · 2026-10-16")
+        assertEqual(item.sourceCaptureID, captureID)
     }
 
     @Test func test_askSendsStableRetryIdentityAndExplicitMemoryPrivacy() async throws {

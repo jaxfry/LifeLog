@@ -20,12 +20,14 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-async def consolidate_dirty_scopes(session: AsyncSession, *, limit: int = 20) -> int:
+async def consolidate_dirty_scopes(
+    session: AsyncSession, *, limit: int = 20, allow_llm_synthesis: bool = True
+) -> int:
     """Consume mature invalidations with bounded, retryable model synthesis."""
     from app.core.config import settings
     from app.core.lifecycle_lock import lock_memory
 
-    if not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+    if not settings.INCREMENTAL_INTELLIGENCE_ENABLED or not allow_llm_synthesis:
         return 0
     now = _now()
     scopes = (

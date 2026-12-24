@@ -6,7 +6,7 @@ import re
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from openai import AsyncOpenAI
@@ -72,8 +72,10 @@ class IntelligenceDeps:
     history: list[tuple[str, str]]
     ledger: EvidenceLedger = field(default_factory=EvidenceLedger)
     usage_mark: int = 0
+    tool_calls_mark: int = 0
     available_domains: set[str] = field(default_factory=set)
     active_domains: set[str] = field(default_factory=set)
+    proposed_actions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -84,6 +86,7 @@ class IntelligenceResult:
     usage: dict[str, int]
     incomplete: bool = False
     limitation: str | None = None
+    proposed_actions: list[dict[str, Any]] = field(default_factory=list)
 
 
 INSTRUCTIONS = """You are LifeLog AI, the user's grounded assistant over their life.
@@ -150,8 +153,11 @@ Rules:
   explicit context. Do not assume old declarations are still current.
 - Clearly distinguish evidence, inference, advice, and uncertainty.
 - If evidence is missing or conflicting, say so and explain what is missing.
-- Never claim to have changed tasks, plans or source systems. Investigation may
-  retain local evidence through its validated service; other tools are read-only.
+- Never claim to have already changed tasks, reminders, plans, or source systems.
+  When the user asks to track a commitment, set/update a reminder, reschedule a
+  deadline, cancel a task, or save a standing preference/goal/decision, call
+  propose_lifelog_action to stage a confirmable action (citing its [T#] marker)
+  and tell the user it is ready for their confirmation.
 - Never invent citations, dates, totals, events, people, or completed actions.
 - An empty filtered query does not establish absence. Broaden the query within
   the same privacy scope before saying a named memory or assignment is missing.
@@ -190,9 +196,18 @@ async def prepare_budgeted_tools(
     # of the next one; it includes the retrieval results that will be re-sent.
     last_request_cost = max(1, total - ctx.deps.usage_mark)
     ctx.deps.usage_mark = total
+    last_tool_burst = max(0, ctx.usage.tool_calls - ctx.deps.tool_calls_mark)
+    ctx.deps.tool_calls_mark = ctx.usage.tool_calls
     if limits is None:
         return _offer_tools(ctx.deps, tools)
-    if limits.tool_calls_limit is not None and ctx.usage.tool_calls >= limits.tool_calls_limit:
+    if limits.tool_calls_limit is not None and (
+        ctx.usage.tool_calls >= limits.tool_calls_limit
+        or (
+            last_tool_burst >= 2
+            and ctx.usage.tool_calls + last_tool_burst > limits.tool_calls_limit
+            and bool(ctx.deps.ledger.citations)
+        )
+    ):
         return []
     if limits.request_limit is not None and ctx.usage.requests >= max(1, limits.request_limit - 3):
         return []
@@ -550,6 +565,57 @@ async def measure_recorded_activity(
     return {"citation": f"[{marker}]", **result}
 
 
+@assistant_agent.tool
+async def propose_lifelog_action(
+    ctx: RunContext[IntelligenceDeps],
+    summary: str,
+    action_type: Literal[
+        "create_commitment",
+        "set_reminder",
+        "reschedule_commitment",
+        "save_user_context",
+        "cancel_commitment",
+    ],
+    action: dict[str, Any],
+    consequential: bool = False,
+) -> dict[str, Any]:
+    """Stage a confirmable action (never mutates silently) for the user to confirm in chat or Inbox.
+
+    Supported action payloads:
+    - create_commitment: {title, description?, due_at?, due_date?, deadline_timezone?,
+      reminder_lead_days?, reminder_lead_minutes?, reminder_at?, reminder_phrase?, fulfillment_action?}
+    - set_reminder: {commitment_id? or commitment_title, reminder_at?, reminder_lead_days?,
+      reminder_lead_minutes?, reminder_local_hour?, reminder_phrase?, deadline_timezone?}
+    - reschedule_commitment: {commitment_id? or commitment_title, new_due_at? or new_due_date, deadline_timezone?}
+    - save_user_context: {kind: "preference"|"goal"|"decision", key, content, visibility?: "global"|"private"}
+    - cancel_commitment: {commitment_id? or commitment_title}
+    """
+    payload = {**action, "type": action_type}
+    if (
+        action_type in {"create_commitment", "set_reminder", "reschedule_commitment"}
+        and not payload.get("deadline_timezone")
+    ):
+        payload["deadline_timezone"] = ctx.deps.timezone
+    result = await execute_tool(
+        ctx.deps.session,
+        user_id=ctx.deps.user_id,
+        area_id=ctx.deps.area_id,
+        name="propose_action",
+        arguments={"summary": summary, "action": payload, "consequential": consequential},
+    )
+    marker = ctx.deps.ledger.add_tool("propose_action", {"summary": summary, "action_type": action_type}, result)
+    if result.get("review_item_id"):
+        ctx.deps.proposed_actions.append({
+            "review_item_id": result["review_item_id"],
+            "title": result.get("title") or summary,
+            "action_type": action_type,
+            "action": result.get("action") or payload,
+            "status": result.get("status", "pending"),
+            "consequential": consequential,
+        })
+    return {"citation": f"[{marker}]", **result}
+
+
 @assistant_agent.output_validator
 async def validate_citations(ctx: RunContext[IntelligenceDeps], output: str) -> str:
     known = {f"[{item['id']}]" for item in ctx.deps.ledger.citations}
@@ -692,9 +758,11 @@ def _budget_limited_response(ledger: EvidenceLedger, limitation: str = "usage_li
             "these may not cover everything that needs doing."
         )
     excerpts, seen = [], set()
-    for citation in ledger.citations:
-        if not citation["id"].startswith("S"):
-            continue
+    # Prefer the newest dated evidence first so a correction or recent update
+    # surfaces ahead of stale earlier records in a partial fallback response.
+    source_citations = [c for c in ledger.citations if c["id"].startswith("S")]
+    source_citations.sort(key=lambda c: str(c.get("occurred_at") or ""), reverse=True)
+    for citation in source_citations:
         content = str(citation.get("content") or "").strip()
         if not content or content in seen:
             continue
@@ -879,4 +947,5 @@ async def run_interactive_assistant(
             "input_tokens": usage.input_tokens or 0,
             "output_tokens": usage.output_tokens or 0,
         },
+        proposed_actions=deps.proposed_actions,
     )

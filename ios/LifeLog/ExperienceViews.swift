@@ -623,6 +623,17 @@ struct InboxView: View {
                         Text(item.title).font(.headline)
                         if let summary = item.summary { Text(summary).font(.subheadline).foregroundStyle(.secondary) }
                         if let context = item.decisionContext { Text(context).font(.subheadline) }
+                        if let captureID = item.sourceCaptureID {
+                            NavigationLink {
+                                SavedMemoryView(item: life.captures.first(where: { $0.id == captureID }).map {
+                                    MemoryCard(id: "server:\($0.id)", title: $0.title, text: $0.textContent, kind: $0.kind,
+                                               date: $0.capturedAt, stage: $0.stage, serverID: $0.id, artifact: nil)
+                                } ?? MemoryCard(id: "server:\(captureID)", title: item.title, text: item.summary, kind: "photo",
+                                                date: Date(), stage: .review, serverID: captureID, artifact: nil))
+                            } label: {
+                                Label("Inspect original", systemImage: "photo.on.rectangle")
+                            }
+                        }
                         ForEach(item.choices.isEmpty && item.kind == "commitment_revision" ? [
                             SchoolReviewChoice(id: "accept", label: "Use the new details"),
                             SchoolReviewChoice(id: "reject", label: "Keep current"),

@@ -461,9 +461,13 @@ async def _aggregate_measurements(session, args: AggregateMeasurementsArgs, *, u
 
 
 async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id) -> dict:
+    from datetime import date as date_type
+    from datetime import time as time_type
+    from zoneinfo import ZoneInfo
+
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
-        Commitment.status.in_(["suggested", "planned", "in_progress"])
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
     )
     if area_id is not None:
         from app.services.context import scoped_target_ids
@@ -472,19 +476,41 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
             session, area_id=area_id, user_id=user_id, target_type="commitment"
         )
         if not scoped:
-            return {"deadlines": []}
+            return {"deadlines": [], "truncated": False, "total_matching": 0}
         statement = statement.where(Commitment.id.in_(list(scoped)))
-    commitments = (
+    # Never truncate date-only deadlines (due_at IS NULL) before evaluating the
+    # requested window; filter and order by effective deadline before slicing.
+    candidates = (
         await session.execute(
-            statement.order_by(col(Commitment.due_at).asc().nulls_last()).limit(args.limit)
+            statement.order_by(col(Commitment.due_at).asc().nulls_last(), col(Commitment.created_at).asc()).limit(2000)
         )
     ).scalars().all()
     from app.services.commitments import deadline_boundary
 
-    commitments = [item for item in commitments
-                   if (not args.due_from or (deadline_boundary(item) and deadline_boundary(item) >= args.due_from))
-                   and (not args.due_until or (deadline_boundary(item) and deadline_boundary(item) <= args.due_until))]
-    commitments.sort(key=lambda item: deadline_boundary(item) or datetime(9999, 12, 31, 23, 59, 59))
+    def _window_bounds(item: Commitment) -> tuple[datetime | None, datetime | None]:
+        if item.due_at is not None:
+            return item.due_at, item.due_at
+        due_date = (item.data or {}).get("due_date")
+        if not due_date:
+            return None, None
+        tz = ZoneInfo((item.data or {}).get("deadline_timezone") or "UTC")
+        day = date_type.fromisoformat(due_date)
+        start = datetime.combine(day, time_type(), tz).astimezone(UTC).replace(tzinfo=None)
+        end = deadline_boundary(item)
+        return start, end
+
+    matched: list[Commitment] = []
+    for item in candidates:
+        start, end = _window_bounds(item)
+        if args.due_from and (end is None or end < args.due_from):
+            continue
+        if args.due_until and (start is None or start > args.due_until):
+            continue
+        matched.append(item)
+
+    matched.sort(key=lambda item: deadline_boundary(item) or datetime(9999, 12, 31, 23, 59, 59))
+    total_matching = len(matched)
+    commitments = matched[: args.limit]
     return {
         "deadlines": [
             {
@@ -496,7 +522,9 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
                 "description": item.description,
             }
             for item in commitments
-        ]
+        ],
+        "truncated": total_matching > len(commitments) or len(candidates) >= 2000,
+        "total_matching": total_matching,
     }
 
 
@@ -982,7 +1010,20 @@ async def _inspect_coverage(
     }
 
 
-async def _propose_action(session, args: ProposeActionArgs, *, user_id, **_kwargs) -> dict:
+async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=None, **_kwargs) -> dict:
+    from app.services.inbox import SUPPORTED_PROPOSED_ACTIONS
+
+    action = dict(args.action or {})
+    action_type = action.get("type")
+    if action_type is not None and action_type not in SUPPORTED_PROPOSED_ACTIONS:
+        supported = sorted(SUPPORTED_PROPOSED_ACTIONS)
+        return {"error": f"unsupported proposed action type: {action_type!r}. Supported: {supported}"}
+    if (
+        area_id is not None
+        and "life_area_id" not in action
+        and action_type in {"create_commitment", "save_user_context"}
+    ):
+        action["life_area_id"] = str(area_id)
     item = await upsert_review_item(
         session,
         user_id=user_id,
@@ -990,21 +1031,26 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, **_kwarg
         source_type="proposed_action",
         source_id=uuid.uuid4(),
         title=args.summary,
-        summary="A deterministic proposed action prepared by the assistant. Nothing changes until you accept it.",
-        payload={"action": args.action},
+        summary="A confirmable action prepared by the assistant. Nothing changes until you confirm it.",
+        payload={"action": action},
         consequential=args.consequential,
         confidence=0.9,
         priority="high" if args.consequential else "normal",
+        life_area_id=area_id,
         choices=[
-            {"id": "accept", "label": "Execute this change"},
-            {"id": "reject", "label": "Do not execute"},
+            {"id": "accept", "label": "Confirm"},
+            {"id": "reject", "label": "Decline"},
             {"id": "dismiss", "label": "Ignore"},
         ],
     )
     return {
         "review_item_id": str(item.id),
         "status": item.status,
-        "explanation": "Awaiting your confirmation in the Inbox.",
+        "title": item.title,
+        "action_type": action_type,
+        "action": action,
+        "consequential": args.consequential,
+        "explanation": "Staged for your confirmation. Nothing has changed until you confirm it.",
     }
 
 

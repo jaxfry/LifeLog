@@ -1,5 +1,6 @@
+import re
 import uuid
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, or_, update
@@ -30,20 +31,92 @@ def record_outcome(commitment: Commitment, state: str, at: datetime, *, verified
     commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
 
 
-def reminder_time(commitment: Commitment) -> datetime | None:
-    """Apply the base reminder policy while respecting an action's availability."""
-    if commitment.due_at is None:
-        if not (commitment.data or {}).get("due_date"):
-            return None
-        from datetime import date
+_WORD_NUMBERS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "ten": 10, "fourteen": 14, "fifteen": 15, "thirty": 30,
+}
 
+
+def parse_reminder_spec(phrase: str | None) -> dict[str, int]:
+    """Deterministically parse explicit reminder timing from a user quote."""
+    if not phrase or not phrase.strip():
+        return {}
+    text = " ".join(phrase.casefold().split())
+    if re.search(r"\b(?:evening|night)\s+before\b", text):
+        return {"lead_days": 1, "local_hour": 19}
+    if re.search(r"\b(?:the\s+)?day\s+before\b", text):
+        return {"lead_days": 1, "local_hour": 9}
+    if re.search(r"\b(?:morning\s+of|that\s+morning|on\s+the\s+morning)\b", text):
+        return {"lead_days": 0, "local_hour": 9}
+    week_match = re.search(r"\b(\d+|a|an|one|two|three|four)\s+weeks?\s+(?:before|earlier|prior|ahead)\b", text)
+    if week_match:
+        raw = week_match.group(1)
+        weeks = int(raw) if raw.isdigit() else _WORD_NUMBERS.get(raw, 1)
+        if 1 <= weeks <= 8:
+            return {"lead_days": weeks * 7, "local_hour": 9}
+    day_match = re.search(
+        r"\b(\d+|a|an|one|two|three|four|five|six|seven|ten|fourteen)"
+        r"\s+days?\s+(?:before|earlier|prior|ahead)\b",
+        text,
+    )
+    if day_match:
+        raw = day_match.group(1)
+        days = int(raw) if raw.isdigit() else _WORD_NUMBERS.get(raw, 1)
+        if 0 <= days <= 60:
+            return {"lead_days": days, "local_hour": 9}
+    hour_match = re.search(
+        r"\b(\d+|a|an|one|two|three|four|five|six)\s+hours?\s+(?:before|earlier|prior|ahead)\b",
+        text,
+    )
+    if hour_match:
+        raw = hour_match.group(1)
+        hours = int(raw) if raw.isdigit() else _WORD_NUMBERS.get(raw, 1)
+        if 1 <= hours <= 168:
+            return {"lead_minutes": hours * 60}
+    minute_match = re.search(
+        r"\b(\d+|five|ten|fifteen|thirty)\s+(?:minutes?|mins?)\s+(?:before|earlier|prior|ahead)\b",
+        text,
+    )
+    if minute_match:
+        raw = minute_match.group(1)
+        minutes = int(raw) if raw.isdigit() else _WORD_NUMBERS.get(raw, 15)
+        if 1 <= minutes <= 24 * 60:
+            return {"lead_minutes": minutes}
+    return {}
+
+
+def reminder_time(commitment: Commitment) -> datetime | None:
+    """Apply explicit reminder timing or base reminder policy while respecting availability."""
+    data = commitment.data or {}
+    explicit_at = data.get("reminder_at")
+    if explicit_at:
+        parsed = datetime.fromisoformat(str(explicit_at).replace("Z", "+00:00"))
+        scheduled = parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
+    elif commitment.due_at is None:
+        if not data.get("due_date"):
+            return None
         # This is the system's reminder time, not a claimed submission deadline.
-        day = date.fromisoformat(commitment.data["due_date"])
-        scheduled = datetime.combine(day, time(9), ZoneInfo(
-            commitment.data.get("deadline_timezone") or "UTC"
+        day = date.fromisoformat(data["due_date"])
+        lead_days = data.get("reminder_lead_days")
+        lead_minutes = data.get("reminder_lead_minutes")
+        local_hour = data.get("reminder_local_hour")
+        if isinstance(lead_days, int) and 0 <= lead_days <= 60:
+            day = day - timedelta(days=lead_days)
+        hour = local_hour if isinstance(local_hour, int) and 0 <= local_hour <= 23 else 9
+        scheduled = datetime.combine(day, time(hour), ZoneInfo(
+            data.get("deadline_timezone") or "UTC"
         )).astimezone(UTC).replace(tzinfo=None)
+        if isinstance(lead_minutes, int) and lead_minutes > 0 and lead_days is None:
+            scheduled = scheduled - timedelta(minutes=lead_minutes)
     else:
-        scheduled = commitment.due_at - timedelta(minutes=settings.DEFAULT_REMINDER_LEAD_MINUTES)
+        lead_minutes = data.get("reminder_lead_minutes")
+        lead_days = data.get("reminder_lead_days")
+        if isinstance(lead_minutes, int) and lead_minutes >= 0:
+            scheduled = commitment.due_at - timedelta(minutes=lead_minutes)
+        elif isinstance(lead_days, int) and lead_days >= 0:
+            scheduled = commitment.due_at - timedelta(days=lead_days)
+        else:
+            scheduled = commitment.due_at - timedelta(minutes=settings.DEFAULT_REMINDER_LEAD_MINUTES)
     if commitment.not_before is not None:
         scheduled = max(scheduled, commitment.not_before)
     return scheduled
@@ -147,14 +220,28 @@ async def ensure_due_reminder(
                 PlanBlock.end_at > now,
             ).values(status="cancelled", updated_at=now))
         return None
-    if (commitment.data or {}).get("auto_activated") and not (commitment.data or {}).get("explicit_reminder_requested"):
+    data = commitment.data or {}
+    if data.get("auto_activated") and not (
+        data.get("explicit_reminder_requested") or data.get("user_confirmed")
+    ):
         return None
     deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
-        f"date:{commitment.data['due_date']}:{commitment.data.get('deadline_timezone') or 'UTC'}"
+        f"date:{data['due_date']}:{data.get('deadline_timezone') or 'UTC'}"
+        if data.get("due_date") else f"explicit:{data.get('reminder_at')}"
     )
-    key = f"due:{commitment.id}:{deadline_key}"
-    legacy_keys = [key, f"commitment:{commitment.id}:due:{deadline_key}",
-                   f"schoolwork:{commitment.id}:due:{deadline_key}"]
+    timing_parts = []
+    if data.get("reminder_at"):
+        timing_parts.append(f"at={data['reminder_at']}")
+    if data.get("reminder_lead_days") is not None:
+        timing_parts.append(f"d={data['reminder_lead_days']}")
+    if data.get("reminder_lead_minutes") is not None:
+        timing_parts.append(f"m={data['reminder_lead_minutes']}")
+    if data.get("reminder_local_hour") is not None:
+        timing_parts.append(f"h={data['reminder_local_hour']}")
+    timing_suffix = f":{'|'.join(timing_parts)}" if timing_parts else ""
+    key = f"due:{commitment.id}:{deadline_key}{timing_suffix}"
+    legacy_keys = [key, f"commitment:{commitment.id}:due:{deadline_key}{timing_suffix}",
+                   f"schoolwork:{commitment.id}:due:{deadline_key}{timing_suffix}"]
     reminders = list((await session.execute(select(Notification).where(
         Notification.commitment_id == commitment.id,
         Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]),
@@ -274,9 +361,24 @@ async def confirm_source_obligation(
     if created:
         record.due_at = due_at
         record.description = claim.data.get("quote")
+        reminder_fields: dict[str, object] = {}
+        if proposal.reminder_quote:
+            reminder_fields["explicit_reminder_requested"] = True
+            reminder_fields["reminder_quote"] = proposal.reminder_quote
+            parsed_spec = parse_reminder_spec(proposal.reminder_quote)
+            if "lead_days" in parsed_spec:
+                reminder_fields["reminder_lead_days"] = parsed_spec["lead_days"]
+            if "lead_minutes" in parsed_spec:
+                reminder_fields["reminder_lead_minutes"] = parsed_spec["lead_minutes"]
+            if "local_hour" in parsed_spec:
+                reminder_fields["reminder_local_hour"] = parsed_spec["local_hour"]
+        if proposal.reminder_lead_days is not None:
+            reminder_fields["reminder_lead_days"] = proposal.reminder_lead_days
+        if proposal.reminder_lead_minutes is not None:
+            reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
         record.data = {**record.data, "due_date": due_date, "date_precision": precision,
                        "deadline_timezone": timezone_name, "observed_at": observed_at.isoformat(),
-                       "fulfillment_action": proposal.fulfillment_action}
+                       "fulfillment_action": proposal.fulfillment_action, **reminder_fields}
     session.add(record)
     await session.flush()
     await _link_claim_to_commitment(session, claim, record)
@@ -295,6 +397,7 @@ async def confirm_source_obligation(
             context = await capture_hooks.note_context(session, capture,
                 f"{record.title}\n{proposal.context or ''}\n{claim.data.get('quote') or ''}")
             await capture_hooks.attach_task(session, capture, record, context)
+        await ensure_due_reminder(session, record)
         from app.services.planning import regenerate_current_plan
 
         await regenerate_current_plan(session, owner)
@@ -481,6 +584,20 @@ async def reconcile_reading_commitment(
         data["user_confirmed"] = True
     if proposal.get("reminder_quote"):
         data["explicit_reminder_requested"] = True
+        data["reminder_quote"] = proposal["reminder_quote"]
+        parsed_spec = parse_reminder_spec(proposal["reminder_quote"])
+        if "lead_days" in parsed_spec:
+            data["reminder_lead_days"] = parsed_spec["lead_days"]
+        if "lead_minutes" in parsed_spec:
+            data["reminder_lead_minutes"] = parsed_spec["lead_minutes"]
+        if "local_hour" in parsed_spec:
+            data["reminder_local_hour"] = parsed_spec["local_hour"]
+    if proposal.get("reminder_lead_days") is not None:
+        data["explicit_reminder_requested"] = True
+        data["reminder_lead_days"] = proposal["reminder_lead_days"]
+    if proposal.get("reminder_lead_minutes") is not None:
+        data["explicit_reminder_requested"] = True
+        data["reminder_lead_minutes"] = proposal["reminder_lead_minutes"]
     if independent:
         data.pop("capture_ids", None)
     if proposal.get("fulfillment_action") and not data.get("fulfillment_action"):

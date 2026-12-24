@@ -299,7 +299,7 @@ async def invalidate(
                 row.title, row.status = "Source withdrawn", "cancelled"
                 session.add(row)
         elif kind == "commitment":
-            from app.models.files import Commitment
+            from app.models.files import Commitment, Notification
 
             row = await session.get(Commitment, identifier)
             if row and row.owner_user_id == owner:
@@ -310,6 +310,9 @@ async def invalidate(
                     row.title, row.description = "Source withdrawn", None
                     row.due_at = None
                     row.data = {"source_withdrawn": True, "capture_ids": row.data.get("capture_ids", [])}
+                    await session.execute(update(Notification).where(
+                        Notification.commitment_id == row.id, Notification.status == "pending",
+                    ).values(status="cancelled"))
                 session.add(row)
         elif kind == "conversation_turn" and (kind, identifier) not in sources:
             row = await session.get(ConversationTurn, identifier)

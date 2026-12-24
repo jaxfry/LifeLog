@@ -79,6 +79,8 @@ async def test_one_photo_two_deadlines(
     (deadline,) = result["deadlines"]
     assert deadline["id"] == task["id"] and deadline["due_date"] == due
     await session.commit()
-    assert (await async_client.get("/api/v1/notifications")).json() == []
+    notices = (await async_client.get("/api/v1/notifications")).json()
+    assert len(notices) == 1 and notices[0]["commitment_id"] == task["id"]
     assert (await async_client.delete(f"/api/v1/captures/{capture_id}")).status_code == 204
     assert (await async_client.get("/api/v1/workload")).json()["items"] == []
+    assert (await async_client.get("/api/v1/notifications")).json() == []

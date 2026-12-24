@@ -138,9 +138,9 @@ dependency-linked and withdrawn when their source evidence is excluded or erased
 
 Immediate interpretation, targeted consolidation and reflection use the same
 runtime and evidence contract. Consolidation/reflection can be explicitly requested
-through `/api/v1/intelligence/reconsider`. Automatic long-term semantic reflection
-is not scheduled. Existing periodic consolidation remains deterministic and does
-not recursively invoke the agent on its own output.
+through `/api/v1/intelligence/reconsider`. Scheduled periodic LLM synthesis is
+disabled by default (`AUTOMATIC_MEMORY_SYNTHESIS_ENABLED=false`) so scheduled jobs
+never spend model budget unexpectedly unless explicitly opted in.
 
 ## Cost hierarchy
 
