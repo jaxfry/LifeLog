@@ -18,7 +18,7 @@ from typing import Any
 
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import col, select
 
 from app.models.claims import MemoryClaim
 from app.models.context import ContextLink, MemoryPolicy, ReviewItem
@@ -47,6 +47,18 @@ async def forget_commitment(
         result = await session.execute(delete(model).where(*conditions))
         counts[model.__tablename__] = int(result.rowcount or 0)
 
+    # Missed-reminder Inbox items key on the notification id (B5), not the
+    # commitment: collect them first or forget leaves the title behind.
+    notice_ids = list((await session.execute(
+        select(Notification.id).where(Notification.commitment_id == commitment_id)
+    )).scalars())
+    if notice_ids:
+        await _delete(
+            ReviewItem,
+            ReviewItem.user_id == owner_user_id,
+            ReviewItem.source_type == "missed_reminder",
+            col(ReviewItem.source_id).in_(notice_ids),
+        )
     await _delete(Notification, Notification.commitment_id == commitment_id)
     await _delete(PlanBlock, PlanBlock.commitment_id == commitment_id)
     await _delete(WorkSession, WorkSession.commitment_id == commitment_id)
