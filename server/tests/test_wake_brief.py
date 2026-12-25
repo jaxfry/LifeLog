@@ -151,10 +151,12 @@ async def test_silence_and_erasure(
     exported = await async_client.get(f"{path}/export")
     with zipfile.ZipFile(io.BytesIO(exported.content)) as archive:
         assert json.loads(archive.read("manifest.json"))["capture"]["text_content"] == ANSWER
-    assert (await async_client.delete(path)).status_code == 204
+    assert (await async_client.delete(path)).status_code == 200
     assert await read() == QUIET
     assert (await async_client.get(f"{path}/export")).status_code == 404
-    assert (await async_client.delete(f"/api/v1/captures/{question}")).status_code == 204
+    deleted = await async_client.delete(f"/api/v1/captures/{question}")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_capture_id"] == str(question)
     assert (await async_client.get(URL, headers=headers)).status_code == 401
 
 

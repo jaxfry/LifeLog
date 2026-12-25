@@ -118,7 +118,7 @@ async def test_context_is_versioned_private_and_owner_scoped(
     records = (await session.execute(select(UserContext).where(UserContext.is_current == True))).scalars().all()
     public = next(record for record in records if record.key == "study")
     deleted = await async_client.delete(f"/api/v1/captures/{public.source_capture_id}")
-    assert deleted.status_code == 204, deleted.text
+    assert deleted.status_code == 200, deleted.text
     active = await async_client.get("/api/v1/assistant/context")
     assert all(record["key"] != "study" for record in active.json())
 

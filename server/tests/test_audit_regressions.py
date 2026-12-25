@@ -226,7 +226,7 @@ async def test_deleting_duplicate_keeps_retained_original(
     stored_path = upload_root / responses[1]["artifacts"][0]["stored_path"]
     assert stored_path.exists()
     response = await async_client.delete("/api/v1/captures/" + responses[0]["capture"]["id"])
-    assert response.status_code == 204, response.text
+    assert response.status_code == 200, response.text
     assert await session.get(FileAttachment, second_id) is not None
     assert stored_path.read_bytes() == b"precious original bytes"
 

@@ -305,7 +305,12 @@ async def invalidate(
             if row and row.owner_user_id == owner:
                 # Withdraw copied interpretations, not independent user records.
                 row.data = {**row.data, "action_steps": [], "action_reading_ids": []}
-                if row.data.get("auto_activated"):
+                # A user-confirmed commitment is an independent user record,
+                # not a copied interpretation: withdrawing its source photo
+                # must not cancel/rename accepted work (delete-photo guard).
+                if row.data.get("auto_activated") and not (
+                    row.data.get("user_confirmed") or row.data.get("confirmed_via")
+                ):
                     row.status = "cancelled"
                     row.title, row.description = "Source withdrawn", None
                     row.due_at = None

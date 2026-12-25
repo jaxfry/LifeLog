@@ -185,7 +185,7 @@ async def test_erased_input_retry_cannot_recreate_content_and_keys_cannot_discar
     conflict = await async_client.post("/api/v1/input", json={**original, "text": "Different words"})
     assert conflict.status_code == 409
     erased = await async_client.delete(f"/api/v1/captures/{response.json()['capture']['id']}")
-    assert erased.status_code == 204, erased.text
+    assert erased.status_code == 200, erased.text
     replay = await async_client.post("/api/v1/input", json=original)
     assert replay.status_code == 410, replay.text
 

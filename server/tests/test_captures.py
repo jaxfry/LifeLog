@@ -86,7 +86,7 @@ async def test_file_capture_preserves_original_and_structured_hints(
     stored = UPLOAD_DIR / detail["artifacts"][0]["stored_path"]
     assert stored.exists()
     deleted = await async_client.delete(f"/api/v1/captures/{detail['capture']['id']}")
-    assert deleted.status_code == 204, deleted.text
+    assert deleted.status_code == 200, deleted.text
     assert not stored.exists()
     assert await session.get(Capture, uuid.UUID(detail["capture"]["id"])) is None
 

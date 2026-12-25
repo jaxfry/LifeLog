@@ -25,7 +25,13 @@ from app.models.files import (
     PlanBlock,
 )
 from app.models.ingest import Event, RawLog
-from app.models.intelligence import DerivationAttempt, DerivationRun, DirtyScope, MemoryReading
+from app.models.intelligence import (
+    DerivationAttempt,
+    DerivationRun,
+    DirtyScope,
+    MemoryDependency,
+    MemoryReading,
+)
 from app.models.kernel import Measurement, Relation
 from app.models.planning import WorkBreakdownItem, WorkSession
 from app.models.retrieval import EmbeddingRecord, ProcessingFailure, SearchDocument
@@ -143,14 +149,49 @@ async def exclude_capture_intake(session: AsyncSession, capture: Capture) -> Non
         session.add(record)
 
 
+# Materialized commitments the owner accepted (or finished). Provenance is
+# not ownership: deleting the source photo must not silently delete these.
+ACCEPTED_COMMITMENT_STATUSES = frozenset({"planned", "in_progress", "completed"})
+
+
+def _is_accepted(record: Commitment) -> bool:
+    """Accepted = materialized and not merely auto-activated unconfirmed."""
+    if record.status not in ACCEPTED_COMMITMENT_STATUSES:
+        return False
+    data = record.data or {}
+    return bool(
+        data.get("user_confirmed") or data.get("confirmed_via")
+        or not data.get("auto_activated")
+    )
+
+
 async def erase_capture(
     session: AsyncSession,
     *,
     capture: Capture,
     owner_user_id: uuid.UUID,
-) -> list[Path]:
+    cascade_commitments: bool = False,
+) -> tuple[list[Path], dict]:
+    """Erase a capture and its derived projections; report what happened.
+
+    Accepted commitments sourced from this capture are preserved and
+    detached by default (``source_deleted`` provenance note, reminders
+    intact); shared-source commitments keep their remaining sources.
+    Sole-source suggested commitments are deleted. Only an explicit
+    ``cascade_commitments=True`` (full forget) deletes accepted ones.
+    Conversation copies of the forgotten content are scrubbed either way.
+    """
     if capture.user_id != owner_user_id:
         raise ValueError("Capture not found")
+    report: dict = {
+        "deleted_capture_id": str(capture.id),
+        "cascade_commitments": cascade_commitments,
+        "commitments_preserved": 0,
+        "commitments_deleted": 0,
+        "preserved_commitment_ids": [],
+        "deleted_commitment_ids": [],
+        "conversation_turns_scrubbed": 0,
+    }
     from app.services.cache import invalidate_cache
     from app.services.memory_dependencies import invalidate
 
@@ -165,16 +206,47 @@ async def erase_capture(
             session.add(CaptureTombstone(user_id=owner_user_id, key_hash=key_hash))
     event_ids = await suppress_note_source(session, capture, erase=True)
     intake_commitments = await capture_commitments(session, capture)
-    sole_intake_ids = []
+    sole_intake_ids: list[uuid.UUID] = []
+    preserved_ids: set[uuid.UUID] = set()
+    deleted_titles: list[str] = []
+
+    def _detach(record: Commitment, remaining: list) -> None:
+        from datetime import UTC, datetime
+
+        excluded = [
+            value for value in record.data.get("excluded_capture_ids", [])
+            if value != str(capture.id)
+        ]
+        data = {**record.data, "capture_ids": remaining,
+                "excluded_capture_ids": excluded, "evidence_span_id": None}
+        if not remaining:
+            data["source_deleted"] = True
+            data["source_deleted_at"] = datetime.now(UTC).replace(
+                tzinfo=None,
+            ).isoformat()
+            data["provenance_note"] = (
+                "Source capture deleted; accepted commitment preserved."
+            )
+        record.data = data
+        if record.source_file_id is not None:
+            record.source_file_id = None
+        if record.source_chunk_id is not None:
+            record.source_chunk_id = None
+        session.add(record)
+        preserved_ids.add(record.id)
+
     for record in intake_commitments:
-        remaining = [value for value in record.data.get("capture_ids", []) if value != str(capture.id)]
+        remaining = [
+            value for value in record.data.get("capture_ids", [])
+            if value != str(capture.id)
+        ]
         if remaining:
-            excluded = [value for value in record.data.get("excluded_capture_ids", []) if value != str(capture.id)]
-            record.data = {**record.data, "capture_ids": remaining, "excluded_capture_ids": excluded,
-                           "evidence_span_id": None}
-            session.add(record)
-        else:
+            _detach(record, remaining)  # shared source: always preserved
+        elif cascade_commitments or not _is_accepted(record):
             sole_intake_ids.append(record.id)
+            deleted_titles.append(record.title)
+        else:
+            _detach(record, [])  # accepted work survives its photo
     file_ids = list(
         (
             await session.execute(
@@ -216,10 +288,10 @@ async def erase_capture(
             await session.execute(select(EvidenceSpan.id).where(EvidenceSpan.document_id.in_(document_ids)))
         ).scalars().all()
     ) if document_ids else []
-    commitment_ids = list(
+    file_commitments = list(
         (
             await session.execute(
-                select(Commitment.id).where(
+                select(Commitment).where(
                     Commitment.owner_user_id == owner_user_id,
                     or_(
                         Commitment.source_file_id.in_(file_ids) if file_ids else False,
@@ -228,8 +300,22 @@ async def erase_capture(
                 )
             )
         ).scalars().all()
-    )
-    commitment_ids = list(set(commitment_ids) | set(sole_intake_ids))
+    ) if file_ids or chunk_ids else []
+    commitment_ids = list(sole_intake_ids)
+    for record in file_commitments:
+        if record.id in preserved_ids or record.id in commitment_ids:
+            if record.id in preserved_ids:
+                _detach(record, list(record.data.get("capture_ids", [])))
+            continue
+        remaining = [
+            value for value in record.data.get("capture_ids", [])
+            if value != str(capture.id)
+        ]
+        if remaining or (not cascade_commitments and _is_accepted(record)):
+            _detach(record, remaining)
+        else:
+            commitment_ids.append(record.id)
+            deleted_titles.append(record.title)
     domain_targets: dict[str, set[uuid.UUID]] = {}
     for observer in capture_hooks.observers:
         targets = await observer.erase(session, capture, set(span_ids), set(commitment_ids))
@@ -270,6 +356,37 @@ async def erase_capture(
         from app.services.attention import remove_attention_sources
 
         await remove_attention_sources(session, owner_user_id, set(claim_id_list))
+
+    # Forget residue: chat turns quoting this capture (or its exact text /
+    # canary tokens) are derived copies — scrub them in this transaction,
+    # preserving unrelated conversation. Needles are collected before any
+    # deletion; preserved commitments keep their search projection.
+    from app.services.conversation_scrub import (
+        distinctive_needles,
+        scrub_derived_copies,
+    )
+
+    needle_texts: list[str | None] = [capture.text_content, capture.intent]
+    needle_texts.extend(deleted_titles)
+    if span_ids:
+        needle_texts.extend((await session.execute(
+            select(EvidenceSpan.text).where(EvidenceSpan.id.in_(span_ids))
+        )).scalars().all())
+    if claim_id_list:
+        for claim in (await session.execute(select(MemoryClaim).where(
+            MemoryClaim.id.in_(claim_id_list),
+        ))).scalars():
+            data = claim.data or {}
+            needle_texts.extend([
+                data.get("quote"), data.get("statement"),
+                (data.get("proposed_action") or {}).get("title"),
+            ])
+    needles = distinctive_needles(needle_texts) | {str(capture.id)}
+    scrub_counts = await scrub_derived_copies(
+        session, owner_user_id, needles=needles,
+        preserve_search_source_ids=preserved_ids,
+    )
+    report.update(scrub_counts)
 
     proposal_ids = list(
         (
@@ -319,6 +436,34 @@ async def erase_capture(
     )
 
     if review_ids:
+        review_id_set = {str(value) for value in review_ids}
+        for notice in (await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner_user_id,
+            Notification.kind == "inbox_escalation",
+        ))).scalars():
+            items = [
+                item for item in (notice.payload or {}).get("items") or []
+                if str(item.get("capture_id")) != str(capture.id)
+                and str(item.get("review_item_id")) not in review_id_set
+            ]
+            if len(items) == len((notice.payload or {}).get("items") or []):
+                continue
+            notice.payload = {"items": items}
+            if items:
+                notice.body = "; ".join(
+                    f"{item['title']} due {item['due_date']} (not yet accepted)"
+                    for item in items[:5]
+                )
+                notice.title = (
+                    f"{len(items)} unaccepted deadline"
+                    f"{'s' if len(items) != 1 else ''} need you in your Inbox"
+                )
+            else:
+                if notice.status == "pending":
+                    notice.status = "cancelled"
+                notice.title = "Cancelled escalation"
+                notice.body = None
+            session.add(notice)
         await session.execute(delete(ReviewDecision).where(ReviewDecision.review_item_id.in_(review_ids)))
     await session.execute(
         delete(EntityResolutionDecision).where(EntityResolutionDecision.review_item_id.in_(review_ids))
@@ -424,6 +569,23 @@ async def erase_capture(
     await session.execute(delete(UserContext).where(
         UserContext.owner_user_id == owner_user_id, UserContext.source_capture_id == capture.id,
     ))
+    if preserved_ids:
+        # Sever lineage edges from the erased graph into preserved
+        # commitments: a missing upstream capture would otherwise make
+        # accepted work invisible everywhere — preserved in name only.
+        await session.execute(delete(MemoryDependency).where(
+            MemoryDependency.owner_user_id == owner_user_id,
+            MemoryDependency.target_type == "commitment",
+            MemoryDependency.target_id.in_(list(preserved_ids)),
+            MemoryDependency.source_id.in_(list(all_source_ids)),
+        ))
     await session.delete(capture)
     await session.flush()
-    return [Path(item.stored_path) for item in attachments] + [Path(item.temp_path) for item in uploads]
+    report["commitments_preserved"] = len(preserved_ids)
+    report["preserved_commitment_ids"] = sorted(str(v) for v in preserved_ids)
+    report["commitments_deleted"] = len(set(commitment_ids))
+    report["deleted_commitment_ids"] = sorted(str(v) for v in set(commitment_ids))
+    paths = [Path(item.stored_path) for item in attachments] + [
+        Path(item.temp_path) for item in uploads
+    ]
+    return paths, report

@@ -1111,7 +1111,13 @@ async def _invalidate_projection_if_unsupported(
         from app.models.files import Commitment, Notification, PlanBlock
 
         target = await session.get(Commitment, claim.canonical_target_id)
-        if target is not None and not (target.data or {}).get("independent_work"):
+        # User-confirmed work is independent of its supporting claim:
+        # withdrawing the source must not cancel accepted commitments.
+        if target is not None and not (
+            (target.data or {}).get("independent_work")
+            or (target.data or {}).get("user_confirmed")
+            or (target.data or {}).get("confirmed_via")
+        ):
             target.status = "cancelled"
             target.updated_at = _now()
             session.add(target)

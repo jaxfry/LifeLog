@@ -359,6 +359,8 @@ async def compile_context_brief(
             "recent_captures": [],
             "activity_recent": None,
             "pending_inbox_count": 0,
+            "unaccepted_due": [],
+            "unaccepted_due_count": 0,
             "unreadable_captures": 0,
             "needs_review_count": 0,
             "counts": {"open_commitments": 0, "needs_review": 0, "overdue": 0,
@@ -741,8 +743,9 @@ async def compile_context_brief(
     # Suppressed topics are muted from the count too ("stop mentioning X").
     pending_rows = list((await session.execute(
         select(
-            ReviewItem.kind, ReviewItem.source_type, ReviewItem.source_id,
-            ReviewItem.capture_id, ReviewItem.life_area_id, ReviewItem.title,
+            ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
+            ReviewItem.source_id, ReviewItem.capture_id,
+            ReviewItem.life_area_id, ReviewItem.title,
         ).where(ReviewItem.user_id == owner, ReviewItem.status == "pending")
     )).all())
     _anchor_types = {
@@ -767,6 +770,7 @@ async def compile_context_brief(
     )
     pending_inbox_count = 0
     unreadable_captures = 0
+    scoped_obligation_ids: list[uuid.UUID] = []
     for row in pending_rows:
         if matches_suppression(row.title, patterns):
             continue
@@ -790,6 +794,38 @@ async def compile_context_brief(
         pending_inbox_count += 1
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
+        if row.kind == "source_obligation":
+            scoped_obligation_ids.append(row.id)
+
+    # 7a. Ignored-Inbox escalation: an unaccepted obligation due within
+    # 48h/overdue is NAMED here (title + due), not folded into a count.
+    # Scoped exactly like the pending count above; derived from the same
+    # preview accept uses. Read-only: priority/digest live in the sweep.
+    unaccepted_due: list[dict[str, Any]] = []
+    if scoped_obligation_ids:
+        from app.services.escalation import escalation_entries
+        from app.services.inbox import obligation_previews
+
+        obligation_items = list((await session.execute(
+            select(ReviewItem).where(col(ReviewItem.id).in_(scoped_obligation_ids))
+        )).scalars())
+        previews = await obligation_previews(
+            session, obligation_items, now=now, include_moved=False,
+        )
+        unaccepted_due = [
+            entry for entry in escalation_entries(
+                obligation_items, previews, now=now, today=today,
+            )
+            if not matches_suppression(entry["title"], patterns)
+        ]
+    unaccepted_due_count = len(unaccepted_due)
+    counts["unaccepted_due"] = unaccepted_due_count
+    unaccepted_shown = unaccepted_due[:5]
+    if unaccepted_due_count > len(unaccepted_shown):
+        overflow["unaccepted_due"] = (
+            overflow.get("unaccepted_due", 0)
+            + unaccepted_due_count - len(unaccepted_shown)
+        )
 
     # 7b. Reminder reliability: a reminder the phone never synced did not
     # fire, however confident the server schedule looks. Surface missed ones
@@ -864,6 +900,8 @@ async def compile_context_brief(
             needs_review_count=needs_review_total,
             overflow=overflow,
             today=today,
+            unaccepted_due=unaccepted_shown,
+            unaccepted_due_count=unaccepted_due_count,
             max_chars=max_chars,
         )
 
@@ -874,6 +912,12 @@ async def compile_context_brief(
     highlights: list[str] = []
     for missed in missed_reminders[:2]:
         highlights.append(missed["message"])
+    for entry in unaccepted_shown[:2]:
+        when = "was due" if entry["bucket"] == "overdue" else "due"
+        highlights.append(
+            f"Not yet accepted: {entry['title']} {when} {entry['due_date']} "
+            "— accept it in your Inbox or no reminder will fire"
+        )
     for item in open_commitments[:2]:
         due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
         highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
@@ -911,6 +955,8 @@ async def compile_context_brief(
         "recent_captures": recent_captures,
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
+        "unaccepted_due": unaccepted_shown,
+        "unaccepted_due_count": unaccepted_due_count,
         "unreadable_captures": unreadable_captures,
         "needs_review_count": needs_review_total,
         "counts": counts,
@@ -942,7 +988,16 @@ async def compile_context_brief(
                 today=today,
                 max_chars=max_chars,
             )
-            if len(compact.get("open_commitments", [])) > len(trimmed.get("open_commitments", [])):
+            if (
+                len(compact.get("open_commitments", []))
+                > len(trimmed.get("open_commitments", []))
+                or (
+                    len(compact.get("open_commitments", []))
+                    == len(trimmed.get("open_commitments", []))
+                    and len(compact.get("unaccepted_due", []))
+                    > len(trimmed.get("unaccepted_due", []))
+                )
+            ):
                 return compact
         return trimmed
     # The full skeleton cannot fit this budget: speak compact instead of

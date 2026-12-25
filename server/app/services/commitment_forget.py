@@ -117,7 +117,9 @@ async def forget_commitment(
     proactive = list((await session.execute(
         select(Notification).where(
             Notification.owner_user_id == owner_user_id,
-            Notification.kind.in_(["memory_digest", "attention_consequence"]),
+            Notification.kind.in_(
+                ["memory_digest", "attention_consequence", "inbox_escalation"],
+            ),
         )
     )).scalars())
     for notification in proactive:
@@ -141,6 +143,21 @@ async def forget_commitment(
             session.add(notification)
             scrubbed += 1
     counts["proactive_notifications_scrubbed"] = scrubbed
+
+    # Conversation copies: a chat answer quoting this commitment must not
+    # survive its forget into export/recall.
+    from app.services.conversation_scrub import (
+        distinctive_needles,
+        scrub_derived_copies,
+    )
+
+    needles = distinctive_needles([commitment.title, commitment.description])
+    needles.add(str(commitment_id))
+    if len(commitment.title.strip()) >= 4:
+        needles.add(commitment.title.strip())
+    counts.update(await scrub_derived_copies(
+        session, owner_user_id, needles=needles,
+    ))
 
     mapping_hash = (
         hashlib.sha256(commitment.mapping_key.encode()).hexdigest()
