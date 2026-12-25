@@ -315,10 +315,17 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
             parsed = datetime.fromisoformat(timestamp.group().replace("z", "+00:00"))
         except ValueError:
             return _unknown("invalid timestamp")
+        explicit_offset = parsed.tzinfo is not None and not timestamp.group().endswith("z")
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone)
         due_at = parsed.astimezone(UTC).replace(tzinfo=None)
-        local_day = parsed.astimezone(timezone).date()
+        # An explicit-offset timestamp asserts its own wall date
+        # ("2027-01-15T23:59:00-08:00" is a Jan 15 deadline). Converting
+        # the instant into the deadline zone can shift it a day when the
+        # zone's offset differs from the stated one (permanent-DST
+        # tzdata makes Vancouver -07 in Jan 2027) — display, reminder,
+        # and brief bucketing must all keep the stated local date.
+        local_day = parsed.date() if explicit_offset else parsed.astimezone(timezone).date()
         past = due_at < anchor.astimezone(UTC).replace(tzinfo=None) and local_day < anchor.date()
         return DateResolution(
             due_at=due_at, due_date=local_day.isoformat(), precision="exact",
@@ -513,10 +520,25 @@ def resolve_date_phrase_detailed(
     )
 
 
+def local_due_date(result: DateResolution) -> str | None:
+    """Deadline-local calendar date for display/bucketing, exact or not."""
+    if result.due_date:
+        return result.due_date
+    if result.due_at is not None and result.candidates:
+        return result.candidates[0]
+    return None
+
+
 def describe_resolution(result: DateResolution, phrase: str | None) -> str:
     """One human line for Inbox/review surfaces: what date, how sure, why."""
     shown = f'"{phrase}"' if phrase else "the stated date"
-    due = result.due_date or (result.due_at.date().isoformat() if result.due_at else None)
+    # Exact deadlines carry their deadline-local date in candidates;
+    # due_at is naive UTC, whose date is already tomorrow for a
+    # late-evening local deadline ("Jan 14 @ 11:59pm" -> "Due Jan 15").
+    due = result.due_date or (
+        result.candidates[0] if result.candidates and result.status in {"resolved", "past"}
+        else result.due_at.date().isoformat() if result.due_at else None
+    )
     if result.status == "resolved" and due:
         return f"Due {due} (from {shown})."
     if result.status == "past" and due:

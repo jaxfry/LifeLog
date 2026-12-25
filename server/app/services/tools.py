@@ -539,9 +539,10 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
 
     def local_due(item: Commitment) -> date | None:
         data = item.data or {}
-        if data.get("due_date"):
+        if data.get("due_local_date") or data.get("due_date"):
             try:
-                return date.fromisoformat(str(data["due_date"])[:10])
+                return date.fromisoformat(
+                    str(data.get("due_local_date") or data["due_date"])[:10])
             except ValueError:
                 return None
         if item.due_at is not None:

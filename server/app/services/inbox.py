@@ -140,11 +140,15 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     makes), so status/flags/candidates shown here are exactly what accept
     will store — no separate phrase heuristic that can disagree.
     """
-    from app.services.date_phrases import resolve_obligation_deadline_detailed
+    from app.services.date_phrases import (
+        local_due_date,
+        resolve_obligation_deadline_detailed,
+    )
 
     preview: dict = {
         "title": None, "context": None, "quote": None, "due_phrase": None,
-        "deadline_quote": None, "due_date": None, "due_at": None,
+        "deadline_quote": None, "due_date": None, "due_local_date": None,
+        "due_at": None,
         "date_precision": "none", "date_status": "none", "flags": [],
         "date_candidates": [], "date_reason": None, "normalized_due_phrase": None,
         "confidence": item.confidence, "timezone": None, "observed_at": None,
@@ -205,9 +209,15 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
             normalized_phrase=proposal.get("due_expression_normalized"),
         )
         preview["due_at"] = resolution.due_at.isoformat() if resolution.due_at else None
-        # Ambiguous keeps its provisional reading (what accept would store),
-        # flagged with every candidate; conflict/unknown commit no date.
-        preview["due_date"] = resolution.due_date
+        # Deadline-local calendar date even for exact deadlines: a
+        # Jan 15 23:59-08:00 deadline previews as due Jan 15, never as
+        # UTC's Jan 16. Ambiguous keeps its provisional reading (what
+        # accept would store), flagged; conflict/unknown commit no date.
+        preview["due_date"] = (
+            local_due_date(resolution)
+            if resolution.status not in {"conflict", "unknown"} else None
+        )
+        preview["due_local_date"] = preview["due_date"]
         preview["date_precision"] = resolution.precision
         preview["date_status"] = resolution.status
         preview["date_candidates"] = list(resolution.candidates)
@@ -351,10 +361,10 @@ async def obligation_previews(
         if match is None or str(match["record"].id) == preview.get("commitment_id"):
             continue
         record = match["record"]
-        from_due = (record.data or {}).get("due_date") or (
-            record.due_at.date().isoformat() if record.due_at else None)
-        to_due = preview.get("due_date") or (
-            preview["due_at"][:10] if preview.get("due_at") else None)
+        from app.services.commitments import commitment_local_due_date
+
+        from_due = commitment_local_due_date(record)
+        to_due = preview.get("due_date")
         preview["moved_deadline"] = {
             "commitment_id": str(record.id), "title": record.title,
             "match": match["match"], "similarity": match["similarity"],
@@ -392,6 +402,7 @@ async def review_source_obligation_claim(
     from app.services.commitments import action_policy, find_obligation_match
     from app.services.date_phrases import (
         describe_resolution,
+        local_due_date,
         resolve_obligation_deadline_detailed,
     )
 
@@ -452,7 +463,8 @@ async def review_source_obligation_claim(
     payload: dict = {
         "claim_id": str(claim.id),
         "due_expression": action.get("due_expression"),
-        "due_date": resolution.due_date,
+        "due_date": local_due_date(resolution),
+        "due_local_date": local_due_date(resolution),
         "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
         **resolution.as_data(),
     }
@@ -460,10 +472,10 @@ async def review_source_obligation_claim(
         session, owner=owner, title=action["title"], area_id=area_id)
     if match is not None:
         record = match["record"]
-        from_due = (record.data or {}).get("due_date") or (
-            record.due_at.date().isoformat() if record.due_at else None)
-        to_due = resolution.due_date or (
-            resolution.due_at.date().isoformat() if resolution.due_at else None)
+        from app.services.commitments import commitment_local_due_date
+
+        from_due = commitment_local_due_date(record)
+        to_due = local_due_date(resolution)
         payload["moved_deadline"] = {
             "commitment_id": str(record.id), "title": record.title,
             "match": match["match"], "similarity": match["similarity"],

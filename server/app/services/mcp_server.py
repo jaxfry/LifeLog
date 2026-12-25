@@ -464,9 +464,12 @@ async def compile_context_brief(
             continue
         data = item.data or {}
         due_date: _date | None = None
-        if data.get("due_date"):
+        # Deadline-local date as stated (Jan 15 for 23:59-08:00), never
+        # the UTC date of a late-evening exact deadline.
+        if data.get("due_local_date") or data.get("due_date"):
             try:
-                due_date = _date.fromisoformat(str(data["due_date"]))
+                due_date = _date.fromisoformat(
+                    str(data.get("due_local_date") or data["due_date"]))
             except ValueError:
                 due_date = None
         elif item.due_at is not None:
@@ -916,7 +919,8 @@ async def compile_context_brief(
             "commitment_id": entry["commitment_id"],
             "scheduled_for": entry["scheduled_for"],
             "message": f"Missed reminder: {notice.title} was due to remind you at "
-                       f"{entry['scheduled_for']}Z but your phone never synced it.",
+                       f"{notice.scheduled_for.replace(tzinfo=UTC).astimezone(owner_tz).strftime('%Y-%m-%d %H:%M %Z')} "
+                       f"but your phone never synced it.",
         })
     awaiting_sync = sum(
         1 for notice in upcoming
