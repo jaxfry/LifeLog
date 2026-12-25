@@ -111,6 +111,44 @@ async def personal_capabilities(
     return await personal_readiness(session, user.id)
 
 
+class StuckSweepRequest(BaseModel):
+    threshold_minutes: int | None = Field(default=None, ge=1, le=60 * 24 * 7)
+
+
+@router.get("/health/processing")
+async def processing_health(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    """Secret-free setup + stuck-capture visibility for the signed-in owner.
+
+    Reports whether a vision model deployment exists, whether tesseract is
+    available, whether an LLM is configured, and how many of the owner's
+    captures are stuck pending beyond the threshold — so a blank env var is
+    visible before homework photos vanish into limbo. Booleans and counts
+    only; never keys, URLs, or model credentials.
+    """
+    from app.services.capture_failures import processing_health as health_report
+
+    return await health_report(session, user.id)
+
+
+@router.post("/health/processing/sweep")
+async def sweep_stuck(
+    body: StuckSweepRequest | None = None,
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    """Surface the owner's stuck captures as loud Inbox items (idempotent)."""
+    from datetime import timedelta
+
+    from app.services.capture_failures import sweep_stuck_captures
+
+    threshold = timedelta(minutes=body.threshold_minutes) if body and body.threshold_minutes else None
+    surfaced = await sweep_stuck_captures(session, user_id=user.id, threshold=threshold)
+    await session.commit()
+    return {"surfaced_capture_ids": [str(capture_id) for capture_id in surfaced],
+            "surfaced_count": len(surfaced)}
+
+
 @router.get("/health")
 async def health():
     return {"status": "ok"}
@@ -148,11 +186,17 @@ async def readiness(response: Response, session: AsyncSession = Depends(get_sess
     if not (db_ok and redis_ok and storage_ok):
         response.status_code = 503
 
+    from app.services.capture_failures import config_health
+
     return {
         "status": "ready" if db_ok and redis_ok and storage_ok else "degraded",
         "database": "ok" if db_ok else "unreachable",
         "redis": "ok" if redis_ok else "unreachable",
         "storage": storage,
+        # Config booleans only (no secrets): a missing vision model or
+        # tesseract binary is a setup problem operators should see here,
+        # even though it does not make the API itself unready.
+        "processing": config_health(),
     }
 
 

@@ -319,10 +319,13 @@ async def test_processing_health_reports_config_and_stuck_without_secrets(
 async def test_stuck_sweep_surfaces_once_and_respects_privacy(session, async_client, mock_user):
     old = _now() - timedelta(hours=3)
     stuck, attachment = await _photo_capture(session, mock_user, created_at=old)
-    session.add(ProcessingJob(
+    stuck_job = ProcessingJob(
         capture_id=stuck.id, target_type="file_attachment", target_id=attachment.id,
         stage="content_extraction", processor="core.artifact", status="pending",
-    ))
+    )
+    stuck_job.created_at = old
+    stuck_job.updated_at = old
+    session.add(stuck_job)
     fresh, fresh_attachment = await _photo_capture(session, mock_user)
     session.add(ProcessingJob(
         capture_id=fresh.id, target_type="file_attachment", target_id=fresh_attachment.id,
@@ -331,10 +334,13 @@ async def test_stuck_sweep_surfaces_once_and_respects_privacy(session, async_cli
     private, private_attachment = await _photo_capture(
         session, mock_user, created_at=old, privacy={"process": False},
     )
-    session.add(ProcessingJob(
+    private_job = ProcessingJob(
         capture_id=private.id, target_type="file_attachment", target_id=private_attachment.id,
         stage="content_extraction", processor="core.artifact", status="pending",
-    ))
+    )
+    private_job.created_at = old
+    private_job.updated_at = old
+    session.add(private_job)
     await session.commit()
 
     response = await async_client.post("/api/v1/health/processing/sweep", json={})
