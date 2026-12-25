@@ -283,16 +283,31 @@ async def ensure_due_reminder(
     commitment = fresh
     scheduled = reminder_time(commitment)
     terminal = commitment.status in {"completed", "cancelled"}
+    data = commitment.data or {}
+    # A person has taken responsibility for this work (accepted it, entered it
+    # themselves, or explicitly asked for a reminder) as opposed to the reader
+    # auto-activating it. Only then may a past reminder time become an
+    # immediate catch-up instead of silence.
+    confirmed = bool(
+        data.get("user_confirmed") or data.get("confirmed_via")
+        or data.get("explicit_reminder_requested") or not data.get("auto_activated")
+    )
     if (
         scheduled is None or terminal or commitment.status == "suggested"
-        or (commitment.data or {}).get("requires_review")
+        or data.get("requires_review")
         # A deadline already past at capture is flagged for review, not
-        # reminded about in the past.
-        or (commitment.data or {}).get("date_status") == "past"
+        # reminded about — until the user accepts it anyway, at which point
+        # it must surface as overdue, not vanish.
+        or (data.get("date_status") == "past" and not confirmed)
     ):
-        await session.execute(update(Notification).where(
+        from app.services.reminder_reliability import record_event
+
+        for stale in (await session.execute(select(Notification).where(
             Notification.commitment_id == commitment.id, outstanding_notifications(),
-        ).values(status="cancelled"))
+        ))).scalars():
+            stale.status = "cancelled"
+            record_event(stale, "cancelled", reason="commitment_closed_or_unreviewed")
+            session.add(stale)
         if terminal:
             now = datetime.now(UTC).replace(tzinfo=None)
             await _retire_open_decisions(session, commitment, now)
@@ -301,7 +316,6 @@ async def ensure_due_reminder(
                 PlanBlock.end_at > now,
             ).values(status="cancelled", updated_at=now))
         return None
-    data = commitment.data or {}
     if data.get("auto_activated") and not (
         data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
     ):
@@ -334,11 +348,14 @@ async def ensure_due_reminder(
         (item for item in matching if item.idempotency_key == key), None
     ) or next(iter(matching), None)
     now = datetime.now(UTC).replace(tzinfo=None)
+    from app.services.reminder_reliability import delivery, mark_scheduled, record_event
+
     for item in reminders:
         if item is previous:
             continue
         if item.status == "pending" or (item.status == "delivered" and item.scheduled_for > now):
             item.status = "cancelled"
+            record_event(item, "cancelled", reason="superseded")
             session.add(item)
     if previous is not None and (previous.status == "dismissed" or (
         previous.status == "delivered" and previous.scheduled_for <= now
@@ -359,9 +376,41 @@ async def ensure_due_reminder(
             day = local.date() - timedelta(days=1 if start > end and current < end else 0)
             scheduled = (datetime.combine(day, start, tzinfo=zone) - timedelta(minutes=1))
             scheduled = scheduled.astimezone(UTC).replace(tzinfo=None)
+    # Late accept / backlog: the reminder time already passed but the user
+    # just took responsibility for the work. Remind immediately (deferred to
+    # the end of quiet hours when the deadline allows) instead of scheduling
+    # in the past or not at all. An already-pending reminder keeps its time:
+    # re-ensuring must not push a missed reminder back inside the grace
+    # window and hide that it was missed.
+    catch_up = overdue = False
+    original_scheduled = None
+    boundary = deadline_boundary(commitment)
+    overdue = bool(boundary and boundary <= now)
+    resurrecting = previous is not None and previous.status == "cancelled"
+    if scheduled < now and confirmed and (previous is None or resurrecting):
+        catch_up = True
+        original_scheduled = scheduled
+        scheduled = now
+        if quiet.get("start") and quiet.get("end") and profile:
+            zone = ZoneInfo(profile.timezone)
+            local_now = now.replace(tzinfo=UTC).astimezone(zone)
+            start, end = time.fromisoformat(quiet["start"]), time.fromisoformat(quiet["end"])
+            current = local_now.time()
+            in_quiet = current >= start or current < end if start > end else start <= current < end
+            if in_quiet:
+                end_day = local_now.date() + timedelta(days=1 if start > end and current >= start else 0)
+                quiet_end = datetime.combine(end_day, end, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+                if boundary is None or boundary > quiet_end:
+                    scheduled = quiet_end
+    elif previous is not None and delivery(previous).get("catch_up"):
+        catch_up = True
+        overdue = bool(delivery(previous).get("overdue")) or overdue
+        if previous.status == "pending":
+            scheduled = previous.scheduled_for
     if commitment.not_before and scheduled < commitment.not_before:
         if previous is not None and previous.status in {"pending", "delivered"}:
             previous.status = "cancelled"
+            record_event(previous, "cancelled", reason="not_before")
             session.add(previous)
         await session.flush()
         return None
@@ -371,18 +420,43 @@ async def ensure_due_reminder(
         idempotency_key=key, throttle_key=f"commitment:{commitment.id}", scheduled_for=scheduled,
         title=commitment.title, body=commitment.description, deep_link=resolved_deep_link, payload=payload or {},
     )
-    if notification.status != "delivered" or notification.scheduled_for != scheduled:
+    incoming = {k: v for k, v in (payload or {}).items() if k != "delivery"}
+    if previous is None or resurrecting:
         notification.status = "pending"
         notification.delivered_at = None
+        notification.scheduled_for = scheduled
+        notification.title, notification.body = commitment.title, commitment.description
+        notification.kind = kind
+        notification.deep_link = deep_link or notification.deep_link
+        notification.payload = {**notification.payload, **incoming}
+        mark_scheduled(notification, catch_up=catch_up, overdue=overdue,
+                       original_scheduled_for=original_scheduled, at=now)
+    else:
+        changed = (
+            notification.scheduled_for != scheduled or notification.title != commitment.title
+            or notification.body != commitment.description
+        )
+        if notification.status != "delivered" or changed:
+            notification.status = "pending"
+            notification.delivered_at = None
+        if changed:
+            # The phone's copy (if any) is stale; it must ack the new one
+            # before this counts as synced again.
+            record_event(notification, "rescheduled", at=now,
+                         scheduled_for=scheduled.isoformat())
+            ledger = delivery(notification)
+            ledger["catch_up"] = catch_up
+            ledger["overdue"] = overdue
+            notification.payload = {**notification.payload, "delivery": ledger}
+        notification.scheduled_for = scheduled
+        notification.title, notification.body = commitment.title, commitment.description
+        notification.kind = kind
+        notification.deep_link = deep_link or notification.deep_link
+        notification.payload = {**notification.payload, **incoming}
     if previous is not None and previous.idempotency_key != key and not any(
         item.idempotency_key == key for item in reminders
     ):
         notification.idempotency_key = key
-    notification.scheduled_for = scheduled
-    notification.title, notification.body = commitment.title, commitment.description
-    notification.kind = kind
-    notification.deep_link = deep_link or notification.deep_link
-    notification.payload = {**notification.payload, **(payload or {})}
     session.add(notification)
     await session.flush()
     return notification

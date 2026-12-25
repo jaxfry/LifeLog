@@ -204,6 +204,12 @@ def trim_brief(brief: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
     if _size(brief) > limit:
         brief.pop("capabilities", None)
     if _size(brief) > limit:
+        # Missed reminders survive trimming (a reminder that never fired is
+        # headline honesty, not prose); only their long message shrinks —
+        # title + scheduled_for + commitment_id reconstruct it.
+        for entry in brief.get("missed_reminders", []):
+            entry.pop("message", None)
+    if _size(brief) > limit:
         # Shrink commitment entries before dropping any: optional metadata
         # yields, title/due/source-ref stay.
         for entry in brief.get("open_commitments", []) + brief.get("needs_review", []):
@@ -237,12 +243,16 @@ def render_compact(
     unreadable_captures: int,
     pending_inbox_count: int,
     max_chars: int,
+    missed_reminders: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
     Each entry keeps its source ref (capture/commitment id) so a spoken line
-    stays traceable. Trimming drops review detail, then far commitments,
-    then truncates titles — protected obligations go last.
+    stays traceable. Missed reminders (never synced to the phone, so they
+    never fired) come first, mirroring the full brief's headline. Trimming
+    drops review detail, then far commitments, then missed detail beyond
+    the first, then truncates titles — protected obligations and the
+    missed_count honesty signal go last.
     """
     # Zero/empty fields are omitted: skeleton chars are spoken-token budget.
     brief: dict[str, Any] = {
@@ -258,6 +268,17 @@ def render_compact(
             for entry in due
         ],
     }
+    missed = missed_reminders or []
+    if missed:
+        brief["missed_reminders"] = [
+            {
+                "title": entry["title"],
+                "scheduled_for": entry.get("scheduled_for"),
+                "ref": entry.get("commitment_id"),
+            }
+            for entry in missed
+        ]
+        brief["missed_count"] = len(missed)
     if needs_review:
         brief["needs_review"] = [
             {"title": entry["title"], "reason": entry["reason"], "ref": entry["id"]}
@@ -280,15 +301,21 @@ def render_compact(
         if brief["due"][-1].get("protected"):
             break
         brief["due"].pop()
+    # Missed detail yields beyond the first entry; missed_count stays.
+    while _size(brief) > limit and len(brief.get("missed_reminders", [])) > 1:
+        brief["missed_reminders"].pop()
     # Last resort at tiny budgets: shorten titles rather than drop a
-    # protected obligation.
-    while _size(brief) > limit and any(len(e["title"]) > 9 for e in brief["due"]):
-        longest = max(brief["due"], key=lambda e: len(e["title"]))
+    # protected obligation or the last missed reminder.
+    titled = lambda: brief["due"] + brief.get("missed_reminders", [])  # noqa: E731
+    while _size(brief) > limit and any(len(e["title"]) > 9 for e in titled()):
+        longest = max(titled(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
         cut = max(8, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
     while _size(brief) > limit and brief["due"]:
         brief["due"].pop()
+    while _size(brief) > limit and brief.get("missed_reminders"):
+        brief["missed_reminders"].pop()
     for entry in brief["due"]:
         entry.pop("protected", None)
     return _with_budget(brief, max_chars)

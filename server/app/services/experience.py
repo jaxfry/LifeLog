@@ -376,22 +376,33 @@ async def capture_understanding(
     ids.update((classification.get("actions") or {}).get("commitment_ids", []))
     work = []
     if ids:
-        records = (await session.execute(select(Commitment, Notification.scheduled_for).outerjoin(
-            Notification, and_(Notification.commitment_id == Commitment.id, Notification.status == "pending",
-                               Notification.owner_user_id == owner),
-        ).where(
+        records = list((await session.execute(select(Commitment).where(
             Commitment.owner_user_id == owner, Commitment.id.in_([uuid.UUID(key) for key in ids]),
-        ).order_by(Notification.scheduled_for, Commitment.id))).all()
+        ).order_by(Commitment.id))).scalars())
+        from app.services.reminder_reliability import REMINDER_KINDS, commitment_reminder_summary
+
+        notices: dict[uuid.UUID, list[Notification]] = {}
+        for notice in (await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner,
+            Notification.commitment_id.in_([record.id for record in records]),
+            Notification.kind.in_(REMINDER_KINDS),
+        ))).scalars():
+            notices.setdefault(notice.commitment_id, []).append(notice)
         seen = set()
-        for record, reminder in records:
+        for record in records:
             if record.id in seen or not await target_visible(
                 session, user_id=owner, target_type="commitment", target_id=record.id, area_id=area,
             ):
                 continue
             seen.add(record.id)
+            summary = commitment_reminder_summary(notices.get(record.id, []))
             work.append({"id": str(record.id), "title": record.title, "status": record.status,
                          "due_at": record.due_at, "due_date": record.data.get("due_date"),
-                         "reminder_at": reminder, "kept_as_memory": bool(record.data.get("kept_as_memory")),
+                         "reminder_at": summary["scheduled_for"] if summary["state"] not in {
+                             "none", "cancelled", "dismissed"} else None,
+                         "reminder_state": summary["state"],
+                         "reminder_message": summary["message"],
+                         "kept_as_memory": bool(record.data.get("kept_as_memory")),
                          "can_keep_as_memory": can_keep_as_memory(record)})
     reviews = (await session.execute(select(ReviewItem.id).where(
         ReviewItem.user_id == owner, ReviewItem.capture_id == capture_id, ReviewItem.status == "pending",

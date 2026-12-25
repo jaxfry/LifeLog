@@ -664,8 +664,18 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
+    /// Stable per-install identity so the server can say which phone last
+    /// synced the reminder schedule (and whether it ever acked an alert).
+    static var notificationClientID: String {
+        let key = "lifelog.notification_client_id"
+        if let existing = UserDefaults.standard.string(forKey: key) { return existing }
+        let created = "ios-" + UUID().uuidString
+        UserDefaults.standard.set(created, forKey: key)
+        return created
+    }
+
     func deviceSchedule() async throws -> [LifeLogNotification] {
-        try await read("/api/v1/notifications/schedule")
+        try await read("/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)")
     }
 
     func pendingNotifications() async throws -> [LifeLogNotification] {
@@ -673,11 +683,27 @@ struct LifeLogAPI: Sendable {
         return try decoder.decode([LifeLogNotification].self, from: try await perform(request))
     }
 
+    /// Sent only after the alert is actually scheduled with iOS: this ack is
+    /// what lets the server distinguish "on the phone" from "merely scheduled
+    /// server-side". (The legacy /delivered name meant the same thing.)
     func acknowledgeNotification(_ id: UUID) async throws {
-        let request = try authenticatedRequest(
-            path: "/api/v1/notifications/\(id)/delivered",
+        var request = try authenticatedRequest(
+            path: "/api/v1/notifications/\(id)/synced",
             method: "POST"
         )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID])
+        _ = try await perform(request)
+    }
+
+    /// Report that a local alert actually fired, closing its delivery ledger.
+    func reportNotificationFired(_ id: UUID) async throws {
+        var request = try authenticatedRequest(
+            path: "/api/v1/notifications/\(id)/fired",
+            method: "POST"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID])
         _ = try await perform(request)
     }
 
