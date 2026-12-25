@@ -15,7 +15,7 @@ from app.models.kernel import Entity, EntityAlias, Relation
 from app.models.processing import DailySummary, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, SearchDocument
 from app.services.ai import embedding_with_fallback, embeddings_with_fallback
-from app.services.context import disclosure_clause, target_visible
+from app.services.context import disclosure_clause, target_visible, visible_targets
 from app.services.model_router import ModelRole, model_router
 
 logger = get_logger(__name__)
@@ -712,10 +712,21 @@ async def _lexical_documents(
     terms = [term for term in re.findall(r"[\w'-]+", query.casefold()) if len(term) >= 3][:12]
     if not terms:
         return []
+    # Score in SQL before the candidate cut: an unordered LIMIT silently
+    # dropped exact matches that happened to be inserted late (SQLite/dev
+    # path; Postgres ranks with ts_rank_cd above). Occurrence count mirrors
+    # the Python scoring below.
+    lowered = func.lower(SearchDocument.content)
+    score_expr = sum(
+        (func.length(lowered) - func.length(func.replace(lowered, term, ""))) / len(term)
+        for term in terms
+    )
     documents = (
         (
             await session.execute(
-                statement.where(or_(*(SearchDocument.content.ilike(f"%{term}%") for term in terms))).limit(limit)
+                statement.where(or_(*(SearchDocument.content.ilike(f"%{term}%") for term in terms)))
+                .order_by(score_expr.desc(), col(SearchDocument.occurred_at).desc())
+                .limit(limit)
             )
         )
         .scalars()
@@ -768,16 +779,13 @@ async def _filter_scoped_documents(
 ) -> list[tuple[SearchDocument, float]]:
     if user_id is None:
         return ranked if area_id is None else []
-    result = []
-    for document, score in ranked:
-        if document.owner_user_id != user_id:
-            continue
-        if await target_visible(
-            session,
-            user_id=user_id,
-            target_type=document.source_type,
-            target_id=document.source_id,
-            area_id=area_id,
-        ):
-            result.append((document, score))
-    return result
+    owned = [(doc, score) for doc, score in ranked if doc.owner_user_id == user_id]
+    visible = await visible_targets(
+        session, user_id=user_id,
+        targets=[(doc.source_type, doc.source_id) for doc, _score in owned],
+        area_ids=[area_id] if area_id is not None else None,
+    )
+    return [
+        (doc, score) for doc, score in owned
+        if (doc.source_type, doc.source_id) in visible
+    ]

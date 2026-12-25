@@ -7,7 +7,7 @@ approximated inside a prompt window.
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func
@@ -83,6 +83,11 @@ class AggregateMeasurementsArgs(BaseModel):
 class ListDeadlinesArgs(BaseModel):
     due_from: datetime | None = None
     due_until: datetime | None = None
+    # Owner-local calendar window (inclusive): the exact way to ask
+    # "due today/tomorrow/this week" without timezone arithmetic.
+    due_date_from: date | None = None
+    due_date_until: date | None = None
+    timezone: str = Field(default="UTC", min_length=1, max_length=100)
     limit: int = Field(default=20, ge=1, le=100)
 
 
@@ -261,7 +266,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Summary statistics (count, sum, average, min, max, latest) for numeric "
         "measurements per entity and metric."
     ),
-    "list_deadlines": "Open commitments with due dates in an optional window.",
+    "list_deadlines": "Open commitments sorted by due date; optional instant window "
+    "(due_from/due_until) or owner-local date window (due_date_from/due_date_until + timezone). "
+    "Dateless open commitments are counted in dateless_count, never silently omitted.",
     "inspect_commitment_progress": "One commitment and its recorded progress entries.",
     "find_scheduling_conflicts": "Overlapping plan blocks within a time window.",
     "generate_plan": (
@@ -381,6 +388,17 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         allow_semantic=args.allow_semantic,
         exclude_source_ids=set(args.exclude_source_ids),
     )
+    import re as _re
+
+    terms = {t for t in _re.findall(r"[\w'-]+", args.query.casefold()) if len(t) >= 3}
+
+    def citation_line(content: str) -> str:
+        lines = [line.strip() for line in (content or "").splitlines() if line.strip()]
+        if not lines:
+            return ""
+        best = max(lines, key=lambda line: len(terms & set(_re.findall(r"[\w'-]+", line.casefold()))))
+        return best[:300]
+
     return {
         "hits": [
             {
@@ -388,6 +406,7 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
                 "source_id": str(hit.source_id),
                 "title": hit.title,
                 "content": (hit.content or "")[:1500],
+                "citation_line": citation_line(hit.content or ""),
                 "occurred_at": _iso(hit.occurred_at),
                 "score": round(hit.score, 4),
             }
@@ -477,38 +496,135 @@ async def _aggregate_measurements(session, args: AggregateMeasurementsArgs, *, u
 
 
 async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id) -> dict:
-    from app.services.commitments import earliest_commitments
+    """All matching open commitments, sorted, with date honesty intact.
 
+    Deadline questions ("what's due today") must be exact, so this never
+    ranks-and-cuts before filtering: every open commitment in scope is
+    considered, visibility/suppression are enforced in bulk, the local
+    date window is inclusive in the owner's timezone, and dateless or
+    needs-review obligations are counted/flagged instead of vanishing.
+    """
+    from zoneinfo import ZoneInfo
+
+    from app.services.brief_quality import load_suppression_patterns, matches_suppression
+    from app.services.context import visible_targets
+
+    try:
+        owner_tz = ZoneInfo(args.timezone)
+    except Exception:
+        owner_tz = ZoneInfo("UTC")
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
     )
     if area_id is not None:
-        from app.services.context import scoped_target_ids
-
         scoped = await scoped_target_ids(
             session, area_id=area_id, user_id=user_id, target_type="commitment"
         )
         if not scoped:
-            return {"deadlines": [], "truncated": False, "total_matching": 0}
+            return {"deadlines": [], "truncated": False, "total_matching": 0,
+                    "dateless_count": 0, "needs_review_count": 0}
         statement = statement.where(Commitment.id.in_(list(scoped)))
-    commitments, total_matching = await earliest_commitments(
-        session, statement, limit=args.limit, due_from=args.due_from, due_until=args.due_until,
+    rows = list((await session.execute(statement)).scalars())
+    visible = await visible_targets(
+        session, user_id=user_id,
+        targets=[("commitment", row.id) for row in rows],
+        area_ids=[area_id] if area_id is not None else None,
     )
+    patterns = await load_suppression_patterns(session, user_id)
+
+    def local_due(item: Commitment) -> date | None:
+        data = item.data or {}
+        if data.get("due_date"):
+            try:
+                return date.fromisoformat(str(data["due_date"])[:10])
+            except ValueError:
+                return None
+        if item.due_at is not None:
+            try:
+                tz = ZoneInfo(str(data.get("deadline_timezone") or args.timezone))
+            except Exception:
+                tz = owner_tz
+            return item.due_at.replace(tzinfo=UTC).astimezone(tz).date()
+        return None
+
+    def sort_boundary(item: Commitment, due: date | None) -> datetime:
+        if item.due_at is not None:
+            return item.due_at
+        if due is None:
+            return datetime(9999, 12, 31)
+        data = item.data or {}
+        try:
+            tz = ZoneInfo(str(data.get("deadline_timezone") or args.timezone))
+        except Exception:
+            tz = owner_tz
+        return datetime.combine(due, time(), tz).astimezone(UTC).replace(tzinfo=None)
+
+    windowed = bool(args.due_from or args.due_until or args.due_date_from or args.due_date_until)
+    matched: list[tuple[datetime, str, str, Commitment, date | None]] = []
+    dateless_count = 0
+    for item in rows:
+        if ("commitment", item.id) not in visible:
+            continue
+        if matches_suppression(item.title, patterns):
+            continue
+        due = local_due(item)
+        if due is None and item.due_at is None:
+            dateless_count += 1
+            if windowed:
+                continue
+        if args.due_date_from and (due is None or due < args.due_date_from):
+            continue
+        if args.due_date_until and (due is None or due > args.due_date_until):
+            continue
+        if args.due_from or args.due_until:
+            if item.due_at is not None:
+                if args.due_from and item.due_at < args.due_from:
+                    continue
+                if args.due_until and item.due_at > args.due_until:
+                    continue
+            elif due is not None:
+                # Date-only: the local day [start, end) must intersect the window.
+                start = sort_boundary(item, due)
+                end = start + timedelta(days=1)
+                if args.due_from and end <= args.due_from:
+                    continue
+                if args.due_until and start > args.due_until:
+                    continue
+        matched.append((sort_boundary(item, due), item.title.casefold(), str(item.id), item, due))
+    matched.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+
+    def needs_review(item: Commitment) -> bool:
+        data = item.data or {}
+        return bool(
+            data.get("date_needs_review") or data.get("requires_review")
+            or str(data.get("date_status") or "") in {"ambiguous", "conflict", "past"}
+        )
+
+    deadlines = []
+    for _boundary, _title, _id, item, due in matched[:args.limit]:
+        data = item.data or {}
+        capture_ids = data.get("capture_ids") or []
+        deadlines.append({
+            "id": str(item.id),
+            "title": item.title,
+            "status": item.status,
+            "due_at": _iso(item.due_at),
+            "due_date": due.isoformat() if due else None,
+            "deadline_timezone": data.get("deadline_timezone"),
+            "description": item.description,
+            "source_ref": str(capture_ids[0]) if capture_ids else str(item.id),
+            "date_status": data.get("date_status"),
+            "date_flags": data.get("date_flags") or [],
+            "date_needs_review": needs_review(item),
+            "original_due_phrase": data.get("original_due_phrase"),
+        })
     return {
-        "deadlines": [
-            {
-                "id": str(item.id),
-                "title": item.title,
-                "status": item.status,
-                "due_at": _iso(item.due_at), "due_date": (item.data or {}).get("due_date"),
-                "deadline_timezone": (item.data or {}).get("deadline_timezone"),
-                "description": item.description,
-            }
-            for item in commitments
-        ],
-        "truncated": total_matching > len(commitments),
-        "total_matching": total_matching,
+        "deadlines": deadlines,
+        "truncated": len(matched) > len(deadlines),
+        "total_matching": len(matched),
+        "dateless_count": dateless_count,
+        "needs_review_count": sum(1 for *_rest, item, _due in matched if needs_review(item)),
     }
 
 

@@ -336,6 +336,191 @@ async def target_visible(
     return str(area_id) in policy.allowed_area_ids
 
 
+async def _lineage_blockers(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    roots: list[tuple[str, uuid.UUID]],
+) -> tuple[set, dict, dict, dict]:
+    """Upstream closure + blockers: (blocked_all, selected_allowed, policies, node_roots)."""
+    from app.models.captures import Capture
+    from app.models.ingest import Event
+    from app.models.intelligence import MemoryDependency
+
+    # Upstream closure: node -> roots that (transitively) derive from it.
+    node_roots: dict[tuple[str, uuid.UUID], set[tuple[str, uuid.UUID]]] = {
+        root: {root} for root in roots
+    }
+    frontier: dict[tuple[str, uuid.UUID], set[tuple[str, uuid.UUID]]] = {
+        root: {root} for root in roots
+    }
+    while frontier:
+        frontier_ids = [identifier for _kind, identifier in frontier]
+        edges = []
+        for start in range(0, len(frontier_ids), 400):
+            chunk = frontier_ids[start:start + 400]
+            edges.extend((await session.execute(select(MemoryDependency).where(
+                MemoryDependency.owner_user_id == user_id,
+                MemoryDependency.target_id.in_(chunk),
+            ))).scalars())
+        next_frontier: dict[tuple[str, uuid.UUID], set[tuple[str, uuid.UUID]]] = {}
+        for edge in edges:
+            target = (edge.target_type, edge.target_id)
+            if target not in frontier:
+                continue
+            source = (edge.source_type, edge.source_id)
+            delta = frontier[target] - node_roots.get(source, set())
+            if not delta:
+                continue
+            node_roots.setdefault(source, set()).update(delta)
+            next_frontier.setdefault(source, set()).update(delta)
+        frontier = next_frontier
+
+    nodes = list(node_roots)
+    node_ids = [identifier for _kind, identifier in nodes]
+    policies: dict[tuple[str, uuid.UUID], MemoryPolicy] = {}
+    captures: dict[uuid.UUID, Capture] = {}
+    superseded_events: set[uuid.UUID] = set()
+    for start in range(0, len(node_ids), 400):
+        chunk = node_ids[start:start + 400]
+        for policy in (await session.execute(select(MemoryPolicy).where(
+            MemoryPolicy.user_id == user_id, MemoryPolicy.target_id.in_(chunk),
+        ))).scalars():
+            if (policy.target_type, policy.target_id) in node_roots:
+                policies[(policy.target_type, policy.target_id)] = policy
+        capture_ids = [i for kind, i in nodes if kind == "capture" and i in set(chunk)]
+        if capture_ids:
+            for capture in (await session.execute(
+                select(Capture).where(Capture.id.in_(capture_ids))
+            )).scalars():
+                captures[capture.id] = capture
+        event_ids = [i for kind, i in nodes if kind == "event" and i in set(chunk)]
+        if event_ids:
+            superseded_events.update((await session.execute(select(Event.id).where(
+                Event.id.in_(event_ids), Event.is_superseded == True,
+            ))).scalars())
+
+    blocked_all: set[tuple[str, uuid.UUID]] = set()
+    # root -> intersection of selected_areas allowances upstream (incl. self)
+    selected_allowed: dict[tuple[str, uuid.UUID], set[str]] = {}
+    for node, affected in node_roots.items():
+        kind, identifier = node
+        if kind == "capture":
+            capture = captures.get(identifier)
+            if capture is None or capture.user_id != user_id or not capture_processable(capture):
+                blocked_all.update(affected)
+                continue
+        if kind == "event" and identifier in superseded_events:
+            blocked_all.update(affected)
+            continue
+        policy = policies.get(node)
+        if policy is None:
+            continue
+        if policy.visibility == "private" or policy.sensitivity == "excluded":
+            blocked_all.update(affected)
+        elif policy.visibility == "selected_areas":
+            allowed = {str(area) for area in policy.allowed_area_ids or []}
+            for root in affected:
+                prior = selected_allowed.get(root)
+                selected_allowed[root] = allowed if prior is None else prior & allowed
+
+    return blocked_all, selected_allowed, policies, node_roots
+
+
+async def visible_targets(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    targets: list[tuple[str, uuid.UUID]],
+    area_ids: list[uuid.UUID] | None,
+) -> set[tuple[str, uuid.UUID]]:
+    """Bulk ``target_visible``: targets visible in whole life or any listed area.
+
+    Same semantics as calling ``target_visible`` per target/area (lineage
+    policies, capture processability, superseded events, area links), but
+    the upstream closure is walked level by level with batched queries
+    instead of a recursive CTE plus policy lookups per item. The brief
+    compiles over every open commitment/capture, so per-item visibility
+    was its dominant cost. Never caps the traversal: a restriction found
+    at any depth still blocks.
+    """
+    roots = list(dict.fromkeys(targets))
+    if not roots:
+        return set()
+    blocked_all, selected_allowed, policies, node_roots = await _lineage_blockers(
+        session, user_id=user_id, roots=roots,
+    )
+    if area_ids is None:
+        return {
+            root for root in roots
+            if root not in blocked_all and root not in selected_allowed
+            and (policies.get(root) is None or policies[root].visibility == "global")
+        }
+
+    active_areas = set((await session.execute(select(LifeArea.id).where(
+        LifeArea.id.in_(area_ids), LifeArea.user_id == user_id,
+        LifeArea.is_active == True,
+    ))).scalars()) if area_ids else set()
+    linked: dict[tuple[str, uuid.UUID], set[uuid.UUID]] = {}
+    root_ids = [identifier for _kind, identifier in roots]
+    for start in range(0, len(root_ids), 400):
+        chunk = root_ids[start:start + 400]
+        for link in (await session.execute(select(ContextLink).where(
+            ContextLink.life_area_id.in_(list(active_areas)),
+            ContextLink.target_id.in_(chunk),
+        ))).scalars():
+            if (link.target_type, link.target_id) in node_roots:
+                linked.setdefault((link.target_type, link.target_id), set()).add(link.life_area_id)
+
+    visible: set[tuple[str, uuid.UUID]] = set()
+    for root in roots:
+        if root in blocked_all:
+            continue
+        policy = policies.get(root)
+        if policy is not None and (
+            policy.visibility == "private" or policy.sensitivity == "excluded"
+        ):
+            continue
+        for area_id in linked.get(root, set()) & active_areas:
+            if policy is not None and policy.visibility == "selected_areas" and (
+                str(area_id) not in {str(a) for a in policy.allowed_area_ids or []}
+            ):
+                continue
+            allowed = selected_allowed.get(root)
+            if allowed is not None and str(area_id) not in allowed:
+                continue
+            visible.add(root)
+            break
+    return visible
+
+
+async def blocked_targets(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    targets: list[tuple[str, uuid.UUID]],
+    area_ids: list[uuid.UUID] | None,
+) -> set[tuple[str, uuid.UUID]]:
+    """Targets affirmatively restricted away from this scope.
+
+    Distinct from merely unlinked: a private/excluded/selected-elsewhere
+    lineage blocks, while absence of an area link does not. Callers that
+    have independent scope evidence (e.g. an Inbox item tagged with the
+    area) use this to ensure the tag never overrides a restriction.
+    """
+    roots = list(dict.fromkeys(targets))
+    if not roots:
+        return set()
+    blocked_all, selected_allowed, _policies, _nodes = await _lineage_blockers(
+        session, user_id=user_id, roots=roots,
+    )
+    blocked = set(blocked_all)
+    for root, allowed in selected_allowed.items():
+        if area_ids is None or not ({str(a) for a in area_ids} & allowed):
+            blocked.add(root)
+    return blocked
+
+
 async def lineage_permits(
     session: AsyncSession, owner: uuid.UUID, kind: str, identifier: uuid.UUID, area: uuid.UUID | None,
     *, processing: bool = False,

@@ -5,7 +5,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -457,13 +457,25 @@ async def list_open_deadlines(
     ctx: RunContext[IntelligenceDeps],
     due_from: datetime | None = None,
     due_until: datetime | None = None,
+    due_date_from: date | None = None,
+    due_date_until: date | None = None,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """List the user's exact current open commitments and deadlines."""
+    """List the user's exact current open commitments and deadlines, sorted.
+
+    For "due today/tomorrow/this week" pass the owner-local calendar dates
+    as due_date_from/due_date_until (inclusive) instead of computing
+    instants. The result counts dateless open commitments
+    (``dateless_count``) and flags uncertain dates
+    (``date_needs_review``); mention both rather than implying the dated
+    list is everything owed.
+    """
     return await _run_read_tool(
         ctx,
         "list_deadlines",
-        {"due_from": due_from, "due_until": due_until, "limit": limit},
+        {"due_from": due_from, "due_until": due_until,
+         "due_date_from": due_date_from, "due_date_until": due_date_until,
+         "timezone": ctx.deps.timezone, "limit": limit},
     )
 
 
@@ -874,6 +886,66 @@ async def _anchor_question(deps: IntelligenceDeps, identifier: uuid.UUID, messag
             + json.dumps(evidence, ensure_ascii=False))
 
 
+async def _deadline_fallback(deps: IntelligenceDeps, message: str) -> str | None:
+    """Exact deadline answer with no LLM, for deadline-shaped questions only.
+
+    Honest degradation: labelled as a direct records lookup, dates and
+    uncertainty preserved, dateless obligations counted. Anything that is
+    not plainly a due/deadline question returns ``None`` so the caller
+    keeps the existing unavailable behaviour instead of guessing.
+    """
+    lowered = message.casefold()
+    if not re.search(r"\b(due|deadline|deadlines|overdue|owing|owed)\b", lowered):
+        return None
+    try:
+        zone = ZoneInfo(deps.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("UTC")
+    today = datetime.now(UTC).astimezone(zone).date()
+    date_from: date | None = None
+    date_until: date | None = None
+    label = "open deadlines"
+    if "tomorrow" in lowered:
+        date_from = date_until = today + timedelta(days=1)
+        label = f"due tomorrow ({date_until.isoformat()})"
+    elif "today" in lowered or "tonight" in lowered:
+        date_from = date_until = today
+        label = f"due today ({today.isoformat()})"
+    elif "overdue" in lowered:
+        date_until = today - timedelta(days=1)
+        label = "overdue"
+    elif "week" in lowered:
+        date_from, date_until = today, today + timedelta(days=7)
+        label = "due in the next 7 days"
+    result = await execute_tool(
+        deps.session, user_id=deps.user_id, area_id=deps.area_id,
+        name="list_deadlines",
+        arguments={"due_date_from": date_from, "due_date_until": date_until,
+                   "timezone": deps.timezone, "limit": 100},
+    )
+    if result.get("error"):
+        return None
+    marker = deps.ledger.add_tool("list_deadlines", {"label": label}, result)
+    lines = [
+        "I couldn't reach the assistant model, so this is a direct lookup "
+        f"of your recorded {label} — check the originals before relying on it."
+    ]
+    for row in result.get("deadlines", []):
+        due = row.get("due_date") or row.get("due_at") or "no date"
+        flag = " (date needs review)" if row.get("date_needs_review") else ""
+        lines.append(f"- {row['title']} — due {due}{flag} [{marker}].")
+    if not result.get("deadlines"):
+        lines.append(f"Nothing recorded as {label} [{marker}].")
+    if result.get("truncated"):
+        lines.append(f"+{result['total_matching'] - len(result['deadlines'])} more not shown [{marker}].")
+    if result.get("dateless_count"):
+        lines.append(
+            f"Plus {result['dateless_count']} open obligation(s) with no recorded "
+            f"date, which could also be owed [{marker}]."
+        )
+    return "\n".join(lines)
+
+
 async def run_interactive_assistant(
     *,
     session: AsyncSession,
@@ -923,7 +995,15 @@ async def run_interactive_assistant(
         model, provider, model_name = _configured_model()
     except (ModelConfigurationError, DailyBudgetReached) as exc:
         if not any(item["id"].startswith("S") for item in deps.ledger.citations):
-            raise
+            fallback = await _deadline_fallback(deps, message)
+            if fallback is None:
+                raise
+            limitation = "daily_budget" if isinstance(exc, DailyBudgetReached) else "model_unavailable"
+            return IntelligenceResult(
+                response=fallback, incomplete=True, limitation=limitation,
+                citations=deps.ledger.citations, tools_used=["list_deadlines"],
+                usage={"requests": 0, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0},
+            )
         limitation = "daily_budget" if isinstance(exc, DailyBudgetReached) else "model_unavailable"
         return IntelligenceResult(
             response=_budget_limited_response(deps.ledger, limitation), incomplete=True,

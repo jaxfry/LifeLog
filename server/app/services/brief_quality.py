@@ -72,12 +72,18 @@ def commitment_salience(
     due_date: date | None,
     now: datetime,
     needs_review: bool = False,
+    today: date | None = None,
 ) -> float:
-    """Approaching deadlines gain salience; overdue is loudest, dateless quiet."""
+    """Approaching deadlines gain salience; overdue is loudest, dateless quiet.
+
+    ``today`` is the owner's local date; ``now`` is naive UTC, whose date
+    is already tomorrow on a Vancouver evening and still yesterday on a
+    Tokyo morning. Due buckets must follow the owner's calendar.
+    """
     if due_date is None:
         score = 0.15
     else:
-        days = (due_date - now.date()).days
+        days = (due_date - (today or now.date())).days
         if days < 0:
             score = 2.0 + min(0.5, -days * 0.05)
         elif days == 0:
@@ -92,9 +98,51 @@ def commitment_salience(
     return score
 
 
-def is_protected_due(due_date: date | None, *, now: datetime) -> bool:
+def is_protected_due(
+    due_date: date | None, *, now: datetime, today: date | None = None,
+) -> bool:
     """Overdue / today / tomorrow obligations survive any sane budget."""
-    return due_date is not None and due_date <= now.date() + timedelta(days=1)
+    return due_date is not None and due_date <= (today or now.date()) + timedelta(days=1)
+
+
+def due_bucket(due_date: date | None, today: date) -> str:
+    """Owner-local due bucket: overdue / due_today / due_tomorrow / later / dateless."""
+    if due_date is None:
+        return "dateless"
+    if due_date < today:
+        return "overdue"
+    if due_date == today:
+        return "due_today"
+    if due_date == today + timedelta(days=1):
+        return "due_tomorrow"
+    return "later"
+
+
+_OVERFLOW_LABELS = (
+    ("overdue", "more overdue"),
+    ("due_today", "more due today"),
+    ("due_tomorrow", "more due tomorrow"),
+    ("needs_review", "more needing review"),
+)
+
+
+def overflow_line(overflow: dict[str, int]) -> str | None:
+    """Human overflow line: obligations not shown are counted, never silent."""
+    parts = [
+        f"+{overflow[key]} {label}"
+        for key, label in _OVERFLOW_LABELS if overflow.get(key)
+    ]
+    return ", ".join(parts) if parts else None
+
+
+def _entry_bucket(entry: dict[str, Any], today: date | None) -> str:
+    raw = entry.get("due_date") or entry.get("due") or entry.get("due_at")
+    if not raw or today is None:
+        return "due_today" if entry.get("protected") else "later"
+    try:
+        return due_bucket(date.fromisoformat(str(raw)[:10]), today)
+    except ValueError:
+        return "later"
 
 
 # ------------------------------------------------------------- lemons guard
@@ -189,13 +237,28 @@ def _budget_reserve(max_chars: int) -> int:
     return len(f'"budget": {{"bytes": 00000, "approx_tokens": 0000, "max_chars": {max_chars}}}, ')
 
 
-def trim_brief(brief: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
+def trim_brief(
+    brief: dict[str, Any], max_chars: int, *, today: date | None = None,
+) -> dict[str, Any] | None:
     """Trim a full brief to budget, obligations last.
 
     Returns ``None`` when even the skeleton plus protected commitments cannot
-    fit, signalling the caller to render the compact shape instead.
+    fit, signalling the caller to render the compact shape instead. Anything
+    trimmed from the obligation lists is added to ``brief["overflow"]`` so a
+    dropped line is always counted out loud, never silent. Counts
+    (``pending_inbox_count``, ``needs_review_count``, ``counts``) never yield.
     """
     limit = max_chars - _budget_reserve(max_chars)
+    overflow: dict[str, int] = dict(brief.get("overflow") or {})
+
+    def record(entry: dict[str, Any], bucket: str | None = None) -> None:
+        key = bucket or _entry_bucket(entry, today)
+        overflow[key] = overflow.get(key, 0) + 1
+        brief["overflow"] = overflow
+        line = overflow_line(overflow)
+        if line:
+            brief["overflow_line"] = line
+
     for section in _TRIM_ORDER:
         while _size(brief) > limit and brief.get(section):
             brief[section].pop()
@@ -218,20 +281,26 @@ def trim_brief(brief: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
             if entry.get("due_date"):
                 entry.pop("due_at", None)
     # Only now touch commitments, farthest/least-salient first (list is
-    # salience-sorted), and never a protected (overdue/today/tomorrow) one.
+    # protected-first, then salience), and never a protected
+    # (overdue/today/tomorrow) one — those fall back to compact instead.
     while _size(brief) > limit and brief.get("open_commitments"):
         last = brief["open_commitments"][-1]
         if last.get("protected"):
             break
-        brief["open_commitments"].pop()
+        record(brief["open_commitments"].pop())
     # Review-flagged obligations outlive far confident ones, but yield to
     # protected due lines when the skeleton itself cannot fit.
     while _size(brief) > limit and brief.get("needs_review"):
-        brief["needs_review"].pop()
+        record(brief["needs_review"].pop(), "needs_review")
     if _size(brief) > limit:
         return None
     for entry in brief.get("open_commitments", []):
         entry.pop("protected", None)
+    if overflow:
+        brief["overflow"] = overflow
+        line = overflow_line(overflow)
+        if line:
+            brief["overflow_line"] = line
     return _with_budget(brief, max_chars)
 
 
@@ -244,17 +313,20 @@ def render_compact(
     pending_inbox_count: int,
     max_chars: int,
     missed_reminders: list[dict[str, Any]] | None = None,
+    needs_review_count: int | None = None,
+    overflow: dict[str, int] | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
     Each entry keeps its source ref (capture/commitment id) so a spoken line
     stays traceable. Missed reminders (never synced to the phone, so they
-    never fired) come first, mirroring the full brief's headline. Trimming
-    drops review detail, then far commitments, then missed detail beyond
-    the first, then truncates titles — protected obligations and the
-    missed_count honesty signal go last.
+    never fired) come first, mirroring the full brief's headline.
+    ``pending_inbox_count`` is always present (0 means checked-and-clear,
+    not unknown) and never trimmed; obligations that do not fit are
+    counted in ``overflow``/``overflow_line`` ("+3 more due today") rather
+    than silently dropped.
     """
-    # Zero/empty fields are omitted: skeleton chars are spoken-token budget.
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -270,7 +342,30 @@ def render_compact(
             }
             for entry in due
         ],
+        "pending_inbox_count": pending_inbox_count,
     }
+    # Compact overflow tracks only what a wake brief must not lose:
+    # protected buckets and needs-review. Far/dateless omissions are in
+    # the full brief's counts; here they would eat spoken-token budget.
+    counts = {
+        key: value for key, value in (overflow or {}).items()
+        if key in {"overdue", "due_today", "due_tomorrow", "needs_review"} and value
+    }
+    # needs_review detail may already be capped by the caller; the total is
+    # the honesty signal and starts as overflow beyond the detail shown.
+    review_total = needs_review_count if needs_review_count is not None else len(needs_review)
+    if review_total > len(needs_review):
+        counts["needs_review"] = counts.get("needs_review", 0) + review_total - len(needs_review)
+
+    def sync_overflow() -> None:
+        if counts:
+            brief["overflow"] = counts
+            line = overflow_line(counts)
+            if line:
+                brief["overflow_line"] = line
+            else:
+                brief.pop("overflow_line", None)
+
     missed = missed_reminders or []
     if missed:
         brief["missed_reminders"] = [
@@ -287,18 +382,17 @@ def render_compact(
             {"title": entry["title"], "reason": entry["reason"], "ref": entry["id"]}
             for entry in needs_review
         ]
-        brief["needs_review_count"] = len(needs_review)
+    if review_total:
+        brief["needs_review_count"] = review_total
     if unreadable_captures:
         brief["unreadable_captures"] = unreadable_captures
-    if pending_inbox_count:
-        brief["pending_inbox_count"] = pending_inbox_count
+    sync_overflow()
     limit = max_chars - _budget_reserve(max_chars)
     while _size(brief) > limit and brief.get("needs_review"):
         brief["needs_review"].pop()
+        counts["needs_review"] = counts.get("needs_review", 0) + 1
+        sync_overflow()
     if _size(brief) > limit:
-        # Counts yield before due lines do (needs_review_count stays: it is
-        # the honesty signal when the detail list was trimmed away).
-        brief.pop("pending_inbox_count", None)
         brief.pop("needs_review", None)
     while _size(brief) > limit and brief["open_commitments"]:
         if brief["open_commitments"][-1].get("protected"):
@@ -316,9 +410,14 @@ def render_compact(
         cut = max(8, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
     while _size(brief) > limit and brief["open_commitments"]:
-        brief["open_commitments"].pop()
+        entry = brief["open_commitments"].pop()
+        counts[_entry_bucket(entry, today)] = counts.get(_entry_bucket(entry, today), 0) + 1
+        sync_overflow()
     while _size(brief) > limit and brief.get("missed_reminders"):
         brief["missed_reminders"].pop()
+    if _size(brief) > limit:
+        # The numeric overflow stays; only its spoken line yields.
+        brief.pop("overflow_line", None)
     for entry in brief["open_commitments"]:
         entry.pop("protected", None)
     return _with_budget(brief, max_chars)
