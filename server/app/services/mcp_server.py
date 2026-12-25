@@ -141,6 +141,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "due_from": {"type": "string", "description": "Optional ISO-8601 window start."},
                     "due_until": {"type": "string", "description": "Optional ISO-8601 window end."},
+                    "due_date_from": {"type": "string",
+                                      "description": "Optional owner-local start date (YYYY-MM-DD, inclusive)."},
+                    "due_date_until": {"type": "string",
+                                       "description": "Optional owner-local end date (YYYY-MM-DD, inclusive)."},
+                    "timezone": {"type": "string", "description": "Owner timezone for date windows.",
+                                 "default": "UTC"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
                     "area_id": {"type": "string", "description": "Optional Life Area UUID."},
                 },
@@ -320,9 +326,11 @@ async def compile_context_brief(
         capture_salience,
         commitment_salience,
         decided_obligation_claim_ids,
+        due_bucket,
         is_protected_due,
         load_suppression_patterns,
         matches_suppression,
+        overflow_line,
         render_compact,
         thread_salience,
         trim_brief,
@@ -352,6 +360,9 @@ async def compile_context_brief(
             "activity_recent": None,
             "pending_inbox_count": 0,
             "unreadable_captures": 0,
+            "needs_review_count": 0,
+            "counts": {"open_commitments": 0, "needs_review": 0, "overdue": 0,
+                       "due_today": 0, "due_tomorrow": 0},
             "missed_reminders": [],
             "reminder_sync": None,
         }
@@ -360,7 +371,7 @@ async def compile_context_brief(
         return silent
 
     from app.services.assistant_context import current_user_context
-    from app.services.context import scoped_target_ids, target_visible
+    from app.services.context import blocked_targets, visible_targets
     from app.services.experience import list_threads
     from app.services.history import recorded_time
     from app.services.question_recall import question_links
@@ -371,6 +382,28 @@ async def compile_context_brief(
     # owner already decided on (rejected ones used to linger as threads).
     patterns = await load_suppression_patterns(session, owner)
     decided_claim_ids = await decided_obligation_claim_ids(session, owner)
+
+    # Owner-local calendar: due buckets follow the owner's date, not UTC's
+    # (UTC is already tomorrow on a Vancouver evening). Planning profile
+    # first, then the latest capture's timezone, then UTC.
+    from zoneinfo import ZoneInfo
+
+    from app.models.planning import PlanningProfile
+
+    owner_tz_name = await session.scalar(
+        select(PlanningProfile.timezone).where(PlanningProfile.owner_user_id == owner)
+    )
+    if not owner_tz_name:
+        owner_tz_name = await session.scalar(
+            select(Capture.timezone).where(
+                Capture.user_id == owner, col(Capture.timezone).is_not(None),
+            ).order_by(col(Capture.captured_at).desc()).limit(1)
+        )
+    try:
+        owner_tz = ZoneInfo(str(owner_tz_name or "UTC"))
+    except Exception:
+        owner_tz = ZoneInfo("UTC")
+    today = now.replace(tzinfo=UTC).astimezone(owner_tz).date()
 
     # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
     seen_ctx: set[str] = set()
@@ -400,44 +433,29 @@ async def compile_context_brief(
             )
 
     # 2. Open commitments & deadlines, read directly so date honesty flags
-    # and source refs survive into the brief (list_deadlines drops them).
+    # and source refs survive into the brief. Every open commitment is
+    # considered (no arbitrary fetch cap that could drop a due-today line
+    # before sorting); visibility is checked in bulk, not per item.
     from datetime import date as _date
-    from zoneinfo import ZoneInfo
 
     from app.models.files import Commitment
 
-    commitment_stmt = select(Commitment).where(
+    commitment_rows = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
+    ))).scalars())
+    visible_commitments = await visible_targets(
+        session, user_id=owner,
+        targets=[("commitment", row.id) for row in commitment_rows],
+        area_ids=areas,
     )
-    if areas is not None:
-        scoped: set[uuid.UUID] = set()
-        for aid in areas:
-            scoped |= await scoped_target_ids(
-                session, area_id=aid, user_id=owner, target_type="commitment",
-            )
-        if not scoped:
-            commitment_rows: list[Commitment] = []
-        else:
-            commitment_rows = list(
-                (await session.execute(commitment_stmt.where(col(Commitment.id).in_(list(scoped))))).scalars()
-            )
-    else:
-        commitment_rows = list((await session.execute(commitment_stmt.limit(64))).scalars())
 
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
     for item in commitment_rows:
         if matches_suppression(item.title, patterns):
             continue
-        visible = False
-        for aid in (areas if areas is not None else [None]):
-            if await target_visible(
-                session, user_id=owner, target_type="commitment", target_id=item.id, area_id=aid,
-            ):
-                visible = True
-                break
-        if not visible:
+        if ("commitment", item.id) not in visible_commitments:
             continue
         data = item.data or {}
         due_date: _date | None = None
@@ -474,19 +492,52 @@ async def compile_context_brief(
             "deadline_timezone": data.get("deadline_timezone"),
             "source_ref": str(capture_ids[0]) if capture_ids else str(item.id),
             "salience": round(
-                commitment_salience(due_date=due_date, now=now, needs_review=bool(reason)), 3,
+                commitment_salience(
+                    due_date=due_date, now=now, needs_review=bool(reason), today=today,
+                ), 3,
             ),
-            "protected": is_protected_due(due_date, now=now) and reason is None,
+            "protected": is_protected_due(due_date, now=now, today=today) and reason is None,
+            "bucket": due_bucket(due_date, today),
         }
         if reason is not None:
             # Honesty: flagged obligations are review items, never headlines.
             needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
         else:
             open_commitments.append(entry)
-    open_commitments.sort(key=lambda e: (-e["salience"], e["due_date"] or "9999-12-31", e["id"]))
-    needs_review.sort(key=lambda e: (-e["salience"], e["id"]))
-    open_commitments = open_commitments[:8]
+    # Protected (overdue/today/tomorrow) first in calendar order, then the
+    # rest by salience. The shown list grows past the usual 8 to hold
+    # protected lines (up to 16); anything beyond that is overflow, counted
+    # per bucket below and in the overflow line — never a silent drop.
+    _bucket_rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2, "later": 3, "dateless": 4}
+    open_commitments.sort(key=lambda e: (
+        0 if e["protected"] else 1,
+        _bucket_rank[e["bucket"]] if e["protected"] else 0,
+        e["due_date"] or "9999-12-31" if e["protected"] else "",
+        -e["salience"] if not e["protected"] else 0.0,
+        e["title"].casefold(), e["id"],
+    ))
+    needs_review.sort(key=lambda e: (
+        _bucket_rank[e["bucket"]], e["due_date"] or "9999-12-31",
+        e["title"].casefold(), e["id"],
+    ))
+    counts: dict[str, int] = {
+        "open_commitments": len(open_commitments),
+        "needs_review": len(needs_review),
+        "overdue": sum(1 for e in open_commitments if e["bucket"] == "overdue"),
+        "due_today": sum(1 for e in open_commitments if e["bucket"] == "due_today"),
+        "due_tomorrow": sum(1 for e in open_commitments if e["bucket"] == "due_tomorrow"),
+        "dateless": sum(1 for e in open_commitments if e["bucket"] == "dateless"),
+    }
+    needs_review_total = len(needs_review)
+    protected_count = sum(1 for e in open_commitments if e["protected"])
+    shown_cap = max(8, min(protected_count, 16))
+    overflow: dict[str, int] = {}
+    for entry in open_commitments[shown_cap:]:
+        overflow[entry["bucket"]] = overflow.get(entry["bucket"], 0) + 1
+    open_commitments = open_commitments[:shown_cap]
     needs_review = needs_review[:8]
+    for entry in open_commitments + needs_review:
+        entry.pop("bucket", None)
 
     # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
     # in answered_questions, active_threads, or recent_captures (while remaining searchable).
@@ -628,6 +679,10 @@ async def compile_context_brief(
             )
         ).scalars()
     )
+    visible_captures = await visible_targets(
+        session, user_id=owner,
+        targets=[("capture", cap.id) for cap in capture_rows], area_ids=areas,
+    )
     recent_captures: list[dict[str, Any]] = []
     for cap in capture_rows:
         privacy = cap.privacy or {}
@@ -639,14 +694,7 @@ async def compile_context_brief(
         snippet = (cap.text_content or cap.intent or f"{cap.kind} capture").strip()
         if matches_suppression(snippet, patterns):
             continue
-        visible = False
-        for aid in (areas if areas is not None else [None]):
-            if await target_visible(
-                session, user_id=owner, target_type="capture", target_id=cap.id, area_id=aid,
-            ):
-                visible = True
-                break
-        if not visible:
+        if ("capture", cap.id) not in visible_captures:
             continue
         recent_captures.append(
             {
@@ -683,20 +731,65 @@ async def compile_context_brief(
             "top_apps": top_apps,
         }
 
-    # 7. Pending Inbox + unreadable-capture counts in scope (no restricted
-    # text leaked). A photo LifeLog couldn't read is said out loud at wake,
-    # not left as silent limbo.
-    review_stmt = select(ReviewItem).where(
-        ReviewItem.user_id == owner,
-        ReviewItem.status == "pending",
+    # 7. Pending Inbox + unreadable-capture counts, exact and scoped.
+    # An item's anchor (its capture, else its source record) decides scope
+    # under the same visibility rules as commitments — a School grant
+    # counts School-capture items even when the item itself carries no
+    # life_area_id tag, and never counts Personal/private ones, not even
+    # as a number. Tag-only items count for their tagged area; whole-life
+    # counts everything except private/excluded/selected-areas anchors.
+    # Suppressed topics are muted from the count too ("stop mentioning X").
+    pending_rows = list((await session.execute(
+        select(
+            ReviewItem.kind, ReviewItem.source_type, ReviewItem.source_id,
+            ReviewItem.capture_id, ReviewItem.life_area_id, ReviewItem.title,
+        ).where(ReviewItem.user_id == owner, ReviewItem.status == "pending")
+    )).all())
+    _anchor_types = {
+        "capture", "commitment", "memory_claim", "file_attachment", "event",
+        "daily_summary", "timeline", "memory_summary", "entity",
+        "evidence_span", "evidence_document", "artifact_chunk", "memory_reading",
+    }
+
+    def _anchor(row: Any) -> tuple[str, uuid.UUID] | None:
+        if row.capture_id is not None:
+            return ("capture", row.capture_id)
+        if row.source_type in _anchor_types:
+            return (row.source_type, row.source_id)
+        return None
+
+    anchors = [anchor for row in pending_rows if (anchor := _anchor(row)) is not None]
+    visible_anchors = await visible_targets(
+        session, user_id=owner, targets=anchors, area_ids=areas,
     )
-    if areas is not None:
-        review_stmt = review_stmt.where(col(ReviewItem.life_area_id).in_(areas))
-    pending_items = list((await session.execute(review_stmt.limit(100))).scalars())
-    pending_inbox_count = len(pending_items)
-    unreadable_captures = sum(
-        1 for item in pending_items if item.kind == "capture_processing_failure"
+    blocked_anchors = await blocked_targets(
+        session, user_id=owner, targets=anchors, area_ids=areas,
     )
+    pending_inbox_count = 0
+    unreadable_captures = 0
+    for row in pending_rows:
+        if matches_suppression(row.title, patterns):
+            continue
+        anchor = _anchor(row)
+        tagged_in_scope = areas is not None and row.life_area_id in areas
+        if anchor is not None and anchor[0] == "capture":
+            # Capture linkage is the scope evidence for capture-derived items.
+            in_scope = anchor in visible_anchors
+        elif anchor is not None and tagged_in_scope:
+            # The area tag is scope evidence, but a restriction on the
+            # source record always overrides the tag.
+            in_scope = anchor not in blocked_anchors
+        elif anchor is not None:
+            in_scope = anchor in visible_anchors
+        elif areas is None:
+            in_scope = True
+        else:
+            in_scope = tagged_in_scope
+        if not in_scope:
+            continue
+        pending_inbox_count += 1
+        if row.kind in {"capture_processing_failure", "processing_quality"}:
+            unreadable_captures += 1
 
     # 7b. Reminder reliability: a reminder the phone never synced did not
     # fire, however confident the server schedule looks. Surface missed ones
@@ -711,27 +804,32 @@ async def compile_context_brief(
         reminder_state,
     )
 
-    async def _commitment_visible(commitment_id: uuid.UUID | None) -> bool:
-        if commitment_id is None:
+    missed_rows = await missed_notifications(session, grant.owner_user_id, now=now, limit=200)
+    upcoming = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == grant.owner_user_id,
+        Notification.status == "pending",
+        Notification.kind.in_(REMINDER_KINDS),
+        Notification.scheduled_for > now,
+    ).order_by(col(Notification.scheduled_for).asc()).limit(50))).scalars())
+    visible_notice_commitments = await visible_targets(
+        session, user_id=owner,
+        targets=[("commitment", n.commitment_id) for n in missed_rows + upcoming
+                 if n.commitment_id is not None],
+        area_ids=areas,
+    )
+
+    def _notice_visible(notice: Notification) -> bool:
+        if notice.commitment_id is None:
             return areas is None
-        if areas is None:
-            return await target_visible(
-                session, user_id=grant.owner_user_id, target_type="commitment",
-                target_id=commitment_id, area_id=None,
-            )
-        for aid in areas:
-            if await target_visible(
-                session, user_id=grant.owner_user_id, target_type="commitment",
-                target_id=commitment_id, area_id=aid,
-            ):
-                return True
-        return False
+        return ("commitment", notice.commitment_id) in visible_notice_commitments
 
     missed_reminders: list[dict[str, Any]] = []
-    for notice in await missed_notifications(session, grant.owner_user_id, now=now, limit=20):
-        if matches_suppression(notice.title, patterns):
+    missed_count = 0
+    for notice in missed_rows:
+        if matches_suppression(notice.title, patterns) or not _notice_visible(notice):
             continue
-        if not await _commitment_visible(notice.commitment_id):
+        missed_count += 1
+        if len(missed_reminders) >= 3:
             continue
         entry = ledger_entry(notice, now=now)
         missed_reminders.append({
@@ -741,31 +839,18 @@ async def compile_context_brief(
             "message": f"Missed reminder: {notice.title} was due to remind you at "
                        f"{entry['scheduled_for']}Z but your phone never synced it.",
         })
-        if len(missed_reminders) >= 3:
-            break
-    awaiting_sync = 0
-    upcoming = list((await session.execute(select(Notification).where(
-        Notification.owner_user_id == grant.owner_user_id,
-        Notification.status == "pending",
-        Notification.kind.in_(REMINDER_KINDS),
-        Notification.scheduled_for > now,
-    ).order_by(col(Notification.scheduled_for).asc()).limit(50))).scalars())
-    visibility_cache: dict[uuid.UUID | None, bool] = {}
-    for notice in upcoming:
-        if matches_suppression(notice.title, patterns):
-            continue
-        if reminder_state(notice, now=now) != "awaiting_phone_sync":
-            continue
-        if notice.commitment_id not in visibility_cache:
-            visibility_cache[notice.commitment_id] = await _commitment_visible(notice.commitment_id)
-        if visibility_cache[notice.commitment_id]:
-            awaiting_sync += 1
+    awaiting_sync = sum(
+        1 for notice in upcoming
+        if not matches_suppression(notice.title, patterns)
+        and reminder_state(notice, now=now) == "awaiting_phone_sync"
+        and _notice_visible(notice)
+    )
     sync_state = await client_sync_state(session, grant.owner_user_id)
     reminder_sync = {
         "last_phone_sync_at": sync_state["last_phone_sync_at"],
         "last_schedule_fetch_at": sync_state["last_schedule_fetch_at"],
         "awaiting_phone_sync_count": awaiting_sync,
-        "missed_count": len(missed_reminders),
+        "missed_count": missed_count,
     }
 
     if mode == "compact":
@@ -776,6 +861,9 @@ async def compile_context_brief(
             unreadable_captures=unreadable_captures,
             pending_inbox_count=pending_inbox_count,
             missed_reminders=missed_reminders,
+            needs_review_count=needs_review_total,
+            overflow=overflow,
+            today=today,
             max_chars=max_chars,
         )
 
@@ -789,12 +877,18 @@ async def compile_context_brief(
     for item in open_commitments[:2]:
         due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
         highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
-    if needs_review:
-        noun = "obligation" if len(needs_review) == 1 else "obligations"
-        highlights.append(f"{len(needs_review)} {noun} need review — date unclear")
+    line = overflow_line(overflow)
+    if line:
+        highlights.append(line)
+    if needs_review_total:
+        noun = "obligation" if needs_review_total == 1 else "obligations"
+        highlights.append(f"{needs_review_total} {noun} need review — date unclear")
     if unreadable_captures:
         noun = "photo" if unreadable_captures == 1 else "photos"
         highlights.append(f"{unreadable_captures} {noun} couldn't be read")
+    if pending_inbox_count:
+        noun = "item" if pending_inbox_count == 1 else "items"
+        highlights.append(f"{pending_inbox_count} inbox {noun} waiting for you")
     for ans in answered_questions[:1]:
         highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
     if not highlights and active_threads:
@@ -808,7 +902,7 @@ async def compile_context_brief(
         "scope": scope_label,
         "capabilities": list(grant.capabilities or []),
         "headline": headline,
-        "highlights": highlights[:4],
+        "highlights": highlights[:5],
         "user_context": user_context[:10],
         "open_commitments": open_commitments,
         "needs_review": needs_review,
@@ -818,6 +912,11 @@ async def compile_context_brief(
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
         "unreadable_captures": unreadable_captures,
+        "needs_review_count": needs_review_total,
+        "counts": counts,
+        **({"overflow": overflow, "overflow_line": overflow_line(overflow)}
+           if overflow and overflow_line(overflow) else
+           ({"overflow": overflow} if overflow else {})),
         "missed_reminders": missed_reminders,
         "reminder_sync": reminder_sync,
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
@@ -826,7 +925,7 @@ async def compile_context_brief(
     # Snapshot before trimming mutates the shared lists/entries.
     due_snapshot = [dict(entry) for entry in open_commitments]
     review_snapshot = [dict(entry) for entry in needs_review]
-    trimmed = trim_brief(brief, max_chars)
+    trimmed = trim_brief(brief, max_chars, today=today)
     if trimmed is not None:
         if len(trimmed.get("open_commitments", [])) < len(due_snapshot):
             # The full skeleton forced obligations out; if the compact shape
@@ -838,6 +937,9 @@ async def compile_context_brief(
                 unreadable_captures=unreadable_captures,
                 pending_inbox_count=pending_inbox_count,
                 missed_reminders=missed_reminders,
+                needs_review_count=needs_review_total,
+                overflow=overflow,
+                today=today,
                 max_chars=max_chars,
             )
             if len(compact.get("open_commitments", [])) > len(trimmed.get("open_commitments", [])):
@@ -852,6 +954,9 @@ async def compile_context_brief(
         unreadable_captures=unreadable_captures,
         pending_inbox_count=pending_inbox_count,
         missed_reminders=missed_reminders,
+        needs_review_count=needs_review_total,
+        overflow=overflow,
+        today=today,
         max_chars=max_chars,
     )
 
@@ -977,11 +1082,17 @@ async def _call_tool(
     if name == "lifelog_commitments":
         try:
             limit = max(1, min(100, int(arguments.get("limit") or 25)))
-            tool_args = {"limit": limit}
+            tool_args: dict[str, Any] = {"limit": limit, "timezone": str(arguments.get("timezone") or "UTC")}
             if arguments.get("due_from"):
                 tool_args["due_from"] = _parse_optional_datetime(arguments["due_from"])
             if arguments.get("due_until"):
                 tool_args["due_until"] = _parse_optional_datetime(arguments["due_until"])
+            from datetime import date as _d
+
+            if arguments.get("due_date_from"):
+                tool_args["due_date_from"] = _d.fromisoformat(str(arguments["due_date_from"])[:10])
+            if arguments.get("due_date_until"):
+                tool_args["due_date_until"] = _d.fromisoformat(str(arguments["due_date_until"])[:10])
         except (ValueError, TypeError):
             return {"error": "Invalid limit, due_from, or due_until value."}, True
         results = await _run_across_areas(
@@ -1002,8 +1113,15 @@ async def _call_tool(
                     continue
                 seen_ids.add(item["id"])
                 merged.append(item)
-        merged.sort(key=lambda item: (item.get("due_at") or item.get("due_date") or "9999-12-31", item["id"]))
-        return {"deadlines": merged[:limit], "truncated": truncated or len(merged) > limit}, False
+        merged.sort(key=lambda item: (item.get("due_date") or "9999-12-31",
+                                      item.get("due_at") or "", item["title"].casefold(), item["id"]))
+        return {
+            "deadlines": merged[:limit],
+            "truncated": truncated or len(merged) > limit,
+            "total_matching": sum(int(res.get("total_matching") or 0) for res in results),
+            "dateless_count": sum(int(res.get("dateless_count") or 0) for res in results),
+            "needs_review_count": sum(int(res.get("needs_review_count") or 0) for res in results),
+        }, False
 
     if name == "lifelog_timeline":
         try:

@@ -58,9 +58,10 @@ Measured (4 commitments due +0..+3d, 4 recent captures):
    /api/v1/brief/suppressions` (owner JWT, visible, revocable,
    idempotent create). Case/punctuation-insensitive substring matching
    filters brief commitments/threads/captures/context/answers and agent
-   recall (`search_memories`, hence MCP `lifelog_search`). Explicit
-   pulls (`lifelog_commitments`, user-context) are not filtered — the
-   guard binds unprompted surfacing, not the owner's own queries.
+   recall (`search_memories`, `list_deadlines`, hence MCP
+   `lifelog_search`/`lifelog_commitments`) — a muted topic must not
+   resurface through a deadline list either. Owner user-context pulls
+   are not filtered.
    Migration `041_suppressed_topics`.
 3. **Salience decay** (`app/services/brief_quality.py`, deterministic,
    injected `now`): threads decay with a 7-day half-life (change /
@@ -88,6 +89,50 @@ scope) instead of silent limbo or a false "all clear".
   accepted and rejected lines can still show the rejected line inside a
   snippet in full mode (compact mode has no snippets). Suppression
   patterns do filter snippets.
-- Commitment reads in the brief now enforce `target_visible` per item
-  (previously `list_deadlines` area-scope only) — a privacy strengthening;
-  whole-life grants no longer see selected-areas/private commitments.
+- Commitment reads in the brief enforce visibility in bulk
+  (`visible_targets`, same semantics as per-item `target_visible`);
+  whole-life grants do not see selected-areas/private commitments.
+
+## Completeness contract (B8, wave 3)
+
+The lived sim found the brief big yet incomplete: `pending_inbox_count`
+was 0 with items pending, and due-today lines were present only 22/41.
+Wave 2 added the counts; B8 made them exact and the due list complete:
+
+- **Counts are exact and scoped.** `pending_inbox_count` /
+  `unreadable_captures` count every pending item in scope (no fetch cap).
+  An item's anchor (its capture, else its source record) decides scope
+  under the same visibility rules as commitments: a School grant counts
+  School-capture items even without a `life_area_id` tag, and never
+  counts Personal/private ones — not even as a number. Tag-only items
+  count for their tagged area unless the source record is restricted.
+  Whole-life counts everything except private/excluded/selected-areas
+  anchors. Suppressed topics are muted from the count. Compact mode
+  always carries `pending_inbox_count` (0 = checked and clear) and
+  trimming never drops it.
+- **Due lines are never silently dropped.** Every open commitment is
+  considered (no arbitrary fetch cap); overdue/today/tomorrow sort first
+  in calendar order and the shown list grows past 8 (to 16) to hold
+  them. Anything beyond that — or trimmed by a small budget — is counted
+  in `overflow` per bucket with a spoken `overflow_line`
+  ("+3 more due today"). Full briefs carry `counts`
+  (open/needs-review/overdue/today/tomorrow/dateless) and
+  `needs_review_count` as totals, not capped-list lengths.
+- **Today/tomorrow are owner-local** (planning-profile timezone, then
+  latest capture timezone, then UTC) — UTC date is already tomorrow on
+  a Vancouver evening.
+- **Deadline recall is exact.** `list_deadlines` accepts an inclusive
+  owner-local date window (`due_date_from`/`due_date_until` + `timezone`)
+  alongside the instant window, returns all matches sorted with
+  `total_matching`/`truncated`, flags uncertain dates
+  (`date_needs_review`, original phrase, source ref), and counts
+  dateless open obligations in `dateless_count` instead of omitting
+  them silently. With no LLM available, a plainly deadline-shaped
+  question gets a labelled deterministic lookup answer instead of an
+  error.
+- **Latency.** Visibility is bulk (`visible_targets`/`blocked_targets`
+  in `app/services/context.py`: level-by-level upstream closure, same
+  semantics as per-item `target_visible`). Seeded 500 captures / 100
+  commitments / 60 pending: ~100 ms warm and 29 SQL queries per brief
+  compile (SQLite, contended VM), versus 2+ queries per commitment and
+  capture before.
