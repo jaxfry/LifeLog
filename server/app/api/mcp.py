@@ -25,6 +25,8 @@ from app.services.mcp_server import (
     MCP_PROTOCOL_VERSION,
     SERVER_INFO,
     compile_context_brief,
+    default_brief_max_chars,
+    default_brief_mode,
     handle_mcp_rpc,
     mcp_resources_for_grant,
     mcp_tools_for_grant,
@@ -154,8 +156,10 @@ async def get_client_brief(
     request: Request,
     moment: str = Query(default="wake", min_length=1, max_length=60),
     area_id: uuid.UUID | None = Query(default=None),
-    max_chars: int = Query(default=4000, ge=400, le=16000),
-    mode: str = Query(default="full", pattern="^(full|compact)$"),
+    max_chars: int | None = Query(default=None, ge=400, le=16000),
+    # No mode = wake/morning speaks compact, other moments full
+    # (default_brief_mode); explicit mode always wins.
+    mode: str | None = Query(default=None, pattern="^(full|compact)$"),
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
@@ -171,8 +175,11 @@ async def get_client_brief(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Grant does not include read capability",
         )
+    resolved_mode = default_brief_mode(moment, mode, max_chars)
     brief = await compile_context_brief(
-        session, grant, area_id=area_id, moment=moment, max_chars=max_chars, mode=mode
+        session, grant, area_id=area_id, moment=moment,
+        max_chars=default_brief_max_chars(moment, resolved_mode, max_chars),
+        mode=resolved_mode,
     )
     if brief.get("error"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(brief["error"]))

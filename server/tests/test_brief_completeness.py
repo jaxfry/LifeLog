@@ -423,8 +423,10 @@ async def test_no_llm_deadline_question_gets_exact_fallback(
         session=session, user_id=mock_user.id, area_id=None, scope_name="Whole life",
         timezone="America/Vancouver", history=[], message="whats due today",
     )
-    assert result.incomplete is True
-    assert result.limitation == "model_unavailable"
+    # B14: plain deadline questions are deterministic lookups, complete
+    # even with no model configured (was incomplete/model_unavailable).
+    assert result.incomplete is False
+    assert result.limitation is None
     assert "Physics problem set" in result.response
     assert today_local.isoformat() in result.response
     assert "no recorded date" in result.response

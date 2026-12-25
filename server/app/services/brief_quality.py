@@ -470,10 +470,18 @@ def render_compact(
         brief["open_commitments"] + brief.get("missed_reminders", [])
         + brief.get("unaccepted_due", [])
     )
-    while _size(brief) > limit and any(len(e["title"]) > 9 for e in titled()):
+    # Shorten only to a still-recognizable floor (~16 chars) at speakable
+    # budgets; below that a counted overflow line ("+3 more due today")
+    # beats seven mangled titles a clock cannot read aloud (B14). An
+    # explicitly tiny budget (<700) keeps the old max-lines behaviour:
+    # there the caller asked for as many protected lines as fit (B9).
+    title_floor = 16 if max_chars >= 700 else 8
+    while _size(brief) > limit and any(
+        len(e["title"]) > title_floor + 1 for e in titled()
+    ):
         longest = max(titled(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
-        cut = max(8, len(longest["title"]) - 9)
+        cut = max(title_floor, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
     while _size(brief) > limit and brief["open_commitments"]:
         entry = brief["open_commitments"].pop()

@@ -42,6 +42,43 @@ def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def default_brief_mode(
+    moment: str, mode: str | None, max_chars: int | None = None,
+) -> str:
+    """Resolve brief mode: wake/morning defaults to the speakable compact
+    shape (~100-200 tok) unless full is explicitly requested.
+
+    Wave-2 sim: the Solace persona asked ``moment=wake`` with no mode and
+    got the ~919-tok full brief every morning, even though the compact
+    shape existed and the Solace script already requested it explicitly.
+    A wake client that says nothing about mode wants the speakable one;
+    ``mode=full`` remains one explicit parameter away.
+    """
+    if mode in {"full", "compact"}:
+        return mode
+    if max_chars:
+        # An explicit budget without a mode is a caller asking for the
+        # full brief at that size, not a bare wake ping.
+        return "full"
+    return "compact" if str(moment).casefold() in {"wake", "morning"} else "full"
+
+
+def default_brief_max_chars(moment: str, mode: str, max_chars: int | None) -> int:
+    """Budget resolution paired with :func:`default_brief_mode`.
+
+    An explicit budget always wins. Otherwise a wake/morning compact brief
+    caps at 900 chars (~200 tok speakable; overflow is counted out loud,
+    never silently dropped) and everything else keeps the roomy default.
+    Without this, compact at the old 4000-char default still ran ~275-292
+    tok on sim-like mornings (8 due lines with UUID refs).
+    """
+    if max_chars:
+        return max_chars
+    if mode == "compact" and str(moment).casefold() in {"wake", "morning"}:
+        return 900
+    return 4000
+
+
 def _parse_optional_uuid(value: object) -> uuid.UUID | None:
     if value is None or value == "":
         return None
@@ -87,8 +124,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "mode": {
                         "type": "string",
                         "enum": ["full", "compact"],
-                        "default": "full",
-                        "description": "compact = speakable wake shape: due lines with source refs, ~100-150 tokens.",
+                        "description": (
+                            "compact = speakable wake shape: due lines with source refs, "
+                            "~100-150 tokens. Defaults to compact for moment=wake/morning, "
+                            "full otherwise; pass mode=full explicitly for the long brief."
+                        ),
                     },
                 },
             },
@@ -1093,16 +1133,26 @@ async def _call_tool(
 
     if name == "lifelog_context_brief":
         try:
-            max_chars = max(400, min(16000, int(arguments.get("max_chars") or 6000)))
+            requested_chars = (
+                max(400, min(16000, int(arguments["max_chars"])))
+                if arguments.get("max_chars") else None
+            )
         except (ValueError, TypeError):
             return {"error": "max_chars must be an integer."}, True
+        moment = str(arguments.get("moment") or "general")[:60]
+        mode = default_brief_mode(moment, arguments.get("mode"), requested_chars)
         result = await compile_context_brief(
             session,
             grant,
             area_id=requested_area,
-            moment=str(arguments.get("moment") or "general")[:60],
-            max_chars=max_chars,
-            mode="compact" if arguments.get("mode") == "compact" else "full",
+            moment=moment,
+            # MCP's historical roomy default is 6000; only the
+            # wake/morning compact default shrinks (to 900).
+            max_chars=requested_chars or (
+                900 if mode == "compact"
+                and moment.casefold() in {"wake", "morning"} else 6000
+            ),
+            mode=mode,
         )
         return result, bool(result.get("error"))
 

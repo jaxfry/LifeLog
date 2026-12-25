@@ -786,6 +786,30 @@ def _budget_limited_response(ledger: EvidenceLedger, limitation: str = "usage_li
             "I ran out of time before finishing a complete answer. Here are the evidence excerpts I found; "
             "these may not cover everything that needs doing."
         )
+    # An exact deadline lookup already ran: its rows are the answer the
+    # user asked for, not excerpts to bury under search hits (wave-2 sim:
+    # output_validation fallback hid every due-today title this way).
+    for citation in ledger.citations:
+        if citation.get("tool") != "list_deadlines":
+            continue
+        result = citation.get("result") or {}
+        lines = []
+        for row in result.get("deadlines", [])[:30]:
+            due = row.get("due_date") or row.get("due_at") or "no date"
+            flag = " (date needs review)" if row.get("date_needs_review") else ""
+            lines.append(f"- {row['title']} — due {due}{flag} [{citation['id']}].")
+        if result.get("truncated"):
+            lines.append(
+                f"+{result['total_matching'] - len(result['deadlines'])} more "
+                f"not shown [{citation['id']}]."
+            )
+        if result.get("dateless_count"):
+            lines.append(
+                f"Plus {result['dateless_count']} open obligation(s) with no recorded "
+                f"date, which could also be owed [{citation['id']}]."
+            )
+        if lines:
+            return heading + "\n\n" + "\n".join(lines)
     excerpts, seen = [], set()
     # Prefer the newest dated evidence first so a correction or recent update
     # surfaces ahead of stale earlier records in a partial fallback response.
@@ -886,37 +910,91 @@ async def _anchor_question(deps: IntelligenceDeps, identifier: uuid.UUID, messag
             + json.dumps(evidence, ensure_ascii=False))
 
 
-async def _deadline_fallback(deps: IntelligenceDeps, message: str) -> str | None:
-    """Exact deadline answer with no LLM, for deadline-shaped questions only.
+_WEEKDAYS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
 
-    Honest degradation: labelled as a direct records lookup, dates and
-    uncertainty preserved, dateless obligations counted. Anything that is
-    not plainly a due/deadline question returns ``None`` so the caller
-    keeps the existing unavailable behaviour instead of guessing.
-    """
-    lowered = message.casefold()
-    if not re.search(r"\b(due|deadline|deadlines|overdue|owing|owed)\b", lowered):
+# Plain deadline questions only: a lead-in, a due/open verb, and an
+# optional window — nothing else. Anything richer ("whats due today and
+# what did Maya say...") stays with the model; anything deadline-shaped
+# that the model then fails on still gets the exact fallback below.
+_PLAIN_DEADLINE_RE = re.compile(
+    r"^(?:hey |hi )?"
+    r"(?:whats|what is|what|show me|list|tell me|anything|any|"
+    r"do i have anything|what do i have)? ?"
+    r"(?:homework|assignments|tasks|work)? ?"
+    r"(?:is |are )?"
+    r"(?P<verb>due|owed|owing|deadlines|deadline|still open|everything open|all open|open|overdue)"
+    r"(?: homework| assignments| tasks| work)?"
+    r"(?: (?P<window>today|tonight|tomorrow|this week|next 7 days|this weekend|weekend|"
+    r"after today|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?$"
+)
+
+
+def _deadline_window(
+    verb: str, window: str | None, today: date,
+) -> tuple[str, date | None, date | None]:
+    """(label, due_date_from, due_date_until) in owner-local calendar dates."""
+    if window in {"today", "tonight"}:
+        return f"due today ({today.isoformat()})", today, today
+    if window == "tomorrow":
+        day = today + timedelta(days=1)
+        return f"due tomorrow ({day.isoformat()})", day, day
+    if window == "this week":
+        end = today + timedelta(days=6)
+        return f"due this week ({today.isoformat()} to {end.isoformat()})", today, end
+    if window == "next 7 days":
+        end = today + timedelta(days=7)
+        return f"due in the next 7 days ({today.isoformat()} to {end.isoformat()})", today, end
+    if window in {"this weekend", "weekend"}:
+        if today.weekday() == 6:  # Sunday: the weekend left is today
+            return f"due this weekend ({today.isoformat()})", today, today
+        saturday = today + timedelta(days=(5 - today.weekday()) % 7)
+        sunday = saturday + timedelta(days=1)
+        return (
+            f"due this weekend ({saturday.isoformat()} to {sunday.isoformat()})",
+            saturday, sunday,
+        )
+    if window in _WEEKDAYS:
+        day = today + timedelta(days=(_WEEKDAYS[window] - today.weekday()) % 7)
+        return f"due {window} ({day.isoformat()})", day, day
+    if window == "after today":
+        return "still open after today", today + timedelta(days=1), None
+    if verb == "overdue":
+        return "overdue", None, today - timedelta(days=1)
+    if "open" in verb:
+        return "still open", None, None
+    return "open deadlines", None, None
+
+
+def _plain_deadline_window(
+    message: str, today: date,
+) -> tuple[str, date | None, date | None] | None:
+    normalized = re.sub(r"[^a-z0-9 ]+", " ", message.casefold().replace("'", ""))
+    normalized = " ".join(normalized.split())
+    if len(normalized.split()) < 2:
+        return None  # bare "open"/"due" is not a deadline question
+    match = _PLAIN_DEADLINE_RE.match(normalized)
+    if not match:
         return None
+    return _deadline_window(match.group("verb"), match.group("window"), today)
+
+
+def _owner_today(deps: IntelligenceDeps) -> date:
     try:
         zone = ZoneInfo(deps.timezone)
     except (ZoneInfoNotFoundError, ValueError):
         zone = ZoneInfo("UTC")
-    today = datetime.now(UTC).astimezone(zone).date()
-    date_from: date | None = None
-    date_until: date | None = None
-    label = "open deadlines"
-    if "tomorrow" in lowered:
-        date_from = date_until = today + timedelta(days=1)
-        label = f"due tomorrow ({date_until.isoformat()})"
-    elif "today" in lowered or "tonight" in lowered:
-        date_from = date_until = today
-        label = f"due today ({today.isoformat()})"
-    elif "overdue" in lowered:
-        date_until = today - timedelta(days=1)
-        label = "overdue"
-    elif "week" in lowered:
-        date_from, date_until = today, today + timedelta(days=7)
-        label = "due in the next 7 days"
+    return datetime.now(UTC).astimezone(zone).date()
+
+
+async def _render_deadline_lookup(
+    deps: IntelligenceDeps,
+    window: tuple[str, date | None, date | None],
+    heading: str,
+) -> str | None:
+    label, date_from, date_until = window
     result = await execute_tool(
         deps.session, user_id=deps.user_id, area_id=deps.area_id,
         name="list_deadlines",
@@ -926,10 +1004,7 @@ async def _deadline_fallback(deps: IntelligenceDeps, message: str) -> str | None
     if result.get("error"):
         return None
     marker = deps.ledger.add_tool("list_deadlines", {"label": label}, result)
-    lines = [
-        "I couldn't reach the assistant model, so this is a direct lookup "
-        f"of your recorded {label} — check the originals before relying on it."
-    ]
+    lines = [heading.format(label=label)]
     for row in result.get("deadlines", []):
         due = row.get("due_date") or row.get("due_at") or "no date"
         flag = " (date needs review)" if row.get("date_needs_review") else ""
@@ -943,7 +1018,69 @@ async def _deadline_fallback(deps: IntelligenceDeps, message: str) -> str | None
             f"Plus {result['dateless_count']} open obligation(s) with no recorded "
             f"date, which could also be owed [{marker}]."
         )
+    if result.get("needs_review_count"):
+        lines.append(
+            f"{result['needs_review_count']} of these have a date that needs "
+            f"review — check the original [{marker}]."
+        )
     return "\n".join(lines)
+
+
+async def _plain_deadline_answer(deps: IntelligenceDeps, message: str) -> str | None:
+    """Exact answer to a plain deadline question, with no LLM at all.
+
+    "What's due today" is the thesis question; it must not depend on a
+    model choosing the right tool window or surviving citation validation
+    (wave-2 sim: 0/14 via output_validation). Deterministic, owner-local
+    dates, citations and dateless/needs-review honesty preserved.
+    """
+    window = _plain_deadline_window(message, _owner_today(deps))
+    if window is None:
+        return None
+    return await _render_deadline_lookup(
+        deps, window, "Here is what is recorded as {label}:",
+    )
+
+
+async def _deadline_fallback(
+    deps: IntelligenceDeps, message: str, *, reason: str = "unavailable",
+) -> str | None:
+    """Exact deadline answer with no LLM, for deadline-shaped questions only.
+
+    Honest degradation: labelled as a direct records lookup, dates and
+    uncertainty preserved, dateless obligations counted. Anything that is
+    not plainly a due/deadline question returns ``None`` so the caller
+    keeps the existing unavailable behaviour instead of guessing.
+    """
+    lowered = message.casefold()
+    if not re.search(r"\b(due|deadline|deadlines|overdue|owing|owed|still open)\b", lowered):
+        return None
+    today = _owner_today(deps)
+    window = _plain_deadline_window(message, today)
+    if window is None:
+        if "tomorrow" in lowered:
+            window = _deadline_window("due", "tomorrow", today)
+        elif "today" in lowered or "tonight" in lowered:
+            window = _deadline_window("due", "today", today)
+        elif "overdue" in lowered:
+            window = _deadline_window("overdue", None, today)
+        elif "weekend" in lowered:
+            window = _deadline_window("due", "this weekend", today)
+        elif "week" in lowered:
+            window = _deadline_window("due", "this week", today)
+        else:
+            window = ("open deadlines", None, None)
+    if reason == "unavailable":
+        heading = (
+            "I couldn't reach the assistant model, so this is a direct lookup "
+            "of your recorded {label} — check the originals before relying on it."
+        )
+    else:
+        heading = (
+            "I couldn't produce a reliable complete answer, so this is a direct "
+            "lookup of your recorded {label} — check the originals before relying on it."
+        )
+    return await _render_deadline_lookup(deps, window, heading)
 
 
 async def run_interactive_assistant(
@@ -969,6 +1106,20 @@ async def run_interactive_assistant(
         timezone=timezone,
         history=history,
     )
+    original_message = message
+    if not anchor_id:
+        # Plain deadline questions ("whats due today") are exact records
+        # lookups, not synthesis: answer deterministically before context
+        # assembly or any model call, so citation validation can never
+        # reject a correct list (wave-2 sim recall 0/14).
+        plain = await _plain_deadline_answer(deps, message)
+        if plain is not None:
+            return IntelligenceResult(
+                response=plain, incomplete=False, limitation=None,
+                citations=deps.ledger.citations, tools_used=["list_deadlines"],
+                usage={"requests": 0, "tool_calls": 1,
+                       "input_tokens": 0, "output_tokens": 0},
+            )
     if anchor_id and anchor_type == "memory_claim":
         message = await _anchor_question(deps, anchor_id, message)
     elif anchor_id:
@@ -994,16 +1145,18 @@ async def run_interactive_assistant(
         await ensure_ai_budget(session, owner_user_id=user_id)
         model, provider, model_name = _configured_model()
     except (ModelConfigurationError, DailyBudgetReached) as exc:
-        if not any(item["id"].startswith("S") for item in deps.ledger.citations):
-            fallback = await _deadline_fallback(deps, message)
-            if fallback is None:
-                raise
+        # Exact deadline list beats search excerpts even when starting
+        # evidence was assembled.
+        fallback = await _deadline_fallback(deps, original_message)
+        if fallback is not None:
             limitation = "daily_budget" if isinstance(exc, DailyBudgetReached) else "model_unavailable"
             return IntelligenceResult(
                 response=fallback, incomplete=True, limitation=limitation,
                 citations=deps.ledger.citations, tools_used=["list_deadlines"],
                 usage={"requests": 0, "tool_calls": 1, "input_tokens": 0, "output_tokens": 0},
             )
+        if not any(item["id"].startswith("S") for item in deps.ledger.citations):
+            raise
         limitation = "daily_budget" if isinstance(exc, DailyBudgetReached) else "model_unavailable"
         return IntelligenceResult(
             response=_budget_limited_response(deps.ledger, limitation), incomplete=True,
@@ -1025,16 +1178,24 @@ async def run_interactive_assistant(
             )
             response = result.output
     except ModelAPIError:
-        if not any(item["id"].startswith("S") for item in deps.ledger.citations):
+        fallback = await _deadline_fallback(deps, original_message)
+        if fallback is None and not any(
+            item["id"].startswith("S") for item in deps.ledger.citations
+        ):
             raise
         incomplete = True
         limitation = "model_unavailable"
-        response = _budget_limited_response(deps.ledger, limitation)
+        response = fallback or _budget_limited_response(deps.ledger, limitation)
     except (UsageLimitExceeded, TimeoutError, UnexpectedModelBehavior) as exc:
         incomplete = True
         limitation = ("usage_limit" if isinstance(exc, UsageLimitExceeded) else
                       "timeout" if isinstance(exc, TimeoutError) else "output_validation")
-        response = _budget_limited_response(deps.ledger, limitation)
+        # Validation/usage death on a deadline question still owes the
+        # exact list, not excerpts (the wave-2 0/14 mechanism).
+        fallback = await _deadline_fallback(
+            deps, original_message, reason="validation",
+        )
+        response = fallback or _budget_limited_response(deps.ledger, limitation)
     finally:
         from app.services.usage_accounting import record_usage
 
