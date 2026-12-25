@@ -78,7 +78,12 @@ def escalation_entries(
             except ValueError:
                 due_at = None
             if due_at is not None and due_date is None:
-                due_date = due_at.date()
+                # Deadline-local date, never UTC's (late-evening deadlines).
+                try:
+                    zone = ZoneInfo(str(preview.get("timezone") or "UTC"))
+                except Exception:
+                    zone = ZoneInfo("UTC")
+                due_date = due_at.replace(tzinfo=UTC).astimezone(zone).date()
         if due_date is None:
             continue
         # Precise deadlines escalate on the clock; date-only ones on the

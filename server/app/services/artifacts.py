@@ -931,7 +931,14 @@ async def record_extraction_quality(
                 input_version=attachment.processing_version,
                 priority="high" if quality == "unusable" else "normal",
             )
-        elif capture is not None:
+        elif capture is not None and quality in {"unreviewed", "text_layer"} and any(
+            len(content.strip()) >= 12
+            for content, content_type, _ in blocks
+            if content_type not in {"ocr_status", "transcription_status"}
+        ):
+            # Only a genuinely usable read clears an earlier failure item.
+            # An empty/not-applicable pass completing is not success — that
+            # auto-resolved the blurry-board item in the lived sim.
             await resolve_capture_failure(
                 session, capture_id, resolved_by="successful_processing",
             )

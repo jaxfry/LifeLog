@@ -96,6 +96,25 @@ def _safe_zone(name: str | None) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
+def commitment_local_due_date(commitment: Commitment) -> str | None:
+    """Deadline-local calendar date, consistent across display/brief/reminder.
+
+    Exact deadlines store ``due_local_date`` (the wall date as stated,
+    e.g. Jan 15 for 23:59-08:00); date-only deadlines store ``due_date``.
+    Legacy exact rows fall back to converting the instant into the
+    deadline timezone — never the UTC date.
+    """
+    data = commitment.data or {}
+    if data.get("due_local_date"):
+        return str(data["due_local_date"])
+    if data.get("due_date"):
+        return str(data["due_date"])
+    if commitment.due_at is not None:
+        zone = _safe_zone(data.get("deadline_timezone"))
+        return commitment.due_at.replace(tzinfo=UTC).astimezone(zone).date().isoformat()
+    return None
+
+
 def reminder_time(commitment: Commitment) -> datetime | None:
     """Apply explicit reminder timing or base reminder policy while respecting availability."""
     data = commitment.data or {}
@@ -132,8 +151,15 @@ def reminder_time(commitment: Commitment) -> datetime | None:
             and 0 <= local_hour <= 23
         ):
             tz = _safe_zone(data.get("deadline_timezone"))
-            due_local = commitment.due_at.replace(tzinfo=UTC).astimezone(tz)
-            target_day = due_local.date() - timedelta(days=lead_days)
+            # Target the deadline-local day as stated, not the UTC date
+            # and not a zone-converted date that can shift late-evening
+            # deadlines (Jan 15 23:59-08:00) to Jan 16.
+            stated = commitment_local_due_date(commitment)
+            due_day = (
+                date.fromisoformat(stated) if stated
+                else commitment.due_at.replace(tzinfo=UTC).astimezone(tz).date()
+            )
+            target_day = due_day - timedelta(days=lead_days)
             candidate = datetime.combine(target_day, time(local_hour), tz).astimezone(UTC).replace(tzinfo=None)
             scheduled = min(candidate, commitment.due_at)
         elif isinstance(lead_minutes, int) and lead_minutes >= 0:
@@ -165,7 +191,11 @@ async def record_schedule_change(
         "source": "source_update" if origin == "source" else "explicit_edit",
     })
     commitment.data = {**commitment.data, "due_history": history,
-                       "user_confirmed": origin == "user",
+                       # A source-reported move must not revoke the user's
+                       # earlier confirmation (that also suppressed the new
+                       # reminder and left the stale one pending in-sim).
+                       "user_confirmed": origin == "user" or bool(
+                           (commitment.data or {}).get("user_confirmed")),
                        "deadline_observed_at": (observed_at or now).isoformat()}
     session.add(commitment)
     await session.execute(update(PlanBlock).where(
@@ -316,10 +346,6 @@ async def ensure_due_reminder(
                 PlanBlock.end_at > now,
             ).values(status="cancelled", updated_at=now))
         return None
-    if data.get("auto_activated") and not (
-        data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
-    ):
-        return None
     deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
         f"date:{data['due_date']}:{data.get('deadline_timezone') or 'UTC'}"
         if data.get("due_date") else f"explicit:{data.get('reminder_at')}"
@@ -357,6 +383,15 @@ async def ensure_due_reminder(
             item.status = "cancelled"
             record_event(item, "cancelled", reason="superseded")
             session.add(item)
+    if data.get("auto_activated") and not (
+        data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
+    ):
+        # No new reminder for unconfirmed auto-tracked work — but stale
+        # reminders for a moved deadline are cancelled above regardless,
+        # so exactly one active reminder (the matching one, if any) remains
+        # and the ledger shows the superseded one cancelled.
+        await session.flush()
+        return previous if previous is not None and previous.status == "pending" else None
     if previous is not None and (previous.status == "dismissed" or (
         previous.status == "delivered" and previous.scheduled_for <= now
     )):
@@ -502,15 +537,19 @@ def _apply_user_correction(
         if correction.get("due_date"):
             record.due_at = None
             data.update(due_date=correction["due_date"], date_precision="date",
+                        due_local_date=correction["due_date"],
                         date_status="resolved", date_candidates=[correction["due_date"]])
         elif correction.get("due_at"):
             record.due_at = datetime.fromisoformat(correction["due_at"])
+            zone = _safe_zone(
+                correction.get("deadline_timezone") or data.get("deadline_timezone"))
+            local_day = record.due_at.replace(tzinfo=UTC).astimezone(zone).date().isoformat()
             data.update(due_date=None, date_precision="exact", date_status="resolved",
-                        date_candidates=[correction["due_at"][:10]])
+                        due_local_date=local_day, date_candidates=[local_day])
         else:  # explicit null clears an extracted date the user disowns
             record.due_at = None
             data.update(due_date=None, date_precision="unknown", date_status="none",
-                        date_candidates=[])
+                        due_local_date=None, date_candidates=[])
     if correction.get("deadline_timezone"):
         data["deadline_timezone"] = correction["deadline_timezone"]
     record.data = data
@@ -631,7 +670,7 @@ async def confirm_source_obligation(
     from app.core.lifecycle_lock import lock_memory
     from app.models.claims import MemoryClaim
     from app.services.context import copy_context, copy_policy, target_visible
-    from app.services.date_phrases import resolve_obligation_deadline_detailed
+    from app.services.date_phrases import local_due_date, resolve_obligation_deadline_detailed
     from app.services.note_reading import ReadingAction
     from app.services.reading_memory import _link_claim_to_commitment
 
@@ -719,6 +758,7 @@ async def confirm_source_obligation(
             elif not parsed_spec and proposal.reminder_lead_minutes is not None:
                 reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
         record.data = {**record.data, "due_date": due_date, "date_precision": precision,
+                       "due_local_date": local_due_date(resolution),
                        **resolution.as_data(),
                        "date_needs_review": bool(proposal.due_expression) and resolution.needs_review,
                        "original_due_phrase": proposal.due_expression,
@@ -768,6 +808,7 @@ async def confirm_source_obligation(
         record.due_at = due_at
         record.data = {
             **record.data, "due_date": due_date, "date_precision": precision,
+            "due_local_date": local_due_date(resolution),
             **resolution.as_data(),
             "date_needs_review": resolution.needs_review,
             "original_due_phrase": proposal.due_expression,
@@ -868,7 +909,11 @@ async def reconcile_reading_commitment(
     from app.core.lifecycle_lock import lock_memory
     from app.models.planning import WorkBreakdownItem
     from app.services.context import copy_context, copy_policy
-    from app.services.date_phrases import describe_resolution, resolve_obligation_deadline_detailed
+    from app.services.date_phrases import (
+        describe_resolution,
+        local_due_date,
+        resolve_obligation_deadline_detailed,
+    )
     from app.services.inbox import upsert_review_item
     from app.services.intake import _utcnow
     from app.services.reading_memory import _link_claim_to_commitment
@@ -953,11 +998,34 @@ async def reconcile_reading_commitment(
                            previous_due_date=record.data.get("due_date") if record else None,
                            previous_due_at=record.due_at.isoformat() if record and record.due_at else None)
 
+        # Restated obligation whose earlier occurrence is already
+        # completed (sim: "check the bulletin board on Monday" echoed
+        # Wed/Fri after Monday completion): accepting creates a NEW
+        # occurrence at the next weekday (+7d). Say so plainly, with both
+        # dates, so the accept is informed — never a silent duplicate.
+        restated_completed = None
+        if record is not None and resolved_again and changed_deadline:
+            previous_local = commitment_local_due_date(record)
+            new_local = local_due_date(resolution)
+            restated_completed = {
+                "commitment_id": str(record.id),
+                "previous_due_date": previous_local,
+                "new_due_date": new_local,
+                "completed_at": (
+                    record.completed_at.isoformat() if record.completed_at else None),
+            }
+            payload["restated_completed"] = restated_completed
         item = await upsert_review_item(
             session, user_id=capture.user_id, kind="note_actions", source_type="memory_reading",
             source_id=reading.id, capture_id=capture.id, title="Review actions from your note",
             summary="\n".join([
                 "Review these grounded proposals. Existing manually entered task details stay authoritative.",
+                *([f"This restates \"{title}\", already completed "
+                   f"(was due {restated_completed['previous_due_date']}). "
+                   f"Accepting creates a new occurrence due "
+                   f"{restated_completed['new_due_date']}; reject to keep "
+                   f"only the completed one."]
+                  if restated_completed else []),
                 *[f"- {item['action']['title']}: {item['action'].get('operation', 'track')}; "
                   f"deadline: {item['action'].get('due_expression') or 'not stated'}. "
                   f"Evidence: {item.get('quote', '')}"
@@ -1008,7 +1076,8 @@ async def reconcile_reading_commitment(
             # resolution as-is; an approved conflict/unknown update to
             # existing work keeps its current date and only adds the flag.
             record.due_at = due_at
-            data.update(due_date=due_date, date_precision=precision)
+            data.update(due_date=due_date, date_precision=precision,
+                        due_local_date=local_due_date(resolution))
         data.update(**resolution.as_data(),
                     date_needs_review=resolution.needs_review,
                     deadline_timezone=capture.timezone or "UTC",
@@ -1093,8 +1162,11 @@ async def reconcile_reading_commitment(
                                      previous_due_date=previous_due_date)
     if created or (previous_due is None and not previous_due_date):
         await apply_deadline_default(session, record, instruction_id=proposal.get("reminder_instruction_id"))
-    if (record.data.get("explicit_reminder_requested") or record.data.get("reminder_default")
+    if (changed_deadline or record.data.get("explicit_reminder_requested")
+            or record.data.get("reminder_default")
             or (not created and (not record.data.get("auto_activated") or record.data.get("user_confirmed")))):
+        # A moved deadline always re-syncs the reminder, even when no new
+        # one may be created: the stale one must be cancelled/superseded.
         await ensure_due_reminder(session, record)
     await session.flush()
     return record

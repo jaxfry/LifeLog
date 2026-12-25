@@ -329,17 +329,19 @@ async def update_commitment(
         if body.due_date is not None:
             commitment.due_at = None
             commitment.data = {**commitment.data, "due_date": body.due_date.isoformat(),
+                               "due_local_date": body.due_date.isoformat(),
                                "date_precision": "date", "user_confirmed": True,
                                "date_status": "resolved", "date_flags": [],
                                "date_candidates": [body.due_date.isoformat()],
                                "date_needs_review": False,
                                "date_reason": "date edited by user"}
         elif "due_at" not in updates:
-            commitment.data = {**commitment.data, "due_date": None, "date_precision": "unknown",
+            commitment.data = {**commitment.data, "due_date": None, "due_local_date": None,
+                               "date_precision": "unknown",
                                "date_status": "none", "date_flags": [], "date_candidates": [],
                                "date_needs_review": False, "date_reason": "date cleared by user"}
     if "due_at" in updates and body.due_date is None:
-        commitment.data = {**commitment.data, "due_date": None,
+        commitment.data = {**commitment.data, "due_date": None, "due_local_date": None,
                            "date_precision": "exact" if body.due_at else "unknown",
                            "date_status": "resolved" if body.due_at else "none",
                            "date_flags": [], "date_needs_review": False,
@@ -351,6 +353,15 @@ async def update_commitment(
         if key in {"due_at", "not_before"}:
             value = _normalize_dt(value)
         setattr(commitment, key, value)
+    if commitment.due_at is not None:
+        from zoneinfo import ZoneInfo as _ZoneInfo
+
+        try:
+            _zone = _ZoneInfo(str(commitment.data.get("deadline_timezone") or "UTC"))
+        except Exception:
+            _zone = _ZoneInfo("UTC")
+        commitment.data = {**commitment.data, "due_local_date": commitment.due_at.replace(
+            tzinfo=UTC).astimezone(_zone).date().isoformat()}
     if body.status == "completed" and commitment.completed_at is None:
         from app.services.commitments import record_outcome
 

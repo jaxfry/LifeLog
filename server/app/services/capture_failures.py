@@ -305,16 +305,92 @@ async def resolve_interpretation_failure(session: AsyncSession, scope) -> int:
     return resolved
 
 
+async def _genuine_success(
+    session: AsyncSession, capture_id: uuid.UUID, item: ReviewItem,
+) -> bool:
+    """Positive evidence the capture was actually read, not merely processed.
+
+    Sim regression (blurry board): extraction produced an empty transcript
+    and a loud failure item, then interpretation of that empty transcript
+    "completed" and resolved the item the same instant — silent in effect.
+    A processing stage finishing is not success. Success is a usable read
+    (extraction quality good), obligations actually tracked/proposed from
+    this capture, or — for text captures whose interpretation failed — the
+    preserved text itself now interpreted.
+    """
+    file_ids = list((await session.execute(select(CaptureArtifact.file_id).where(
+        CaptureArtifact.capture_id == capture_id,
+    ))).scalars().all())
+    payload_file = (item.payload or {}).get("file_id")
+    relevant = file_ids
+    if payload_file:
+        try:
+            relevant = [uuid.UUID(str(payload_file))]
+        except ValueError:
+            relevant = file_ids
+    qualities: list[str] = []
+    if relevant:
+        attachments = list((await session.execute(select(FileAttachment).where(
+            col(FileAttachment.id).in_(relevant),
+        ))).scalars().all())
+        qualities = [
+            str((attachment.ai_metadata or {}).get("extraction_quality") or "")
+            for attachment in attachments
+        ]
+    if any(quality in {"low", "unusable"} for quality in qualities):
+        # Empty/low-quality extraction never counts as a successful re-read,
+        # even if a later stage completed over its output.
+        return False
+    if any(quality in {"unreviewed", "text_layer"} for quality in qualities):
+        return True
+    commitments = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == item.user_id,
+        Commitment.status.in_(("suggested", "planned", "in_progress")),
+    ))).scalars().all())
+    for record in commitments:
+        data = record.data or {}
+        if (
+            data.get("capture_id") == str(capture_id)
+            or str(capture_id) in [str(value) for value in data.get("capture_ids") or []]
+            or (file_ids and record.source_file_id in file_ids)
+        ):
+            return True
+    proposed = (await session.execute(select(ReviewItem.id).where(
+        ReviewItem.user_id == item.user_id,
+        ReviewItem.capture_id == capture_id,
+        ReviewItem.kind.in_(("source_obligation", "memory_proposal", "note_actions")),
+        ReviewItem.status == "pending",
+    ).limit(1))).scalars().first()
+    if proposed is not None:
+        return True
+    reason = (item.payload or {}).get("reason")
+    if reason in {"interpretation_failed", "enrichment_unavailable", "stuck"}:
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and (capture.text_content or "").strip():
+            return True
+    return False
+
+
 async def resolve_capture_failure(
     session: AsyncSession, capture_id: uuid.UUID, *, resolved_by: str,
 ) -> bool:
-    """Successful processing (or manual entry) clears the loud item."""
+    """Successful processing (or manual entry) clears the loud item.
+
+    ``successful_processing`` is gated on genuine evidence of a read (see
+    ``_genuine_success``): the item stays pending until the user retries,
+    types obligations in, dismisses it, or a re-read actually succeeds.
+    User-driven resolutions (manual entry, retry, dismiss) are not gated.
+    """
     item = (await session.execute(select(ReviewItem).where(
         ReviewItem.source_type == FAILURE_SOURCE_TYPE,
         ReviewItem.source_id == capture_id,
         ReviewItem.status == "pending",
     ))).scalars().first()
     if item is None:
+        return False
+    if resolved_by == "successful_processing" and not await _genuine_success(
+        session, capture_id, item,
+    ):
         return False
     item.status = "accepted"
     item.decided_at = _now()
