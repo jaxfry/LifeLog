@@ -453,7 +453,10 @@ async def compile_context_brief(
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
     for item in commitment_rows:
-        if matches_suppression(item.title, patterns):
+        if (matches_suppression(item.title, patterns)
+                or matches_suppression(item.description, patterns)
+                or matches_suppression(
+                    str((item.data or {}).get("original_due_phrase") or ""), patterns)):
             continue
         if ("commitment", item.id) not in visible_commitments:
             continue
@@ -758,7 +761,41 @@ async def compile_context_brief(
             return (row.source_type, row.source_id)
         return None
 
-    anchors = [anchor for row in pending_rows if (anchor := _anchor(row)) is not None]
+    # Missed-reminder catch-ups anchor on their notification's commitment,
+    # so a Personal missed reminder never counts (even as a number) for a
+    # School grant, whatever tag the item carries.
+    missed_notice_ids = [row.source_id for row in pending_rows
+                         if row.source_type == "missed_reminder"]
+    missed_commitment: dict[uuid.UUID, uuid.UUID | None] = {}
+    if missed_notice_ids:
+        from app.models.files import Notification as _Notice
+
+        for notice_id, commitment_id in (await session.execute(
+            select(_Notice.id, _Notice.commitment_id).where(
+                _Notice.owner_user_id == owner, col(_Notice.id).in_(missed_notice_ids))
+        )).all():
+            missed_commitment[notice_id] = commitment_id
+
+    def _resolved_anchor(row: Any) -> tuple[str, uuid.UUID] | None:
+        if row.source_type == "missed_reminder":
+            commitment_id = missed_commitment.get(row.source_id)
+            return ("commitment", commitment_id) if commitment_id else None
+        return _anchor(row)
+
+    anchors = [anchor for row in pending_rows
+               if (anchor := _resolved_anchor(row)) is not None]
+    # Areas each anchor is actually linked to: a life_area_id tag on the
+    # item is scope evidence only when the anchor is unlinked; it must
+    # never override links that place the anchor in other areas only.
+    anchor_links: dict[tuple[str, uuid.UUID], set[uuid.UUID]] = {}
+    if anchors and areas is not None:
+        from app.models.context import ContextLink as _Link
+
+        for link_type, link_target, link_area in (await session.execute(
+            select(_Link.target_type, _Link.target_id, _Link.life_area_id).where(
+                col(_Link.target_id).in_([a[1] for a in anchors]))
+        )).all():
+            anchor_links.setdefault((link_type, link_target), set()).add(link_area)
     visible_anchors = await visible_targets(
         session, user_id=owner, targets=anchors, area_ids=areas,
     )
@@ -770,15 +807,21 @@ async def compile_context_brief(
     for row in pending_rows:
         if matches_suppression(row.title, patterns):
             continue
-        anchor = _anchor(row)
+        anchor = _resolved_anchor(row)
         tagged_in_scope = areas is not None and row.life_area_id in areas
         if anchor is not None and anchor[0] == "capture":
             # Capture linkage is the scope evidence for capture-derived items.
             in_scope = anchor in visible_anchors
         elif anchor is not None and tagged_in_scope:
-            # The area tag is scope evidence, but a restriction on the
-            # source record always overrides the tag.
-            in_scope = anchor not in blocked_anchors
+            # The area tag is scope evidence only for an unlinked anchor;
+            # a restriction, or links placing the anchor solely in other
+            # areas, always override the tag.
+            linked_areas = anchor_links.get(anchor, set())
+            in_scope = anchor not in blocked_anchors and (
+                anchor in visible_anchors
+                or not linked_areas
+                or bool(linked_areas & set(areas or []))
+            )
         elif anchor is not None:
             in_scope = anchor in visible_anchors
         elif areas is None:
@@ -847,8 +890,11 @@ async def compile_context_brief(
     )
     sync_state = await client_sync_state(session, grant.owner_user_id)
     reminder_sync = {
-        "last_phone_sync_at": sync_state["last_phone_sync_at"],
-        "last_schedule_fetch_at": sync_state["last_schedule_fetch_at"],
+        # Phone sync/fetch times are whole-device activity metadata; a
+        # scoped grant gets its scoped counts, not the owner's device clock.
+        "last_phone_sync_at": sync_state["last_phone_sync_at"] if areas is None else None,
+        "last_schedule_fetch_at": (
+            sync_state["last_schedule_fetch_at"] if areas is None else None),
         "awaiting_phone_sync_count": awaiting_sync,
         "missed_count": missed_count,
     }
@@ -1249,6 +1295,11 @@ async def _call_tool(
     if name == "lifelog_propose_action":
         summary = str(arguments.get("summary") or "").strip()
         action_type = str(arguments.get("action_type") or "").strip()
+        if action_type not in {
+            "create_commitment", "set_reminder", "reschedule_commitment",
+            "save_user_context", "cancel_commitment",
+        }:
+            return {"error": "Unsupported action_type."}, True
         action = dict(arguments.get("action") or {})
         if not summary or not action_type:
             return {"error": "summary and action_type are required."}, True
@@ -1391,7 +1442,8 @@ async def handle_mcp_rpc(
             if err:
                 return fail(-32603, err)
             md = await render_life_markdown(
-                session, grant.owner_user_id, area_ids=areas, enforce_policy=True
+                session, grant.owner_user_id, area_ids=areas, enforce_policy=True,
+                apply_suppressions=True,
             )
             await record_grant_usage(session, grant)
             return ok({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": md}]})

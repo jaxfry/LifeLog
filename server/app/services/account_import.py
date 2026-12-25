@@ -35,7 +35,7 @@ from app.models.auth import User
 from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
-from app.models.context import ContextLink, LifeArea
+from app.models.context import ContextLink, LifeArea, MemoryPolicy
 from app.models.files import Commitment, FileAttachment
 from app.models.planning import WorkBreakdownItem
 from app.services.audit import record_audit
@@ -79,14 +79,32 @@ def _read_archive(content: bytes) -> dict[str, bytes]:
     if sum(info.file_size for info in infos) > MAX_UNCOMPRESSED_BYTES:
         raise ImportRejected("Archive uncompressed size exceeds the 1 GiB restore limit")
     payloads: dict[str, bytes] = {}
+    total_read = 0
     for info in infos:
         name = info.filename
         path = PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts or "\\" in name:
+        if path.is_absolute() or ".." in path.parts or "\\" in name or "\x00" in name:
             raise ImportRejected(f"Unsafe archive entry: {name!r}")
         if info.is_dir():
             continue
-        payloads[name] = archive.read(info)
+        # Symlinks/devices/fifos are never legitimate export entries; the
+        # restore writes only content-addressed regular files.
+        mode_type = (info.external_attr >> 16) & 0o170000
+        if mode_type not in (0, 0o100000):
+            raise ImportRejected(f"Unsafe archive entry type: {name!r}")
+        if name in payloads:
+            raise ImportRejected(f"Duplicate archive entry: {name!r}")
+        # Stream with an actual-bytes cap: header file_size can lie, and a
+        # decompression bomb must not materialize in memory first.
+        chunks: list[bytes] = []
+        with archive.open(info) as handle:
+            while chunk := handle.read(1024 * 1024):
+                total_read += len(chunk)
+                if total_read > MAX_UNCOMPRESSED_BYTES:
+                    raise ImportRejected(
+                        "Archive uncompressed size exceeds the 1 GiB restore limit")
+                chunks.append(chunk)
+        payloads[name] = b"".join(chunks)
     manifest_raw = payloads.get("manifest.json")
     if manifest_raw is None:
         raise ImportRejected("Archive has no manifest.json; not a LifeLog export")
@@ -94,9 +112,20 @@ def _read_archive(content: bytes) -> dict[str, bytes]:
         manifest = json.loads(manifest_raw)
     except json.JSONDecodeError as exc:
         raise ImportRejected("manifest.json is not valid JSON") from exc
-    if manifest.get("format") != "lifelog-account-export-v1":
-        raise ImportRejected(f"Unsupported export format: {manifest.get('format')!r}")
-    for name, meta in (manifest.get("files") or {}).items():
+    if not isinstance(manifest, dict) or manifest.get("format") != "lifelog-account-export-v1":
+        raise ImportRejected("Unsupported export format")
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        raise ImportRejected("manifest.json has no file checksum table")
+    # Every payload must be listed (and vice versa): an unlisted payload
+    # would bypass checksum verification entirely.
+    listed = set(manifest_files)
+    present = set(payloads) - {"manifest.json"}
+    if listed != present:
+        raise ImportRejected(
+            "Archive contents do not match the manifest "
+            f"(unlisted: {sorted(present - listed)}, missing: {sorted(listed - present)})")
+    for name, meta in manifest_files.items():
         data = payloads.get(name)
         if data is None:
             raise ImportRejected(f"Archive is missing {name} listed in the manifest")
@@ -126,6 +155,29 @@ def _remap(value: Any, id_map: dict[str, str]) -> Any:
     return value
 
 
+_REF_LIST_KEYS = {"capture_ids", "excluded_capture_ids", "depends_on_commitment_ids"}
+_REF_KEYS = {"capture_id", "commitment_id", "possible_duplicate_of", "evidence_span_id"}
+
+
+def _scrub_foreign_refs(data: dict, id_map: dict[str, str]) -> dict:
+    """Drop id references that were not remapped from this archive.
+
+    A crafted (or another account's) export must not plant references to
+    rows outside the restore — e.g. a commitment whose capture_ids point
+    at a private capture id would leak that id as its brief source_ref.
+    """
+    restored = set(id_map.values())
+    cleaned = dict(data)
+    for key in _REF_LIST_KEYS:
+        if isinstance(cleaned.get(key), list):
+            cleaned[key] = [v for v in cleaned[key] if str(v) in restored]
+    for key in _REF_KEYS:
+        value = cleaned.get(key)
+        if value is not None and str(value) not in restored:
+            cleaned.pop(key, None)
+    return cleaned
+
+
 async def _assert_fresh(session: AsyncSession, user: User) -> None:
     checks = [
         (Capture, Capture.user_id),
@@ -135,6 +187,7 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (UserContext, UserContext.owner_user_id),
         (Conversation, Conversation.owner_user_id),
         (SuppressedTopic, SuppressedTopic.owner_user_id),
+        (MemoryPolicy, MemoryPolicy.user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(
@@ -162,6 +215,21 @@ async def import_account_export(
     conversations_payload = _json(payloads, "conversations.json", [])
     grants_payload = _json(payloads, "connected_clients.json", [])
     suppressions_payload = _json(payloads, "suppressions.json", [])
+    links_payload = _json(payloads, "context_links.json", [])
+    policies_payload = _json(payloads, "memory_policies.json", [])
+    for label, value, kind in (
+        ("life_areas.json", areas_payload, list),
+        ("captures/index.json", captures_payload, list),
+        ("commitments.json", commitments_payload, dict),
+        ("memories.json", claims_payload, dict),
+        ("about_me.json", about_payload, list),
+        ("conversations.json", conversations_payload, list),
+        ("suppressions.json", suppressions_payload, list),
+        ("context_links.json", links_payload, list),
+        ("memory_policies.json", policies_payload, list),
+    ):
+        if not isinstance(value, kind):
+            raise ImportRejected(f"{label} has the wrong shape")
     files_payload = _json(payloads, "files.json", None)
     if files_payload is None:  # pre-restore export: originals without linkage
         files_payload = [
@@ -196,7 +264,11 @@ async def import_account_export(
             captured_at=_dt(row.get("captured_at")) or datetime.now(UTC).replace(tzinfo=None),
             timezone=row.get("timezone"), intent=row.get("intent"),
             text_content=row.get("text_content"),
-            context_hints=_remap(row.get("context_hints") or {}, id_map),
+            context_hints={
+                key: value for key, value in
+                _remap(row.get("context_hints") or {}, id_map).items()
+                if key != "grant_id"  # grants are never restored or referenced
+            },
             privacy=row.get("privacy") or {},
             classification=row.get("classification") or {},
             status=status,
@@ -266,7 +338,7 @@ async def import_account_export(
             completed_at=_dt(row.get("completed_at")),
             confidence=row.get("confidence"), mapping_key=row.get("mapping_key"),
             source_file_id=file_ids.get(str(row.get("source_file_id"))),
-            data=_remap(row.get("data") or {}, id_map),
+            data=_scrub_foreign_refs(_remap(row.get("data") or {}, id_map), id_map),
         )
         if _dt(row.get("created_at")):
             commitment.created_at = _dt(row["created_at"])  # type: ignore[assignment]
@@ -294,14 +366,32 @@ async def import_account_export(
         await session.flush()
         step_ids[str(row["id"])] = step.id
         id_map[str(row["id"])] = str(step.id)
+    step_commitment = {
+        str(row.get("id")): str(row.get("commitment_id")) for row in steps}
+    parent_of: dict[str, str] = {}
     for row in steps:
-        parent = step_ids.get(str(row.get("parent_id")))
-        child = step_ids.get(str(row.get("id")))
-        if parent and child:
-            item = await session.get(WorkBreakdownItem, child)
-            if item is not None:
-                item.parent_id = parent
-                session.add(item)
+        parent_raw, child_raw = row.get("parent_id"), row.get("id")
+        if parent_raw is None:
+            continue
+        if str(parent_raw) not in step_ids or str(child_raw) not in step_ids:
+            skipped.append("step parent not in archive")
+            continue
+        if step_commitment.get(str(parent_raw)) != step_commitment.get(str(child_raw)):
+            raise ImportRejected("Step parent belongs to a different commitment")
+        parent_of[str(child_raw)] = str(parent_raw)
+    for start in parent_of:  # cycle check (incl. self-parent)
+        seen: set[str] = set()
+        node: str | None = start
+        while node is not None:
+            if node in seen:
+                raise ImportRejected("Step parent chain contains a cycle")
+            seen.add(node)
+            node = parent_of.get(node)
+    for child_raw, parent_raw in parent_of.items():
+        item = await session.get(WorkBreakdownItem, step_ids[child_raw])
+        if item is not None:
+            item.parent_id = step_ids[parent_raw]
+            session.add(item)
 
     restored_claims = 0
     seen_derivations: set[str] = set()
@@ -333,7 +423,7 @@ async def import_account_export(
             derivation_key=derivation,
             canonical_target_type=row.get("canonical_target_type") if canonical_id else None,
             canonical_target_id=canonical_id,
-            data=_remap(row.get("data") or {}, id_map),
+            data=_scrub_foreign_refs(_remap(row.get("data") or {}, id_map), id_map),
             learned_at=_dt(row.get("learned_at")) or datetime.now(UTC).replace(tzinfo=None),
         )
         session.add(claim)
@@ -351,7 +441,8 @@ async def import_account_export(
             owner_user_id=user.id, kind=row["kind"], key=row["key"],
             content=row["content"], revision=int(row.get("revision") or 1),
             is_current=bool(row.get("is_current", True)),
-            visibility=row.get("visibility") or "global",
+            visibility=(row.get("visibility")
+                        if row.get("visibility") in {"global", "private"} else "private"),
             area_id=uuid.UUID(id_map[str(row["area_id"])]) if row.get("area_id") in id_map else None,
             source_capture_id=source_capture,
             observed_at=_dt(row.get("observed_at")) or datetime.now(UTC).replace(tzinfo=None),
@@ -363,7 +454,8 @@ async def import_account_export(
     for row in conversations_payload:
         conversation = Conversation(
             owner_user_id=user.id, timezone=row.get("timezone") or "UTC",
-            memory_mode=row.get("memory_mode") or "contribute",
+            memory_mode=(row.get("memory_mode")
+                         if row.get("memory_mode") in {"contribute", "private"} else "private"),
             area_id=uuid.UUID(id_map[str(row["area_id"])]) if row.get("area_id") in id_map else None,
         )
         session.add(conversation)
@@ -384,7 +476,9 @@ async def import_account_export(
     seen_patterns: set[str] = set()
     for row in suppressions_payload:
         pattern = " ".join(str(row.get("pattern") or "").split())[:200]
-        if len(pattern) < 2 or pattern in seen_patterns:
+        from app.services.brief_quality import folded_pattern_length
+
+        if folded_pattern_length(pattern) < 2 or pattern in seen_patterns:
             continue
         seen_patterns.add(pattern)
         topic = SuppressedTopic(
@@ -395,6 +489,60 @@ async def import_account_export(
             topic.created_at = _dt(row["created_at"])  # type: ignore[assignment]
         session.add(topic)
         restored_suppressions += 1
+
+    # Life-Area links + privacy policies: without these a restored
+    # private/selected commitment would silently become whole-life global.
+    restored_links = 0
+    existing_links = {
+        (str(link.life_area_id), link.target_type, str(link.target_id))
+        for link in (await session.execute(
+            select(ContextLink).join(
+                LifeArea, LifeArea.id == ContextLink.life_area_id)
+            .where(LifeArea.user_id == user.id))).scalars()
+    }
+    for row in links_payload:
+        area_id = id_map.get(str(row.get("life_area_id")))
+        target_id = id_map.get(str(row.get("target_id")))
+        target_type = str(row.get("target_type") or "")
+        if not area_id or not target_id or target_type not in {
+            "capture", "commitment", "memory_claim", "file_attachment",
+            "entity", "event",
+        }:
+            continue
+        key = (area_id, target_type, target_id)
+        if key in existing_links:
+            continue
+        existing_links.add(key)
+        session.add(ContextLink(
+            life_area_id=uuid.UUID(area_id), target_type=target_type,
+            target_id=uuid.UUID(target_id), source="import",
+            role=str(row.get("role") or "relevant")[:50],
+        ))
+        restored_links += 1
+
+    restored_policies = 0
+    for row in policies_payload:
+        target_id = id_map.get(str(row.get("target_id")))
+        target_type = str(row.get("target_type") or "")
+        visibility = row.get("visibility")
+        if not target_id or visibility not in {"global", "selected_areas", "private"}:
+            continue
+        if target_type not in {
+            "capture", "commitment", "memory_claim", "file_attachment",
+            "entity", "event", "evidence_document", "evidence_span",
+        }:
+            continue
+        allowed = [id_map[str(a)] for a in (row.get("allowed_area_ids") or [])
+                   if str(a) in id_map]
+        session.add(MemoryPolicy(
+            user_id=user.id, target_type=target_type,
+            target_id=uuid.UUID(target_id), visibility=visibility,
+            allowed_area_ids=allowed,
+            sensitivity=(str(row["sensitivity"])[:50]
+                         if row.get("sensitivity") else None),
+            reason=(str(row["reason"])[:500] if row.get("reason") else None),
+        ))
+        restored_policies += 1
 
     await session.flush()
 
@@ -417,6 +565,8 @@ async def import_account_export(
         "about_me": restored_about,
         "conversations": restored_conversations,
         "suppressions": restored_suppressions,
+        "context_links": restored_links,
+        "memory_policies": restored_policies,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,

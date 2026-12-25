@@ -347,7 +347,8 @@ async def test_accepted_obligation_date_can_be_edited_and_undone_without_deletin
 async def test_bulk_accept_isolates_per_item_failures(
     session: AsyncSession, async_client: AsyncClient, mock_user: User,
 ) -> None:
-    # Two existing planned tasks with the extracted title make confirm fail;
+    # Two existing planned tasks with the extracted title make the match
+    # ambiguous: bulk must skip it up front (never attempt-and-fail), and
     # the neighbouring confident item must still be accepted.
     for _ in range(2):
         session.add(Commitment(owner_user_id=mock_user.id, title="Physics problem set 7",
@@ -362,7 +363,9 @@ async def test_bulk_accept_isolates_per_item_failures(
     assert response.status_code == 200, response.text
     body = response.json()
     assert [row["item_id"] for row in body["accepted"]] == [str(good.id)]
-    assert [row["item_id"] for row in body["failed"]] == [str(blocked.id)]
+    assert body["failed"] == []
+    assert [(row["item_id"], row["reasons"]) for row in body["skipped"]] == [
+        (str(blocked.id), ["ambiguous_match"])]
     pending = {row["id"] for row in (await async_client.get("/api/v1/inbox")).json()}
     assert pending == {str(blocked.id)}
 

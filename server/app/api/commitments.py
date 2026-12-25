@@ -771,6 +771,10 @@ async def _ack_synced(
     """Client scheduled this alert locally: the phone provably has it now."""
     from app.services.reminder_reliability import record_client_sync, record_event, synced_at
 
+    if notification.status in {"cancelled", "dismissed", "failed"}:
+        # Acking a dead reminder must not record a phone sync that never
+        # happened (it would falsify last_phone_sync_at in the brief).
+        raise HTTPException(status_code=409, detail="Reminder is no longer active")
     if notification.status == "pending":
         notification.status = "delivered"
         notification.delivered_at = _utcnow()
@@ -828,6 +832,8 @@ async def mark_notification_fired(
     if notification.status in {"cancelled", "dismissed"}:
         raise HTTPException(status_code=409, detail="Reminder is no longer active")
     fired_at = _normalize_dt(body.fired_at) if body and body.fired_at else _utcnow()
+    if fired_at > _utcnow() + timedelta(minutes=5):
+        raise HTTPException(status_code=422, detail="fired_at is in the future")
     if notification.status == "pending":
         notification.status = "delivered"
         notification.delivered_at = notification.delivered_at or fired_at

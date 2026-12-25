@@ -241,7 +241,12 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     if not (claim.data or {}).get("grounding_exact"):
         blockers.append("ungrounded")
     confidence = preview["confidence"]
-    if confidence is not None and confidence < CONFIDENT_CONFIDENCE_THRESHOLD:
+    if confidence is None:
+        # Unknown confidence is not confident: bulk accept must not treat a
+        # missing score as a passing one. Single accept stays available.
+        flags.append("low_confidence")
+        blockers.append("missing_confidence")
+    elif confidence < CONFIDENT_CONFIDENCE_THRESHOLD:
         flags.append("low_confidence")
         blockers.append("low_confidence")
     preview["flags"] = list(dict.fromkeys(flags))
@@ -343,6 +348,9 @@ async def obligation_previews(
                 preview["flags"] = list(dict.fromkeys([*preview["flags"], "moved_deadline"]))
         elif match["match"] == "ambiguous_exact":
             preview["flags"] = list(dict.fromkeys([*preview["flags"], "ambiguous_match"]))
+            preview["blockers"] = list(dict.fromkeys(
+                [*preview["blockers"], "ambiguous_match"]))
+            preview["confident"] = False
         else:
             preview["flags"] = list(dict.fromkeys([*preview["flags"], "possible_duplicate"]))
             preview["blockers"] = list(dict.fromkeys(
@@ -514,20 +522,45 @@ async def bulk_accept_confident(
             plan.append({"item_id": item_id, "reasons": ["not_pending"]})
         else:
             preview = previews.get(item_id) or {}
+            moved = preview.get("moved_deadline") or {}
             plan.append({
                 "item_id": item_id,
                 "reasons": [] if preview.get("confident") else list(preview.get("blockers") or ["not_confident"]),
                 "title": preview.get("title"), "due_date": preview.get("due_date"),
                 "due_at": preview.get("due_at"),
+                "moved_commitment_id": (
+                    moved.get("commitment_id") if moved.get("match") == "confident" else None),
             })
     accepted: list[dict] = []
     skipped: list[dict] = []
     failed: list[dict] = []
+    merged_into: set[str] = set()
     for entry in plan:
         item_id = entry["item_id"]
         if entry["reasons"]:
             skipped.append({"item_id": str(item_id), "reasons": entry["reasons"]})
             continue
+        # Recheck against current state: an earlier accept in this same
+        # bulk run may have created (or moved) the commitment this item
+        # would now merge into — a merge the preview never showed. That
+        # is a possible duplicate for the user to decide, not a bulk merge.
+        current_item = await session.get(ReviewItem, item_id)
+        if current_item is not None and current_item.status == "pending":
+            fresh = (await obligation_previews(session, [current_item])).get(item_id) or {}
+            fresh_moved = fresh.get("moved_deadline") or {}
+            fresh_target = (
+                fresh_moved.get("commitment_id")
+                if fresh_moved.get("match") == "confident" else None)
+            if not fresh.get("confident"):
+                skipped.append({"item_id": str(item_id),
+                                "reasons": list(fresh.get("blockers") or ["not_confident"])})
+                continue
+            if fresh_target and (
+                fresh_target != entry.get("moved_commitment_id")
+                or fresh_target in merged_into
+            ):
+                skipped.append({"item_id": str(item_id), "reasons": ["possible_duplicate"]})
+                continue
         try:
             async with session.begin_nested():
                 item = await session.get(ReviewItem, item_id)
@@ -535,6 +568,10 @@ async def bulk_accept_confident(
                     raise ValueError("Review item is no longer pending")
                 await decide_review_item(session, item, "accept", {})
                 commitment_id = (item.payload or {}).get("commitment_id")
+            if entry.get("moved_commitment_id"):
+                merged_into.add(str(entry["moved_commitment_id"]))
+            elif commitment_id:
+                merged_into.add(str(commitment_id))
             accepted.append({
                 "item_id": str(item_id), "commitment_id": commitment_id,
                 "title": entry.get("title"), "due_date": entry.get("due_date"),

@@ -22,6 +22,7 @@ testable without sleeping or mocking clocks.
 import re
 import uuid
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -148,8 +149,14 @@ def _entry_bucket(entry: dict[str, Any], today: date | None) -> str:
 # ------------------------------------------------------------- lemons guard
 
 
+@lru_cache(maxsize=512)
 def _fold(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.casefold(), flags=re.UNICODE))
+
+
+def folded_pattern_length(pattern: str) -> int:
+    """Length of the matchable (alphanumeric) form of a suppression pattern."""
+    return len(_fold(pattern).replace(" ", ""))
 
 
 def matches_suppression(text: str | None, patterns: list[str]) -> bool:
@@ -157,7 +164,8 @@ def matches_suppression(text: str | None, patterns: list[str]) -> bool:
     if not text or not patterns:
         return False
     folded = _fold(text)
-    return any(_fold(pattern) and _fold(pattern) in folded for pattern in patterns)
+    return any((fp := _fold(pattern)) and len(fp.replace(' ', '')) >= 2 and fp in folded
+               for pattern in patterns)
 
 
 async def load_suppression_patterns(
@@ -172,7 +180,10 @@ async def load_suppression_patterns(
             )
         )
     ).scalars()
-    return [str(pattern) for pattern in rows if str(pattern).strip()]
+    # Legacy/imported rows whose matchable form is <2 chars (e.g. "!!" or
+    # "(a+)+$" folding to "a") must never hide everything.
+    return [str(pattern) for pattern in rows
+            if folded_pattern_length(str(pattern)) >= 2]
 
 
 async def decided_obligation_claim_ids(
