@@ -97,6 +97,10 @@ class ReadingAction(BaseModel):
     intent: Literal["obligation", "possibility", "completed", "context"]
     operation: Literal["track", "finished", "submitted", "delivered", "paid"] = "track"
     due_expression: str | None = Field(default=None, max_length=200)
+    # Optional expansion of due_expression ("Jan 8" -> "January 8"). Never
+    # evidence: the verbatim due_expression/deadline_quote stay authoritative
+    # and the server rejects a normalization that adds information.
+    due_expression_normalized: str | None = Field(default=None, max_length=200)
     reminder_quote: str | None = Field(default=None, max_length=4000)
     reminder_instruction_id: str | None = Field(default=None, max_length=36)
     reminder_lead_days: int | None = Field(default=None, ge=0, le=60)
@@ -297,6 +301,8 @@ def _system_prompt() -> str:
         "For delivery, set fulfillment_action and an exact fulfillment_quote, keeping preparation "
         "and submission separate. For a deadline use the stated time words and deadline_quote "
         "from the chunk even if they precede the obligation. Never infer a missing clock time. "
+        "Copy due_expression verbatim (abbreviations like 'Fri Jan 8' are fine); you may also "
+        "set due_expression_normalized expanding abbreviations only, adding no new information. "
         "You may give an action a short context label (for example school or work) only when evident "
         "from the whole note. Do not invent courses or external identifiers. "
         "For an explicit user report of finishing or submitting already tracked work, use "

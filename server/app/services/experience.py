@@ -309,7 +309,10 @@ async def read_thread(
                                     target_id=record.id, area_id=area):
                 work.append({"id": str(record.id), "title": record.title, "status": record.status,
                              "due_at": record.due_at, "due_date": record.data.get("due_date"),
-                             "date_precision": record.data.get("date_precision")})
+                             "date_precision": record.data.get("date_precision"),
+                             "date_status": record.data.get("date_status"),
+                             "date_flags": record.data.get("date_flags", []),
+                             "date_candidates": record.data.get("date_candidates", [])})
     understanding = []
     if kind == "entity":
         from app.models.intelligence import MemorySummary

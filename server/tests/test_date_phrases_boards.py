@@ -203,3 +203,52 @@ def test_sept_abbreviation_with_future_anchor() -> None:
     )
     assert result.due_date == "2026-09-03"
     assert result.status == "resolved"
+
+
+@pytest.mark.unit
+def test_inbox_description_lines_name_uncertainty() -> None:
+    from app.services.date_phrases import describe_resolution
+
+    assert describe_resolution(resolve("Fri Jan 8"), "Fri Jan 8") == (
+        'Due 2027-01-08 (from "Fri Jan 8").'
+    )
+    assert "already past" in describe_resolution(resolve("Dec 18"), "Dec 18")
+    ambiguous = describe_resolution(resolve("1/9"), "1/9")
+    assert "2027-01-09" in ambiguous and "2026-09-01" in ambiguous
+    conflict = describe_resolution(resolve("Mon Jan 8"), "Mon Jan 8")
+    assert "2027-01-08" in conflict and "2027-01-11" in conflict
+    assert "Needs review" in describe_resolution(resolve("sometime soon"), "sometime soon")
+
+
+@pytest.mark.unit
+def test_grounding_keeps_verbatim_and_allows_normalized_expansion() -> None:
+    """The anti-hallucination guard still requires verbatim evidence, but a
+    normalized expansion alongside it no longer kills the action."""
+    from app.services.note_reading import ReadingAction, ReadingObservation, _grounded_observation
+
+    text = "Physics problem set 7 due Fri Jan 8"
+    observation = ReadingObservation(
+        kind="obligation",
+        statement=text,
+        quote=text,
+        confidence=0.9,
+        action=ReadingAction(
+            title="Physics problem set 7",
+            intent="obligation",
+            due_expression="Fri Jan 8",
+            due_expression_normalized="Friday, January 8",
+            deadline_quote=text,
+        ),
+    )
+    grounded = _grounded_observation(text, observation, {})
+    assert grounded is not None
+    assert grounded["action"]["due_expression"] == "Fri Jan 8"
+    assert grounded["action"]["due_expression_normalized"] == "Friday, January 8"
+    assert grounded["action_grounding_rejected"] is False
+
+    # A non-verbatim due_expression is still rejected outright.
+    observation.action.due_expression = "Friday, January 8"
+    grounded = _grounded_observation(text, observation, {})
+    assert grounded is not None
+    assert grounded["action"] is None
+    assert grounded["action_grounding_rejected"] is True

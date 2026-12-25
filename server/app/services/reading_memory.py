@@ -50,7 +50,7 @@ async def persist_reading_claims(
         time_expression = observation.get("time_expression")
         from app.services.date_phrases import (
             deadline_phrase_is_negated,
-            resolve_obligation_deadline,
+            resolve_obligation_deadline_detailed,
         )
 
         if time_expression and deadline_phrase_is_negated(quote, time_expression):
@@ -60,13 +60,22 @@ async def persist_reading_claims(
         if not time_expression and (observation.get("action") or {}).get("due_expression"):
             time_expression = observation["action"]["due_expression"]
         if time_expression:
-            instant, day, precision = resolve_obligation_deadline(
+            action = observation.get("action") or observation.get("proposed_action") or {}
+            resolution = resolve_obligation_deadline_detailed(
                 time_expression, observed_at=observed_at, timezone_name=timezone_name,
                 evidence_quote=quote,
+                normalized_phrase=(
+                    action.get("due_expression_normalized")
+                    if action.get("due_expression") == time_expression else None
+                ),
             )
             observation = {**observation, "time_expression": time_expression,
-                           "resolved_time": instant.isoformat() if instant else None,
-                           "resolved_date": day, "time_precision": precision}
+                           "resolved_time": resolution.due_at.isoformat() if resolution.due_at else None,
+                           "resolved_date": resolution.due_date,
+                           "time_precision": resolution.precision,
+                           "time_status": resolution.status,
+                           "time_flags": list(resolution.flags),
+                           "time_candidates": list(resolution.candidates)}
 
         claim = await _claim_for_observation(
             session,

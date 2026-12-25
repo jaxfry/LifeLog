@@ -405,7 +405,10 @@ Distinguish announcements from user intent, progress from completion, and
 completion from delivery. Separate contextual dates from the obligation's deadline.
 Only set action.due_expression when the obligation has an
 explicit deadline, and ALWAYS include action.deadline_quote verbatim containing
-those exact words. Otherwise leave both null. The same rule applies to
+those exact words. Otherwise leave both null. Copy due_expression exactly as
+written, abbreviations included ("Fri Jan 8", "1/9"); optionally set
+action.due_expression_normalized expanding abbreviations only ("Friday,
+January 8"), never adding a month, day, or year the source did not state. The same rule applies to
 fulfillment_action and fulfillment_quote. Keep uncertainty in information_gap
 with its subject, rather than discarding the obligation.
 Late evidence uses occurrence time, not arrival time. Preserve contradictory history.
@@ -1242,7 +1245,8 @@ async def _apply_proposals(
             # A malformed optional date/delivery detail must not erase an explicit
             # grounded obligation. Drop the unsupported details, never invent them.
             safe_action = observation.action.model_copy(update={
-                "due_expression": None, "deadline_quote": None,
+                "due_expression": None, "due_expression_normalized": None,
+                "deadline_quote": None,
                 "fulfillment_action": None, "fulfillment_quote": None,
             })
             grounded = _grounded_observation(span.text, observation.model_copy(update={"action": safe_action}),
@@ -1336,18 +1340,37 @@ async def _review_source_obligations(
 
     if await action_policy(session, deps.owner) == "off":
         return
+    from app.services.date_phrases import describe_resolution, resolve_obligation_deadline_detailed
+
     for claim in claims:
         action = claim.data.get("proposed_action")
         if (not action or action.get("intent") != "obligation" or action.get("operation", "track") != "track"
                 or claim.data.get("observation_kind") not in {"commitment", "open_loop", "obligation"}
                 or not claim.data.get("grounding_exact")):
             continue
+        # Show the parsed date and its uncertainty *before* accept: a wrong
+        # or ambiguous parse must be visible at the decision moment.
+        resolution = resolve_obligation_deadline_detailed(
+            action.get("due_expression"),
+            observed_at=datetime.fromisoformat(claim.data["observed_at"]),
+            timezone_name=claim.data.get("timezone") or "UTC",
+            evidence_quote=action.get("deadline_quote"),
+            normalized_phrase=action.get("due_expression_normalized"),
+        )
+        quote = claim.data.get("quote") or ""
+        summary = quote
+        if action.get("due_expression"):
+            summary = f"{quote}\n{describe_resolution(resolution, action['due_expression'])}"
         item = await upsert_review_item(session, user_id=deps.owner, kind="source_obligation",
             source_type="memory_claim", source_id=claim.id,
             title=(f"Check the photo before tracking: {action['title']}" if claim.data.get("attribution") == "local_ocr"
                    else f"Track this obligation? {action['title']}"),
-            summary=claim.data.get("quote"), consequential=True, life_area_id=deps.area, capture_id=capture_id,
-            payload={"claim_id": str(claim.id)},
+            summary=summary, consequential=True, life_area_id=deps.area, capture_id=capture_id,
+            payload={"claim_id": str(claim.id),
+                     "due_expression": action.get("due_expression"),
+                     "due_date": resolution.due_date,
+                     "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
+                     **resolution.as_data()},
             choices=[{"id": "accept", "label": "Track obligation"}, {"id": "reject", "label": "Keep as memory"}])
         await depend(session, deps.owner, "memory_claim", claim.id, "review_item", item.id)
 

@@ -11,9 +11,10 @@ from app.models.evidence import EvidenceSpan
 from app.models.files import Commitment, ContentChunk, FileAttachment, MemoryProposal, Notification
 from app.models.school import AcademicTerm, AcademicWork, CourseSection, LearningObjective
 from app.services.academic_contracts import AcademicExtraction
-from app.services.academic_dates import resolve_academic_date_phrase
+from app.services.academic_dates import resolve_academic_date_phrase_detailed
 from app.services.ai import call_llm
 from app.services.context import link_target
+from app.services.date_phrases import describe_resolution
 from app.services.grounding import align_evidence_quote
 from app.services.inbox import upsert_review_item
 from app.services.model_router import ModelRole
@@ -83,11 +84,15 @@ async def extract_academic_memory(
         phrase = candidate.original_due_phrase
         if phrase and " ".join(phrase.casefold().split()) not in " ".join(candidate.evidence_quote.casefold().split()):
             phrase = None
-        resolved_due_at, resolved_precision = resolve_academic_date_phrase(
+        resolution = resolve_academic_date_phrase_detailed(
             phrase,
             observed_at=observed_at or attachment.created_at,
             timezone_name=timezone,
         )
+        resolved_due_at = (
+            resolution.due_at if resolution.status not in {"conflict", "unknown"} else None
+        )
+        resolved_precision = resolution.precision if resolved_due_at else "unknown"
         identity = " ".join(candidate.title.casefold().split())
         matches = [(work, commitment) for work, commitment in existing_work
                    if " ".join(commitment.title.casefold().split()) == identity]
@@ -140,7 +145,10 @@ async def extract_academic_memory(
             source_type="academic_work_candidate",
             source_id=source_id,
             title=f"Add schoolwork: {candidate.title}",
-            summary=candidate.evidence_quote,
+            summary=(
+                f"{candidate.evidence_quote}\n{describe_resolution(resolution, phrase)}"
+                if phrase else candidate.evidence_quote
+            ),
             payload={
                 "action": {
                     "type": "create_schoolwork",
@@ -157,6 +165,8 @@ async def extract_academic_memory(
                     "evidence_span_id": str(span.id),
                     "source_file_id": str(attachment.id),
                     "date_precision": resolved_precision,
+                    **resolution.as_data(),
+                    "date_needs_review": bool(phrase) and resolution.needs_review,
                     "original_due_phrase": candidate.original_due_phrase,
                     "timezone_assumption": timezone,
                     "observed_at": (observed_at or attachment.created_at).isoformat(),

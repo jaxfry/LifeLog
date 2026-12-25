@@ -286,6 +286,9 @@ async def ensure_due_reminder(
     if (
         scheduled is None or terminal or commitment.status == "suggested"
         or (commitment.data or {}).get("requires_review")
+        # A deadline already past at capture is flagged for review, not
+        # reminded about in the past.
+        or (commitment.data or {}).get("date_status") == "past"
     ):
         await session.execute(update(Notification).where(
             Notification.commitment_id == commitment.id, outstanding_notifications(),
@@ -405,7 +408,7 @@ async def confirm_source_obligation(
     from app.core.lifecycle_lock import lock_memory
     from app.models.claims import MemoryClaim
     from app.services.context import copy_context, copy_policy, target_visible
-    from app.services.date_phrases import resolve_obligation_deadline
+    from app.services.date_phrases import resolve_obligation_deadline_detailed
     from app.services.note_reading import ReadingAction
     from app.services.reading_memory import _link_claim_to_commitment
 
@@ -438,10 +441,12 @@ async def confirm_source_obligation(
         status="planned", data={"auto_activated": True, "user_confirmed": True, "source": "confirmed_source"})
     observed_at = datetime.fromisoformat(claim.data["observed_at"])
     timezone_name = claim.data.get("timezone") or "UTC"
-    due_at, due_date, precision = resolve_obligation_deadline(
+    resolution = resolve_obligation_deadline_detailed(
         proposal.due_expression, observed_at=observed_at, timezone_name=timezone_name,
         evidence_quote=proposal.deadline_quote,
+        normalized_phrase=proposal.due_expression_normalized,
     )
+    due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
     # A confirmation links support to independent existing work. Field changes
     # require the existing deadline/outcome workflows, rather than overwriting it.
     if created:
@@ -463,6 +468,10 @@ async def confirm_source_obligation(
             elif not parsed_spec and proposal.reminder_lead_minutes is not None:
                 reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
         record.data = {**record.data, "due_date": due_date, "date_precision": precision,
+                       **resolution.as_data(),
+                       "date_needs_review": bool(proposal.due_expression) and resolution.needs_review,
+                       "original_due_phrase": proposal.due_expression,
+                       "normalized_due_phrase": proposal.due_expression_normalized,
                        "deadline_timezone": timezone_name, "observed_at": observed_at.isoformat(),
                        "fulfillment_action": proposal.fulfillment_action, **reminder_fields}
     session.add(record)
@@ -551,7 +560,7 @@ async def reconcile_reading_commitment(
     from app.core.lifecycle_lock import lock_memory
     from app.models.planning import WorkBreakdownItem
     from app.services.context import copy_context, copy_policy
-    from app.services.date_phrases import resolve_obligation_deadline
+    from app.services.date_phrases import describe_resolution, resolve_obligation_deadline_detailed
     from app.services.inbox import upsert_review_item
     from app.services.intake import _utcnow
     from app.services.reading_memory import _link_claim_to_commitment
@@ -561,10 +570,13 @@ async def reconcile_reading_commitment(
     if policy == "off" and not approved:
         return None
     title = proposal["title"].strip()
-    due_at, due_date, precision = resolve_obligation_deadline(
+    resolution = resolve_obligation_deadline_detailed(
         proposal.get("due_expression"), observed_at=capture.captured_at,
         timezone_name=capture.timezone or "UTC",
+        evidence_quote=proposal.get("deadline_quote"),
+        normalized_phrase=proposal.get("due_expression_normalized"),
     )
+    due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
     # Late imports preserve history; they cannot assert that old work is still open.
     now = _utcnow()
     if (capture.captured_at < now - timedelta(days=90)
@@ -604,7 +616,7 @@ async def reconcile_reading_commitment(
         return record
     requires_review = (
         force_review or outcome_requested or resolved_again or policy == "review" or len(matches) > 1
-        or (bool(proposal.get("due_expression")) and precision == "unknown")
+        or (bool(proposal.get("due_expression")) and resolution.status in {"conflict", "unknown"})
         or (changed_deadline and not older)
     )
     if requires_review and not approved:
@@ -642,6 +654,8 @@ async def reconcile_reading_commitment(
                   f"deadline: {item['action'].get('due_expression') or 'not stated'}. "
                   f"Evidence: {item.get('quote', '')}"
                   for item in reading.observations if item.get("action")],
+                *([describe_resolution(resolution, proposal.get("due_expression"))]
+                  if proposal.get("due_expression") else []),
             ]),
             consequential=True, priority="normal", confidence=claim.conclusion_confidence,
             payload=payload,
@@ -680,11 +694,18 @@ async def reconcile_reading_commitment(
     previous_due, previous_not_before = record.due_at, record.not_before
     previous_due_date = (record.data or {}).get("due_date")
     data = dict(record.data or {})
-    if not older and proposal.get("due_expression") and not (approved and precision == "unknown"):
-        record.due_at = due_at
-        data.update(due_date=due_date, date_precision=precision,
+    if not older and proposal.get("due_expression"):
+        if not (approved and resolution.status in {"conflict", "unknown"} and not created):
+            # A committed date (or a fresh dateless obligation) takes the
+            # resolution as-is; an approved conflict/unknown update to
+            # existing work keeps its current date and only adds the flag.
+            record.due_at = due_at
+            data.update(due_date=due_date, date_precision=precision)
+        data.update(**resolution.as_data(),
+                    date_needs_review=resolution.needs_review,
                     deadline_timezone=capture.timezone or "UTC",
                     original_due_phrase=proposal["due_expression"],
+                    normalized_due_phrase=proposal.get("due_expression_normalized"),
                     deadline_observed_at=capture.captured_at.isoformat())
     independent = bool(not created and not data.get("capture_ids") and not data.get("auto_activated"))
     data.update(

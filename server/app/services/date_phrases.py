@@ -510,6 +510,23 @@ def resolve_date_phrase_detailed(
     )
 
 
+def describe_resolution(result: DateResolution, phrase: str | None) -> str:
+    """One human line for Inbox/review surfaces: what date, how sure, why."""
+    shown = f'"{phrase}"' if phrase else "the stated date"
+    due = result.due_date or (result.due_at.date().isoformat() if result.due_at else None)
+    if result.status == "resolved" and due:
+        return f"Due {due} (from {shown})."
+    if result.status == "past" and due:
+        return f"Due {due} — already past when captured (from {shown}). Check before tracking."
+    if result.status == "ambiguous" and due:
+        others = ", ".join(c for c in result.candidates if c != due)
+        return f"Due {due}? {shown} could also mean {others} — check the date."
+    if result.status == "conflict":
+        options = " or ".join(result.candidates)
+        return f"Date unclear: {shown} contradicts itself — could be {options}. Needs review."
+    return f"Date unclear: could not read {shown} as a date. Needs review."
+
+
 def resolve_date_phrase(
     phrase: str | None,
     *,

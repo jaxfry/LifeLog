@@ -334,7 +334,7 @@ async def _reconcile_correction(
         and prior.canonical_target_id is not None
     ):
         from app.models.files import Commitment
-        from app.services.date_phrases import resolve_obligation_deadline
+        from app.services.date_phrases import resolve_obligation_deadline_detailed
 
         commitment = await session.get(Commitment, prior.canonical_target_id)
         value = claim.value or {}
@@ -342,11 +342,12 @@ async def _reconcile_correction(
         time_expression = value.get("time_expression") or claim.data.get("time_expression")
         replacement_date = None
         if replacement_due is None and time_expression:
-            replacement_due, replacement_date, _precision = resolve_obligation_deadline(
+            replacement = resolve_obligation_deadline_detailed(
                 str(time_expression),
                 observed_at=_parse_datetime(claim.data.get("observed_at")) or _now(),
                 timezone_name=str(claim.data.get("timezone") or "UTC"),
             )
+            replacement_due, replacement_date = replacement.due_at, replacement.due_date
         if (
             commitment is not None
             and (commitment.due_at is not None or commitment.data.get("due_date"))
@@ -468,7 +469,7 @@ async def _apply_commitment_correction(
     """Update the canonical obligation while retaining reported provenance."""
     from app.models.files import Commitment
     from app.services.commitments import ensure_due_reminder, record_schedule_change
-    from app.services.date_phrases import resolve_obligation_deadline
+    from app.services.date_phrases import resolve_obligation_deadline_detailed
 
     if claim.canonical_target_id is None:
         return
@@ -483,16 +484,18 @@ async def _apply_commitment_correction(
     due_date = None
     previous_due_date = commitment.data.get("due_date")
     time_expression = value.get("time_expression") or claim.data.get("time_expression")
+    resolution = None
     if due_at is None and time_expression:
-        due_at, due_date, precision = resolve_obligation_deadline(
+        resolution = resolve_obligation_deadline_detailed(
             str(time_expression),
             observed_at=observed_at,
             timezone_name=str(claim.data.get("timezone") or "UTC"),
         )
+        due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
         claim.data = {
             **claim.data,
             "resolved_due_at": due_at.isoformat() if due_at else None, "resolved_due_date": due_date,
-            "date_precision": precision,
+            "date_precision": precision, **resolution.as_data(),
         }
     attribution = claim.data.get("attribution")
     authority_class = claim_authority_class(claim)
@@ -515,6 +518,9 @@ async def _apply_commitment_correction(
         commitment.due_at = due_at
         commitment.data = {**commitment.data, "due_date": due_date,
                            "date_precision": "date" if due_date else "exact",
+                           **(resolution.as_data() if resolution else {}),
+                           "date_needs_review": bool(resolution and resolution.needs_review),
+                           "original_due_phrase": time_expression,
                            "deadline_timezone": str(claim.data.get("timezone") or "UTC")}
         if due_at is not None and commitment.not_before is not None and due_at < commitment.not_before:
             commitment.not_before = due_at
@@ -940,24 +946,26 @@ async def _project_accepted_claim(
         title = str(value.get("title") or "").strip()
         if not title:
             return
-        from app.services.date_phrases import resolve_obligation_deadline
+        from app.services.date_phrases import resolve_obligation_deadline_detailed
 
         time_expression = value.get("time_expression")
         due_at = _parse_datetime(value.get("due_at") or value.get("resolved_time"))
         due_date = value.get("resolved_date")
         precision = value.get("time_precision") or "unknown"
+        resolution = None
         if due_at is None and not due_date and time_expression:
             observed = (
                 _parse_datetime(claim.data.get("observed_at"))
                 or claim.valid_from
                 or _now()
             )
-            due_at, due_date, precision = resolve_obligation_deadline(
+            resolution = resolve_obligation_deadline_detailed(
                 str(time_expression),
                 observed_at=observed,
                 timezone_name=str(claim.data.get("timezone") or "UTC"),
                 evidence_quote=str(claim.data.get("quote") or ""),
             )
+            due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
         if due_at is None and due_date:
             try:
                 due_at = datetime.combine(date.fromisoformat(str(due_date)), time(23, 59))
@@ -990,6 +998,8 @@ async def _project_accepted_claim(
                     **(match.data or {}),
                     "due_date": due_date,
                     "date_precision": precision,
+                    **(resolution.as_data() if resolution else {}),
+                    "date_needs_review": bool(resolution and resolution.needs_review),
                     "original_due_phrase": time_expression,
                     "user_confirmed": True,
                 }
@@ -1017,6 +1027,10 @@ async def _project_accepted_claim(
                 "user_confirmed": True,
                 "due_date": due_date,
                 "date_precision": precision,
+                **(resolution.as_data() if resolution else {}),
+                "date_needs_review": bool(
+                    resolution and resolution.needs_review and time_expression
+                ),
                 "original_due_phrase": time_expression,
             },
         )
