@@ -577,6 +577,16 @@ final class AppModel: ObservableObject {
             // failures must preserve the alarms that are already on this phone.
             let schedule = try await api.deviceSchedule()
             guard identity == experience.connectionID else { return }
+            // Alerts iOS already delivered fired on this phone; report them so
+            // the server ledger can tell fired from merely presumed-fired.
+            for delivered in await center.deliveredNotifications() {
+                guard identity == experience.connectionID else { return }
+                let info = delivered.request.content.userInfo
+                guard info["lifelog_scope"] as? String == scope,
+                      let raw = info["lifelog_notification_id"] as? String,
+                      let firedID = UUID(uuidString: raw) else { continue }
+                try? await api.reportNotificationFired(firedID)
+            }
             let retained = Set(schedule.map { $0.id.uuidString })
             let stale = managed.filter { $0.shouldRemove(scope: scope, retained: retained, now: .now) }
             center.removePendingNotificationRequests(withIdentifiers: stale.map(\.id))
@@ -692,6 +702,16 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .sound, .list])
+        reportFired(notification)
+    }
+
+    private func reportFired(_ notification: UNNotification) {
+        guard let raw = notification.request.content.userInfo["lifelog_notification_id"] as? String,
+              let id = UUID(uuidString: raw) else { return }
+        Task { @MainActor in
+            guard let model = LifeLogApp.sharedModel, model.experience.signedIn else { return }
+            try? await model.experience.api.reportNotificationFired(id)
+        }
     }
 
     func userNotificationCenter(
@@ -700,6 +720,7 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         defer { completionHandler() }
+        reportFired(response.notification)
         guard let value = response.notification.request.content.userInfo["deep_link"] as? String,
               let url = URL(string: value) else { return }
         Task { @MainActor in

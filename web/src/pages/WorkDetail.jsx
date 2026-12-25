@@ -61,6 +61,8 @@ export default function WorkDetail() {
           : current?.reminder_disabled ? <span className="text-sm text-stone-500">Off</span>
           : current ? <span className="text-sm text-stone-500">No upcoming reminder</span> : null}
       </div>
+      {current?.reminder_message && current.reminder_state !== 'none' &&
+        <p role="status" className={`text-sm ${['awaiting_phone_sync', 'missed'].includes(current.reminder_state) ? 'text-amber-800' : 'text-stone-600'}`}>{current.reminder_message}</p>}
       <div className="flex flex-wrap gap-2">
         {[
           { label: 'Day before (9 AM)', payload: { reminder_phrase: 'the day before' } },

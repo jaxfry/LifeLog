@@ -48,7 +48,8 @@ export default function CaptureUnderstanding({ id, areaId = null, compact = fals
         <p className="text-xs text-teal-800 font-medium">{({ planned: 'On your list', in_progress: 'In progress', suggested: 'Suggested task', completed: 'Completed', cancelled: 'Cancelled' })[task.status]}</p>
         <Link className="font-semibold block text-stone-900 hover:underline break-words" to={`/work/${task.id}`}>{task.title} →</Link>
         {!['completed', 'cancelled'].includes(task.status) && <p className="text-sm text-stone-600">{dueLabel(task)}<br />
-          {task.reminder_at ? `Reminder set for ${formatDate(task.reminder_at, 'MMM d, p')}` : 'No reminder scheduled'}</p>}
+          {task.reminder_at ? `Reminder set for ${formatDate(task.reminder_at, 'MMM d, p')}` : 'No reminder scheduled'}
+          {task.reminder_message && task.reminder_state !== 'none' ? <><br />{task.reminder_message}</> : null}</p>}
         {task.can_keep_as_memory && <MemoryCorrection id={task.id} />}
       </>}
     </div>)}
