@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -12,7 +12,7 @@ from app.core.database import get_session
 from app.core.dependencies import get_current_user
 from app.core.rate_limit import limiter
 from app.models.auth import User
-from app.models.brief import BriefGrant
+from app.models.brief import BriefGrant, SuppressedTopic
 from app.services import brief
 
 router = APIRouter()
@@ -88,3 +88,74 @@ async def wake_brief(
                             headers={**NO_STORE, "WWW-Authenticate": "Bearer"})
     result = await brief.compile_wake(session, grant)
     return Response(result.model_dump_json(), media_type="application/json", headers=NO_STORE)
+
+
+class SuppressionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pattern: str = Field(min_length=2, max_length=200)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class SuppressionInfo(BaseModel):
+    id: uuid.UUID
+    pattern: str
+    reason: str | None
+    created_at: datetime
+
+
+def _suppression_info(row: SuppressedTopic) -> SuppressionInfo:
+    return SuppressionInfo(
+        id=row.id, pattern=row.pattern, reason=row.reason,
+        created_at=row.created_at.replace(tzinfo=UTC),
+    )
+
+
+@router.post("/brief/suppressions", status_code=201)
+@limiter.limit("60/minute")
+async def create_suppression(
+    request: Request, response: Response, body: SuppressionRequest,
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> SuppressionInfo:
+    """'Stop mentioning X': hide a topic from briefs and agent recall.
+
+    Owner-scoped, listed below, and revocable by deleting the rule; the
+    underlying memory is never touched.
+    """
+    pattern = " ".join(body.pattern.split())
+    if len(pattern) < 2:
+        raise HTTPException(status_code=422, detail="Pattern is too short")
+    existing = await session.scalar(select(SuppressedTopic).where(
+        SuppressedTopic.owner_user_id == user.id, SuppressedTopic.pattern == pattern,
+    ))
+    if existing is not None:
+        response.headers.update(NO_STORE)
+        return _suppression_info(existing)
+    row = SuppressedTopic(owner_user_id=user.id, pattern=pattern, reason=body.reason)
+    session.add(row)
+    await session.commit()
+    response.headers.update(NO_STORE)
+    return _suppression_info(row)
+
+
+@router.get("/brief/suppressions")
+async def list_suppressions(
+    response: Response, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> list[SuppressionInfo]:
+    response.headers.update(NO_STORE)
+    rows = await session.scalars(select(SuppressedTopic).where(
+        SuppressedTopic.owner_user_id == user.id,
+    ).order_by(SuppressedTopic.created_at))
+    return [_suppression_info(row) for row in rows]
+
+
+@router.delete("/brief/suppressions/{suppression_id}", status_code=204)
+async def delete_suppression(
+    suppression_id: uuid.UUID, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> None:
+    row = await session.get(SuppressedTopic, suppression_id)
+    if row is None or row.owner_user_id != user.id:
+        raise HTTPException(status_code=404, detail="Suppression not found")
+    await session.delete(row)
+    await session.commit()

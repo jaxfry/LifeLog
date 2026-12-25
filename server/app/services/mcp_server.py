@@ -79,10 +79,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     },
                     "max_chars": {
                         "type": "integer",
-                        "minimum": 500,
+                        "minimum": 400,
                         "maximum": 16000,
                         "default": 6000,
                         "description": "Character budget for the compiled brief (approx. 4 chars/token).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["full", "compact"],
+                        "default": "full",
+                        "description": "compact = speakable wake shape: due lines with source refs, ~100-150 tokens.",
                     },
                 },
             },
@@ -297,8 +303,31 @@ async def compile_context_brief(
     area_id: uuid.UUID | None = None,
     moment: str = "general",
     max_chars: int = 6000,
+    mode: str = "full",
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compile a fast, deterministic, token-budgeted context brief with zero LLM calls."""
+    """Compile a fast, deterministic, token-budgeted context brief with zero LLM calls.
+
+    ``mode="compact"`` renders the speakable wake shape (structured due lines
+    with source refs, ~100-150 tokens for a typical morning). In full mode,
+    trimming drops pull-tools/prose/threads before obligations and falls back
+    to the compact shape when the full skeleton cannot fit the budget, so
+    today/tomorrow obligations survive any budget >= ~400 chars.
+    """
+    from app.services.brief_quality import (
+        CAPTURE_SALIENCE_FLOOR,
+        THREAD_SALIENCE_FLOOR,
+        capture_salience,
+        commitment_salience,
+        decided_obligation_claim_ids,
+        is_protected_due,
+        load_suppression_patterns,
+        matches_suppression,
+        render_compact,
+        thread_salience,
+        trim_brief,
+    )
+
     areas, err = await resolve_grant_areas(session, grant, area_id)
     if err:
         return {"error": err}
@@ -308,6 +337,7 @@ async def compile_context_brief(
     if attention.level == AttentionLevel.OFF:
         silent = {
             "moment": moment,
+            "mode": mode,
             "scope": scope_label,
             "silent": True,
             "reason": "Owner attention policy is off.",
@@ -315,39 +345,48 @@ async def compile_context_brief(
             "highlights": [],
             "user_context": [],
             "open_commitments": [],
+            "needs_review": [],
             "answered_questions": [],
             "active_threads": [],
             "recent_captures": [],
             "activity_recent": None,
             "pending_inbox_count": 0,
+            "unreadable_captures": 0,
         }
         raw = json.dumps(silent, ensure_ascii=False, default=str).encode()
         silent["budget"] = {"bytes": len(raw), "approx_tokens": max(1, len(raw) // 4), "max_chars": max_chars}
         return silent
 
     from app.services.assistant_context import current_user_context
-    from app.services.context import target_visible
+    from app.services.context import scoped_target_ids, target_visible
     from app.services.experience import list_threads
     from app.services.history import recorded_time
     from app.services.question_recall import question_links
 
-    now = _utcnow()
+    now = now or _utcnow()
+    owner = grant.owner_user_id
+    # Lemons guard inputs: owner-suppressed topics + obligation claims the
+    # owner already decided on (rejected ones used to linger as threads).
+    patterns = await load_suppression_patterns(session, owner)
+    decided_claim_ids = await decided_obligation_claim_ids(session, owner)
 
     # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
     seen_ctx: set[str] = set()
     user_context: list[dict[str, Any]] = []
     for rows in await _run_across_areas(
         session,
-        owner_user_id=grant.owner_user_id,
+        owner_user_id=owner,
         areas=areas,
         fn=lambda aid: current_user_context(
-            session, grant.owner_user_id, area_id=aid, limit=12, enforce_policy=True
+            session, owner, area_id=aid, limit=12, enforce_policy=True
         ),
     ):
         for row in rows:
             if str(row.id) in seen_ctx:
                 continue
             seen_ctx.add(str(row.id))
+            if matches_suppression(row.content, patterns) or matches_suppression(row.key, patterns):
+                continue
             user_context.append(
                 {
                     "id": str(row.id),
@@ -358,35 +397,94 @@ async def compile_context_brief(
                 }
             )
 
-    # 2. Open commitments & deadlines (date-only safe)
-    seen_tasks: set[str] = set()
-    open_commitments: list[dict[str, Any]] = []
-    for res in await _run_across_areas(
-        session,
-        owner_user_id=grant.owner_user_id,
-        areas=areas,
-        fn=lambda aid: execute_tool(
-            session,
-            user_id=grant.owner_user_id,
-            area_id=aid,
-            name="list_deadlines",
-            arguments={"limit": 10},
-        ),
-    ):
-        for item in res.get("deadlines", []):
-            if item["id"] in seen_tasks:
-                continue
-            seen_tasks.add(item["id"])
-            open_commitments.append(
-                {
-                    "id": item["id"],
-                    "title": item["title"],
-                    "status": item["status"],
-                    "due_at": item.get("due_at"),
-                    "due_date": item.get("due_date"),
-                    "deadline_timezone": item.get("deadline_timezone"),
-                }
+    # 2. Open commitments & deadlines, read directly so date honesty flags
+    # and source refs survive into the brief (list_deadlines drops them).
+    from datetime import date as _date
+    from zoneinfo import ZoneInfo
+
+    from app.models.files import Commitment
+
+    commitment_stmt = select(Commitment).where(
+        Commitment.owner_user_id == owner,
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
+    )
+    if areas is not None:
+        scoped: set[uuid.UUID] = set()
+        for aid in areas:
+            scoped |= await scoped_target_ids(
+                session, area_id=aid, user_id=owner, target_type="commitment",
             )
+        if not scoped:
+            commitment_rows: list[Commitment] = []
+        else:
+            commitment_rows = list(
+                (await session.execute(commitment_stmt.where(col(Commitment.id).in_(list(scoped))))).scalars()
+            )
+    else:
+        commitment_rows = list((await session.execute(commitment_stmt.limit(64))).scalars())
+
+    open_commitments: list[dict[str, Any]] = []
+    needs_review: list[dict[str, Any]] = []
+    for item in commitment_rows:
+        if matches_suppression(item.title, patterns):
+            continue
+        visible = False
+        for aid in (areas if areas is not None else [None]):
+            if await target_visible(
+                session, user_id=owner, target_type="commitment", target_id=item.id, area_id=aid,
+            ):
+                visible = True
+                break
+        if not visible:
+            continue
+        data = item.data or {}
+        due_date: _date | None = None
+        if data.get("due_date"):
+            try:
+                due_date = _date.fromisoformat(str(data["due_date"]))
+            except ValueError:
+                due_date = None
+        elif item.due_at is not None:
+            try:
+                tz = ZoneInfo(str(data.get("deadline_timezone") or "UTC"))
+            except Exception:
+                tz = ZoneInfo("UTC")
+            due_date = item.due_at.replace(tzinfo=UTC).astimezone(tz).date()
+        date_status = str(data.get("date_status") or "")
+        flags = {str(flag) for flag in (data.get("date_flags") or [])}
+        phrase = data.get("original_due_phrase")
+        reason: str | None = None
+        if date_status == "ambiguous" or "ambiguous" in flags:
+            reason = f"date is ambiguous ({phrase})" if phrase else "date is ambiguous"
+        elif date_status == "conflict" or "conflict" in flags:
+            reason = f"date conflicts with the board ({phrase})" if phrase else "date conflicts"
+        elif date_status == "past" or "past" in flags:
+            reason = "date is already past — check if still owed"
+        elif data.get("date_needs_review") or data.get("requires_review"):
+            reason = f"couldn't resolve the date ({phrase})" if phrase else "needs review"
+        capture_ids = data.get("capture_ids") or []
+        entry: dict[str, Any] = {
+            "id": str(item.id),
+            "title": item.title,
+            "status": item.status,
+            "due_at": item.due_at.isoformat() if item.due_at else None,
+            "due_date": due_date.isoformat() if due_date else None,
+            "deadline_timezone": data.get("deadline_timezone"),
+            "source_ref": str(capture_ids[0]) if capture_ids else str(item.id),
+            "salience": round(
+                commitment_salience(due_date=due_date, now=now, needs_review=bool(reason)), 3,
+            ),
+            "protected": is_protected_due(due_date, now=now) and reason is None,
+        }
+        if reason is not None:
+            # Honesty: flagged obligations are review items, never headlines.
+            needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
+        else:
+            open_commitments.append(entry)
+    open_commitments.sort(key=lambda e: (-e["salience"], e["due_date"] or "9999-12-31", e["id"]))
+    needs_review.sort(key=lambda e: (-e["salience"], e["id"]))
+    open_commitments = open_commitments[:8]
+    needs_review = needs_review[:8]
 
     # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
     # in answered_questions, active_threads, or recent_captures (while remaining searchable).
@@ -395,7 +493,7 @@ async def compile_context_brief(
         for cid in (
             await session.execute(
                 select(Capture.id).where(
-                    Capture.user_id == grant.owner_user_id,
+                    Capture.user_id == owner,
                     Capture.privacy["suppress_from_brief"].as_boolean() == True,
                 )
             )
@@ -415,7 +513,7 @@ async def compile_context_brief(
                     .join(EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id)
                     .join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id)
                     .where(
-                        EvidenceDocument.owner_user_id == grant.owner_user_id,
+                        EvidenceDocument.owner_user_id == owner,
                         col(EvidenceDocument.capture_id).in_(muted_uuids),
                     )
                 )
@@ -427,16 +525,20 @@ async def compile_context_brief(
     answered_questions: list[dict[str, Any]] = []
     for res in await _run_across_areas(
         session,
-        owner_user_id=grant.owner_user_id,
+        owner_user_id=owner,
         areas=areas,
         fn=lambda aid: question_links(
-            session, owner=grant.owner_user_id, area=aid, capture_id=None, kept=False
+            session, owner=owner, area=aid, capture_id=None, kept=False
         ),
     ):
         for item in res.get("items", []):
             q_id = str(item.get("question_id") or "")
             a_id = str(item.get("capture_id") or "")
             if q_id in muted_captures or a_id in muted_captures:
+                continue
+            if matches_suppression(str(item.get("question") or ""), patterns) or matches_suppression(
+                str(item.get("quote") or ""), patterns,
+            ):
                 continue
             key = f"{q_id}:{a_id}"
             if key in seen_q:
@@ -451,50 +553,76 @@ async def compile_context_brief(
                 }
             )
 
-    # 4. Active threads / return points (non-task continuity across projects & life)
+    # 4. Active threads / return points (non-task continuity across projects & life).
+    # Obligation claims the owner decided on never become threads, suppressed
+    # topics never surface, and salience decays with age (relevance extends).
     seen_threads: set[str] = set()
     active_threads: list[dict[str, Any]] = []
     for res in await _run_across_areas(
         session,
-        owner_user_id=grant.owner_user_id,
+        owner_user_id=owner,
         areas=areas,
-        fn=lambda aid: list_threads(session, owner=grant.owner_user_id, area=aid, highlights=True),
+        fn=lambda aid: list_threads(session, owner=owner, area=aid, highlights=True),
     ):
         for item in res.get("items", []):
             claim_id = str(item.get("claim_id") or "")
-            if claim_id and claim_id in muted_claim_ids:
+            if claim_id and (claim_id in muted_claim_ids or claim_id in decided_claim_ids):
+                continue
+            title = str(item.get("title") or "")[:140]
+            summary = str(
+                item.get("statement")
+                or item.get("latest_statement")
+                or item.get("quote")
+                or item.get("summary")
+                or ""
+            )[:240]
+            if matches_suppression(title, patterns) or matches_suppression(summary, patterns):
                 continue
             tid = str(item.get("thread_id") or item.get("id") or claim_id)
             if not tid or tid in seen_threads:
+                continue
+            observed_raw = item.get("observed_at") or item.get("updated_at")
+            try:
+                observed_at = datetime.fromisoformat(str(observed_raw).replace("Z", "+00:00"))
+                if observed_at.tzinfo is not None:
+                    observed_at = observed_at.astimezone(UTC).replace(tzinfo=None)
+            except (TypeError, ValueError):
+                observed_at = now
+            salience = thread_salience(
+                observed_at,
+                now=now,
+                has_change=bool(item.get("change")),
+                has_previous=bool(item.get("previous")),
+                information_gap=bool(item.get("information_gap")),
+            )
+            if salience < THREAD_SALIENCE_FLOOR:
                 continue
             seen_threads.add(tid)
             active_threads.append(
                 {
                     "id": tid,
-                    "title": str(item.get("title") or "")[:140],
-                    "summary": str(
-                        item.get("statement")
-                        or item.get("latest_statement")
-                        or item.get("quote")
-                        or item.get("summary")
-                        or ""
-                    )[:240],
-                    "updated_at": item.get("observed_at") or item.get("updated_at"),
+                    "title": title,
+                    "summary": summary,
+                    "updated_at": observed_raw,
+                    "salience": round(salience, 3),
                 }
             )
+    active_threads.sort(key=lambda e: -e["salience"])
 
-    # 5. Recent non-excluded, non-suppressed captures with 14-day salience decay
-    salience_cutoff = now - timedelta(days=14)
+    # 5. Recent captures with salience decay (not a flat cutoff): fresh and
+    # intentional captures surface; plain old ones decay out of the brief
+    # while remaining searchable.
     capture_rows = list(
         (
             await session.execute(
                 select(Capture)
                 .where(
-                    Capture.user_id == grant.owner_user_id,
-                    Capture.captured_at >= salience_cutoff,
+                    Capture.user_id == owner,
+                    Capture.captured_at >= now - timedelta(days=30),
+                    Capture.captured_at <= now,
                 )
                 .order_by(col(Capture.captured_at).desc())
-                .limit(24)
+                .limit(48)
             )
         ).scalars()
     )
@@ -503,38 +631,39 @@ async def compile_context_brief(
         privacy = cap.privacy or {}
         if privacy.get("excluded") or privacy.get("suppress_from_brief"):
             continue
-        if areas is None:
-            visible = await target_visible(
-                session, user_id=grant.owner_user_id, target_type="capture", target_id=cap.id, area_id=None
-            )
-        else:
-            visible = False
-            for aid in areas:
-                if await target_visible(
-                    session, user_id=grant.owner_user_id, target_type="capture", target_id=cap.id, area_id=aid
-                ):
-                    visible = True
-                    break
-        if not visible:
+        salience = capture_salience(cap.captured_at, now=now, has_intent=bool(cap.intent))
+        if salience < CAPTURE_SALIENCE_FLOOR:
             continue
         snippet = (cap.text_content or cap.intent or f"{cap.kind} capture").strip()
+        if matches_suppression(snippet, patterns):
+            continue
+        visible = False
+        for aid in (areas if areas is not None else [None]):
+            if await target_visible(
+                session, user_id=owner, target_type="capture", target_id=cap.id, area_id=aid,
+            ):
+                visible = True
+                break
+        if not visible:
+            continue
         recent_captures.append(
             {
                 "capture_id": str(cap.id),
                 "kind": cap.kind,
                 "captured_at": cap.captured_at.isoformat(),
                 "snippet": snippet[:220],
+                "salience": round(salience, 3),
             }
         )
-        if len(recent_captures) >= 6:
-            break
+    recent_captures.sort(key=lambda e: -e["salience"])
+    recent_captures = recent_captures[:6]
 
     # 6. Compact last-24h recorded foreground activity (zero double counting)
     activity_recent: dict[str, Any] | None = None
     act_start = now - timedelta(hours=24)
     act = await recorded_time(
         session,
-        owner_user_id=grant.owner_user_id,
+        owner_user_id=owner,
         area_ids=areas,
         start_at=act_start,
         end_at=now,
@@ -552,20 +681,44 @@ async def compile_context_brief(
             "top_apps": top_apps,
         }
 
-    # 7. Pending Inbox count in scope (no restricted text leaked)
+    # 7. Pending Inbox + unreadable-capture counts in scope (no restricted
+    # text leaked). A photo LifeLog couldn't read is said out loud at wake,
+    # not left as silent limbo.
     review_stmt = select(ReviewItem).where(
-        ReviewItem.user_id == grant.owner_user_id,
+        ReviewItem.user_id == owner,
         ReviewItem.status == "pending",
     )
     if areas is not None:
         review_stmt = review_stmt.where(col(ReviewItem.life_area_id).in_(areas))
-    pending_inbox_count = len(list((await session.execute(review_stmt.limit(100))).scalars()))
+    pending_items = list((await session.execute(review_stmt.limit(100))).scalars())
+    pending_inbox_count = len(pending_items)
+    unreadable_captures = sum(
+        1 for item in pending_items if item.kind == "capture_processing_failure"
+    )
 
-    # 8. Deterministic, zero-LLM headline & highlights for ambient clients (e.g. Solace)
+    if mode == "compact":
+        return render_compact(
+            moment=moment,
+            due=open_commitments,
+            needs_review=needs_review,
+            unreadable_captures=unreadable_captures,
+            pending_inbox_count=pending_inbox_count,
+            max_chars=max_chars,
+        )
+
+    # 8. Deterministic, zero-LLM headline & highlights for ambient clients
+    # (e.g. Solace). Only confident obligations headline; flagged ones and
+    # unreadable captures are spoken as needing attention, not as facts.
     highlights: list[str] = []
     for item in open_commitments[:2]:
         due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
         highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+    if needs_review:
+        noun = "obligation" if len(needs_review) == 1 else "obligations"
+        highlights.append(f"{len(needs_review)} {noun} need review — date unclear")
+    if unreadable_captures:
+        noun = "photo" if unreadable_captures == 1 else "photos"
+        highlights.append(f"{unreadable_captures} {noun} couldn't be read")
     for ans in answered_questions[:1]:
         highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
     if not highlights and active_threads:
@@ -574,33 +727,53 @@ async def compile_context_brief(
 
     brief: dict[str, Any] = {
         "moment": moment,
+        "mode": "full",
         "generated_at": now.isoformat() + "Z",
         "scope": scope_label,
         "capabilities": list(grant.capabilities or []),
         "headline": headline,
         "highlights": highlights[:4],
         "user_context": user_context[:10],
-        "open_commitments": open_commitments[:8],
+        "open_commitments": open_commitments,
+        "needs_review": needs_review,
         "answered_questions": answered_questions[:3],
         "active_threads": active_threads[:5],
-        "recent_captures": recent_captures[:6],
+        "recent_captures": recent_captures,
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
+        "unreadable_captures": unreadable_captures,
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
     }
 
-    # Strictly enforce max_chars budget by trimming lowest-priority sections first
-    for section in ("recent_captures", "active_threads", "answered_questions", "open_commitments", "user_context"):
-        while len(json.dumps(brief, ensure_ascii=False, default=str)) > max_chars and brief[section]:
-            brief[section].pop()
-
-    encoded = json.dumps(brief, ensure_ascii=False, default=str).encode("utf-8")
-    brief["budget"] = {
-        "bytes": len(encoded),
-        "approx_tokens": max(1, len(encoded) // 4),
-        "max_chars": max_chars,
-    }
-    return brief
+    # Snapshot before trimming mutates the shared lists/entries.
+    due_snapshot = [dict(entry) for entry in open_commitments]
+    review_snapshot = [dict(entry) for entry in needs_review]
+    trimmed = trim_brief(brief, max_chars)
+    if trimmed is not None:
+        if len(trimmed.get("open_commitments", [])) < len(due_snapshot):
+            # The full skeleton forced obligations out; if the compact shape
+            # keeps more of them inside the same budget, speak compact.
+            compact = render_compact(
+                moment=moment,
+                due=due_snapshot,
+                needs_review=review_snapshot,
+                unreadable_captures=unreadable_captures,
+                pending_inbox_count=pending_inbox_count,
+                max_chars=max_chars,
+            )
+            if len(compact.get("due", [])) > len(trimmed.get("open_commitments", [])):
+                return compact
+        return trimmed
+    # The full skeleton cannot fit this budget: speak compact instead of
+    # dropping today's obligations to keep prose.
+    return render_compact(
+        moment=moment,
+        due=due_snapshot,
+        needs_review=review_snapshot,
+        unreadable_captures=unreadable_captures,
+        pending_inbox_count=pending_inbox_count,
+        max_chars=max_chars,
+    )
 
 
 async def _call_tool(
@@ -630,7 +803,7 @@ async def _call_tool(
 
     if name == "lifelog_context_brief":
         try:
-            max_chars = max(500, min(16000, int(arguments.get("max_chars") or 6000)))
+            max_chars = max(400, min(16000, int(arguments.get("max_chars") or 6000)))
         except (ValueError, TypeError):
             return {"error": "max_chars must be an integer."}, True
         result = await compile_context_brief(
@@ -639,6 +812,7 @@ async def _call_tool(
             area_id=requested_area,
             moment=str(arguments.get("moment") or "general")[:60],
             max_chars=max_chars,
+            mode="compact" if arguments.get("mode") == "compact" else "full",
         )
         return result, bool(result.get("error"))
 

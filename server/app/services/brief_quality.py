@@ -1,0 +1,294 @@
+"""Deterministic brief quality: salience decay, lemons guard, trimming.
+
+The wake brief is what Solace speaks. Two failure modes shaped this module:
+
+- Trimming ate the obligations first: at small budgets ``open_commitments``
+  was emptied while pull-tool names and duplicated highlight prose survived.
+  Trimming now drops pull-tools, recent captures, threads, answered
+  questions, declared-context prose, and highlights before it ever touches a
+  commitment, and falls back to a compact speakable shape when the full
+  skeleton itself cannot fit the budget.
+- Stale facts resurfaced unprompted (the "lemons" problem): rejected
+  obligations lingered as active threads, old threads never decayed, and
+  there was no way to say "stop mentioning X". Salience now decays with age
+  (relevance extends life, approaching deadlines gain it), obligation claims
+  the owner already decided on never become threads, and owner-scoped
+  suppressed-topic patterns filter the brief and agent recall.
+
+Everything here is pure and deterministic; ``now`` is injected so decay is
+testable without sleeping or mocking clocks.
+"""
+
+import re
+import uuid
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+# A plain thread halves in salience every week; below the floor it leaves the
+# brief (it stays searchable — decay is about unprompted surfacing only).
+THREAD_HALF_LIFE_DAYS = 7.0
+THREAD_SALIENCE_FLOOR = 0.08
+# Recent captures decay faster; an intent ("photographed the board") is a
+# relevance signal that extends their life.
+CAPTURE_HALF_LIFE_DAYS = 5.0
+CAPTURE_SALIENCE_FLOOR = 0.06
+
+
+def _age_days(observed_at: datetime, now: datetime) -> float:
+    return max(0.0, (now - observed_at).total_seconds() / 86400.0)
+
+
+def thread_salience(
+    observed_at: datetime,
+    *,
+    now: datetime,
+    has_change: bool = False,
+    has_previous: bool = False,
+    information_gap: bool = False,
+) -> float:
+    """Age-decayed salience for an active thread; relevance extends life."""
+    relevance = 1.0
+    if has_change:
+        relevance += 0.6
+    if information_gap:
+        relevance += 0.4
+    if has_previous:
+        relevance += 0.3
+    return relevance * 0.5 ** (_age_days(observed_at, now) / THREAD_HALF_LIFE_DAYS)
+
+
+def capture_salience(
+    captured_at: datetime, *, now: datetime, has_intent: bool = False,
+) -> float:
+    relevance = 1.5 if has_intent else 1.0
+    return relevance * 0.5 ** (_age_days(captured_at, now) / CAPTURE_HALF_LIFE_DAYS)
+
+
+def commitment_salience(
+    *,
+    due_date: date | None,
+    now: datetime,
+    needs_review: bool = False,
+) -> float:
+    """Approaching deadlines gain salience; overdue is loudest, dateless quiet."""
+    if due_date is None:
+        score = 0.15
+    else:
+        days = (due_date - now.date()).days
+        if days < 0:
+            score = 2.0 + min(0.5, -days * 0.05)
+        elif days == 0:
+            score = 2.0
+        elif days == 1:
+            score = 1.6
+        else:
+            # Smooth decay: ~1.1 at 2 days, ~0.55 at a week, ~0.2 at a month.
+            score = 1.6 * 0.5 ** ((days - 1) / 6.0)
+    if needs_review:
+        score += 0.25
+    return score
+
+
+def is_protected_due(due_date: date | None, *, now: datetime) -> bool:
+    """Overdue / today / tomorrow obligations survive any sane budget."""
+    return due_date is not None and due_date <= now.date() + timedelta(days=1)
+
+
+# ------------------------------------------------------------- lemons guard
+
+
+def _fold(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.casefold(), flags=re.UNICODE))
+
+
+def matches_suppression(text: str | None, patterns: list[str]) -> bool:
+    """Case/punctuation-insensitive substring match against suppressed topics."""
+    if not text or not patterns:
+        return False
+    folded = _fold(text)
+    return any(_fold(pattern) and _fold(pattern) in folded for pattern in patterns)
+
+
+async def load_suppression_patterns(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> list[str]:
+    from app.models.brief import SuppressedTopic
+
+    rows = (
+        await session.execute(
+            select(SuppressedTopic.pattern).where(
+                SuppressedTopic.owner_user_id == owner_user_id,
+            )
+        )
+    ).scalars()
+    return [str(pattern) for pattern in rows if str(pattern).strip()]
+
+
+async def decided_obligation_claim_ids(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> set[str]:
+    """Claims whose obligation the owner already decided on (any outcome).
+
+    An obligation claim is represented in the brief by its commitment (or by
+    nothing, when rejected/dismissed) — never by an "active thread". Before
+    this guard, rejecting a club announcement only flipped the ReviewItem;
+    the underlying claim kept surfacing as a thread. Reading the decision
+    from ReviewItem also covers rejections made before the guard existed.
+    """
+    from app.models.context import ReviewItem
+
+    rows = (
+        await session.execute(
+            select(ReviewItem.source_id).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "source_obligation",
+            )
+        )
+    ).scalars()
+    return {str(source_id) for source_id in rows}
+
+
+# ------------------------------------------------------------------ trimming
+
+# Sections dropped, in order, before commitments are touched. Lists are
+# ordered most-salient first, so popping from the end drops the weakest.
+_TRIM_ORDER = (
+    "pull_tools",
+    "recent_captures",
+    "active_threads",
+    "answered_questions",
+    "user_context",
+    "highlights",
+)
+
+
+def _size(brief: dict[str, Any]) -> int:
+    import json
+
+    return len(json.dumps(brief, ensure_ascii=False, default=str))
+
+
+def _with_budget(brief: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """Attach the budget block, sized so the total still respects max_chars."""
+    import json
+
+    brief["budget"] = {"bytes": 0, "approx_tokens": 0, "max_chars": max_chars}
+    raw = json.dumps(brief, ensure_ascii=False, default=str).encode("utf-8")
+    brief["budget"] = {
+        "bytes": len(raw),
+        "approx_tokens": max(1, len(raw) // 4),
+        "max_chars": max_chars,
+    }
+    return brief
+
+
+def _budget_reserve(max_chars: int) -> int:
+    return len(f'"budget": {{"bytes": 00000, "approx_tokens": 0000, "max_chars": {max_chars}}}, ')
+
+
+def trim_brief(brief: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
+    """Trim a full brief to budget, obligations last.
+
+    Returns ``None`` when even the skeleton plus protected commitments cannot
+    fit, signalling the caller to render the compact shape instead.
+    """
+    limit = max_chars - _budget_reserve(max_chars)
+    for section in _TRIM_ORDER:
+        while _size(brief) > limit and brief.get(section):
+            brief[section].pop()
+    if _size(brief) > limit and brief.get("activity_recent"):
+        brief["activity_recent"] = None
+    if _size(brief) > limit:
+        brief.pop("capabilities", None)
+    if _size(brief) > limit:
+        # Shrink commitment entries before dropping any: optional metadata
+        # yields, title/due/source-ref stay.
+        for entry in brief.get("open_commitments", []) + brief.get("needs_review", []):
+            for key in ("deadline_timezone", "status", "salience"):
+                entry.pop(key, None)
+            if entry.get("due_date"):
+                entry.pop("due_at", None)
+    # Only now touch commitments, farthest/least-salient first (list is
+    # salience-sorted), and never a protected (overdue/today/tomorrow) one.
+    while _size(brief) > limit and brief.get("open_commitments"):
+        last = brief["open_commitments"][-1]
+        if last.get("protected"):
+            break
+        brief["open_commitments"].pop()
+    # Review-flagged obligations outlive far confident ones, but yield to
+    # protected due lines when the skeleton itself cannot fit.
+    while _size(brief) > limit and brief.get("needs_review"):
+        brief["needs_review"].pop()
+    if _size(brief) > limit:
+        return None
+    for entry in brief.get("open_commitments", []):
+        entry.pop("protected", None)
+    return _with_budget(brief, max_chars)
+
+
+def render_compact(
+    *,
+    moment: str,
+    due: list[dict[str, Any]],
+    needs_review: list[dict[str, Any]],
+    unreadable_captures: int,
+    pending_inbox_count: int,
+    max_chars: int,
+) -> dict[str, Any]:
+    """Speakable wake shape: structured due lines a clock can read aloud.
+
+    Each entry keeps its source ref (capture/commitment id) so a spoken line
+    stays traceable. Trimming drops review detail, then far commitments,
+    then truncates titles — protected obligations go last.
+    """
+    # Zero/empty fields are omitted: skeleton chars are spoken-token budget.
+    brief: dict[str, Any] = {
+        "moment": moment,
+        "mode": "compact",
+        "due": [
+            {
+                "title": entry["title"],
+                "due": entry.get("due_date") or entry.get("due_at"),
+                "ref": entry.get("source_ref") or entry["id"],
+                **({"protected": True} if entry.get("protected") else {}),
+            }
+            for entry in due
+        ],
+    }
+    if needs_review:
+        brief["needs_review"] = [
+            {"title": entry["title"], "reason": entry["reason"], "ref": entry["id"]}
+            for entry in needs_review
+        ]
+        brief["needs_review_count"] = len(needs_review)
+    if unreadable_captures:
+        brief["unreadable_captures"] = unreadable_captures
+    if pending_inbox_count:
+        brief["pending_inbox_count"] = pending_inbox_count
+    limit = max_chars - _budget_reserve(max_chars)
+    while _size(brief) > limit and brief.get("needs_review"):
+        brief["needs_review"].pop()
+    if _size(brief) > limit:
+        # Counts yield before due lines do (needs_review_count stays: it is
+        # the honesty signal when the detail list was trimmed away).
+        brief.pop("pending_inbox_count", None)
+        brief.pop("needs_review", None)
+    while _size(brief) > limit and brief["due"]:
+        if brief["due"][-1].get("protected"):
+            break
+        brief["due"].pop()
+    # Last resort at tiny budgets: shorten titles rather than drop a
+    # protected obligation.
+    while _size(brief) > limit and any(len(e["title"]) > 9 for e in brief["due"]):
+        longest = max(brief["due"], key=lambda e: len(e["title"]))
+        # Strictly shrink every iteration (ellipsis included) or this loops.
+        cut = max(8, len(longest["title"]) - 9)
+        longest["title"] = longest["title"][:cut].rstrip() + "…"
+    while _size(brief) > limit and brief["due"]:
+        brief["due"].pop()
+    for entry in brief["due"]:
+        entry.pop("protected", None)
+    return _with_budget(brief, max_chars)

@@ -10,17 +10,33 @@ import httpx
 async def wake(client: httpx.AsyncClient, token: str) -> str | None:
     headers = {"Authorization": f"Bearer {token}"}
     if token.startswith("llg_"):
-        response = await client.get("/api/v1/clients/brief", params={"moment": "wake"}, headers=headers)
+        response = await client.get(
+            "/api/v1/clients/brief", params={"moment": "wake", "mode": "compact"}, headers=headers,
+        )
         response.raise_for_status()
         data = response.json()
         if data.get("silent"):
             return None
-        highlights = [
-            " ".join(str(line).split()) for line in (data.get("highlights") or []) if str(line).strip()
-        ]
-        if not highlights:
+        lines = []
+        for entry in data.get("due") or []:
+            title = " ".join(str(entry.get("title") or "").split())
+            if title:
+                lines.append(f"{title} (due {entry['due']})" if entry.get("due") else title)
+        if data.get("needs_review_count"):
+            noun = "obligation" if data["needs_review_count"] == 1 else "obligations"
+            lines.append(f"{data['needs_review_count']} {noun} need review — date unclear")
+        if data.get("unreadable_captures"):
+            noun = "photo" if data["unreadable_captures"] == 1 else "photos"
+            lines.append(f"{data['unreadable_captures']} {noun} couldn't be read")
+        # Older servers: fall back to highlight prose.
+        if not lines:
+            lines = [
+                " ".join(str(line).split())
+                for line in (data.get("highlights") or []) if str(line).strip()
+            ]
+        if not lines:
             return None
-        return "\n".join(f"• {line}" for line in highlights)
+        return "\n".join(f"• {line}" for line in lines)
 
     response = await client.get("/api/v1/brief", params={"moment": "wake"}, headers=headers)
     response.raise_for_status()

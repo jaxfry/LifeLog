@@ -366,6 +366,9 @@ async def _investigate_information_gap(
 
 
 async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_id) -> dict:
+    from app.services.brief_quality import load_suppression_patterns, matches_suppression
+
+    patterns = await load_suppression_patterns(session, user_id)
     hits = await retrieve(
         session,
         args.query,
@@ -389,6 +392,12 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
                 "score": round(hit.score, 4),
             }
             for hit in hits
+            # Lemons guard: "stop mentioning X" binds agent recall too. The
+            # memory is untouched; deleting the suppression restores it.
+            if not (
+                matches_suppression(hit.title, patterns)
+                or matches_suppression(hit.content, patterns)
+            )
         ]
     }
 
