@@ -174,6 +174,11 @@ async def fail_job(session: AsyncSession, job: ProcessingJob, error: Exception) 
             capture.updated_at = _now()
             session.add(capture)
         await refresh_capture_status(session, job.capture_id)
+    # Terminal failure of a reading stage must be loud: a visible Inbox item
+    # with retry/manual-entry actions, never silent pending limbo.
+    from app.services.capture_failures import report_job_failure
+
+    await report_job_failure(session, job, error)
     await session.flush()
 
 

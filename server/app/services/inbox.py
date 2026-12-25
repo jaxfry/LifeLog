@@ -679,10 +679,78 @@ async def decide_review_item(
             item.status = "rejected"
         else:
             raise ValueError("Academic results must be accepted or rejected")
-    elif item.kind == "processing_quality":
-        if decision != "accept":
-            raise ValueError("Processing quality review must be acknowledged")
-        item.status = "accepted"
+    elif item.kind in {"processing_quality", "capture_processing_failure"}:
+        # Loud-failure item: retry the read, type obligations in by hand, or
+        # (legacy quality items) acknowledge and keep the original as is.
+        from app.models.captures import Capture, CaptureArtifact
+        from app.services.capture_failures import (
+            add_manual_obligations,
+            retry_artifact_processing,
+        )
+
+        capture = await session.get(Capture, item.capture_id) if item.capture_id else None
+        if capture is None and item.source_type == "capture_failure":
+            capture = await session.get(Capture, item.source_id)
+        if capture is None and (item.payload or {}).get("file_id"):
+            link = (await session.execute(select(CaptureArtifact).where(
+                CaptureArtifact.file_id == uuid.UUID(str(item.payload["file_id"])),
+            ))).scalars().first()
+            capture = await session.get(Capture, link.capture_id) if link else None
+        if decision == "accept" and item.kind == "processing_quality":
+            item.status = "accepted"
+        elif decision == "retry":
+            if capture is None or capture.user_id != item.user_id:
+                raise ValueError("Source capture is no longer available to retry")
+            try:
+                await retry_artifact_processing(session, capture)
+            except ValueError:
+                # No artifact to re-read (e.g. interpretation of a note):
+                # queue a fresh interpretation of the preserved evidence.
+                from app.core.config import settings
+
+                if capture.kind == "note" and not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+                    from app.services.note_reading import ensure_note_reading_job
+
+                    # Clear the unavailable marker so the reader runs again.
+                    capture.classification = {
+                        **capture.classification,
+                        "reading": {"status": "pending"},
+                        "actions": {"status": "waiting_for_understanding"},
+                    }
+                    session.add(capture)
+                    await ensure_note_reading_job(session, capture)
+                else:
+                    from app.services.incremental import queue_mature_scopes, request_reconsideration
+
+                    await request_reconsideration(
+                        session, owner=item.user_id, area=None,
+                        sources=[("capture", capture.id)], mode="incremental",
+                        request_key=f"inbox-retry:{item.id}:{uuid.uuid4()}",
+                    )
+                    await queue_mature_scopes(session)
+            item.payload = {**item.payload, "resolved_by": "retry_requested"}
+            item.status = "accepted"
+        elif decision == "manual_entry":
+            if capture is None or capture.user_id != item.user_id:
+                raise ValueError("Source capture is no longer available for manual entry")
+            obligations = value.get("obligations")
+            if not obligations and value.get("title"):
+                obligations = [{key: value[key] for key in
+                                ("title", "due_date", "due_at", "description", "deadline_timezone")
+                                if value.get(key)}]
+            if not isinstance(obligations, list) or not obligations:
+                raise ValueError(
+                    "manual_entry requires value.obligations: [{title, due_date?, due_at?}]"
+                )
+            results = await add_manual_obligations(session, capture, obligations)
+            item.payload = {
+                **item.payload,
+                "resolved_by": "manual_entry",
+                "manual_commitment_ids": [str(r["commitment"].id) for r in results],
+            }
+            item.status = "accepted"
+        else:
+            raise ValueError("Choose retry, manual_entry, or dismiss")
     elif item.kind == "calendar_course_resolution":
         from app.models.ingest import Event
         from app.models.school import CourseSection

@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, update
@@ -20,7 +20,7 @@ from starlette.responses import StreamingResponse
 from app.core.config import settings
 from app.core.database import get_session
 from app.core.dependencies import CaptureActor, get_capture_actor
-from app.core.files import UPLOAD_DIR, create_attachment
+from app.core.files import UPLOAD_DIR, calculate_hash, create_attachment
 from app.core.logger import get_logger
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession
@@ -136,6 +136,28 @@ class CaptureDetail(BaseModel):
     artifacts: list[FileAttachment]
     jobs: list[ProcessingJob]
     processing: dict[str, Any] = Field(default_factory=dict)
+    # Duplicate-photo signal: the upload matched an existing capture by
+    # content hash, so no new capture (and no duplicate obligations) was
+    # created. ``duplicate_of_capture_id`` links the original.
+    duplicate: bool = False
+    duplicate_of_capture_id: uuid.UUID | None = None
+
+
+class ManualObligation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=500)
+    due_date: str | None = None
+    due_at: str | None = None
+    description: str | None = Field(default=None, max_length=4000)
+    deadline_timezone: str | None = Field(default=None, max_length=100)
+
+
+class ManualObligationsCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    obligations: list[ManualObligation] = Field(min_length=1, max_length=50)
+    resolve_attention: bool = True
 
 
 async def _owned_capture(session: AsyncSession, capture_id: uuid.UUID, user: User) -> Capture:
@@ -184,13 +206,19 @@ async def _detail(session: AsyncSession, capture: Capture) -> CaptureDetail:
         .scalars()
         .all()
     )
+    from app.services.capture_failures import pending_failures
     from app.services.capture_progress import interpretation_progress, pending_obligations
 
     progress = await interpretation_progress(session, [capture])
     pending = await pending_obligations(session, [capture])
+    failures = await pending_failures(session, [capture.id])
+    failure = failures.get(capture.id)
     return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs),
-                         processing=processing_summary(capture, list(jobs), progress.get(capture.id),
-                                                       pending_review=capture.id in pending))
+                         processing=processing_summary(
+                             capture, list(jobs), progress.get(capture.id),
+                             pending_review=capture.id in pending,
+                             attention_reason=(failure.payload or {}).get("reason") if failure else None,
+                         ))
 
 
 async def _enqueue_file(request: Request, file_id: uuid.UUID) -> None:
@@ -458,9 +486,49 @@ async def create_capture_draft(
     return await _detail(session, capture)
 
 
+async def _duplicate_capture(
+    session: AsyncSession, user: User, kind: str, files: list[UploadFile],
+) -> Capture | None:
+    """An existing capture of exactly these photo/scan bytes, if any.
+
+    Re-photographing (or re-uploading) the same board must not silently
+    create a second capture that can duplicate obligations. Matching is by
+    content hash over the whole uploaded bundle, scoped to the same owner.
+    """
+    if kind not in {"photo", "scan"}:
+        return None
+    hashes = [await calculate_hash(upload) for upload in files]
+    rows = (await session.execute(
+        select(Capture, FileAttachment.content_hash)
+        .join(CaptureArtifact, CaptureArtifact.capture_id == Capture.id)
+        .join(FileAttachment, FileAttachment.id == CaptureArtifact.file_id)
+        .where(
+            Capture.user_id == user.id,
+            Capture.kind == kind,
+            Capture.status != "cancelled",
+            FileAttachment.owner_user_id == user.id,
+            FileAttachment.content_hash.in_(hashes),
+        )
+    )).all()
+    candidates: dict[uuid.UUID, Capture] = {}
+    for capture, _hash in rows:
+        candidates[capture.id] = capture
+    for capture in candidates.values():
+        existing_hashes = list((await session.execute(
+            select(FileAttachment.content_hash)
+            .join(CaptureArtifact, CaptureArtifact.file_id == FileAttachment.id)
+            .where(CaptureArtifact.capture_id == capture.id)
+            .order_by(CaptureArtifact.sequence)
+        )).scalars().all())
+        if sorted(existing_hashes) == sorted(hashes):
+            return capture
+    return None
+
+
 @router.post("/captures", response_model=CaptureDetail, status_code=status.HTTP_201_CREATED)
 async def create_capture(
     request: Request,
+    response: Response,
     kind: Annotated[Literal["photo", "audio", "video", "file", "scan", "note"], Form()],
     captured_at: Annotated[datetime, Form()],
     files: Annotated[list[UploadFile], File()],
@@ -485,6 +553,21 @@ async def create_capture(
         area_ids = [uuid.UUID(value) for value in json.loads(life_area_ids or "[]")]
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="life_area_ids must be a JSON UUID list") from exc
+    if not idempotency_key and not source_connection_id:
+        duplicate = await _duplicate_capture(session, actor.user, kind, files)
+        if duplicate is not None:
+            response.status_code = status.HTTP_200_OK
+            detail = await _detail(session, duplicate)
+            detail.duplicate = True
+            detail.duplicate_of_capture_id = duplicate.id
+            detail.processing = {
+                **detail.processing,
+                "duplicate_message": (
+                    "You already photographed this — showing the existing capture "
+                    "instead of creating a duplicate."
+                ),
+            }
+            return detail
     capture, created = await _new_capture(
         session,
         actor.user,
@@ -561,7 +644,8 @@ async def create_capture(
 
 
 def processing_summary(
-    capture: Capture, jobs: list[ProcessingJob], interpretation: dict | None = None, *, pending_review: bool = False,
+    capture: Capture, jobs: list[ProcessingJob], interpretation: dict | None = None, *,
+    pending_review: bool = False, attention_reason: str | None = None,
 ) -> dict:
     """Original preservation is distinct from optional understanding and actions."""
     def stage(name: str) -> str:
@@ -607,6 +691,10 @@ def processing_summary(
     return {"preservation": "saved", "indexing": stage("text_indexing"),
             **({"understanding_reason": "provider_billing"} if reading == "failed" and interpretation
                and interpretation.get("reason") == "provider_billing" else {}),
+            # Explicit needs-attention state: a pending loud-failure Inbox
+            # item exists for this capture (unreadable, config, stuck, ...).
+            "needs_attention": attention_reason is not None,
+            "attention_reason": attention_reason,
             "understanding": reading, "actions": actions,
             "extraction": extraction, "enrichment": enrichment,
             "action_result": (capture.classification or {}).get("actions", {})}
@@ -623,13 +711,17 @@ async def list_captures(
     jobs = list((await session.execute(select(ProcessingJob).where(
         ProcessingJob.capture_id.in_([capture.id for capture in captures]),
     ))).scalars()) if captures else []
+    from app.services.capture_failures import pending_failures
     from app.services.capture_progress import interpretation_progress, pending_obligations
 
     progress = await interpretation_progress(session, captures)
     pending = await pending_obligations(session, captures)
+    failures = await pending_failures(session, [capture.id for capture in captures])
     return [{**capture.model_dump(), "processing": processing_summary(
         capture, [job for job in jobs if job.capture_id == capture.id],
         progress.get(capture.id), pending_review=capture.id in pending,
+        attention_reason=((failures[capture.id].payload or {}).get("reason")
+                          if capture.id in failures else None),
     )} for capture in captures]
 
 
@@ -904,7 +996,14 @@ async def retry_capture_processing(
 
     await lock_memory(session, actor.user.id)
     detail = await _detail(session, capture)
-    if detail.processing.get("understanding") in {"failed", "incomplete"} and not any(
+    # A loud reading failure (unreadable, no model, stuck) needs the artifact
+    # re-read, not a reinterpretation of the same unreadable evidence.
+    reread = bool(detail.artifacts) and detail.processing.get("attention_reason") in {
+        "unreadable", "low_quality", "model_not_configured", "stuck",
+        "extraction_failed", "timeout", "provider_unavailable", "budget_reached",
+        "enrichment_unavailable",
+    }
+    if not reread and detail.processing.get("understanding") in {"failed", "incomplete"} and not any(
         job.stage == "content_extraction" and job.status == "failed" for job in detail.jobs
     ):
         from app.core.config import settings
@@ -935,11 +1034,10 @@ async def retry_capture_processing(
                 await queue_mature_scopes(session)
                 await session.commit()
                 return await _detail(session, capture)
-    # Incremental retries above use the durable outbox. Only the legacy
-    # paths below need a live connection to enqueue directly.
+    # All retry paths record durable outbox intent in the transaction; a
+    # live worker-pool connection is only a dispatch nudge, never a
+    # precondition for accepting the retry.
     pool = getattr(request.app.state, "arq_pool", None)
-    if pool is None:
-        raise HTTPException(status_code=503, detail="Background worker queue is unavailable")
     if capture.kind == "note":
         from app.services.context import capture_processable
         from app.services.note_reading import ensure_note_reading_job
@@ -961,20 +1059,59 @@ async def retry_capture_processing(
         return await _detail(session, capture)
     if not detail.artifacts:
         raise HTTPException(status_code=409, detail="Capture has no artifact processing to retry")
-    for attachment in detail.artifacts:
-        attachment.processing_version += 1
-        attachment.processing_status = "pending"
-        attachment.processing_error = None
-        attachment.updated_at = _now()
-        session.add(attachment)
-        await _add_artifact_jobs(session, capture, attachment)
-    capture.status = "processing"
-    capture.processing_error = None
-    capture.updated_at = _now()
-    session.add(capture)
+    from app.services.capture_failures import retry_artifact_processing
+
+    try:
+        await retry_artifact_processing(session, capture)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
-    await pool.enqueue_job("task_dispatch_workflow_outbox")
+    if pool is not None:
+        try:
+            await pool.enqueue_job("task_dispatch_workflow_outbox")
+        except Exception:
+            pass  # durable outbox intent already committed
     return await _detail(session, capture)
+
+
+@router.post("/captures/{capture_id}/manual-obligations")
+async def add_manual_obligations(
+    capture_id: uuid.UUID,
+    body: ManualObligationsCreate,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> dict:
+    """Type obligations in by hand for a capture LifeLog could not read."""
+    capture = await _owned_capture(session, capture_id, actor.user)
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.capture_failures import add_manual_obligations as add_obligations
+    from app.services.capture_failures import resolve_capture_failure
+
+    await lock_memory(session, actor.user.id)
+    try:
+        results = await add_obligations(
+            session, capture, [entry.model_dump(exclude_none=True) for entry in body.obligations],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.resolve_attention:
+        await resolve_capture_failure(session, capture.id, resolved_by="manual_entry")
+    await session.commit()
+    return {
+        "capture_id": str(capture.id),
+        "obligations": [
+            {
+                "id": str(result["commitment"].id),
+                "title": result["commitment"].title,
+                "status": result["commitment"].status,
+                "due_date": (result["commitment"].data or {}).get("due_date"),
+                "due_at": result["commitment"].due_at.isoformat()
+                if result["commitment"].due_at else None,
+                "created": result["created"],
+            }
+            for result in results
+        ],
+    }
 
 
 @router.post("/captures/{capture_id}/classification", response_model=CaptureDetail)

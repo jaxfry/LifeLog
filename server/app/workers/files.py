@@ -39,6 +39,16 @@ async def task_dispatch_workflow_outbox(ctx: dict | None) -> int:
 
         await queue_mature_scopes(session)
         await recover_interrupted_jobs(session)
+        # Stuck captures (pending beyond threshold, no live/scheduled job)
+        # surface as loud Inbox items on the dispatch cadence, so a dead
+        # worker or missing model setup cannot leave photos in silent limbo.
+        try:
+            async with session.begin_nested():
+                from app.services.capture_failures import sweep_stuck_captures
+
+                await sweep_stuck_captures(session, limit=50)
+        except Exception:
+            logger.exception("Stuck-capture sweep failed; dispatch continues")
         events = await claim_outbox_messages(session)
         await session.commit()
         dispatched = 0

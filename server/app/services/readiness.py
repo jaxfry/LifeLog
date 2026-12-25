@@ -56,6 +56,9 @@ async def personal_readiness(session: AsyncSession, owner_user_id: uuid.UUID) ->
         SourceConnection.user_id == owner_user_id, SourceConnection.is_active == True,
     ).order_by(SourceConnection.created_at).limit(100))).scalars().all()
     pending = sum(jobs.get(status, 0) for status in ("pending", "running"))
+    from app.services.capture_failures import processing_health
+
+    health = await processing_health(session, owner_user_id)
     return {
         "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
         "status": "attention" if storage["status"] != "ok" or jobs.get("failed", 0) else (
@@ -70,6 +73,7 @@ async def personal_readiness(session: AsyncSession, owner_user_id: uuid.UUID) ->
             "models": model_router.readiness(),
         },
         "processing_jobs_by_status": jobs,
+        "processing_health": health,
         "sources": [{"id": str(source.id), "name": source.name, "status": source.status,
                      "last_success_at": source.last_sync_completed_at.isoformat()
                      if source.last_sync_completed_at else None,

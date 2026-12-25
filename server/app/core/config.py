@@ -184,6 +184,10 @@ class Settings(BaseSettings):
     MAX_ARTIFACT_SIZE_MB: int = 1024
     UPLOAD_SESSION_TTL_HOURS: int = 24
     DEFAULT_REMINDER_LEAD_MINUTES: int = 1440
+    # A capture still pending after this long with no live/scheduled job is
+    # stuck (worker down, setup incomplete) and must surface loudly instead
+    # of looking saved-but-pending forever.
+    CAPTURE_STUCK_THRESHOLD_MINUTES: int = Field(default=30, ge=1, le=60 * 24 * 7)
 
 
 settings = Settings()
