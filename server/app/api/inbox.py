@@ -1,5 +1,6 @@
 import uuid
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,7 +11,7 @@ from app.core.database import get_session
 from app.core.dependencies import get_current_user
 from app.models.auth import User
 from app.models.context import ReviewItem
-from app.services.inbox import decide_review_item, suggest_entity_merges
+from app.services.inbox import bulk_accept_confident, decide_review_item, obligation_previews, suggest_entity_merges
 
 router = APIRouter()
 
@@ -19,23 +20,86 @@ class ReviewDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     decision: str = Field(min_length=1, max_length=50)
+    # For source_obligation accepts, value may carry a correction:
+    # {"due_date": "2027-01-09"} / {"due_at": iso} / {"title": str} /
+    # {"deadline_timezone": str}; due_date/due_at null clears the date.
+    # Unknown fields are rejected, never silently ignored.
     value: dict = Field(default_factory=dict)
 
 
-@router.get("/inbox", response_model=list[ReviewItem])
+class ObligationPreview(BaseModel):
+    """What the system extracted, shown before the user accepts it."""
+
+    title: str | None = None
+    context: str | None = None
+    quote: str | None = None
+    due_phrase: str | None = None
+    deadline_quote: str | None = None
+    due_date: str | None = None
+    due_at: str | None = None
+    date_precision: Literal["date", "exact", "unknown", "none"] = "none"
+    date_status: Literal["resolved", "unresolved", "ambiguous", "none"] = "none"
+    flags: list[str] = Field(default_factory=list)
+    confidence: float | None = None
+    timezone: str | None = None
+    observed_at: str | None = None
+    capture_id: str | None = None
+    capture_kind: str | None = None
+    captured_at: str | None = None
+    photo_file_id: str | None = None
+    photo_download_path: str | None = None
+    commitment_id: str | None = None
+    source_available: bool = False
+    confident: bool = False
+    blockers: list[str] = Field(default_factory=list)
+
+
+class InboxItemOut(BaseModel):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    kind: str
+    source_type: str
+    source_id: uuid.UUID
+    capture_id: uuid.UUID | None = None
+    life_area_id: uuid.UUID | None = None
+    title: str
+    summary: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    choices: list[dict[str, Any]] = Field(default_factory=list)
+    consequential: bool = False
+    confidence: float | None = None
+    priority: str = "normal"
+    expires_at: datetime | None = None
+    status: str = "pending"
+    decided_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    # Present only for source_obligation items.
+    obligation: ObligationPreview | None = None
+
+
+async def _serialize(session: AsyncSession, items: list[ReviewItem]) -> list[InboxItemOut]:
+    previews = await obligation_previews(session, items)
+    return [
+        InboxItemOut(**item.model_dump(), obligation=previews.get(item.id))
+        for item in items
+    ]
+
+
+@router.get("/inbox", response_model=list[InboxItemOut])
 async def list_inbox(
     status: Literal["pending", "accepted", "rejected", "dismissed"] | None = "pending",
     limit: int = Query(default=100, ge=1, le=500),
     capture_id: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
-) -> list[ReviewItem]:
+) -> list[InboxItemOut]:
     statement = select(ReviewItem).where(ReviewItem.user_id == user.id)
     if capture_id is not None:
         statement = statement.where(ReviewItem.capture_id == capture_id)
     if status is not None:
         statement = statement.where(ReviewItem.status == status)
-    return list(
+    items = list(
         (
             await session.execute(
                 statement.order_by(
@@ -45,15 +109,46 @@ async def list_inbox(
             )
         ).scalars().all()
     )
+    return await _serialize(session, items)
 
 
-@router.post("/inbox/{item_id}/decision", response_model=ReviewItem)
+class BulkAcceptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Omit to consider every pending source obligation (optionally one
+    # capture's). Explicit ids are still confident-gated per item.
+    item_ids: list[uuid.UUID] | None = Field(default=None, max_length=500)
+    capture_id: uuid.UUID | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@router.post("/inbox/bulk-accept")
+async def bulk_accept_inbox(
+    body: BulkAcceptRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Accept confident obligations in one decision; report every skip.
+
+    Confident: resolved, non-past due date, no ambiguity/conflict flags,
+    confidence >= 0.8 when present. Ambiguous/unresolved/past/low-confidence
+    items stay pending and are returned in ``skipped`` with reasons.
+    """
+    result = await bulk_accept_confident(
+        session, user_id=user.id, item_ids=body.item_ids,
+        capture_id=body.capture_id, limit=body.limit,
+    )
+    await session.commit()
+    return result
+
+
+@router.post("/inbox/{item_id}/decision", response_model=InboxItemOut)
 async def decide_inbox_item(
     item_id: uuid.UUID,
     body: ReviewDecision,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
-) -> ReviewItem:
+) -> InboxItemOut:
     item = await session.get(ReviewItem, item_id)
     if item is None or item.user_id != user.id:
         raise HTTPException(status_code=404, detail="Review item not found")
@@ -63,7 +158,7 @@ async def decide_inbox_item(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     await session.refresh(item)
-    return item
+    return (await _serialize(session, [item]))[0]
 
 
 @router.post("/inbox/suggestions/entity-merges", status_code=200)

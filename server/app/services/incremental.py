@@ -1347,6 +1347,7 @@ async def _review_source_obligations(
             title=(f"Check the photo before tracking: {action['title']}" if claim.data.get("attribution") == "local_ocr"
                    else f"Track this obligation? {action['title']}"),
             summary=claim.data.get("quote"), consequential=True, life_area_id=deps.area, capture_id=capture_id,
+            confidence=claim.conclusion_confidence,
             payload={"claim_id": str(claim.id)},
             choices=[{"id": "accept", "label": "Track obligation"}, {"id": "reject", "label": "Keep as memory"}])
         await depend(session, deps.owner, "memory_claim", claim.id, "review_item", item.id)

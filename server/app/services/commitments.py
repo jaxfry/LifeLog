@@ -394,8 +394,48 @@ async def action_policy(session: AsyncSession, owner_user_id: object) -> str:
     return value if value in {"automatic", "review", "off"} else "review"
 
 
+def _apply_user_correction(
+    record: Commitment, correction: dict, *, original_title: str,
+    due_phrase: str | None, extracted_due_at: datetime | None,
+    extracted_due_date: str | None, extracted_precision: str,
+) -> dict:
+    """Apply an explicit accept-time correction, preserving extraction as evidence."""
+    audit = {
+        **correction,
+        "original": {
+            "title": original_title,
+            "due_phrase": due_phrase,
+            "due_date": extracted_due_date,
+            "due_at": extracted_due_at.isoformat() if extracted_due_at else None,
+            "date_precision": extracted_precision,
+        },
+        "corrected_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+        "source": "inbox_accept",
+    }
+    data = {**(record.data or {}), "user_correction": audit,
+            "original_due_phrase": due_phrase, "user_confirmed": True}
+    if correction.get("title"):
+        record.title = correction["title"]
+    if "due_date" in correction or "due_at" in correction:
+        if correction.get("due_date"):
+            record.due_at = None
+            data.update(due_date=correction["due_date"], date_precision="date")
+        elif correction.get("due_at"):
+            record.due_at = datetime.fromisoformat(correction["due_at"])
+            data.update(due_date=None, date_precision="exact")
+        else:  # explicit null clears an extracted date the user disowns
+            record.due_at = None
+            data.update(due_date=None, date_precision="unknown")
+    if correction.get("deadline_timezone"):
+        data["deadline_timezone"] = correction["deadline_timezone"]
+    record.data = data
+    record.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    return audit
+
+
 async def confirm_source_obligation(
-    session: AsyncSession, *, owner: uuid.UUID, claim_id: uuid.UUID, area_id: uuid.UUID | None = None,
+    session: AsyncSession, *, owner: uuid.UUID, claim_id: uuid.UUID,
+    area_id: uuid.UUID | None = None, correction: dict | None = None,
 ) -> Commitment:
     """Explicit Inbox confirmation of a grounded third-party obligation.
 
@@ -420,10 +460,41 @@ async def confirm_source_obligation(
     proposal = ReadingAction.model_validate(claim.data.get("proposed_action") or {})
     if proposal.intent != "obligation" or proposal.operation != "track":
         raise ValueError("This proposal cannot authorize a state change")
+    observed_at = datetime.fromisoformat(claim.data["observed_at"])
+    timezone_name = claim.data.get("timezone") or "UTC"
+    due_at, due_date, precision = resolve_obligation_deadline(
+        proposal.due_expression, observed_at=observed_at, timezone_name=timezone_name,
+        evidence_quote=proposal.deadline_quote,
+    )
+
+    async def correct_existing(record: Commitment) -> Commitment:
+        """An explicit user correction wins over extraction, even on linked work."""
+        if record.status in {"completed", "cancelled"}:
+            raise ValueError("This obligation is already closed")
+        previous_due_at, previous_not_before = record.due_at, record.not_before
+        previous_due_date = (record.data or {}).get("due_date")
+        _apply_user_correction(
+            record, correction or {}, original_title=proposal.title,
+            due_phrase=proposal.due_expression, extracted_due_at=due_at,
+            extracted_due_date=due_date, extracted_precision=precision,
+        )
+        session.add(record)
+        await session.flush()
+        await record_schedule_change(
+            session, record, previous_due_at, previous_not_before,
+            previous_due_date=previous_due_date,
+        )
+        await apply_deadline_default(session, record)
+        await ensure_due_reminder(session, record)
+        from app.services.planning import regenerate_current_plan
+
+        await regenerate_current_plan(session, owner)
+        return record
+
     if claim.canonical_target_type == "commitment" and claim.canonical_target_id:
         existing = await session.get(Commitment, claim.canonical_target_id)
         if existing and existing.owner_user_id == owner:
-            return existing
+            return await correct_existing(existing) if correction else existing
     wanted = commitment_identity_tokens(proposal.title)
     candidates = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner, Commitment.status.in_(["planned", "in_progress"]),
@@ -436,14 +507,9 @@ async def confirm_source_obligation(
     created = not matches
     record = matches[0] if matches else Commitment(owner_user_id=owner, title=proposal.title,
         status="planned", data={"auto_activated": True, "user_confirmed": True, "source": "confirmed_source"})
-    observed_at = datetime.fromisoformat(claim.data["observed_at"])
-    timezone_name = claim.data.get("timezone") or "UTC"
-    due_at, due_date, precision = resolve_obligation_deadline(
-        proposal.due_expression, observed_at=observed_at, timezone_name=timezone_name,
-        evidence_quote=proposal.deadline_quote,
-    )
-    # A confirmation links support to independent existing work. Field changes
-    # require the existing deadline/outcome workflows, rather than overwriting it.
+    # A confirmation links support to independent existing work without
+    # overwriting its fields — unless the user explicitly corrected a field
+    # at accept time, which is their own edit and must apply.
     if created:
         record.due_at = due_at
         record.description = claim.data.get("quote")
@@ -464,7 +530,14 @@ async def confirm_source_obligation(
                 reminder_fields["reminder_lead_minutes"] = proposal.reminder_lead_minutes
         record.data = {**record.data, "due_date": due_date, "date_precision": precision,
                        "deadline_timezone": timezone_name, "observed_at": observed_at.isoformat(),
+                       "original_due_phrase": proposal.due_expression,
                        "fulfillment_action": proposal.fulfillment_action, **reminder_fields}
+        if correction:
+            _apply_user_correction(
+                record, correction, original_title=proposal.title,
+                due_phrase=proposal.due_expression, extracted_due_at=due_at,
+                extracted_due_date=due_date, extracted_precision=precision,
+            )
     session.add(record)
     await session.flush()
     await _link_claim_to_commitment(session, claim, record)
@@ -488,6 +561,8 @@ async def confirm_source_obligation(
         from app.services.planning import regenerate_current_plan
 
         await regenerate_current_plan(session, owner)
+    elif correction:
+        await correct_existing(record)
     return record
 
 
