@@ -141,9 +141,23 @@ def _entry_bucket(entry: dict[str, Any], today: date | None) -> str:
     raw = entry.get("due_date") or entry.get("due") or entry.get("due_at")
     if not raw or today is None:
         return "due_today" if entry.get("protected") else "later"
+    text = str(raw)
     try:
-        return due_bucket(date.fromisoformat(str(raw)[:10]), today)
-    except ValueError:
+        # A naive-UTC exact instant (Jan 16 07:59Z for a Jan 15 23:59
+        # -08:00 deadline) must bucket by its deadline-local date,
+        # never the UTC date; an offset-stated timestamp already
+        # carries its wall date in the first ten chars.
+        if "T" in text and entry.get("deadline_timezone"):
+            from datetime import UTC
+            from zoneinfo import ZoneInfo
+
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                local = parsed.replace(tzinfo=UTC).astimezone(
+                    ZoneInfo(str(entry["deadline_timezone"])))
+                return due_bucket(local.date(), today)
+        return due_bucket(date.fromisoformat(text[:10]), today)
+    except (ValueError, KeyError):
         return "later"
 
 
@@ -385,6 +399,11 @@ def render_compact(
                 "due": entry.get("due_date") or entry.get("due_at"),
                 "ref": entry.get("source_ref") or entry["id"],
                 **({"protected": True} if entry.get("protected") else {}),
+                # Only exact rows without a local due_date need the
+                # zone to bucket; carrying it otherwise bloats budget.
+                **({"deadline_timezone": entry["deadline_timezone"]}
+                   if entry.get("deadline_timezone")
+                   and not entry.get("due_date") else {}),
             }
             for entry in due
         ],
@@ -533,4 +552,5 @@ def render_compact(
         brief.pop("overflow_line", None)
     for entry in brief["open_commitments"]:
         entry.pop("protected", None)
+        entry.pop("deadline_timezone", None)
     return _with_budget(brief, effective_max)

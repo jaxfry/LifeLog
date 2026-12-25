@@ -125,10 +125,10 @@ def reminder_time(commitment: Commitment) -> datetime | None:
         parsed = datetime.fromisoformat(str(explicit_at).replace("Z", "+00:00"))
         scheduled = parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
     elif commitment.due_at is None:
-        if not data.get("due_date"):
+        if not (data.get("due_date") or data.get("due_local_date")):
             return None
         # This is the system's reminder time, not a claimed submission deadline.
-        day = date.fromisoformat(data["due_date"])
+        day = date.fromisoformat(data.get("due_date") or data["due_local_date"])
         lead_days = data.get("reminder_lead_days")
         lead_minutes = data.get("reminder_lead_minutes")
         local_hour = data.get("reminder_local_hour")
@@ -144,13 +144,26 @@ def reminder_time(commitment: Commitment) -> datetime | None:
         lead_minutes = data.get("reminder_lead_minutes")
         lead_days = data.get("reminder_lead_days")
         local_hour = data.get("reminder_local_hour")
-        if (
-            isinstance(lead_days, int)
-            and 0 <= lead_days <= 60
-            and isinstance(local_hour, int)
-            and 0 <= local_hour <= 23
+        # No explicit timing at all defaults to the morning of the
+        # local due day (like date-only deadlines), never a blind
+        # due-minus-24h: for a 23:59-08:00 deadline that lands at
+        # 23:59 the previous night, quiet-hours shifts it to the
+        # evening before, and a late accept then catch-ups after the
+        # deadline (sim-final2 UBC reminder Jan 16 11:00).
+        explicit_days = (
+            lead_days if isinstance(lead_days, int) and 0 <= lead_days <= 60
+            else None
+        )
+        if explicit_days is None and not (
+            isinstance(lead_minutes, int) and lead_minutes >= 0
         ):
+            explicit_days = 0
+        if explicit_days is not None:
             tz = _safe_zone(data.get("deadline_timezone"))
+            hour = (
+                local_hour if isinstance(local_hour, int)
+                and 0 <= local_hour <= 23 else 9
+            )
             # Target the deadline-local day as stated, not the UTC date
             # and not a zone-converted date that can shift late-evening
             # deadlines (Jan 15 23:59-08:00) to Jan 16.
@@ -159,15 +172,18 @@ def reminder_time(commitment: Commitment) -> datetime | None:
                 date.fromisoformat(stated) if stated
                 else commitment.due_at.replace(tzinfo=UTC).astimezone(tz).date()
             )
-            target_day = due_day - timedelta(days=lead_days)
-            candidate = datetime.combine(target_day, time(local_hour), tz).astimezone(UTC).replace(tzinfo=None)
-            scheduled = min(candidate, commitment.due_at)
-        elif isinstance(lead_minutes, int) and lead_minutes >= 0:
-            scheduled = commitment.due_at - timedelta(minutes=lead_minutes)
-        elif isinstance(lead_days, int) and lead_days >= 0:
-            scheduled = commitment.due_at - timedelta(days=lead_days)
+            target_day = due_day - timedelta(days=explicit_days)
+            candidate = datetime.combine(
+                target_day, time(hour), tz,
+            ).astimezone(UTC).replace(tzinfo=None)
+            # An early-morning deadline cannot remind that morning;
+            # fall back to the configured lead before the instant.
+            scheduled = candidate if candidate < commitment.due_at else (
+                commitment.due_at
+                - timedelta(minutes=settings.DEFAULT_REMINDER_LEAD_MINUTES)
+            )
         else:
-            scheduled = commitment.due_at - timedelta(minutes=settings.DEFAULT_REMINDER_LEAD_MINUTES)
+            scheduled = commitment.due_at - timedelta(minutes=lead_minutes)
     if commitment.not_before is not None:
         scheduled = max(scheduled, commitment.not_before)
     return scheduled
@@ -299,6 +315,81 @@ def outstanding_notifications() -> ColumnElement[bool]:
     ))
 
 
+def _reminder_keys(commitment: Commitment) -> tuple[str, list[str]]:
+    """Idempotency key(s) for the commitment's current deadline reminder."""
+    data = commitment.data or {}
+    due_day = data.get("due_date") or data.get("due_local_date")
+    deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
+        f"date:{due_day}:{data.get('deadline_timezone') or 'UTC'}"
+        if due_day else f"explicit:{data.get('reminder_at')}"
+    )
+    timing_parts = []
+    if data.get("reminder_at"):
+        timing_parts.append(f"at={data['reminder_at']}")
+    if data.get("reminder_lead_days") is not None:
+        timing_parts.append(f"d={data['reminder_lead_days']}")
+    if data.get("reminder_lead_minutes") is not None:
+        timing_parts.append(f"m={data['reminder_lead_minutes']}")
+    if data.get("reminder_local_hour") is not None:
+        timing_parts.append(f"h={data['reminder_local_hour']}")
+    timing_suffix = f":{'|'.join(timing_parts)}" if timing_parts else ""
+    key = f"due:{commitment.id}:{deadline_key}{timing_suffix}"
+    legacy_keys = [
+        key,
+        f"commitment:{commitment.id}:due:{deadline_key}{timing_suffix}",
+        f"schoolwork:{commitment.id}:due:{deadline_key}{timing_suffix}",
+    ]
+    return key, legacy_keys
+
+
+async def cancel_superseded_reminders(
+    session: AsyncSession, commitment: Commitment,
+) -> int:
+    """Cancel reminder rows for superseded dates; keep exactly one current.
+
+    Move/accept/reconcile paths that do not themselves (re)create a
+    reminder — a restatement accept after the date already moved, a
+    canonical-target confirm, a reconcile that leaves the date as-is —
+    must still retire rows keyed to an earlier deadline, or the stale
+    row stays pending and can fire (sim-final2 centripetal Jan 13).
+    The ledger records each cancellation; nothing is deleted.
+    """
+    scheduled = reminder_time(commitment)
+    if scheduled is None:
+        return 0
+    key, legacy_keys = _reminder_keys(commitment)
+    reminders = list((await session.execute(select(Notification).where(
+        Notification.commitment_id == commitment.id,
+        Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]),
+    ).order_by(Notification.created_at, Notification.id))).scalars())
+    matching = [item for item in reminders if item.idempotency_key in legacy_keys or (
+        item.idempotency_key is None and item.scheduled_for == scheduled
+    )]
+    keeper = next(
+        (item for item in matching if item.status in {"delivered", "dismissed"}),
+        None,
+    ) or next(
+        (item for item in matching if item.idempotency_key == key), None,
+    ) or next(iter(matching), None)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    from app.services.reminder_reliability import record_event
+
+    cancelled = 0
+    for item in reminders:
+        if item is keeper:
+            continue
+        if item.status == "pending" or (
+            item.status == "delivered" and item.scheduled_for > now
+        ):
+            item.status = "cancelled"
+            record_event(item, "cancelled", reason="superseded")
+            session.add(item)
+            cancelled += 1
+    if cancelled:
+        await session.flush()
+    return cancelled
+
+
 async def ensure_due_reminder(
     session: AsyncSession, commitment: Commitment, *, kind: str = "commitment_due",
     deep_link: str | None = None, payload: dict | None = None,
@@ -346,23 +437,7 @@ async def ensure_due_reminder(
                 PlanBlock.end_at > now,
             ).values(status="cancelled", updated_at=now))
         return None
-    deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
-        f"date:{data['due_date']}:{data.get('deadline_timezone') or 'UTC'}"
-        if data.get("due_date") else f"explicit:{data.get('reminder_at')}"
-    )
-    timing_parts = []
-    if data.get("reminder_at"):
-        timing_parts.append(f"at={data['reminder_at']}")
-    if data.get("reminder_lead_days") is not None:
-        timing_parts.append(f"d={data['reminder_lead_days']}")
-    if data.get("reminder_lead_minutes") is not None:
-        timing_parts.append(f"m={data['reminder_lead_minutes']}")
-    if data.get("reminder_local_hour") is not None:
-        timing_parts.append(f"h={data['reminder_local_hour']}")
-    timing_suffix = f":{'|'.join(timing_parts)}" if timing_parts else ""
-    key = f"due:{commitment.id}:{deadline_key}{timing_suffix}"
-    legacy_keys = [key, f"commitment:{commitment.id}:due:{deadline_key}{timing_suffix}",
-                   f"schoolwork:{commitment.id}:due:{deadline_key}{timing_suffix}"]
+    key, legacy_keys = _reminder_keys(commitment)
     reminders = list((await session.execute(select(Notification).where(
         Notification.commitment_id == commitment.id,
         Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]),
@@ -735,7 +810,12 @@ async def confirm_source_obligation(
     if claim.canonical_target_type == "commitment" and claim.canonical_target_id:
         existing = await session.get(Commitment, claim.canonical_target_id)
         if existing and existing.owner_user_id == owner:
-            return await correct_existing(existing) if correction else existing
+            if correction:
+                return await correct_existing(existing)
+            # Accepting a restatement of already-moved work must still
+            # retire superseded-date reminder rows.
+            await cancel_superseded_reminders(session, existing)
+            return existing
     try:
         _claim_capture = uuid.UUID(str((claim.data or {}).get("capture_id")))
     except (ValueError, TypeError):
@@ -865,6 +945,10 @@ async def confirm_source_obligation(
         from app.services.planning import regenerate_current_plan
 
         await regenerate_current_plan(session, owner)
+    elif not created:
+        # Confident restatement, date unchanged: no reminder is
+        # (re)created here, but superseded-date rows must not survive.
+        await cancel_superseded_reminders(session, record)
     return record
 
 
@@ -1059,6 +1143,10 @@ async def reconcile_reading_commitment(
         )
         claim.data = {**claim.data, "action_review_id": str(item.id)}
         session.add(claim)
+        if record is not None:
+            # Current date stays operative until the user decides;
+            # rows keyed to an earlier superseded date still retire.
+            await cancel_superseded_reminders(session, record)
         return record
     if outcome_requested:
         applied = record.data.get("outcome_claim_ids", [])
@@ -1187,6 +1275,8 @@ async def reconcile_reading_commitment(
         # A moved deadline always re-syncs the reminder, even when no new
         # one may be created: the stale one must be cancelled/superseded.
         await ensure_due_reminder(session, record)
+    elif not created:
+        await cancel_superseded_reminders(session, record)
     await session.flush()
     return record
 
