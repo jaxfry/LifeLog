@@ -99,6 +99,13 @@ async def list_inbox(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[InboxItemOut]:
+    if status == "pending":
+        # A reminder whose time passed unsynced never fired; surface it here
+        # prominently instead of letting it disappear into the schedule.
+        from app.services.reminder_reliability import sweep_missed_reminders
+
+        await sweep_missed_reminders(session, user.id)
+        await session.commit()
     statement = select(ReviewItem).where(ReviewItem.user_id == user.id)
     if capture_id is not None:
         statement = statement.where(ReviewItem.capture_id == capture_id)

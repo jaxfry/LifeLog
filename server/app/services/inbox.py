@@ -406,7 +406,22 @@ async def decide_review_item(
     ]
     if choice_ids and decision not in choice_ids:
         raise ValueError(f"decision must be one of {choice_ids}")
-    if decision == "dismiss":
+    if item.kind == "missed_reminder" and decision in {"accept", "dismiss"}:
+        # Acknowledging the catch-up retires the stale reminder so a later
+        # phone sync does not buzz it hours late.
+        from app.models.files import Notification
+        from app.services.reminder_reliability import record_event
+
+        item.status = "accepted" if decision == "accept" else "dismissed"
+        item.decided_at = _now()
+        notice = await session.get(Notification, item.source_id)
+        if notice is not None and notice.owner_user_id == item.user_id \
+                and notice.status == "pending":
+            notice.status = "dismissed"
+            notice.dismissed_at = _now()
+            record_event(notice, "dismissed", reason="missed_acknowledged")
+            session.add(notice)
+    elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")
         item.status = "dismissed"

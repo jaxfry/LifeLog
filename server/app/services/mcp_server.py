@@ -320,6 +320,8 @@ async def compile_context_brief(
             "recent_captures": [],
             "activity_recent": None,
             "pending_inbox_count": 0,
+            "missed_reminders": [],
+            "reminder_sync": None,
         }
         raw = json.dumps(silent, ensure_ascii=False, default=str).encode()
         silent["budget"] = {"bytes": len(raw), "approx_tokens": max(1, len(raw) // 4), "max_chars": max_chars}
@@ -561,8 +563,76 @@ async def compile_context_brief(
         review_stmt = review_stmt.where(col(ReviewItem.life_area_id).in_(areas))
     pending_inbox_count = len(list((await session.execute(review_stmt.limit(100))).scalars()))
 
+    # 7b. Reminder reliability: a reminder the phone never synced did not
+    # fire, however confident the server schedule looks. Surface missed ones
+    # prominently and say whether upcoming ones are actually on the phone.
+    # Scoped exactly like commitments: titles never leak across Life Areas.
+    from app.models.files import Notification
+    from app.services.reminder_reliability import (
+        REMINDER_KINDS,
+        client_sync_state,
+        ledger_entry,
+        missed_notifications,
+        reminder_state,
+    )
+
+    async def _commitment_visible(commitment_id: uuid.UUID | None) -> bool:
+        if commitment_id is None:
+            return areas is None
+        if areas is None:
+            return await target_visible(
+                session, user_id=grant.owner_user_id, target_type="commitment",
+                target_id=commitment_id, area_id=None,
+            )
+        for aid in areas:
+            if await target_visible(
+                session, user_id=grant.owner_user_id, target_type="commitment",
+                target_id=commitment_id, area_id=aid,
+            ):
+                return True
+        return False
+
+    missed_reminders: list[dict[str, Any]] = []
+    for notice in await missed_notifications(session, grant.owner_user_id, now=now, limit=20):
+        if not await _commitment_visible(notice.commitment_id):
+            continue
+        entry = ledger_entry(notice, now=now)
+        missed_reminders.append({
+            "title": notice.title[:140],
+            "commitment_id": entry["commitment_id"],
+            "scheduled_for": entry["scheduled_for"],
+            "message": f"Missed reminder: {notice.title} was due to remind you at "
+                       f"{entry['scheduled_for']}Z but your phone never synced it.",
+        })
+        if len(missed_reminders) >= 3:
+            break
+    awaiting_sync = 0
+    upcoming = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == grant.owner_user_id,
+        Notification.status == "pending",
+        Notification.kind.in_(REMINDER_KINDS),
+        Notification.scheduled_for > now,
+    ).order_by(col(Notification.scheduled_for).asc()).limit(50))).scalars())
+    visibility_cache: dict[uuid.UUID | None, bool] = {}
+    for notice in upcoming:
+        if reminder_state(notice, now=now) != "awaiting_phone_sync":
+            continue
+        if notice.commitment_id not in visibility_cache:
+            visibility_cache[notice.commitment_id] = await _commitment_visible(notice.commitment_id)
+        if visibility_cache[notice.commitment_id]:
+            awaiting_sync += 1
+    sync_state = await client_sync_state(session, grant.owner_user_id)
+    reminder_sync = {
+        "last_phone_sync_at": sync_state["last_phone_sync_at"],
+        "last_schedule_fetch_at": sync_state["last_schedule_fetch_at"],
+        "awaiting_phone_sync_count": awaiting_sync,
+        "missed_count": len(missed_reminders),
+    }
+
     # 8. Deterministic, zero-LLM headline & highlights for ambient clients (e.g. Solace)
     highlights: list[str] = []
+    for missed in missed_reminders[:2]:
+        highlights.append(missed["message"])
     for item in open_commitments[:2]:
         due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
         highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
@@ -586,6 +656,8 @@ async def compile_context_brief(
         "recent_captures": recent_captures[:6],
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
+        "missed_reminders": missed_reminders,
+        "reminder_sync": reminder_sync,
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
     }
 

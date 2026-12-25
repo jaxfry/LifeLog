@@ -39,14 +39,22 @@ async def current_workload(
     rows = [record for record in rows if await target_visible(
         session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
     )]
-    from app.services.commitments import outstanding_notifications
 
-    scheduled = dict((await session.execute(select(
-        Notification.commitment_id, func.min(Notification.scheduled_for),
-    ).where(
+    from app.services.reminder_reliability import commitment_reminder_summary
+
+    reminder_rows: dict[uuid.UUID, list[Notification]] = {}
+    for notice in (await session.execute(select(Notification).where(
         Notification.owner_user_id == owner_user_id, Notification.commitment_id.in_([row.id for row in rows]),
-        Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]), outstanding_notifications(),
-    ).group_by(Notification.commitment_id))).all())
+        Notification.kind.in_(["reminder", "commitment_due", "schoolwork_due"]),
+    ))).scalars():
+        reminder_rows.setdefault(notice.commitment_id, []).append(notice)
+    scheduled = {}
+    reminder_states = {}
+    for record_id, notices in reminder_rows.items():
+        outstanding = [n for n in notices if n.status in {"pending", "delivered"}]
+        if outstanding:
+            scheduled[record_id] = min(n.scheduled_for for n in outstanding)
+        reminder_states[record_id] = commitment_reminder_summary(notices, now=current)
     contributed = await collect_inputs(
         session, owner_user_id, current, current + timedelta(hours=4), area_id
     )
@@ -124,6 +132,12 @@ async def current_workload(
                 "user_confirmed": bool(data.get("user_confirmed") or data.get("confirmed_via")),
                 "due_at": record.due_at.isoformat() if record.due_at else None,
                 "reminder_at": scheduled[record.id].isoformat() + "Z" if record.id in scheduled else None,
+                # Scheduled server-side is not the same promise as on the
+                # phone; expose which one this reminder currently is.
+                "reminder_state": reminder_states.get(record.id, {}).get("state", "none"),
+                "reminder_message": reminder_states.get(record.id, {}).get("message"),
+                "reminder_synced_at": reminder_states.get(record.id, {}).get("synced_at"),
+                "reminder_catch_up": bool(reminder_states.get(record.id, {}).get("catch_up")),
                 "reminder_default": data.get("reminder_default"),
                 "reminder_disabled": bool(data.get("reminder_disabled")),
                 "due_date": data.get("due_date"), "deadline_timezone": data.get("deadline_timezone"),

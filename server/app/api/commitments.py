@@ -373,8 +373,6 @@ async def update_commitment_reminder(
     """Configure or clear explicit reminder timing for an open commitment."""
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-    from sqlalchemy import update as sa_update
-
     from app.services.commitments import parse_reminder_spec
 
     commitment = await _owned_commitment(db_session, commitment_id, current_user.id)
@@ -395,13 +393,17 @@ async def update_commitment_reminder(
         commitment.data = data
         commitment.updated_at = _utcnow()
         db_session.add(commitment)
-        await db_session.execute(
-            sa_update(Notification)
-            .where(Notification.commitment_id == commitment.id, outstanding_notifications())
-            .values(status="cancelled")
-        )
+        from app.services.reminder_reliability import record_event
+
+        for stale in (await db_session.execute(select(Notification).where(
+            Notification.commitment_id == commitment.id, outstanding_notifications(),
+        ))).scalars():
+            stale.status = "cancelled"
+            record_event(stale, "cancelled", reason="reminder_cleared")
+            db_session.add(stale)
         await db_session.commit()
-        return {"commitment_id": str(commitment.id), "scheduled_for": None, "cleared": True}
+        return {"commitment_id": str(commitment.id), "scheduled_for": None, "cleared": True,
+                "state": "none"}
 
     if body.deadline_timezone:
         try:
@@ -439,14 +441,55 @@ async def update_commitment_reminder(
         db_session, commitment, deep_link=f"lifelog://commitments/{commitment.id}"
     )
     await db_session.commit()
+    from app.services.reminder_reliability import ledger_entry
+
+    entry = ledger_entry(notice) if notice else None
     return {
         "commitment_id": str(commitment.id),
         "scheduled_for": notice.scheduled_for.isoformat() if notice else None,
+        "state": entry["state"] if entry else "none",
+        "message": entry["message"] if entry else "No reminder scheduled.",
+        "catch_up": entry["catch_up"] if entry else False,
+        "overdue": entry["overdue"] if entry else False,
         "cleared": False,
         "reminder_lead_days": data.get("reminder_lead_days"),
         "reminder_lead_minutes": data.get("reminder_lead_minutes"),
         "reminder_local_hour": data.get("reminder_local_hour"),
     }
+
+
+@router.get("/commitments/{commitment_id}/reminder")
+async def get_commitment_reminder(
+    commitment_id: uuid.UUID,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Is the reminder merely scheduled server-side, or actually on the phone?
+
+    Delivery is a phone-local notification, so ``awaiting_phone_sync`` and
+    ``synced_to_phone`` are different promises and are reported distinctly.
+    """
+    from app.services.reminder_reliability import (
+        REMINDER_KINDS,
+        client_sync_state,
+        commitment_reminder_summary,
+        ledger_entry,
+    )
+
+    if await _owned_commitment(db_session, commitment_id, current_user.id) is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    rows = list((await db_session.execute(select(Notification).where(
+        Notification.owner_user_id == current_user.id,
+        Notification.commitment_id == commitment_id,
+        Notification.kind.in_(REMINDER_KINDS),
+    ).order_by(col(Notification.created_at).asc()))).scalars())
+    summary = commitment_reminder_summary(rows)
+    sync = await client_sync_state(db_session, current_user.id)
+    return {"commitment_id": str(commitment_id), **summary,
+            "last_phone_sync_at": sync["last_phone_sync_at"],
+            "last_schedule_fetch_at": sync["last_schedule_fetch_at"],
+            "clients": sync["clients"],
+            "ledger": [ledger_entry(row) for row in rows]}
 
 
 @router.get("/commitments/{commitment_id}/progress", response_model=list[CommitmentProgress])
@@ -598,23 +641,89 @@ async def list_notifications(
 
 @router.get("/notifications/schedule", response_model=list[Notification])
 async def device_schedule(
+    client_id: str | None = None,
     db_session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user),
 ) -> list[Notification]:
-    """The next device queue, including future alerts previously handed to a phone."""
+    """The next device queue, including future alerts previously handed to a phone.
+
+    A fetch is recorded per client, but fetching is not syncing: an alert only
+    counts as on the phone when the client acks it after scheduling it
+    locally (``POST /notifications/{id}/delivered`` or ``/synced``).
+    """
     from sqlalchemy import or_
 
     from app.services.notifications import cancel_suppressed_class_reminders
+    from app.services.reminder_reliability import record_client_sync
 
     await cancel_suppressed_class_reminders(db_session, owner_user_id=current_user.id)
-    await db_session.commit()
     active = select(Commitment.id).where(
         Commitment.owner_user_id == current_user.id, Commitment.status.in_(["planned", "in_progress"]),
     )
-    rows = await db_session.scalars(select(Notification).where(
+    rows = list(await db_session.scalars(select(Notification).where(
         Notification.owner_user_id == current_user.id, outstanding_notifications(),
         or_(Notification.commitment_id.is_(None), Notification.commitment_id.in_(active)),
-    ).order_by(Notification.scheduled_for, Notification.id).limit(48))
-    return list(rows)
+    ).order_by(Notification.scheduled_for, Notification.id).limit(48)))
+    await record_client_sync(db_session, current_user.id, client_id=client_id,
+                             fetched=True, pending_count=len(rows))
+    await db_session.commit()
+    return rows
+
+
+class NotificationAck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str | None = Field(default=None, max_length=120)
+    fired_at: datetime | None = None
+
+
+@router.get("/notifications/ledger")
+async def notification_ledger(
+    commitment_id: uuid.UUID | None = None,
+    state: str | None = None,
+    limit: int = 100,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Queryable per-reminder lifecycle: scheduled -> synced -> fired/missed.
+
+    Includes cancelled and dismissed reminders — nothing disappears silently.
+    """
+    from app.services.reminder_reliability import (
+        REMINDER_KINDS,
+        client_sync_state,
+        ledger_entry,
+    )
+
+    statement = select(Notification).where(
+        Notification.owner_user_id == current_user.id,
+        Notification.kind.in_(REMINDER_KINDS),
+    )
+    if commitment_id is not None:
+        statement = statement.where(Notification.commitment_id == commitment_id)
+    rows = list((await db_session.execute(
+        statement.order_by(col(Notification.created_at).desc())
+        .limit(max(1, min(limit, 500)))
+    )).scalars())
+    entries = [ledger_entry(row) for row in reversed(rows)]
+    if state:
+        entries = [entry for entry in entries if entry["state"] == state]
+    sync = await client_sync_state(db_session, current_user.id)
+    return {**sync, "reminders": entries,
+            "missed": [entry for entry in entries if entry["state"] == "missed"],
+            "awaiting_phone_sync": [
+                entry for entry in entries if entry["state"] == "awaiting_phone_sync"
+            ]}
+
+
+async def _owned_notification(
+    session: AsyncSession, notification_id: uuid.UUID, owner: uuid.UUID,
+) -> Notification:
+    notification = (await session.execute(select(Notification).where(
+        Notification.id == notification_id, Notification.owner_user_id == owner,
+    ))).scalars().first()
+    if notification is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return notification
 
 
 @router.post("/notifications/{notification_id}/dismiss", response_model=Notification)
@@ -623,46 +732,94 @@ async def dismiss_notification(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Notification:
-    notification = (
-        await db_session.execute(
-            select(Notification).where(
-                Notification.id == notification_id,
-                Notification.owner_user_id == current_user.id,
-            )
-        )
-    ).scalar_one_or_none()
-    if notification is None:
-        raise HTTPException(status_code=404, detail="Notification not found")
-    notification.status = "dismissed"
-    notification.dismissed_at = _utcnow()
-    db_session.add(notification)
-    await db_session.commit()
-    await db_session.refresh(notification)
+    from app.services.reminder_reliability import record_event
+
+    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    if notification.status != "dismissed":
+        notification.status = "dismissed"
+        notification.dismissed_at = _utcnow()
+        record_event(notification, "dismissed")
+        db_session.add(notification)
+        await db_session.commit()
+        await db_session.refresh(notification)
+    return notification
+
+
+async def _ack_synced(
+    session: AsyncSession, notification: Notification, owner: uuid.UUID,
+    client_id: str | None,
+) -> Notification:
+    """Client scheduled this alert locally: the phone provably has it now."""
+    from app.services.reminder_reliability import record_client_sync, record_event, synced_at
+
+    if notification.status == "pending":
+        notification.status = "delivered"
+        notification.delivered_at = _utcnow()
+        record_event(notification, "synced", client_id=client_id)
+        session.add(notification)
+    elif notification.status == "delivered" and synced_at(notification) is None:
+        record_event(notification, "synced", client_id=client_id)
+        session.add(notification)
+    await record_client_sync(session, owner, client_id=client_id, acked=True)
+    await session.commit()
+    await session.refresh(notification)
     return notification
 
 
 @router.post("/notifications/{notification_id}/delivered", response_model=Notification)
 async def mark_notification_delivered(
     notification_id: uuid.UUID,
+    body: NotificationAck | None = None,
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Notification:
-    notification = (
-        await db_session.execute(
-            select(Notification).where(
-                Notification.id == notification_id,
-                Notification.owner_user_id == current_user.id,
-            )
-        )
-    ).scalars().first()
-    if notification is None:
-        raise HTTPException(status_code=404, detail="Notification not found")
+    """Legacy iOS ack: sent right after scheduling locally, i.e. synced.
+
+    The name is kept for client compatibility; it has never meant the user
+    saw the alert. ``/synced`` is the honest alias, ``/fired`` reports firing.
+    """
+    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    return await _ack_synced(db_session, notification, current_user.id,
+                             body.client_id if body else None)
+
+
+@router.post("/notifications/{notification_id}/synced", response_model=Notification)
+async def mark_notification_synced(
+    notification_id: uuid.UUID,
+    body: NotificationAck | None = None,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Notification:
+    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    return await _ack_synced(db_session, notification, current_user.id,
+                             body.client_id if body else None)
+
+
+@router.post("/notifications/{notification_id}/fired", response_model=Notification)
+async def mark_notification_fired(
+    notification_id: uuid.UUID,
+    body: NotificationAck | None = None,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> Notification:
+    """Client reports the local alert actually fired (closes the ledger)."""
+    from app.services.reminder_reliability import record_client_sync, record_event
+
+    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    if notification.status in {"cancelled", "dismissed"}:
+        raise HTTPException(status_code=409, detail="Reminder is no longer active")
+    fired_at = _normalize_dt(body.fired_at) if body and body.fired_at else _utcnow()
     if notification.status == "pending":
         notification.status = "delivered"
-        notification.delivered_at = _utcnow()
-        db_session.add(notification)
-        await db_session.commit()
-        await db_session.refresh(notification)
+        notification.delivered_at = notification.delivered_at or fired_at
+    if not (notification.payload or {}).get("delivery", {}).get("fired_at"):
+        record_event(notification, "fired", at=fired_at,
+                     client_id=body.client_id if body else None)
+    db_session.add(notification)
+    await record_client_sync(db_session, current_user.id,
+                             client_id=body.client_id if body else None, acked=True)
+    await db_session.commit()
+    await db_session.refresh(notification)
     return notification
 
 
