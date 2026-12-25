@@ -116,6 +116,12 @@ async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) ->
             from app.services.jobs import refresh_capture_status
 
             await refresh_capture_status(session, job.capture_id)
+        if job.status == "failed":
+            from app.services.capture_failures import report_job_failure
+
+            await report_job_failure(
+                session, job, RuntimeError("Worker lease expired; preserved input can retry"),
+            )
     await session.flush()
     return recovered
 
@@ -167,6 +173,15 @@ async def claim_processing_job(
         job.completed_at = now
         job.updated_at = now
         session.add(job)
+        if job.capture_id:
+            from app.services.jobs import refresh_capture_status
+
+            await refresh_capture_status(session, job.capture_id)
+        from app.services.capture_failures import report_job_failure
+
+        await report_job_failure(
+            session, job, RuntimeError("No retry budget remains for this processing unit"),
+        )
         await session.flush()
         return None
     if not await _dependencies_complete(session, job):
@@ -246,7 +261,11 @@ async def retry_processing_job(
     job.lease_expires_at = None
     job.heartbeat_at = now
     job.updated_at = now
-    if job.attempts >= job.max_attempts:
+    from app.services.capture_failures import is_non_retryable
+
+    if job.attempts >= job.max_attempts or is_non_retryable(error):
+        # Deterministic config/budget failures fail loudly at once instead
+        # of silently burning the retry budget while looking "pending".
         from app.services.jobs import fail_job
 
         await fail_job(session, job, error)

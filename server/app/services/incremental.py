@@ -956,6 +956,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
             job.output_refs = {"coverage": "incomplete", "pending_sources": scope.source_refs,
                                "reason": "document_capacity", "pages": len(pages)}
             session.add(job)
+            from app.services.capture_failures import report_interpretation_failure
+
+            await report_interpretation_failure(session, scope, exc)
             return
     estimated_input = estimate_text_tokens(prompt + INTERPRETATION_INSTRUCTIONS
         + json.dumps(Interpretation.model_json_schema())) + 4096
@@ -1084,6 +1087,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session.add(scope)
         for kind, identifier in deps.dependencies:
             await depend(session, deps.owner, kind, identifier, "derivation_run", run.id)
+        from app.services.capture_failures import report_interpretation_failure
+
+        await report_interpretation_failure(session, scope, bounded_error)
         await session.flush()
         return
     for omitted in _omitted_passages(deps, result.output):
@@ -1144,6 +1150,10 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
             session.add(capture)
     scope.status = "resolved"
     session.add(scope)
+    if output["coverage"] == "processed":
+        from app.services.capture_failures import resolve_interpretation_failure
+
+        await resolve_interpretation_failure(session, scope)
     from app.services import capture_hooks
 
     capture_ids = set()

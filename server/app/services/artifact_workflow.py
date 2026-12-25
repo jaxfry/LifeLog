@@ -507,6 +507,14 @@ async def _enrich_span_stage(session: AsyncSession, job: ProcessingJob) -> None:
         attachment.processing_error = f"Content ready; semantic extraction unavailable: {exc}"
         session.add(attachment)
         await skip_job(session, job, exc)
+        if capture is not None:
+            from app.services.capture_failures import report_capture_failure
+
+            await report_capture_failure(
+                session, capture, stage="memory_enrichment", error=exc,
+                file_id=attachment.id, filename=attachment.filename,
+                input_version=job.input_version,
+            )
         await _finalize_enrichment(session, attachment, capture, job.input_version)
         return
     await _persist_and_promote_memory(

@@ -522,6 +522,16 @@ async def process_artifact(
                 logger.warning("Memory extraction unavailable for chunk %s: %s", chunk.id, exc)
                 attachment.processing_error = f"Content ready; semantic extraction unavailable: {exc}"
                 await skip_job(session, memory_job, exc)
+                if capture is not None:
+                    # Text read but obligations never proposed is still a
+                    # silent failure unless it surfaces with actions.
+                    from app.services.capture_failures import report_capture_failure
+
+                    await report_capture_failure(
+                        session, capture, stage="memory_enrichment", error=exc,
+                        file_id=attachment.id, filename=attachment.filename,
+                        input_version=version,
+                    )
                 enrichment_skipped = True
                 break
             await _persist_and_promote_memory(
@@ -906,7 +916,26 @@ async def record_extraction_quality(
         "quality_states": states,
     }
     session.add(attachment)
-    if quality in {"low", "unusable"}:
+    if capture_id is not None:
+        # Capture-linked extraction is the photo loop: unreadable/garbage
+        # reading is a loud failure with retry + manual entry, and a clean
+        # read resolves any earlier failure item for this capture.
+        from app.services.capture_failures import report_capture_failure, resolve_capture_failure
+
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and quality in {"low", "unusable"}:
+            await report_capture_failure(
+                session, capture, stage="content_extraction",
+                reason="unreadable" if quality == "unusable" else "low_quality",
+                file_id=attachment.id, filename=attachment.filename,
+                input_version=attachment.processing_version,
+                priority="high" if quality == "unusable" else "normal",
+            )
+        elif capture is not None:
+            await resolve_capture_failure(
+                session, capture_id, resolved_by="successful_processing",
+            )
+    elif quality in {"low", "unusable"}:
         await upsert_review_item(
             session,
             user_id=owner_user_id,
@@ -914,7 +943,7 @@ async def record_extraction_quality(
             source_type="artifact_quality",
             source_id=attachment.id,
             capture_id=capture_id,
-            title=f"Check {attachment.filename}",
+            title=f"Couldn't read {attachment.filename} clearly — check the original",
             summary=(
                 "LifeLog could not read this clearly. The original is safe; review it or retry "
                 "processing from the capture."
@@ -1177,6 +1206,23 @@ async def _persist_and_promote_memory(
         proposal = _proposal(attachment, chunk, "commitment", item.model_dump(), item.evidence_quote, item.confidence)
         proposal.payload = {**proposal.payload, "observed_at": observed_at.isoformat()}
         session.add(proposal)
+        if owner_user_id is not None:
+            # Retry idempotency: an obligation already tracked (accepted
+            # earlier, or typed in by hand after a failed read) must not be
+            # proposed again when reprocessing finally succeeds.
+            from app.services.capture_failures import find_duplicate_commitment
+
+            tracked = await find_duplicate_commitment(
+                session, owner_user_id, title=item.title,
+                due_at=_parse_datetime(item.due_at),
+                file_ids=[attachment.id],
+            )
+            if tracked is not None and tracked.status in {"planned", "in_progress"}:
+                proposal.status = "accepted"
+                proposal.promoted_id = tracked.id
+                proposal.decided_at = _utcnow()
+                proposal.payload = {**proposal.payload, "resolution": "already_tracked"}
+                continue
         if observed_at < _utcnow() - timedelta(days=90) and (
             item.due_at is None or _parse_datetime(item.due_at) < _utcnow()
         ):
