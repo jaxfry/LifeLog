@@ -597,7 +597,11 @@ async def add_manual_obligations(
                 # Typing it in confirms the system's earlier suggestion.
                 existing.status = "planned"
                 existing.data = {**(existing.data or {}), "user_confirmed": True,
-                                 "confirmed_via": "manual_entry", "capture_id": str(capture.id)}
+                                 "confirmed_via": "manual_entry", "capture_id": str(capture.id),
+                                 # User typed this date themselves: extracted
+                                 # uncertainty no longer describes it.
+                                 "date_status": "resolved" if (due_date or due_at) else "none",
+                                 "date_flags": [], "date_needs_review": False}
                 existing.updated_at = _now()
                 session.add(existing)
                 await ensure_due_reminder(session, existing)
@@ -609,11 +613,16 @@ async def add_manual_obligations(
             "capture_id": str(capture.id),
             "deadline_timezone": timezone_name,
         }
+        # Typed by the user, so the date is settled by construction.
+        data.update(date_status="resolved" if (due_date or due_at) else "none",
+                    date_flags=[], date_candidates=[due_date] if due_date else [],
+                    date_needs_review=False, date_reason="typed in by user")
         if due_date and due_at is None:
             data["due_date"] = due_date
             data["date_precision"] = "date"
         elif due_at is not None:
-            data["date_precision"] = "datetime"
+            data["date_precision"] = "exact"
+            data["date_candidates"] = [due_at.date().isoformat()]
         record = Commitment(
             owner_user_id=capture.user_id,
             title=title[:500],

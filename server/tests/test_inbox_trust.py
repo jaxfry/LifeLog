@@ -419,3 +419,35 @@ async def test_weekday_conflict_preview_shows_candidates_and_bulk_skips(
     assert body["skipped"] == [{"item_id": str(item.id), "reasons": body["skipped"][0]["reasons"]}]
     assert "date_conflict" in body["skipped"][0]["reasons"]
     assert not (await session.execute(select(Commitment))).scalars().all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_capture_failure_item_has_no_obligation_preview_and_bulk_skips_it(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    failure = ReviewItem(
+        user_id=mock_user.id, kind="capture_processing_failure",
+        source_type="capture_failure", source_id=uuid.uuid4(),
+        title="Couldn't read this photo — retake or type it in",
+        summary="Vision model is not configured.",
+        payload={"stage": "content_extraction"}, consequential=True,
+        choices=[{"id": "retry", "label": "Retry"},
+                 {"id": "manual_entry", "label": "Type it in"},
+                 {"id": "dismiss", "label": "Dismiss"}],
+    )
+    session.add(failure)
+    await session.commit()
+
+    rows = (await async_client.get("/api/v1/inbox")).json()
+    assert [row["obligation"] for row in rows] == [None]
+
+    body = (await async_client.post(
+        "/api/v1/inbox/bulk-accept", json={"item_ids": [str(failure.id)]},
+    )).json()
+    assert body["accepted"] == [] and body["failed"] == []
+    assert body["skipped"] == [{"item_id": str(failure.id),
+                                "reasons": ["not_source_obligation"]}]
+    # Still pending for retry/manual entry; bulk never decides it.
+    pending = {row["id"] for row in (await async_client.get("/api/v1/inbox")).json()}
+    assert pending == {str(failure.id)}
