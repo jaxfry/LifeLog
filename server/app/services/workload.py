@@ -248,7 +248,12 @@ async def current_workload(
         pending = visible_decisions
     return {"generated_at": current.isoformat(), "items": items, "next_action": next_action,
             "pending_decisions": len(pending), "truncated": truncated, "complete_coverage": False,
-            "decisions": [{"id": str(item.id), "title": item.title, "summary": item.summary,
+            # Missed reminders are headline honesty, not just another
+            # decision: count them separately so clients can say so even
+            # when the decision list itself is capped at 20.
+            "missed_reminders": sum(1 for item in pending if item.kind == "missed_reminder"),
+            "decisions": [{"id": str(item.id), "kind": item.kind, "title": item.title,
+                           "summary": item.summary,
                            "choices": item.choices} for item in pending[:20]],
             "availability_warning": (
                 "A fixed commitment or availability policy blocks starting now" if unavailable else None

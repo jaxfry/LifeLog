@@ -325,7 +325,11 @@ def render_compact(
     ``pending_inbox_count`` is always present (0 means checked-and-clear,
     not unknown) and never trimmed; obligations that do not fit are
     counted in ``overflow``/``overflow_line`` ("+3 more due today") rather
-    than silently dropped.
+    than silently dropped. Protected due lines outrank counts that merely
+    restate another field (``needs_review_count``, ``unreadable_captures``);
+    pending/missed counts and overflow (dict + spoken line — the only
+    signal more obligations exist than are shown) are trust-critical and
+    never yield to a due line.
     """
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
@@ -401,6 +405,19 @@ def render_compact(
     # Missed detail yields beyond the first entry; missed_count stays.
     while _size(brief) > limit and len(brief.get("missed_reminders", [])) > 1:
         brief["missed_reminders"].pop()
+    # Protected due lines win over redundant counts (~50 chars together;
+    # at max_chars=500 counts displaced a commitment in the harness).
+    # Each restates a field that stays: needs_review_count repeats
+    # overflow["needs_review"] once detail is trimmed, and
+    # unreadable_captures is a subset of the pending count.
+    # pending_inbox_count, missed_count, and overflow (dict + spoken
+    # line) never yield — they are the only signal that work waits, a
+    # reminder never fired, or more obligations exist than are shown.
+    if any(entry.get("protected") for entry in brief["open_commitments"]):
+        if _size(brief) > limit and counts.get("needs_review"):
+            brief.pop("needs_review_count", None)
+        if _size(brief) > limit and pending_inbox_count >= unreadable_captures:
+            brief.pop("unreadable_captures", None)
     # Last resort at tiny budgets: shorten titles rather than drop a
     # protected obligation or the last missed reminder.
     titled = lambda: brief["open_commitments"] + brief.get("missed_reminders", [])  # noqa: E731
