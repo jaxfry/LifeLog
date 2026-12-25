@@ -211,7 +211,6 @@ async def test_retry_from_inbox_item_requeues_without_worker_pool(
 ):
     from app.main import app
     from app.services.artifact_workflow import queue_artifact_workflow
-    from app.services.capture_failures import report_capture_failure
     from app.services.jobs import fail_job
 
     assert getattr(app.state, "arq_pool", None) is None
@@ -394,3 +393,62 @@ async def test_capture_detail_flags_needs_attention(session, async_client, mock_
     assert processing["attention_reason"] == "model_not_configured"
     listing = await async_client.get("/api/v1/captures")
     assert listing.json()[0]["processing"]["needs_attention"] is True
+
+
+async def test_note_reading_unconfigured_is_loud(session, mock_user):
+    from app.services.note_reading import mark_reading_unavailable
+
+    capture = Capture(
+        user_id=mock_user.id, kind="note", status="ready",
+        text_content="Physics problem set 7 due January 8", captured_at=_now(),
+    )
+    session.add(capture)
+    await session.flush()
+    await mark_reading_unavailable(session, capture, "No extraction model is configured")
+    await session.commit()
+    items = await _failure_items(session)
+    assert len(items) == 1
+    assert items[0].payload["reason"] == "model_not_configured"
+    assert items[0].capture_id == capture.id
+
+
+async def test_retry_success_does_not_repropose_manually_entered_obligation(
+    session, mock_user, tmp_path, monkeypatch,
+):
+    """Manual entry first, photo retry succeeds later: still one obligation."""
+    from app.models.files import MemoryProposal
+    from app.services import artifacts
+    from app.services.artifacts import ExtractedCommitment, ExtractedMemory, process_artifact
+    from app.services.capture_failures import add_manual_obligations
+
+    monkeypatch.setattr(artifacts, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(artifacts.settings, "INCREMENTAL_INTELLIGENCE_ENABLED", False)
+    capture, attachment = await _photo_capture(session, mock_user, status="failed")
+    (tmp_path / attachment.stored_path).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / attachment.stored_path).write_bytes(b"placeholder")
+    await add_manual_obligations(session, capture, [
+        {"title": "Physics problem set 7", "due_date": "2027-01-08"},
+    ])
+    await session.commit()
+    memory = ExtractedMemory(commitments=[ExtractedCommitment(
+        title="Physics problem set 7", due_at="2027-01-08T23:59:00",
+        confidence=0.5, evidence_quote="Physics problem set 7 due January 8",
+    )])
+    with (
+        patch("app.services.artifacts._process_image", return_value="encoded"),
+        patch("app.services.artifacts._ocr_image",
+              AsyncMock(return_value='{"transcript": "Physics problem set 7 due January 8", "description": ""}')),
+        patch("app.services.artifacts.extract_memory", AsyncMock(return_value=memory)),
+    ):
+        await process_artifact(session, attachment.id)
+        await session.commit()
+    commitments = list((await session.execute(select(Commitment))).scalars().all())
+    assert len(commitments) == 1
+    proposals = list((await session.execute(select(MemoryProposal).where(
+        MemoryProposal.kind == "commitment",
+    ))).scalars().all())
+    assert proposals and all(p.status == "accepted" for p in proposals)
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.status == "pending",
+    ))).scalars().all())
+    assert pending == []

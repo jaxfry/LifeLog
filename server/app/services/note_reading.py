@@ -766,8 +766,16 @@ async def ensure_note_reading_job(
             )
         )
     ).scalars().first()
-    if existing is not None and existing.status in {"pending", "running", "completed", "skipped"}:
+    if existing is not None and existing.status in {"pending", "running", "skipped"}:
         return existing
+    if (
+        existing is not None and existing.status == "completed"
+        and (existing.output_refs or {}).get("status") != "unavailable"
+    ):
+        return existing
+    # A completed-but-unavailable reading (no model configured) is not done
+    # work: an explicit ensure after setup is fixed must actually requeue,
+    # not silently return the dead job.
     capture.classification = {**capture.classification, "reading": {"status": "pending"},
                               "actions": {"status": "waiting_for_understanding"}}
     session.add(capture)
@@ -1154,6 +1162,16 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
 
 async def mark_reading_unavailable(session: AsyncSession, capture: Capture, reason: str) -> None:
     """Record that optional interpretation could not run without touching the original."""
+    if "model is configured" in reason or "No extraction model" in reason:
+        # Obligations in this note will never be proposed until setup is
+        # fixed; that must be loud, not a quiet classification flag.
+        from app.services.capture_failures import report_capture_failure
+        from app.services.model_router import ModelConfigurationError
+
+        await report_capture_failure(
+            session, capture, stage="note_reading",
+            error=ModelConfigurationError(reason),
+        )
     capture.classification = {
         **(capture.classification or {}),
         "reading": {

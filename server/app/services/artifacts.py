@@ -1212,10 +1212,16 @@ async def _persist_and_promote_memory(
             # proposed again when reprocessing finally succeeds.
             from app.services.capture_failures import find_duplicate_commitment
 
+            source_capture = (await session.execute(select(Capture).join(
+                CaptureArtifact, CaptureArtifact.capture_id == Capture.id,
+            ).where(
+                CaptureArtifact.file_id == attachment.id, Capture.user_id == owner_user_id,
+            ))).scalars().first()
             tracked = await find_duplicate_commitment(
                 session, owner_user_id, title=item.title,
                 due_at=_parse_datetime(item.due_at),
                 file_ids=[attachment.id],
+                timezone_name=source_capture.timezone if source_capture else None,
             )
             if tracked is not None and tracked.status in {"planned", "in_progress"}:
                 proposal.status = "accepted"

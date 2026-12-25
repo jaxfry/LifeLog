@@ -384,14 +384,28 @@ async def decide_review_item(
             except ValueError:
                 # No artifact to re-read (e.g. interpretation of a note):
                 # queue a fresh interpretation of the preserved evidence.
-                from app.services.incremental import queue_mature_scopes, request_reconsideration
+                from app.core.config import settings
 
-                await request_reconsideration(
-                    session, owner=item.user_id, area=None,
-                    sources=[("capture", capture.id)], mode="incremental",
-                    request_key=f"inbox-retry:{item.id}:{uuid.uuid4()}",
-                )
-                await queue_mature_scopes(session)
+                if capture.kind == "note" and not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+                    from app.services.note_reading import ensure_note_reading_job
+
+                    # Clear the unavailable marker so the reader runs again.
+                    capture.classification = {
+                        **capture.classification,
+                        "reading": {"status": "pending"},
+                        "actions": {"status": "waiting_for_understanding"},
+                    }
+                    session.add(capture)
+                    await ensure_note_reading_job(session, capture)
+                else:
+                    from app.services.incremental import queue_mature_scopes, request_reconsideration
+
+                    await request_reconsideration(
+                        session, owner=item.user_id, area=None,
+                        sources=[("capture", capture.id)], mode="incremental",
+                        request_key=f"inbox-retry:{item.id}:{uuid.uuid4()}",
+                    )
+                    await queue_mature_scopes(session)
             item.payload = {**item.payload, "resolved_by": "retry_requested"}
             item.status = "accepted"
         elif decision == "manual_entry":

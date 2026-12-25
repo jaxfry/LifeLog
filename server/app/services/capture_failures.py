@@ -46,10 +46,12 @@ FAILURE_CHOICES = [
     {"id": "manual_entry", "label": "Type it in myself"},
     {"id": "dismiss", "label": "Dismiss"},
 ]
-# Stages whose terminal failure means the capture was not understood. Optional
-# enrichment stages (note_reading, action_reconciliation) have their own
-# unavailable-state handling and do not raise this item.
-LOUD_STAGES = {"content_extraction", "classification", "memory_enrichment", "incremental_interpretation"}
+# Stages whose terminal failure means the capture was not understood or its
+# obligations were never proposed.
+LOUD_STAGES = {
+    "content_extraction", "classification", "memory_enrichment",
+    "incremental_interpretation", "note_reading", "action_reconciliation",
+}
 
 _REASON_SUMMARIES = {
     "model_not_configured": (
@@ -490,6 +492,7 @@ async def find_duplicate_commitment(
     due_date: str | None = None,
     capture_id: uuid.UUID | None = None,
     file_ids: list[uuid.UUID] | None = None,
+    timezone_name: str | None = None,
 ) -> Commitment | None:
     """An active obligation that already covers this title + due date.
 
@@ -502,7 +505,20 @@ async def find_duplicate_commitment(
     wanted = _canonical_title(title)
     if not wanted:
         return None
-    wanted_date = due_date or (due_at.date().isoformat() if due_at else None)
+
+    def local_date(moment: datetime | None, tz_name: str | None) -> str | None:
+        # due_at is stored naive UTC; a deadline at end-of-day Jan 8 in
+        # Vancouver is Jan 9 in UTC, so calendar-date matching must happen
+        # in the deadline's timezone, not UTC.
+        if moment is None:
+            return None
+        try:
+            zone = ZoneInfo(tz_name or timezone_name or "UTC")
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            zone = ZoneInfo("UTC")
+        return moment.replace(tzinfo=UTC).astimezone(zone).date().isoformat()
+
+    wanted_date = due_date or local_date(due_at, timezone_name)
     rows = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner_user_id,
         Commitment.status.in_(("suggested", "planned", "in_progress")),
@@ -510,8 +526,8 @@ async def find_duplicate_commitment(
     for row in rows:
         if _canonical_title(row.title) != wanted:
             continue
-        row_date = (row.data or {}).get("due_date") or (
-            row.due_at.date().isoformat() if row.due_at else None
+        row_date = (row.data or {}).get("due_date") or local_date(
+            row.due_at, (row.data or {}).get("deadline_timezone"),
         )
         if wanted_date is not None:
             if row_date == wanted_date:
@@ -574,7 +590,7 @@ async def add_manual_obligations(
             raise ValueError(f"Unknown timezone: {timezone_name!r}") from exc
         existing = await find_duplicate_commitment(
             session, capture.user_id, title=title, due_at=due_at, due_date=due_date,
-            capture_id=capture.id, file_ids=file_ids,
+            capture_id=capture.id, file_ids=file_ids, timezone_name=timezone_name,
         )
         if existing is not None:
             if existing.status == "suggested":
