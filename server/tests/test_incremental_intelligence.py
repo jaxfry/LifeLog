@@ -438,7 +438,7 @@ async def test_trace_endpoints_and_idempotent_reflection(
     assert denied.status_code == 404
 
 
-async def test_source_obligation_requires_confirmation_and_withdraws_with_evidence(
+async def test_source_obligation_requires_confirmation_and_survives_source_withdrawal(
     session: AsyncSession, mock_user: User, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.models.context import ReviewItem
@@ -469,7 +469,11 @@ async def test_source_obligation_requires_confirmation_and_withdraws_with_eviden
     assert task.title == "Send the Atlas draft" and task.status == "planned"
     await invalidate(session, mock_user.id, {("event", row.id)})
     await session.commit()
-    assert task.status == "cancelled" and task.title == "Source withdrawn"
+    # B11 delete-photo guard semantics: a user-confirmed commitment is an
+    # independent user record, so withdrawing its source evidence must not
+    # cancel or rename accepted work. Only the derived review item is
+    # withdrawn (dismissed, payload scrubbed).
+    assert task.status == "planned" and task.title == "Send the Atlas draft"
     assert item.status == "dismissed" and not item.payload
 
 
