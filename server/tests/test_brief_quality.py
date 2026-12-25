@@ -445,3 +445,42 @@ async def test_unreadable_capture_count_is_surfaced(
         session, grant, moment="wake", max_chars=4000, mode="compact",
     )
     assert compact["unreadable_captures"] == 1
+
+
+@pytest.mark.unit
+def test_compact_protected_lines_outrank_redundant_counts() -> None:
+    """Counts that duplicate another field yield before a protected due line.
+
+    needs_review_count restates overflow["needs_review"] once detail is
+    trimmed, and unreadable_captures is a subset of pending_inbox_count.
+    Together they cost ~50 chars; at max_chars=500 counts displaced a
+    commitment in the night-run harness (2 shown + overflow vs 3 before
+    counts never yielded). Here at 625 the old order showed 2 protected
+    lines plus both redundant counts; yielding them shows all 3.
+    Trust-critical counts never yield: pending_inbox_count, missed_count,
+    and overflow dict + spoken line (the only signal more obligations
+    exist than are shown).
+    """
+    from datetime import date
+
+    from app.services.brief_quality import render_compact
+
+    due = [
+        {"title": title, "due_date": "2026-12-25", "id": str(uuid.uuid4()),
+         "protected": True}
+        for title in TITLES[:3]
+    ]
+    brief = render_compact(
+        moment="2026-12-24T18:00:00Z", due=due, needs_review=[],
+        unreadable_captures=1, pending_inbox_count=3,
+        needs_review_count=2, overflow={"due_tomorrow": 1},
+        today=date(2026, 12, 24), max_chars=625,
+    )
+    assert len(json.dumps(brief)) <= 625
+    assert len(brief["open_commitments"]) == 3
+    # Trust-critical counts survive; only the redundant restatements yield.
+    assert brief["pending_inbox_count"] == 3
+    assert brief["overflow"] == {"due_tomorrow": 1, "needs_review": 2}
+    assert "more due tomorrow" in brief["overflow_line"]
+    assert "needs_review_count" not in brief
+    assert "unreadable_captures" not in brief
