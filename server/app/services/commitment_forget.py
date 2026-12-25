@@ -7,12 +7,11 @@ from every surface at once. Dependent rows that could retain its title
 digest payloads) are deleted or scrubbed in the same transaction. The source
 capture and sibling commitments from the same capture are untouched.
 
-The only trace left is a content-free audit tombstone (old id + counts +
-mapping-key hash), so the owner can prove a forget happened without the
+The only trace left is a content-free audit tombstone (old id + counts),
+so the owner can prove a forget happened without the
 forgotten content being retained anywhere.
 """
 
-import hashlib
 import uuid
 from typing import Any
 
@@ -59,11 +58,16 @@ async def forget_commitment(
             ReviewItem.source_type == "missed_reminder",
             col(ReviewItem.source_id).in_(notice_ids),
         )
-    await _delete(Notification, Notification.commitment_id == commitment_id)
-    await _delete(PlanBlock, PlanBlock.commitment_id == commitment_id)
-    await _delete(WorkSession, WorkSession.commitment_id == commitment_id)
-    await _delete(CommitmentProgress, CommitmentProgress.commitment_id == commitment_id)
-    await _delete(WorkBreakdownItem, WorkBreakdownItem.commitment_id == commitment_id)
+    await _delete(Notification, Notification.owner_user_id == owner_user_id,
+                  Notification.commitment_id == commitment_id)
+    await _delete(PlanBlock, PlanBlock.owner_user_id == owner_user_id,
+                  PlanBlock.commitment_id == commitment_id)
+    await _delete(WorkSession, WorkSession.owner_user_id == owner_user_id,
+                  WorkSession.commitment_id == commitment_id)
+    await _delete(CommitmentProgress, CommitmentProgress.owner_user_id == owner_user_id,
+                  CommitmentProgress.commitment_id == commitment_id)
+    await _delete(WorkBreakdownItem, WorkBreakdownItem.owner_user_id == owner_user_id,
+                  WorkBreakdownItem.commitment_id == commitment_id)
     await _delete(
         ContextLink,
         ContextLink.target_type == "commitment",
@@ -105,12 +109,40 @@ async def forget_commitment(
         claim.reconciliation_status = "rejected"
         claim.canonical_target_type = None
         claim.canonical_target_id = None
-        data = dict(claim.data or {})
-        for key in ("commitment_title", "title"):
-            data.pop(key, None)
-        claim.data = data
+        # Scrub the forgotten title from the claim itself: value/data are
+        # where the obligation text lives (proposed_action, quote), and
+        # invalidated claims must not retain it in DB/export-adjacent rows.
+        def _scrub(value: Any) -> Any:
+            if isinstance(value, str):
+                return value.replace(commitment.title, "[forgotten]") \
+                    if commitment.title and commitment.title in value else value
+            if isinstance(value, list):
+                return [_scrub(item) for item in value]
+            if isinstance(value, dict):
+                return {key: _scrub(item) for key, item in value.items()
+                        if key not in {"commitment_title"}}
+            return value
+
+        claim.value = _scrub(claim.value)
+        claim.data = _scrub(dict(claim.data or {}))
         session.add(claim)
     counts["claims_invalidated"] = len(claims)
+
+    # Inbox items that reference this commitment (accepted source
+    # obligations carry its title in title/summary/payload) are erased too.
+    referencing = list((await session.execute(
+        select(ReviewItem).where(ReviewItem.user_id == owner_user_id)
+    )).scalars())
+    erased_items = 0
+    claim_ids = {str(claim.id) for claim in claims}
+    for item in referencing:
+        payload = item.payload or {}
+        if (str(payload.get("commitment_id")) == str(commitment_id)
+                or (item.source_type == "memory_claim"
+                    and str(item.source_id) in claim_ids)):
+            await session.delete(item)
+            erased_items += 1
+    counts["review_items_erased"] = erased_items
 
     # Scrub proactive digest/consequence payloads that mention it by id.
     scrubbed = 0
@@ -142,16 +174,14 @@ async def forget_commitment(
             scrubbed += 1
     counts["proactive_notifications_scrubbed"] = scrubbed
 
-    mapping_hash = (
-        hashlib.sha256(commitment.mapping_key.encode()).hexdigest()
-        if commitment.mapping_key else None
-    )
     await session.delete(commitment)
     await session.flush()
     await record_audit(
         session, owner_user_id=owner_user_id, actor_type="owner",
         action="commitment_forgotten",
         target_type="commitment", target_id=commitment_id,
-        detail={"counts": counts, "mapping_key_hash": mapping_hash},
+        # Counts only: a mapping-key hash is dictionary-reversible
+        # (keys look like "school:<contract>"), so it is not content-free.
+        detail={"counts": counts},
     )
     return {"forgotten": True, "commitment_id": str(commitment_id), "counts": counts}

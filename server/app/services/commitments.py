@@ -602,6 +602,19 @@ async def find_obligation_match(
             and _numeric_tokens(best.title) == _numeric_tokens(title)
         )
     )
+    if confident and area_id is None:
+        # An untagged source must not confidently merge into work that
+        # lives in a specific Life Area (cross-area false merge); the
+        # user can still accept it as a separate/possible-duplicate item.
+        from app.models.context import ContextLink
+
+        linked = (await session.execute(
+            select(ContextLink.id).where(
+                ContextLink.target_type == "commitment",
+                ContextLink.target_id == best.id).limit(1)
+        )).scalars().first()
+        if linked is not None:
+            confident = False
     return {"record": best, "match": "confident" if confident else "uncertain",
             "similarity": round(best_similarity, 3)}
 

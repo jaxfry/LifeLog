@@ -8,6 +8,8 @@ large media vaults never OOM the API worker):
 - memories.json (derived interpretations, kept separate from raw originals)
 - about_me.json (structured owner declarations; LIFE.md is the rendering)
 - suppressions.json (owner "stop mentioning X" rules; restored on import)
+- context_links.json + memory_policies.json (Life-Area links and privacy
+  policies, so restore never widens a private/selected record to global)
 - files.json (every exported original + which captures it belongs to)
 - conversations.json (chat continuity)
 - life_areas.json + connected_clients.json (metadata only; zero secrets/hashes)
@@ -35,7 +37,7 @@ from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
-from app.models.context import ContextLink, LifeArea
+from app.models.context import ContextLink, LifeArea, MemoryPolicy
 from app.models.files import Commitment, FileAttachment
 from app.models.planning import WorkBreakdownItem
 from app.services.assistant_context import render_life_markdown
@@ -139,6 +141,8 @@ def _write_export_zip_sync(
     about_payload: list[dict],
     files_payload: list[dict],
     suppressions_payload: list[dict],
+    links_payload: list[dict],
+    policies_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -210,6 +214,8 @@ def _write_export_zip_sync(
         write_json(archive, "about_me.json", about_payload)
         write_json(archive, "files.json", files_payload)
         write_json(archive, "suppressions.json", suppressions_payload)
+        write_json(archive, "context_links.json", links_payload)
+        write_json(archive, "memory_policies.json", policies_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -225,6 +231,8 @@ def _write_export_zip_sync(
                 "connected_clients": len(grants_payload),
                 "about_me": len(about_payload),
                 "suppressions": len(suppressions_payload),
+                "context_links": len(links_payload),
+                "memory_policies": len(policies_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -477,6 +485,43 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for row in suppression_rows
     ]
 
+    link_rows = list(
+        (
+            await session.execute(
+                select(ContextLink)
+                .join(LifeArea, LifeArea.id == ContextLink.life_area_id)
+                .where(LifeArea.user_id == user.id)
+            )
+        ).scalars()
+    )
+    links_payload = [
+        {
+            "life_area_id": str(link.life_area_id),
+            "target_type": link.target_type,
+            "target_id": str(link.target_id),
+            "role": link.role,
+        }
+        for link in link_rows
+    ]
+    policy_rows = list(
+        (
+            await session.execute(
+                select(MemoryPolicy).where(MemoryPolicy.user_id == user.id)
+            )
+        ).scalars()
+    )
+    policies_payload = [
+        {
+            "target_type": policy.target_type,
+            "target_id": str(policy.target_id),
+            "visibility": policy.visibility,
+            "allowed_area_ids": list(policy.allowed_area_ids or []),
+            "sensitivity": policy.sensitivity,
+            "reason": policy.reason,
+        }
+        for policy in policy_rows
+    ]
+
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
 
@@ -637,6 +682,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             about_payload=about_payload,
             files_payload=files_payload,
             suppressions_payload=suppressions_payload,
+            links_payload=links_payload,
+            policies_payload=policies_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

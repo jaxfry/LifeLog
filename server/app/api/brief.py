@@ -1,4 +1,3 @@
-import hashlib
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
@@ -123,8 +122,18 @@ async def create_suppression(
     underlying memory is never touched.
     """
     pattern = " ".join(body.pattern.split())
-    if len(pattern) < 2:
-        raise HTTPException(status_code=422, detail="Pattern is too short")
+    from app.services.brief_quality import folded_pattern_length
+
+    if folded_pattern_length(pattern) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Pattern needs at least two letters or digits to match on")
+    from sqlalchemy import func
+
+    count = await session.scalar(select(func.count()).select_from(SuppressedTopic).where(
+        SuppressedTopic.owner_user_id == user.id))
+    if count is not None and count >= 200:
+        raise HTTPException(status_code=409, detail="Suppression limit reached (200)")
     existing = await session.scalar(select(SuppressedTopic).where(
         SuppressedTopic.owner_user_id == user.id, SuppressedTopic.pattern == pattern,
     ))
@@ -140,8 +149,9 @@ async def create_suppression(
         session, owner_user_id=user.id, actor_type="owner",
         action="suppression_created", target_type="suppressed_topic",
         target_id=row.id,
-        detail={"pattern_sha256": hashlib.sha256(pattern.encode()).hexdigest()[:16],
-                "pattern_chars": len(pattern)},
+        # No pattern hash/length: unsalted hashes of short topics are
+        # dictionary-reversible, so they would not be content-free.
+        detail={},
     )
     await session.commit()
     response.headers.update(NO_STORE)
@@ -174,8 +184,7 @@ async def delete_suppression(
         session, owner_user_id=user.id, actor_type="owner",
         action="suppression_deleted", target_type="suppressed_topic",
         target_id=row.id,
-        detail={"pattern_sha256": hashlib.sha256(row.pattern.encode()).hexdigest()[:16],
-                "pattern_chars": len(row.pattern)},
+        detail={},
     )
     await session.delete(row)
     await session.commit()

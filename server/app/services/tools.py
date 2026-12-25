@@ -566,7 +566,9 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
     for item in rows:
         if ("commitment", item.id) not in visible:
             continue
-        if matches_suppression(item.title, patterns):
+        if (matches_suppression(item.title, patterns)
+                or matches_suppression(item.description, patterns)
+                or matches_suppression(str((item.data or {}).get("original_due_phrase") or ""), patterns)):
             continue
         due = local_due(item)
         if due is None and item.due_at is None:
@@ -1166,6 +1168,11 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
 
     records = await current_user_context(session, user_id, area_id=area_id, limit=100, kind=args.kind, key=args.key,
                                          enforce_policy=True)
+    from app.services.brief_quality import load_suppression_patterns, matches_suppression
+
+    _patterns = await load_suppression_patterns(session, user_id)
+    records = [r for r in records if not (
+        matches_suppression(r.content, _patterns) or matches_suppression(r.key, _patterns))]
     from app.services.context import disclosure_clause
 
     statement = select(MemoryClaim).where(
@@ -1191,7 +1198,10 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
         "observations": [{"claim_id": str(claim.id), "kind": claim.data.get("observation_kind"),
                           "statement": claim.data.get("statement"), "quote": claim.data.get("quote"),
                           "observed_at": claim.data.get("observed_at"), "polarity": claim.polarity,
-                          "modality": claim.modality} for claim in observations if await target_visible(
+                          "modality": claim.modality} for claim in observations
+                         if not (matches_suppression(str(claim.data.get("statement") or ""), _patterns)
+                                 or matches_suppression(str(claim.data.get("quote") or ""), _patterns))
+                         and await target_visible(
                               session, user_id=user_id, target_type="memory_claim", target_id=claim.id,
                               area_id=area_id)],
         "interpretation": "Declarations are explicit profile records. Observations are grounded readings of "

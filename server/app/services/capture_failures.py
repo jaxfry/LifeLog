@@ -493,6 +493,8 @@ async def find_duplicate_commitment(
     capture_id: uuid.UUID | None = None,
     file_ids: list[uuid.UUID] | None = None,
     timezone_name: str | None = None,
+    capture_area_ids: set[uuid.UUID] | None = None,
+    capture_private: bool = False,
 ) -> Commitment | None:
     """An active obligation that already covers this title + due date.
 
@@ -523,7 +525,40 @@ async def find_duplicate_commitment(
         Commitment.owner_user_id == owner_user_id,
         Commitment.status.in_(("suggested", "planned", "in_progress")),
     ))).scalars().all())
+    # Scope guard: dedupe must not confirm/merge across Life Areas or
+    # across a privacy boundary. A School manual entry matching only a
+    # Personal (or private) commitment creates its own School commitment;
+    # the personal suggestion keeps its status and review flags.
+    from app.models.context import ContextLink, MemoryPolicy
+
+    row_ids = [row.id for row in rows]
+    links_by_row: dict[uuid.UUID, set[uuid.UUID]] = {}
+    private_rows: set[uuid.UUID] = set()
+    if row_ids:
+        for target_id, area_id in (await session.execute(
+            select(ContextLink.target_id, ContextLink.life_area_id).where(
+                ContextLink.target_type == "commitment",
+                col(ContextLink.target_id).in_(row_ids))
+        )).all():
+            links_by_row.setdefault(target_id, set()).add(area_id)
+        private_rows = set((await session.execute(
+            select(MemoryPolicy.target_id).where(
+                MemoryPolicy.user_id == owner_user_id,
+                MemoryPolicy.target_type == "commitment",
+                col(MemoryPolicy.target_id).in_(row_ids),
+                (MemoryPolicy.visibility == "private")
+                | (MemoryPolicy.sensitivity == "excluded"))
+        )).scalars())
     for row in rows:
+        row_areas = links_by_row.get(row.id, set())
+        if capture_area_ids and row_areas and not (capture_area_ids & row_areas):
+            continue
+        # Private existing vs non-private capture (or vice versa): merging
+        # would widen or misplace the obligation.
+        if (row.id in private_rows) != capture_private and (
+            row.id in private_rows or capture_area_ids or row_areas
+        ):
+            continue
         if _canonical_title(row.title) != wanted:
             continue
         row_date = (row.data or {}).get("due_date") or local_date(
@@ -564,6 +599,15 @@ async def add_manual_obligations(
     file_ids = list((await session.execute(select(CaptureArtifact.file_id).where(
         CaptureArtifact.capture_id == capture.id,
     ).order_by(CaptureArtifact.sequence))).scalars().all())
+    from app.models.context import ContextLink as _ContextLink
+    from app.services.context import capture_processable as _processable
+
+    capture_area_ids = set((await session.execute(
+        select(_ContextLink.life_area_id).where(
+            _ContextLink.target_type == "capture",
+            _ContextLink.target_id == capture.id)
+    )).scalars())
+    capture_private = not _processable(capture)
     results: list[dict] = []
     for entry in obligations:
         title = str(entry.get("title") or "").strip()
@@ -591,6 +635,7 @@ async def add_manual_obligations(
         existing = await find_duplicate_commitment(
             session, capture.user_id, title=title, due_at=due_at, due_date=due_date,
             capture_id=capture.id, file_ids=file_ids, timezone_name=timezone_name,
+            capture_area_ids=capture_area_ids, capture_private=capture_private,
         )
         if existing is not None:
             if existing.status == "suggested":

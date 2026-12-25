@@ -111,6 +111,7 @@ async def render_life_markdown(
     area_id: uuid.UUID | None = None,
     area_ids: list[uuid.UUID] | None = None,
     enforce_policy: bool = False,
+    apply_suppressions: bool = False,
 ) -> str:
     """Render active owner-declared context as clean, portable Markdown."""
     from app.models.context import LifeArea
@@ -123,6 +124,12 @@ async def render_life_markdown(
         limit=100,
         enforce_policy=enforce_policy,
     )
+    if apply_suppressions:
+        from app.services.brief_quality import load_suppression_patterns, matches_suppression
+
+        patterns = await load_suppression_patterns(session, owner_user_id)
+        records = [r for r in records if not (
+            matches_suppression(r.content, patterns) or matches_suppression(r.key, patterns))]
     areas = {
         row.id: row.name
         for row in (

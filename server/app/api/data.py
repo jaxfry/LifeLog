@@ -182,6 +182,10 @@ async def import_account_archive(
     except ImportRejected as exc:
         await db_session.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        await db_session.rollback()
+        raise HTTPException(
+            status_code=400, detail=f"Malformed export archive: {exc}") from exc
     await db_session.commit()
     return summary
 
@@ -231,8 +235,12 @@ async def revoke_account_audit_event(
     if event.revoked_at is not None:
         raise HTTPException(status_code=409, detail="Already revoked")
     revoked = False
-    if event.target_type == "notification" and event.target_id:
-        notification = await db_session.get(Notification, uuid.UUID(event.target_id))
+    try:
+        target_uuid = uuid.UUID(event.target_id) if event.target_id else None
+    except (ValueError, TypeError):
+        target_uuid = None
+    if event.target_type == "notification" and target_uuid:
+        notification = await db_session.get(Notification, target_uuid)
         if notification is not None and notification.owner_user_id == current_user.id:
             if notification.status == "pending":
                 notification.status = "cancelled"
@@ -241,8 +249,8 @@ async def revoke_account_audit_event(
             notification.payload = {}
             db_session.add(notification)
             revoked = True
-    elif event.target_type == "review_item" and event.target_id:
-        item = await db_session.get(ReviewItem, uuid.UUID(event.target_id))
+    elif event.target_type == "review_item" and target_uuid:
+        item = await db_session.get(ReviewItem, target_uuid)
         if item is not None and item.user_id == current_user.id and item.status == "pending":
             item.status = "dismissed"
             db_session.add(item)
