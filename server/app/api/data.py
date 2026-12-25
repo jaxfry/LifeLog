@@ -1,7 +1,8 @@
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -146,3 +147,119 @@ async def export_account_archive(
         headers={"Cache-Control": "private, no-store"},
         background=BackgroundTask(_cleanup_export, zip_path),
     )
+
+
+_MAX_IMPORT_BYTES = 256 * 1024 * 1024
+
+
+@router.post("/account/import")
+@limiter.limit("3/hour")
+async def import_account_archive(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Restore an export ZIP into this (fresh) account.
+
+    Grants/secrets are never restored; connected apps must re-grant.
+    Importing over a non-empty account is refused (409), not merged.
+    """
+    from app.services.account_import import (
+        ImportConflict,
+        ImportRejected,
+        import_account_export,
+    )
+
+    content = await file.read(_MAX_IMPORT_BYTES + 1)
+    if len(content) > _MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Export archive exceeds the 256 MiB upload limit")
+    try:
+        summary = await import_account_export(db_session, current_user, content)
+    except ImportConflict as exc:
+        await db_session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ImportRejected as exc:
+        await db_session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db_session.commit()
+    return summary
+
+
+@router.get("/account/audit")
+async def list_account_audit(
+    action: str | None = None,
+    limit: int = 100,
+    current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_session),
+) -> list[dict]:
+    """Owner-visible audit: proactive actions, agent writes, forgets, imports.
+
+    Content-free by design (who/what/when + evidence ids, never note text).
+    """
+    from app.services.audit import audit_payload, list_audit
+
+    events = await list_audit(db_session, current_user.id, action=action, limit=limit)
+    return [audit_payload(event) for event in events]
+
+
+@router.post("/account/audit/{event_id}/revoke")
+async def revoke_account_audit_event(
+    event_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Revoke a proactive action / agent proposal the audit recorded.
+
+    Proactive: cancels + scrubs its pending notification. Agent proposal:
+    dismisses the pending review item. Agent captures are revoked by deleting
+    the capture (DELETE /captures/{id}); grants by revoking the grant.
+    """
+    from app.models.context import ReviewItem
+    from app.models.files import Notification
+    from app.models.ownership import AgentAuditEvent
+    from app.services.audit import audit_payload, record_audit
+
+    event = (await db_session.execute(
+        select(AgentAuditEvent).where(
+            AgentAuditEvent.id == event_id,
+            AgentAuditEvent.owner_user_id == current_user.id,
+        )
+    )).scalars().first()
+    if event is None:
+        raise HTTPException(status_code=404, detail="Audit event not found")
+    if event.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="Already revoked")
+    revoked = False
+    if event.target_type == "notification" and event.target_id:
+        notification = await db_session.get(Notification, uuid.UUID(event.target_id))
+        if notification is not None and notification.owner_user_id == current_user.id:
+            if notification.status == "pending":
+                notification.status = "cancelled"
+            notification.title = "Cancelled memory notification"
+            notification.body = None
+            notification.payload = {}
+            db_session.add(notification)
+            revoked = True
+    elif event.target_type == "review_item" and event.target_id:
+        item = await db_session.get(ReviewItem, uuid.UUID(event.target_id))
+        if item is not None and item.user_id == current_user.id and item.status == "pending":
+            item.status = "dismissed"
+            db_session.add(item)
+            revoked = True
+    if not revoked:
+        raise HTTPException(
+            status_code=409,
+            detail="This action is not revocable here (already delivered, or revoke "
+                   "via capture delete / grant revoke)",
+        )
+    event.revoked_at = datetime.now(UTC).replace(tzinfo=None)
+    db_session.add(event)
+    await record_audit(
+        db_session, owner_user_id=current_user.id, actor_type="owner",
+        action="audit_action_revoked", target_type=event.target_type,
+        target_id=event.target_id, evidence_type="agent_audit_event",
+        evidence_id=event.id,
+    )
+    await db_session.commit()
+    return {"revoked": True, "event": audit_payload(event)}
