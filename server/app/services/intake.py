@@ -22,20 +22,42 @@ def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def capture_text_provenance(capture: Capture) -> tuple[str, str]:
+    """Who authored this text: the user, or a third-party source they saved?
+
+    A clip (email/Teams/browser excerpt) and a calendar entry are source
+    evidence, not the user's own words. Labelling them user-authored made
+    the reader treat a teacher's deadline as a self-declaration — and when
+    the reader correctly marked it reported, the obligation fell between
+    the auto-track path (direct user only) and the Inbox path (source
+    documents only) and vanished. Provenance is deterministic from the
+    capture route, never inferred from wording.
+    """
+    hints = capture.context_hints or {}
+    if hints.get("source") == "clip":
+        return "source", "clip_text"
+    if (capture.intent or "").strip().casefold() == "calendar" \
+            or hints.get("source") == "calendar":
+        return "source", "calendar_text"
+    return "user", "user_text"
+
+
 async def ensure_capture_text_evidence(
     session: AsyncSession, capture: Capture, text: str,
 ) -> EvidenceSpan:
     """Keep typed words as exact evidence independently of any interpretation."""
     digest = hashlib.sha256(text.encode()).hexdigest()
     key = f"capture-text:{capture.id}:{digest}"
+    authorship, parser = capture_text_provenance(capture)
     document = (await session.execute(select(EvidenceDocument).where(
         EvidenceDocument.owner_user_id == capture.user_id, EvidenceDocument.derivation_key == key,
     ))).scalars().first()
     if document is None:
         document = EvidenceDocument(
             owner_user_id=capture.user_id, capture_id=capture.id, kind="note", full_text=text,
-            source_content_hash=digest, parser="user_text", parser_version="1", derivation_key=key,
-            structure={"observed_at": capture.captured_at.isoformat(), "authorship": "user"},
+            source_content_hash=digest, parser=parser, parser_version="1", derivation_key=key,
+            structure={"observed_at": capture.captured_at.isoformat(),
+                       "authorship": authorship, "source_kind": parser},
         )
         session.add(document)
         await session.flush()
@@ -43,6 +65,15 @@ async def ensure_capture_text_evidence(
                            to_type="evidence_document", to_id=document.id)
         await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
                           to_type="evidence_document", to_id=document.id)
+    elif authorship == "source" and document.structure.get("authorship") == "user":
+        # Captures saved before provenance was route-aware: correct the
+        # label so a pending/re-requested reading routes obligations to
+        # the Inbox instead of dropping them. Content is untouched.
+        document.parser = parser
+        document.structure = {**document.structure, "authorship": "source",
+                              "source_kind": parser, "provenance_corrected": True}
+        session.add(document)
+        await session.flush()
     span = (await session.execute(select(EvidenceSpan).where(
         EvidenceSpan.document_id == document.id, EvidenceSpan.sequence == 0,
     ))).scalars().first()

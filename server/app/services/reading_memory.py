@@ -977,6 +977,51 @@ async def reconcile_reading_actions(
                 session, capture, f"{action.get('context') or ''} {action['title']} {observation.get('quote') or ''}",
             )
             await capture_hooks.attach_task(session, capture, record, context)
+    # Safety net: a third-party obligation quoted in the user's own note
+    # (teacher email pasted in, forwarded deadline) is reported/attributed,
+    # so the direct-user auto-track gate above skips it. It must land in
+    # the Inbox like any source obligation — never silently vanish.
+    from app.models.context import MemoryPolicy
+    from app.services.inbox import review_source_obligation_claim
+
+    policy = (await session.execute(select(MemoryPolicy).where(
+        MemoryPolicy.user_id == capture.user_id,
+        MemoryPolicy.target_type == "capture",
+        MemoryPolicy.target_id == capture.id,
+    ))).scalars().first()
+    area_id = None
+    if policy is not None and policy.visibility == "selected_areas" \
+            and policy.allowed_area_ids:
+        try:
+            area_id = uuid.UUID(str(sorted(policy.allowed_area_ids)[0]))
+        except ValueError:
+            area_id = None
+    for observation in observations:
+        action = observation.get("action") or {}
+        if (action.get("intent") != "obligation"
+                or action.get("operation", "track") != "track"
+                or observation.get("kind") not in {
+                    "commitment", "obligation", "open_loop", "event"}
+                or observation.get("polarity") == "negative"
+                or not observation.get("grounding_exact")
+                or observation.get("commitment_id")
+                or not observation.get("claim_id")
+                or not (observation.get("modality") == "reported"
+                        or observation.get("attribution")
+                        or observation.get("authority_class") != "direct_user")):
+            continue
+        claim = await session.get(MemoryClaim, uuid.UUID(observation["claim_id"]))
+        if claim is None or claim.invalidated_at \
+                or claim.reconciliation_status in {"rejected", "superseded"}:
+            continue
+        if not claim.data.get("proposed_action"):
+            claim.data = {**claim.data, "proposed_action": action}
+            session.add(claim)
+            await session.flush()
+        await review_source_obligation_claim(
+            session, owner=capture.user_id, claim=claim,
+            capture_id=capture.id, area_id=area_id,
+        )
     reading.observations = observations
     review_ids = set()
     for observation in observations:

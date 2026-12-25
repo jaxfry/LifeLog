@@ -429,6 +429,14 @@ If a new question may have an answer in the archive, inspect relevant evidence a
 Persist the important meanings as proposals; the summary is only a run synopsis.
 For EACH distinct explicit first-person obligation, include one observation with
 kind='commitment' or 'open_loop' and action={title, intent:'obligation', operation:'track'}.
+The same applies to an explicit obligation a third party imposes on the user —
+a teacher's assignment email, an application deadline notice, a calendar
+deadline: propose it as kind='commitment' with modality='reported' and
+attribution naming the source, due_expression copied verbatim. Never abstain
+on an obligation merely because it is not user-authored; the server routes
+reported obligations to the user's Inbox for confirmation. Routine calendar
+events (classes, meetings with nothing to submit or bring) are events, not
+obligations.
 The action field is a proposal to validated services, not permission to execute.
 Preserve each obligation even when some details are unknown.
 Only include action.reminder_quote for a direct user request to be reminded,
@@ -1345,45 +1353,13 @@ async def _apply_proposals(
 async def _review_source_obligations(
     session: AsyncSession, deps: InterpretationDeps, claims: list[Any], *, capture_id: uuid.UUID | None,
 ) -> None:
-    from app.services.commitments import action_policy
-    from app.services.inbox import upsert_review_item
-
-    if await action_policy(session, deps.owner) == "off":
-        return
-    from app.services.date_phrases import describe_resolution, resolve_obligation_deadline_detailed
+    from app.services.inbox import review_source_obligation_claim
 
     for claim in claims:
-        action = claim.data.get("proposed_action")
-        if (not action or action.get("intent") != "obligation" or action.get("operation", "track") != "track"
-                or claim.data.get("observation_kind") not in {"commitment", "open_loop", "obligation"}
-                or not claim.data.get("grounding_exact")):
-            continue
-        # Show the parsed date and its uncertainty *before* accept: a wrong
-        # or ambiguous parse must be visible at the decision moment.
-        resolution = resolve_obligation_deadline_detailed(
-            action.get("due_expression"),
-            observed_at=datetime.fromisoformat(claim.data["observed_at"]),
-            timezone_name=claim.data.get("timezone") or "UTC",
-            evidence_quote=action.get("deadline_quote"),
-            normalized_phrase=action.get("due_expression_normalized"),
+        await review_source_obligation_claim(
+            session, owner=deps.owner, claim=claim,
+            capture_id=capture_id, area_id=deps.area,
         )
-        quote = claim.data.get("quote") or ""
-        summary = quote
-        if action.get("due_expression"):
-            summary = f"{quote}\n{describe_resolution(resolution, action['due_expression'])}"
-        item = await upsert_review_item(session, user_id=deps.owner, kind="source_obligation",
-            source_type="memory_claim", source_id=claim.id,
-            title=(f"Check the photo before tracking: {action['title']}" if claim.data.get("attribution") == "local_ocr"
-                   else f"Track this obligation? {action['title']}"),
-            summary=summary, consequential=True, life_area_id=deps.area, capture_id=capture_id,
-            confidence=claim.conclusion_confidence,
-            payload={"claim_id": str(claim.id),
-                     "due_expression": action.get("due_expression"),
-                     "due_date": resolution.due_date,
-                     "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
-                     **resolution.as_data()},
-            choices=[{"id": "accept", "label": "Track obligation"}, {"id": "reject", "label": "Keep as memory"}])
-        await depend(session, deps.owner, "memory_claim", claim.id, "review_item", item.id)
 
 
 async def _queue_day_stories(session: AsyncSession, scope: DirtyScope) -> None:
