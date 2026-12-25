@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
@@ -132,6 +133,16 @@ async def create_suppression(
         return _suppression_info(existing)
     row = SuppressedTopic(owner_user_id=user.id, pattern=pattern, reason=body.reason)
     session.add(row)
+    await session.flush()
+    from app.services.audit import record_audit
+
+    await record_audit(
+        session, owner_user_id=user.id, actor_type="owner",
+        action="suppression_created", target_type="suppressed_topic",
+        target_id=row.id,
+        detail={"pattern_sha256": hashlib.sha256(pattern.encode()).hexdigest()[:16],
+                "pattern_chars": len(pattern)},
+    )
     await session.commit()
     response.headers.update(NO_STORE)
     return _suppression_info(row)
@@ -157,5 +168,14 @@ async def delete_suppression(
     row = await session.get(SuppressedTopic, suppression_id)
     if row is None or row.owner_user_id != user.id:
         raise HTTPException(status_code=404, detail="Suppression not found")
+    from app.services.audit import record_audit
+
+    await record_audit(
+        session, owner_user_id=user.id, actor_type="owner",
+        action="suppression_deleted", target_type="suppressed_topic",
+        target_id=row.id,
+        detail={"pattern_sha256": hashlib.sha256(row.pattern.encode()).hexdigest()[:16],
+                "pattern_chars": len(row.pattern)},
+    )
     await session.delete(row)
     await session.commit()

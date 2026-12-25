@@ -84,8 +84,6 @@ scope) instead of silent limbo or a false "all clear".
 - Thread candidates still come from `list_threads(highlights=True)`
   (recent-biased, ≤4); decay filters/sorts that set, it cannot resurrect
   an old-but-relevant thread the candidate query never returned.
-- Suppressions are not yet in the account export (export lane owns that
-  surface); they are listed via the API.
 - Recent-capture snippets are whole-capture text; a board photo mixing
   accepted and rejected lines can still show the rejected line inside a
   snippet in full mode (compact mode has no snippets). Suppression

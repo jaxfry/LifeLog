@@ -2,7 +2,8 @@
 
 Anti-lock-in means owning your record *revocably*: take it out, put it back,
 forget pieces of it, and see (and stop) what the system does on its own.
-Migration `041` adds the audit table + proactive cap.
+Migration `042` adds the audit table + proactive cap (renumbered at
+wave-2 integration: B4 suppressed topics took `041`; chain 040→041→042).
 
 ## Export → restore round-trip
 
@@ -16,7 +17,8 @@ Migration `041` adds the audit table + proactive cap.
   into a **fresh** account: life areas, captures + context links, original
   files (content-addressed, capture artifacts relinked), commitments + steps,
   memories (claims, canonical commitment relinked), About Me revisions,
-  conversations + turns. All ids are remapped; exported ids are never reused.
+  conversations + turns, and suppressed topics (`suppressions.json`,
+  wave-2 integration). All ids are remapped; exported ids are never reused.
   Open commitments get fresh due reminders.
 - **Never restored:** connected-app grants, tokens, passwords, secrets (none
   are in the archive). Connected apps must be re-granted — the import summary
@@ -59,7 +61,8 @@ forget for the original itself.
   optional `?action=`): who (`actor_type` owner/agent/proactive/import +
   grant id for agents, never tokens), what (`action`, target type/id), when,
   and the evidence link (`evidence_type/id`). Recorded for: proactive
-  created/appended/suppressed, MCP agent writes (`lifelog_remember`,
+  created/appended/suppressed, suppression create/delete (pattern hash
+  only, never the pattern), MCP agent writes (`lifelog_remember`,
   `lifelog_propose_action`), commitment forget, account import, revocations.
 - Revoke: `POST /api/v1/account/audit/{id}/revoke` cancels + scrubs a pending
   proactive notification or dismisses a pending agent proposal. Agent

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
+from app.models.brief import SuppressedTopic
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
@@ -37,6 +38,9 @@ def _semantic(content: bytes) -> dict:
     captures = json.loads(files["captures/index.json"])
     areas = json.loads(files["life_areas.json"])
     about = json.loads(files["about_me.json"]) if "about_me.json" in files else []
+    suppressions = (
+        json.loads(files["suppressions.json"]) if "suppressions.json" in files else []
+    )
     binary = {
         hashlib.sha256(data).hexdigest()
         for name, data in files.items()
@@ -63,6 +67,7 @@ def _semantic(content: bytes) -> dict:
         ),
         "areas": sorted((a["slug"], a["name"], a["description"]) for a in areas),
         "about": sorted((a["kind"], a["key"], a["content"]) for a in about),
+        "suppressions": sorted((s["pattern"], s["reason"]) for s in suppressions),
         "binary_sha256": binary,
     }
 
@@ -132,6 +137,9 @@ async def _seed(session: AsyncSession, user: User, upload_dir: Path) -> dict:
         conversation_id=conversation.id, request_id="req-1", role="user",
         content="What is due?", status="completed",
     ))
+    session.add(SuppressedTopic(
+        owner_user_id=user.id, pattern="lemons", reason="stale fact",
+    ))
     session.add(ClientAccessGrant(
         owner_user_id=user.id, name="Solace", token_prefix="llg_test",
         token_hash=hashlib.sha256(b"synthetic").hexdigest(),
@@ -179,6 +187,7 @@ async def test_export_import_round_trip_into_fresh_account(
     assert summary["captures"] == 2
     assert summary["files"] == 1
     assert summary["grants_not_restored"] == 1
+    assert summary["suppressions"] == 1
     assert summary["reminders_recreated"] >= 1
 
     # Grants/secrets are never restored: re-grant is required.
@@ -395,3 +404,23 @@ async def test_digest_append_is_one_proactive_action_not_many(
     assert actions.count("proactive_created") == 1
     assert actions.count("proactive_appended") == 1
     assert "proactive_suppressed" not in actions
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_suppression_create_delete_are_audited_content_free(
+    async_client: AsyncClient,
+) -> None:
+    created = await async_client.post(
+        "/api/v1/brief/suppressions", json={"pattern": "lemons", "reason": "stale"},
+    )
+    assert created.status_code == 201, created.text
+    deleted = await async_client.delete(
+        f"/api/v1/brief/suppressions/{created.json()['id']}",
+    )
+    assert deleted.status_code == 204, deleted.text
+    audit = (await async_client.get("/api/v1/account/audit")).json()
+    actions = [e["action"] for e in audit]
+    assert "suppression_created" in actions
+    assert "suppression_deleted" in actions
+    assert "lemons" not in json.dumps(audit)

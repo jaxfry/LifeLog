@@ -7,6 +7,7 @@ large media vaults never OOM the API worker):
 - captures/index.json + captures/notes/*.md + captures/files/* (all owned originals!)
 - memories.json (derived interpretations, kept separate from raw originals)
 - about_me.json (structured owner declarations; LIFE.md is the rendering)
+- suppressions.json (owner "stop mentioning X" rules; restored on import)
 - files.json (every exported original + which captures it belongs to)
 - conversations.json (chat continuity)
 - life_areas.json + connected_clients.json (metadata only; zero secrets/hashes)
@@ -29,6 +30,7 @@ from sqlmodel import col, select
 
 from app.core.files import UPLOAD_DIR
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
+from app.models.brief import SuppressedTopic
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
@@ -136,6 +138,7 @@ def _write_export_zip_sync(
     grants_payload: list[dict],
     about_payload: list[dict],
     files_payload: list[dict],
+    suppressions_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -206,6 +209,7 @@ def _write_export_zip_sync(
         write_json(archive, "connected_clients.json", grants_payload)
         write_json(archive, "about_me.json", about_payload)
         write_json(archive, "files.json", files_payload)
+        write_json(archive, "suppressions.json", suppressions_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -220,6 +224,7 @@ def _write_export_zip_sync(
                 "life_areas": len(areas_payload),
                 "connected_clients": len(grants_payload),
                 "about_me": len(about_payload),
+                "suppressions": len(suppressions_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -453,6 +458,25 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for row in about_rows
     ]
 
+    suppression_rows = list(
+        (
+            await session.execute(
+                select(SuppressedTopic)
+                .where(SuppressedTopic.owner_user_id == user.id)
+                .order_by(SuppressedTopic.created_at)
+            )
+        ).scalars()
+    )
+    suppressions_payload = [
+        {
+            "id": str(row.id),
+            "pattern": row.pattern,
+            "reason": row.reason,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in suppression_rows
+    ]
+
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
 
@@ -612,6 +636,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             grants_payload=grants_payload,
             about_payload=about_payload,
             files_payload=files_payload,
+            suppressions_payload=suppressions_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

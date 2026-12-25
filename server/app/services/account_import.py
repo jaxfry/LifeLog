@@ -31,6 +31,7 @@ from sqlmodel import select
 
 from app.core.files import UPLOAD_DIR
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
+from app.models.brief import SuppressedTopic
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
@@ -133,6 +134,7 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (LifeArea, LifeArea.user_id),
         (UserContext, UserContext.owner_user_id),
         (Conversation, Conversation.owner_user_id),
+        (SuppressedTopic, SuppressedTopic.owner_user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(
@@ -159,6 +161,7 @@ async def import_account_export(
     about_payload = _json(payloads, "about_me.json", [])
     conversations_payload = _json(payloads, "conversations.json", [])
     grants_payload = _json(payloads, "connected_clients.json", [])
+    suppressions_payload = _json(payloads, "suppressions.json", [])
     files_payload = _json(payloads, "files.json", None)
     if files_payload is None:  # pre-restore export: originals without linkage
         files_payload = [
@@ -377,6 +380,22 @@ async def import_account_export(
             ))
         restored_conversations += 1
 
+    restored_suppressions = 0
+    seen_patterns: set[str] = set()
+    for row in suppressions_payload:
+        pattern = " ".join(str(row.get("pattern") or "").split())[:200]
+        if len(pattern) < 2 or pattern in seen_patterns:
+            continue
+        seen_patterns.add(pattern)
+        topic = SuppressedTopic(
+            owner_user_id=user.id, pattern=pattern,
+            reason=(str(row["reason"])[:500] if row.get("reason") else None),
+        )
+        if _dt(row.get("created_at")):
+            topic.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        session.add(topic)
+        restored_suppressions += 1
+
     await session.flush()
 
     from app.services.commitments import ensure_due_reminder
@@ -397,6 +416,7 @@ async def import_account_export(
         "memories": restored_claims,
         "about_me": restored_about,
         "conversations": restored_conversations,
+        "suppressions": restored_suppressions,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,
