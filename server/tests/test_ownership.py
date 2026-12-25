@@ -15,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
-from app.models.brief import SuppressedTopic
 from app.models.auth import User
+from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
@@ -409,7 +409,7 @@ async def test_digest_append_is_one_proactive_action_not_many(
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_suppression_create_delete_are_audited_content_free(
-    async_client: AsyncClient,
+    async_client: AsyncClient, mock_user: User,
 ) -> None:
     created = await async_client.post(
         "/api/v1/brief/suppressions", json={"pattern": "lemons", "reason": "stale"},

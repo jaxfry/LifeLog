@@ -31,8 +31,8 @@ from sqlmodel import select
 
 from app.core.files import UPLOAD_DIR
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
-from app.models.brief import SuppressedTopic
 from app.models.auth import User
+from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
 from app.models.context import ContextLink, LifeArea

@@ -191,6 +191,17 @@ async def cleanup_tables(session):
         await session.execute(text("PRAGMA foreign_keys = ON"))
     await session.commit()
 
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    """Rate-limit counters are process-global; without a reset, export tests
+    (3/minute) 429 each other depending on suite speed/order."""
+    from app.core.rate_limit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()
+
+
 @pytest_asyncio.fixture
 async def async_client():
     """Create an async HTTP client for testing."""
