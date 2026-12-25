@@ -1224,6 +1224,17 @@ async def _persist_and_promote_memory(
                 timezone_name=source_capture.timezone if source_capture else None,
             )
             if tracked is not None and tracked.status in {"planned", "in_progress"}:
+                # Still record this source as corroborating evidence, the
+                # same linkage the auto-accept corroboration path writes.
+                tracked.data = {**(tracked.data or {}),
+                    "supporting_file_ids": sorted(set(
+                        (tracked.data or {}).get("supporting_file_ids", [])
+                    ) | {str(attachment.id)}),
+                    "corroborating_evidence_span_ids": sorted(set(
+                        (tracked.data or {}).get("corroborating_evidence_span_ids", [])
+                    ) | ({str(evidence_span.id)} if evidence_span else set()))}
+                tracked.updated_at = _utcnow()
+                session.add(tracked)
                 proposal.status = "accepted"
                 proposal.promoted_id = tracked.id
                 proposal.decided_at = _utcnow()
