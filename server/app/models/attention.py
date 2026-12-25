@@ -25,12 +25,19 @@ class AttentionPolicy(SQLModel, table=True):
             "digest_hour >= 0 AND digest_hour <= 23",
             name="ck_attention_policy_digest_hour",
         ),
+        CheckConstraint(
+            "proactive_daily_cap >= 0 AND proactive_daily_cap <= 50",
+            name="ck_attention_policy_proactive_cap",
+        ),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     owner_user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False, index=True)
     level: str = Field(default="interrupt_for_consequences", nullable=False, index=True)
     digest_hour: int = Field(default=18, nullable=False)
+    # Hard bound on proactive (passive-discovery) notifications per owner-local
+    # day. Explicit commitment reminders are never governed by this cap.
+    proactive_daily_cap: int = Field(default=1, nullable=False)
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 

@@ -6,6 +6,8 @@ large media vaults never OOM the API worker):
 - COMMITMENTS.md + commitments.json (tasks, deadlines, reminders, outcomes)
 - captures/index.json + captures/notes/*.md + captures/files/* (all owned originals!)
 - memories.json (derived interpretations, kept separate from raw originals)
+- about_me.json (structured owner declarations; LIFE.md is the rendering)
+- files.json (every exported original + which captures it belongs to)
 - conversations.json (chat continuity)
 - life_areas.json + connected_clients.json (metadata only; zero secrets/hashes)
 - manifest.json (format version, counts, truncation flags, SHA-256 digests)
@@ -26,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.core.files import UPLOAD_DIR
-from app.models.assistant_context import Conversation, ConversationTurn
+from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import User
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
@@ -132,6 +134,8 @@ def _write_export_zip_sync(
     conversations_payload: list[dict],
     areas_payload: list[dict],
     grants_payload: list[dict],
+    about_payload: list[dict],
+    files_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -200,6 +204,8 @@ def _write_export_zip_sync(
         write_json(archive, "conversations.json", conversations_payload)
         write_json(archive, "life_areas.json", areas_payload)
         write_json(archive, "connected_clients.json", grants_payload)
+        write_json(archive, "about_me.json", about_payload)
+        write_json(archive, "files.json", files_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -213,6 +219,16 @@ def _write_export_zip_sync(
                 "conversations": len(conversations_payload),
                 "life_areas": len(areas_payload),
                 "connected_clients": len(grants_payload),
+                "about_me": len(about_payload),
+            },
+            # Restore contract: POST /account/import rebuilds the record into a
+            # fresh account with remapped ids. Grants/secrets are never in the
+            # archive and are never restored; connected apps must re-grant.
+            "restore": {
+                "endpoint": "POST /api/v1/account/import",
+                "grants_restored": False,
+                "secrets_restored": False,
+                "reminders_recreated_for_open_commitments": True,
             },
             "truncated": truncated,
             "files": file_checksums,
@@ -270,11 +286,11 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             area_links_by_capture.setdefault(str(link.target_id), []).append(name)
 
     # Export ALL owner-controlled files: both capture-linked artifacts AND standalone /files uploads.
-    capture_attachments = list(
+    artifact_rows = list(
         (
             await session.execute(
-                select(FileAttachment)
-                .join(CaptureArtifact, CaptureArtifact.file_id == FileAttachment.id)
+                select(CaptureArtifact, FileAttachment)
+                .join(FileAttachment, FileAttachment.id == CaptureArtifact.file_id)
                 .join(Capture, Capture.id == CaptureArtifact.capture_id)
                 .where(
                     Capture.user_id == user.id,
@@ -282,8 +298,18 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                 )
                 .order_by(CaptureArtifact.capture_id, CaptureArtifact.sequence)
             )
-        ).scalars()
+        ).all()
     )
+    capture_attachments = [attachment for _artifact, attachment in artifact_rows]
+    artifacts_by_file: dict[str, list[dict]] = {}
+    for artifact, attachment in artifact_rows:
+        artifacts_by_file.setdefault(str(attachment.id), []).append(
+            {
+                "capture_id": str(artifact.capture_id),
+                "role": artifact.role,
+                "sequence": artifact.sequence,
+            }
+        )
     owned_attachments = list(
         (
             await session.execute(
@@ -294,6 +320,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         ).scalars()
     )
     binary_sources: list[tuple[str, Path]] = []
+    files_payload: list[dict] = []
     seen_file_ids: set[str] = set()
     for attachment in [*capture_attachments, *owned_attachments]:
         fid = str(attachment.id)
@@ -301,7 +328,23 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             continue
         seen_file_ids.add(fid)
         safe_name = _safe_filename(attachment.filename, f"file-{fid[:8]}")
-        binary_sources.append((f"captures/files/{fid[:8]}-{safe_name}", UPLOAD_DIR / attachment.stored_path))
+        # Full id in the name: archive path is a stable restore key, no collisions.
+        arcname = f"captures/files/{fid}-{safe_name}"
+        binary_sources.append((arcname, UPLOAD_DIR / attachment.stored_path))
+        files_payload.append(
+            {
+                "id": fid,
+                "archive_path": arcname,
+                "filename": attachment.filename,
+                "mime_type": attachment.mime_type,
+                "size_bytes": attachment.size_bytes,
+                "content_hash": attachment.content_hash,
+                "category": attachment.category,
+                "tags": attachment.tags or [],
+                "description": attachment.description,
+                "captures": artifacts_by_file.get(fid, []),
+            }
+        )
 
     commitments = list(
         (
@@ -368,6 +411,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                 "role": turn.role,
                 "content": turn.content,
                 "status": turn.status,
+                "request_id": turn.request_id,
+                "result": turn.result or {},
                 "created_at": turn.created_at.isoformat(),
             }
         )
@@ -381,6 +426,32 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             )
         ).scalars()
     )
+
+    about_rows = list(
+        (
+            await session.execute(
+                select(UserContext)
+                .where(UserContext.owner_user_id == user.id)
+                .order_by(UserContext.kind, UserContext.key, UserContext.revision)
+            )
+        ).scalars()
+    )
+    about_payload = [
+        {
+            "id": str(row.id),
+            "kind": row.kind,
+            "key": row.key,
+            "content": row.content,
+            "revision": row.revision,
+            "is_current": row.is_current,
+            "visibility": row.visibility,
+            "area_id": str(row.area_id) if row.area_id else None,
+            "source_capture_id": str(row.source_capture_id),
+            "observed_at": row.observed_at.isoformat(),
+            "withdrawn_at": row.withdrawn_at.isoformat() if row.withdrawn_at else None,
+        }
+        for row in about_rows
+    ]
 
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
@@ -396,6 +467,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "text_content": cap.text_content,
             "context_hints": cap.context_hints,
             "privacy": cap.privacy,
+            "classification": cap.classification,
+            "created_at": cap.created_at.isoformat(),
             "life_areas": area_links_by_capture.get(str(cap.id), []),
         }
         for cap in captures
@@ -418,7 +491,11 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                 "not_before": c.not_before.isoformat() if c.not_before else None,
                 "completed_at": c.completed_at.isoformat() if c.completed_at else None,
                 "data": c.data,
+                "confidence": c.confidence,
+                "mapping_key": c.mapping_key,
+                "source_file_id": str(c.source_file_id) if c.source_file_id else None,
                 "created_at": c.created_at.isoformat(),
+                "updated_at": c.updated_at.isoformat(),
             }
             for c in commitments
         ],
@@ -426,9 +503,12 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             {
                 "id": str(s.id),
                 "commitment_id": str(s.commitment_id),
+                "parent_id": str(s.parent_id) if s.parent_id else None,
                 "title": s.title,
                 "status": s.status,
                 "position": s.position,
+                "estimated_minutes": s.estimated_minutes,
+                "origin": s.origin,
             }
             for s in breakdown_rows
         ],
@@ -446,6 +526,22 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                 "modality": claim.modality,
                 "status": claim.reconciliation_status,
                 "authority_class": claim.authority_class,
+                "valid_from": claim.valid_from.isoformat() if claim.valid_from else None,
+                "valid_until": claim.valid_until.isoformat() if claim.valid_until else None,
+                "time_precision": claim.time_precision,
+                "extraction_confidence": claim.extraction_confidence,
+                "interpretation_confidence": claim.interpretation_confidence,
+                "evidence_authority": claim.evidence_authority,
+                "conclusion_confidence": claim.conclusion_confidence,
+                "quality_score": claim.quality_score,
+                "extractor": claim.extractor,
+                "extraction_version": claim.extraction_version,
+                "ontology_version": claim.ontology_version,
+                "derivation_key": claim.derivation_key,
+                "canonical_target_type": claim.canonical_target_type,
+                "canonical_target_id": (
+                    str(claim.canonical_target_id) if claim.canonical_target_id else None
+                ),
                 "learned_at": claim.learned_at.isoformat(),
                 "data": claim.data,
             }
@@ -470,6 +566,9 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "slug": area.slug,
             "name": area.name,
             "description": area.description,
+            "icon": area.icon,
+            "color": area.color,
+            "definition": area.definition or {},
             "is_active": area.is_active,
         }
         for area in areas
@@ -511,6 +610,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             conversations_payload=conversations_payload,
             areas_payload=areas_payload,
             grants_payload=grants_payload,
+            about_payload=about_payload,
+            files_payload=files_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

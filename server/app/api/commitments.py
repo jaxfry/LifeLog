@@ -265,6 +265,25 @@ async def get_commitment(
     return record
 
 
+@router.delete("/commitments/{commitment_id}")
+async def forget_commitment_endpoint(
+    commitment_id: uuid.UUID, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Forget one commitment entirely; its capture and siblings stay.
+
+    Reminders, brief, workload and export all read commitments, so deletion
+    propagates to every surface. Only a content-free audit tombstone remains.
+    """
+    from app.services.commitment_forget import forget_commitment
+
+    summary = await forget_commitment(session, user.id, commitment_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    await session.commit()
+    return summary
+
+
 @router.post("/commitments/{commitment_id}/keep-memory", response_model=Commitment)
 async def keep_memory(
     commitment_id: uuid.UUID, db_session: AsyncSession = Depends(get_session),

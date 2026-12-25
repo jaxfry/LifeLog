@@ -26,6 +26,7 @@ from app.models.planning import PlanningProfile
 
 DEFAULT_LEVEL = "interrupt_for_consequences"
 DEFAULT_DIGEST_HOUR = 18
+DEFAULT_PROACTIVE_DAILY_CAP = 1
 MINIMUM_INTERRUPT_CONFIDENCE = 0.75
 
 
@@ -39,6 +40,7 @@ class AttentionLevel(StrEnum):
 class AttentionSettings:
     level: str = DEFAULT_LEVEL
     digest_hour: int = DEFAULT_DIGEST_HOUR
+    proactive_daily_cap: int = DEFAULT_PROACTIVE_DAILY_CAP
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,10 @@ async def get_attention_settings(
     ).scalars().first()
     if record is None:
         return AttentionSettings()
-    return AttentionSettings(level=record.level, digest_hour=record.digest_hour)
+    return AttentionSettings(
+        level=record.level, digest_hour=record.digest_hour,
+        proactive_daily_cap=record.proactive_daily_cap,
+    )
 
 
 async def set_attention_settings(
@@ -77,11 +82,14 @@ async def set_attention_settings(
     *,
     level: str,
     digest_hour: int | None = None,
+    proactive_daily_cap: int | None = None,
 ) -> AttentionPolicy:
     if level not in {item.value for item in AttentionLevel}:
         raise ValueError("Attention level must be off, digest, or interrupt_for_consequences")
     if digest_hour is not None and not 0 <= digest_hour <= 23:
         raise ValueError("Digest hour must be between 0 and 23")
+    if proactive_daily_cap is not None and not 0 <= proactive_daily_cap <= 50:
+        raise ValueError("Proactive daily cap must be between 0 and 50")
     record = (
         await session.execute(
             select(AttentionPolicy).where(AttentionPolicy.owner_user_id == owner_user_id)
@@ -91,6 +99,8 @@ async def set_attention_settings(
     record.level = level
     if digest_hour is not None:
         record.digest_hour = digest_hour
+    if proactive_daily_cap is not None:
+        record.proactive_daily_cap = proactive_daily_cap
     record.updated_at = _now()
     session.add(record)
     # Queued discoveries must obey the owner's new policy too. Explicit task
@@ -136,10 +146,96 @@ async def surface_discovery(
             and finding.confidence >= MINIMUM_INTERRUPT_CONFIDENCE
         ):
             return None
-        return await _interrupt_notification(session, owner_user_id, finding)
-    if settings.level == AttentionLevel.DIGEST.value:
-        return await _digest_notification(session, owner_user_id, settings, finding)
-    return None
+        kind = "attention_consequence"
+    elif settings.level == AttentionLevel.DIGEST.value:
+        kind = "memory_digest"
+    else:
+        return None
+
+    # Hard proactive bound: at most ``proactive_daily_cap`` NEW proactive
+    # notifications per owner-local day (default 1). Appending to today's
+    # existing digest / returning an idempotent interrupt is not a new action.
+    from app.services.audit import record_audit
+
+    existing = await _existing_proactive(session, owner_user_id, settings, kind, finding)
+    if existing is None and await _proactive_created_today(session, owner_user_id) >= (
+        settings.proactive_daily_cap
+    ):
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            evidence_type=finding.source_type, evidence_id=finding.source_id,
+            detail={"kind": kind, "cap": settings.proactive_daily_cap},
+        )
+        return None
+    if kind == "attention_consequence":
+        notification = await _interrupt_notification(session, owner_user_id, finding)
+    else:
+        notification = await _digest_notification(session, owner_user_id, settings, finding)
+    created = existing is None
+    await record_audit(
+        session, owner_user_id=owner_user_id, actor_type="proactive",
+        action="proactive_created" if created else "proactive_appended",
+        target_type="notification", target_id=notification.id,
+        evidence_type=finding.source_type, evidence_id=finding.source_id,
+        detail={"kind": kind, "cap": settings.proactive_daily_cap},
+    )
+    return notification
+
+
+async def _existing_proactive(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    settings: AttentionSettings,
+    kind: str,
+    finding: AttentionFinding,
+) -> Notification | None:
+    if kind == "attention_consequence":
+        key = f"attention-consequence:{finding.source_type}:{finding.source_id}"
+    else:
+        profile = await _profile(session, owner_user_id)
+        zone = ZoneInfo(profile.timezone if profile else "UTC")
+        local_now = _now().replace(tzinfo=UTC).astimezone(zone)
+        digest_local = datetime.combine(local_now.date(), time(settings.digest_hour), tzinfo=zone)
+        if digest_local <= local_now:
+            digest_local += timedelta(days=1)
+        scheduled = _respect_quiet_hours(
+            digest_local.astimezone(UTC).replace(tzinfo=None),
+            timezone_name=profile.timezone if profile else "UTC",
+            quiet_hours=profile.quiet_hours if profile else {},
+        )
+        delivery_date = scheduled.replace(tzinfo=UTC).astimezone(zone).date()
+        key = f"attention-digest:{owner_user_id}:{delivery_date.isoformat()}"
+    return (
+        await session.execute(
+            select(Notification).where(Notification.idempotency_key == key)
+        )
+    ).scalars().first()
+
+
+async def _proactive_created_today(session: AsyncSession, owner_user_id: uuid.UUID) -> int:
+    """Count today's proactive creations in the owner's local day."""
+    from sqlalchemy import func
+
+    from app.models.ownership import AgentAuditEvent
+
+    profile = await _profile(session, owner_user_id)
+    zone = ZoneInfo(profile.timezone if profile else "UTC")
+    local_now = _now().replace(tzinfo=UTC).astimezone(zone)
+    day_start = datetime.combine(local_now.date(), time.min, tzinfo=zone)
+    start_utc = day_start.astimezone(UTC).replace(tzinfo=None)
+    end_utc = (day_start + timedelta(days=1)).astimezone(UTC).replace(tzinfo=None)
+    count = (
+        await session.execute(
+            select(func.count()).select_from(AgentAuditEvent).where(
+                AgentAuditEvent.owner_user_id == owner_user_id,
+                AgentAuditEvent.action == "proactive_created",
+                AgentAuditEvent.created_at >= start_utc,
+                AgentAuditEvent.created_at < end_utc,
+            )
+        )
+    ).scalar_one()
+    return int(count)
 
 
 async def surface_claim_consequence(
