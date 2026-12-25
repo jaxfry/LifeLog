@@ -110,9 +110,11 @@ async def list_inbox(
     if status == "pending":
         # A reminder whose time passed unsynced never fired; surface it here
         # prominently instead of letting it disappear into the schedule.
+        from app.services.abstention import expire_stale_abstentions
         from app.services.escalation import sweep_inbox_escalations
         from app.services.reminder_reliability import sweep_missed_reminders
 
+        await expire_stale_abstentions(session, user.id)
         await sweep_missed_reminders(session, user.id)
         # Unaccepted deadlines approaching due rise to high priority and
         # surface one capped digest — ignoring the Inbox cannot lose them.
@@ -168,6 +170,38 @@ async def bulk_accept_inbox(
     result = await bulk_accept_confident(
         session, user_id=user.id, item_ids=body.item_ids,
         capture_id=body.capture_id, limit=body.limit,
+    )
+    await session.commit()
+    return result
+
+
+class BulkDismissRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Hint kinds only (reader_abstention default); obligations are never
+    # bulk-dismissed. Explicit ids of other kinds are skipped, reported.
+    kind: str | None = None
+    item_ids: list[uuid.UUID] | None = Field(default=None, max_length=500)
+    limit: int = Field(default=500, ge=1, le=500)
+
+
+@router.post("/inbox/bulk-dismiss")
+async def bulk_dismiss_inbox(
+    body: BulkDismissRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Dismiss every pending abstention hint in one decision."""
+    from app.services.abstention import BULK_DISMISSABLE_KINDS, bulk_dismiss_hints
+
+    if body.kind is not None and body.kind not in BULK_DISMISSABLE_KINDS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"kind must be one of {sorted(BULK_DISMISSABLE_KINDS)}",
+        )
+    result = await bulk_dismiss_hints(
+        session, user_id=user.id, kind=body.kind,
+        item_ids=body.item_ids, limit=body.limit,
     )
     await session.commit()
     return result

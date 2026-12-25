@@ -849,6 +849,7 @@ async def compile_context_brief(
         session, user_id=owner, targets=anchors, area_ids=areas,
     )
     pending_inbox_count = 0
+    abstention_count = 0
     unreadable_captures = 0
     scoped_obligation_ids: list[uuid.UUID] = []
     for row in pending_rows:
@@ -876,6 +877,12 @@ async def compile_context_brief(
         else:
             in_scope = tagged_in_scope
         if not in_scope:
+            continue
+        if row.kind == "reader_abstention":
+            # Hints are not obligations waiting: separate count, so the
+            # headline pending number means real decisions (sim-final:
+            # 14-28, mostly abstention noise).
+            abstention_count += 1
             continue
         pending_inbox_count += 1
         if row.kind in {"capture_processing_failure", "processing_quality"}:
@@ -992,6 +999,8 @@ async def compile_context_brief(
             today=today,
             unaccepted_due=unaccepted_shown,
             unaccepted_due_count=unaccepted_due_count,
+            abstention_count=abstention_count,
+            adaptive=str(moment).casefold() in {"wake", "morning"},
             max_chars=max_chars,
         )
 
@@ -1045,6 +1054,7 @@ async def compile_context_brief(
         "recent_captures": recent_captures,
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
+        "abstention_count": abstention_count,
         "unaccepted_due": unaccepted_shown,
         "unaccepted_due_count": unaccepted_due_count,
         "unreadable_captures": unreadable_captures,
@@ -1076,6 +1086,8 @@ async def compile_context_brief(
                 needs_review_count=needs_review_total,
                 overflow=overflow,
                 today=today,
+                abstention_count=abstention_count,
+                adaptive=str(moment).casefold() in {"wake", "morning"},
                 max_chars=max_chars,
             )
             if (
@@ -1102,6 +1114,8 @@ async def compile_context_brief(
         needs_review_count=needs_review_total,
         overflow=overflow,
         today=today,
+        abstention_count=abstention_count,
+        adaptive=str(moment).casefold() in {"wake", "morning"},
         max_chars=max_chars,
     )
 

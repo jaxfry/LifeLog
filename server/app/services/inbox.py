@@ -356,7 +356,7 @@ async def obligation_previews(
             continue
         match = await find_obligation_match(
             session, owner=item.user_id, title=preview["title"],
-            area_id=item.life_area_id,
+            area_id=item.life_area_id, source_capture_id=item.capture_id,
         )
         if match is None or str(match["record"].id) == preview.get("commitment_id"):
             continue
@@ -469,7 +469,8 @@ async def review_source_obligation_claim(
         **resolution.as_data(),
     }
     match = await find_obligation_match(
-        session, owner=owner, title=action["title"], area_id=area_id)
+        session, owner=owner, title=action["title"], area_id=area_id,
+        source_capture_id=resolved_capture_id)
     if match is not None:
         record = match["record"]
         from app.services.commitments import commitment_local_due_date
@@ -644,7 +645,11 @@ async def decide_review_item(
         for choice in (item.choices or [])
         if choice.get("id") is not None
     ]
-    if choice_ids and decision not in choice_ids:
+    # Legacy abstention hints stored only manual_entry/dismiss; accept
+    # ("checked, nothing to track") is a clean acknowledgement, not a
+    # 409 loop for accept-style triage (sim-final: 208 retries).
+    if choice_ids and decision not in choice_ids and not (
+            item.kind == "reader_abstention" and decision == "accept"):
         raise ValueError(f"decision must be one of {choice_ids}")
     if item.kind == "missed_reminder" and decision in {"accept", "dismiss"}:
         # Acknowledging the catch-up retires the stale reminder so a later
@@ -952,7 +957,12 @@ async def decide_review_item(
                 CaptureArtifact.file_id == uuid.UUID(str(item.payload["file_id"])),
             ))).scalars().first()
             capture = await session.get(Capture, link.capture_id) if link else None
-        if decision == "accept" and item.kind == "processing_quality":
+        if decision == "accept" and item.kind in {
+                "processing_quality", "reader_abstention"}:
+            # Acknowledged: original stays saved, nothing tracked by hand.
+            # (capture_processing_failure keeps retry/manual/dismiss only —
+            # an unreadable photo must not be accept-cleared silently.)
+            item.payload = {**(item.payload or {}), "resolved_by": "acknowledged"}
             item.status = "accepted"
         elif decision == "retry":
             if capture is None or capture.user_id != item.user_id:
@@ -1006,7 +1016,7 @@ async def decide_review_item(
             }
             item.status = "accepted"
         else:
-            raise ValueError("Choose retry, manual_entry, or dismiss")
+            raise ValueError("Choose retry, manual_entry, accept, or dismiss")
     elif item.kind == "calendar_course_resolution":
         from app.models.ingest import Event
         from app.models.school import CourseSection
@@ -1088,6 +1098,11 @@ async def decide_review_item(
     session.add(item)
     session.add(ReviewDecision(review_item_id=item.id, decision=decision, value=value))
     await session.flush()
+    if item.kind in {"source_obligation", "note_actions"} and item.capture_id:
+        # Tracking this capture's obligation retires its abstention hint.
+        from app.services.abstention import resolve_abstention
+
+        await resolve_abstention(session, item.capture_id)
     if item.kind == "source_obligation":
         # Decided items leave the escalation digest immediately — it must
         # never nag "not yet accepted" about work just accepted/rejected.
