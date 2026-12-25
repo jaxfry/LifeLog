@@ -1,0 +1,145 @@
+"""Commitment-level forget: erase one commitment, keep capture and siblings.
+
+Deleting the row is what propagates: reminders (notifications), brief,
+workload and export all read commitments, so a forgotten commitment vanishes
+from every surface at once. Dependent rows that could retain its title
+(notifications, plan blocks, steps, progress, review items, search docs,
+digest payloads) are deleted or scrubbed in the same transaction. The source
+capture and sibling commitments from the same capture are untouched.
+
+The only trace left is a content-free audit tombstone (old id + counts +
+mapping-key hash), so the owner can prove a forget happened without the
+forgotten content being retained anywhere.
+"""
+
+import hashlib
+import uuid
+from typing import Any
+
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from app.models.claims import MemoryClaim
+from app.models.context import ContextLink, MemoryPolicy, ReviewItem
+from app.models.files import Commitment, CommitmentProgress, Notification, PlanBlock
+from app.models.planning import WorkBreakdownItem, WorkSession
+from app.models.retrieval import SearchDocument
+from app.services.audit import record_audit
+
+
+async def forget_commitment(
+    session: AsyncSession, owner_user_id: uuid.UUID, commitment_id: uuid.UUID
+) -> dict[str, Any] | None:
+    """Erase one owned commitment. Returns summary, or None if not owned/found."""
+    commitment = (await session.execute(
+        select(Commitment).where(
+            Commitment.id == commitment_id,
+            Commitment.owner_user_id == owner_user_id,
+        )
+    )).scalars().first()
+    if commitment is None:
+        return None
+
+    counts: dict[str, int] = {}
+
+    async def _delete(model: Any, *conditions: Any) -> None:
+        result = await session.execute(delete(model).where(*conditions))
+        counts[model.__tablename__] = int(result.rowcount or 0)
+
+    await _delete(Notification, Notification.commitment_id == commitment_id)
+    await _delete(PlanBlock, PlanBlock.commitment_id == commitment_id)
+    await _delete(WorkSession, WorkSession.commitment_id == commitment_id)
+    await _delete(CommitmentProgress, CommitmentProgress.commitment_id == commitment_id)
+    await _delete(WorkBreakdownItem, WorkBreakdownItem.commitment_id == commitment_id)
+    await _delete(
+        ContextLink,
+        ContextLink.target_type == "commitment",
+        ContextLink.target_id == commitment_id,
+    )
+    await _delete(
+        MemoryPolicy,
+        MemoryPolicy.user_id == owner_user_id,
+        MemoryPolicy.target_type == "commitment",
+        MemoryPolicy.target_id == commitment_id,
+    )
+    await _delete(
+        ReviewItem,
+        ReviewItem.user_id == owner_user_id,
+        ReviewItem.source_type == "commitment",
+        ReviewItem.source_id == commitment_id,
+    )
+    await _delete(
+        SearchDocument,
+        SearchDocument.owner_user_id == owner_user_id,
+        SearchDocument.source_type == "commitment",
+        SearchDocument.source_id == commitment_id,
+    )
+
+    # Claims that canonicalized into this commitment: invalidate + detach so
+    # recall/brief cannot resurrect it. Claim evidence on the capture stays.
+    claims = list((await session.execute(
+        select(MemoryClaim).where(
+            MemoryClaim.owner_user_id == owner_user_id,
+            MemoryClaim.canonical_target_type == "commitment",
+            MemoryClaim.canonical_target_id == commitment_id,
+        )
+    )).scalars())
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for claim in claims:
+        claim.invalidated_at = now
+        claim.reconciliation_status = "rejected"
+        claim.canonical_target_type = None
+        claim.canonical_target_id = None
+        data = dict(claim.data or {})
+        for key in ("commitment_title", "title"):
+            data.pop(key, None)
+        claim.data = data
+        session.add(claim)
+    counts["claims_invalidated"] = len(claims)
+
+    # Scrub proactive digest/consequence payloads that mention it by id.
+    scrubbed = 0
+    proactive = list((await session.execute(
+        select(Notification).where(
+            Notification.owner_user_id == owner_user_id,
+            Notification.kind.in_(["memory_digest", "attention_consequence"]),
+        )
+    )).scalars())
+    for notification in proactive:
+        payload = dict(notification.payload or {})
+        changed = False
+        if str(payload.get("commitment_id")) == str(commitment_id):
+            notification.status = "cancelled"
+            notification.title = "Cancelled memory notification"
+            notification.body = None
+            payload = {}
+            changed = True
+        items = payload.get("items") or []
+        kept = [i for i in items if str(i.get("commitment_id")) != str(commitment_id)]
+        if len(kept) != len(items):
+            payload = {**payload, "items": kept}
+            changed = True
+            if not kept and notification.status == "pending":
+                notification.status = "cancelled"
+        if changed:
+            notification.payload = payload
+            session.add(notification)
+            scrubbed += 1
+    counts["proactive_notifications_scrubbed"] = scrubbed
+
+    mapping_hash = (
+        hashlib.sha256(commitment.mapping_key.encode()).hexdigest()
+        if commitment.mapping_key else None
+    )
+    await session.delete(commitment)
+    await session.flush()
+    await record_audit(
+        session, owner_user_id=owner_user_id, actor_type="owner",
+        action="commitment_forgotten",
+        target_type="commitment", target_id=commitment_id,
+        detail={"counts": counts, "mapping_key_hash": mapping_hash},
+    )
+    return {"forgotten": True, "commitment_id": str(commitment_id), "counts": counts}

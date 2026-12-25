@@ -845,8 +845,15 @@ async def _call_tool(
                     visibility="selected_areas",
                     allowed_area_ids=[str(target_area)],
                 )
+        from app.services.audit import record_audit
         from app.services.note_reading import ensure_note_reading_job
         from app.services.retrieval import upsert_search_document
+
+        await record_audit(
+            session, owner_user_id=owner, actor_type="agent", actor_id=grant.id,
+            action="agent_capture_created", target_type="capture",
+            target_id=capture.id, detail={"tool": "lifelog_remember"},
+        )
 
         await upsert_search_document(
             session,
@@ -927,6 +934,16 @@ async def _call_tool(
         )
         if res.get("error"):
             return res, True
+        from app.services.audit import record_audit
+
+        review_item_id = res.get("review_item_id") or res.get("item_id") or res.get("id")
+        await record_audit(
+            session, owner_user_id=owner, actor_type="agent", actor_id=grant.id,
+            action="agent_action_proposed",
+            target_type="review_item" if review_item_id else None,
+            target_id=review_item_id,
+            detail={"tool": "lifelog_propose_action", "action_type": action_type},
+        )
         await session.commit()
         return res, False
 

@@ -22,6 +22,7 @@ EXPLICIT_REMINDERS_NOTE = (
 class AttentionPolicyBody(BaseModel):
     level: Literal["off", "digest", "interrupt_for_consequences"]
     digest_hour: int = Field(default=18, ge=0, le=23)
+    proactive_daily_cap: int = Field(default=1, ge=0, le=50)
 
 
 @router.get("/attention/policy")
@@ -33,6 +34,7 @@ async def read_attention_policy(
     return {
         "level": settings.level,
         "digest_hour": settings.digest_hour,
+        "proactive_daily_cap": settings.proactive_daily_cap,
         "explicit_reminders": EXPLICIT_REMINDERS_NOTE,
     }
 
@@ -49,6 +51,7 @@ async def update_attention_policy(
             user.id,
             level=body.level,
             digest_hour=body.digest_hour,
+            proactive_daily_cap=body.proactive_daily_cap,
         )
         await session.commit()
     except ValueError as exc:
@@ -56,5 +59,6 @@ async def update_attention_policy(
     return {
         "level": record.level,
         "digest_hour": record.digest_hour,
+        "proactive_daily_cap": record.proactive_daily_cap,
         "explicit_reminders": EXPLICIT_REMINDERS_NOTE,
     }

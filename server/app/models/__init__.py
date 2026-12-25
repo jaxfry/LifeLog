@@ -34,6 +34,7 @@ from app.models.intelligence import (
     MemorySummary,
 )
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
+from app.models.ownership import AgentAuditEvent
 from app.models.planning import (
     AvailabilityWindow,
     PlannerRun,
@@ -47,6 +48,7 @@ from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord,
 
 __all__ = [
     "AIUsage",
+    "AgentAuditEvent",
     "AttentionPolicy",
     "AvailabilityWindow",
     "BriefGrant",
