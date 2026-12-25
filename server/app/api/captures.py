@@ -952,22 +952,31 @@ async def update_capture_privacy(
     return await _detail(session, capture)
 
 
-@router.delete("/captures/{capture_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/captures/{capture_id}")
 async def delete_capture_everywhere(
     capture_id: uuid.UUID,
+    cascade_commitments: bool = False,
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
-) -> None:
+) -> dict:
+    """Delete a capture and report exactly what happened to its work.
+
+    Accepted commitments sourced from the capture are preserved/detached
+    by default — deleting a photo must not silently delete accepted work.
+    ``?cascade_commitments=true`` is the explicit full-forget route that
+    deletes them too. Never a bare 204: counts and ids come back.
+    """
     from app.core.lifecycle_lock import lock_memory
 
     await lock_memory(session, actor.user.id)
     capture = await _owned_capture(session, capture_id, actor.user)
     from app.services.capture_privacy import erase_capture
 
-    stored_paths = await erase_capture(
+    stored_paths, report = await erase_capture(
         session,
         capture=capture,
         owner_user_id=actor.user.id,
+        cascade_commitments=cascade_commitments,
     )
     from app.services.workflows import cleanup_file, queue_file_cleanup
 
@@ -982,6 +991,7 @@ async def delete_capture_everywhere(
         except OSError:
             await session.rollback()
             logger.exception("Physical erasure deferred to durable cleanup")
+    return report
 
 
 @router.post("/captures/{capture_id}/retry", response_model=CaptureDetail)

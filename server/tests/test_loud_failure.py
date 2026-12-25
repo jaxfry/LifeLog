@@ -374,7 +374,7 @@ async def test_duplicate_photo_returns_existing_capture(session, async_client, m
     assert len(captures) == 1
     # Cleanup the stored original.
     deleted = await async_client.delete(f"/api/v1/captures/{captures[0].id}")
-    assert deleted.status_code == 204
+    assert deleted.status_code == 200
 
 
 async def test_capture_detail_flags_needs_attention(session, async_client, mock_user):

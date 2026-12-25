@@ -49,6 +49,16 @@ async def task_dispatch_workflow_outbox(ctx: dict | None) -> int:
                 await sweep_stuck_captures(session, limit=50)
         except Exception:
             logger.exception("Stuck-capture sweep failed; dispatch continues")
+        # Ignored-Inbox escalation on the same cadence: an unaccepted
+        # deadline due within 48h/overdue rises in priority and surfaces
+        # one capped digest per owner-day, even if the Inbox is never opened.
+        try:
+            async with session.begin_nested():
+                from app.services.escalation import sweep_all_inbox_escalations
+
+                await sweep_all_inbox_escalations(session)
+        except Exception:
+            logger.exception("Inbox escalation sweep failed; dispatch continues")
         events = await claim_outbox_messages(session)
         await session.commit()
         dispatched = 0

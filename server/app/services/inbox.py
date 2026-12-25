@@ -154,6 +154,9 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         "photo_download_path": f"/api/v1/files/{photo_file_id}/download" if photo_file_id else None,
         "commitment_id": (item.payload or {}).get("commitment_id"),
         "moved_deadline": None,
+        # Ignored-Inbox escalation: due within 48h/overdue and still
+        # unaccepted — the brief and digest name it, priority rises.
+        "escalation": None, "days_until_due": None,
         "source_available": False, "confident": False, "blockers": ["source_unavailable"],
     }
     if capture is not None:
@@ -252,11 +255,24 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     preview["flags"] = list(dict.fromkeys(flags))
     preview["blockers"] = list(dict.fromkeys(blockers))
     preview["confident"] = not blockers
+    if preview["due_date"]:
+        try:
+            zone = ZoneInfo(preview["timezone"] or "UTC")
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        local_today = now.replace(tzinfo=UTC).astimezone(zone).date()
+        days = (date.fromisoformat(preview["due_date"]) - local_today).days
+        preview["days_until_due"] = days
+        if days < 0:
+            preview["escalation"] = "overdue"
+        elif days <= 2:
+            preview["escalation"] = "due_within_48h"
     return preview
 
 
 async def obligation_previews(
-    session: AsyncSession, items: list[ReviewItem], *, now: datetime | None = None,
+    session: AsyncSession, items: list[ReviewItem], *,
+    now: datetime | None = None, include_moved: bool = True,
 ) -> dict[uuid.UUID, dict]:
     """Batch previews for source_obligation items (owner-scoped by caller)."""
     from app.models.captures import Capture, CaptureArtifact
@@ -315,6 +331,8 @@ async def obligation_previews(
         if capture is not None and capture.kind not in {"photo", "scan"}:
             photo_id = None
         previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
+    if not include_moved:
+        return previews
     # Moved-deadline surface: if this restates an open commitment, say so
     # before accept — "moved Jan 12 -> Jan 14, updates existing" for a
     # confident match, "possible duplicate" (never bulk-accepted) for an
@@ -1058,6 +1076,14 @@ async def decide_review_item(
     session.add(item)
     session.add(ReviewDecision(review_item_id=item.id, decision=decision, value=value))
     await session.flush()
+    if item.kind == "source_obligation":
+        # Decided items leave the escalation digest immediately — it must
+        # never nag "not yet accepted" about work just accepted/rejected.
+        from app.services.escalation import prune_escalation_digests
+
+        await prune_escalation_digests(
+            session, item.user_id, remove_review_item_ids={str(item.id)},
+        )
 
 
 def _parse_action_datetime(value: object) -> datetime:

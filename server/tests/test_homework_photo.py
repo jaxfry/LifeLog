@@ -143,18 +143,34 @@ async def test_one_photo_two_deadlines(
     (deadline,) = result["deadlines"]
     assert deadline["id"] == task["id"] and deadline["due_date"] == due
     await session.commit()
-    notices = (await async_client.get("/api/v1/notifications")).json()
-    assert len(notices) == 1 and notices[0]["commitment_id"] == task["id"]
+    # An inbox-escalation digest may also be pending (unaccepted sibling
+    # due soon); the commitment's own reminder is what this pins.
+    notices = [
+        notice for notice in (await async_client.get("/api/v1/notifications")).json()
+        if notice["commitment_id"] == task["id"]
+    ]
+    assert len(notices) == 1
     if resumable:
         assert task["reminder_default"] == "previous_evening"
         local = datetime.fromisoformat(task["reminder_at"]).astimezone(ZoneInfo(zone))
         assert local.date() == day + timedelta(days=1) and local.hour == 19
         assert (await async_client.post(f"/api/v1/notifications/{notices[0]['id']}/delivered")).status_code == 200
         assert len((await async_client.get("/api/v1/notifications/schedule")).json()) == 1
-    assert (await async_client.delete(f"/api/v1/captures/{capture_id}")).status_code == 204
-    assert (await async_client.get("/api/v1/workload")).json()["items"] == []
-    assert (await async_client.get("/api/v1/notifications")).json() == []
-    assert (await async_client.get("/api/v1/notifications/schedule")).json() == []
+    # Delete reports what happened to sourced work; never bare 204.
+    deleted = await async_client.delete(f"/api/v1/captures/{capture_id}")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_capture_id"] == str(capture_id)
+    # Deleting the photo must not silently delete accepted work: the
+    # accepted commitment and its reminder survive, detached from source.
+    assert deleted.json()["commitments_preserved"] == 1, deleted.text
+    assert deleted.json()["commitments_deleted"] == 0
+    remaining = (await async_client.get("/api/v1/workload")).json()["items"]
+    assert [item["title"] for item in remaining] == ["Chemistry lab report"]
+    # Reminder survives too (pending, or delivered-acked in resumable runs).
+    assert len([
+        notice for notice in (await async_client.get("/api/v1/notifications/schedule")).json()
+        if notice["commitment_id"] == task["id"]
+    ]) == 1
     assert not await starting_evidence(session, owner=mock_user.id, area=None, question=question)
 
 

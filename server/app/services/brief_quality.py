@@ -124,6 +124,7 @@ _OVERFLOW_LABELS = (
     ("due_today", "more due today"),
     ("due_tomorrow", "more due tomorrow"),
     ("needs_review", "more needing review"),
+    ("unaccepted_due", "more unaccepted due soon"),
 )
 
 
@@ -303,6 +304,11 @@ def trim_brief(
     # protected due lines when the skeleton itself cannot fit.
     while _size(brief) > limit and brief.get("needs_review"):
         record(brief["needs_review"].pop(), "needs_review")
+    # Unaccepted-due titles yield last-but-one (their count never yields);
+    # dropping every title falls back to compact, which keeps the count
+    # plus the most urgent title inside any sane budget.
+    while _size(brief) > limit and len(brief.get("unaccepted_due") or []) > 1:
+        record(brief["unaccepted_due"].pop(), "unaccepted_due")
     if _size(brief) > limit:
         return None
     for entry in brief.get("open_commitments", []):
@@ -327,6 +333,8 @@ def render_compact(
     needs_review_count: int | None = None,
     overflow: dict[str, int] | None = None,
     today: date | None = None,
+    unaccepted_due: list[dict[str, Any]] | None = None,
+    unaccepted_due_count: int | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -401,6 +409,29 @@ def render_compact(
         brief["needs_review_count"] = review_total
     if unreadable_captures:
         brief["unreadable_captures"] = unreadable_captures
+    # Ignored-Inbox escalation: the count never yields and the most urgent
+    # unaccepted title survives shrinking — silence is the failure mode.
+    unaccepted = unaccepted_due or []
+    unaccepted_total = (
+        unaccepted_due_count if unaccepted_due_count is not None
+        else len(unaccepted)
+    )
+    if unaccepted_total:
+        brief["unaccepted_due_count"] = unaccepted_total
+        brief["unaccepted_due"] = [
+            {
+                "title": entry["title"],
+                "due": entry.get("due_date") or entry.get("due_at"),
+                "bucket": entry.get("bucket"),
+                "ref": entry.get("review_item_id"),
+            }
+            for entry in unaccepted
+        ]
+        if unaccepted_total > len(unaccepted):
+            counts["unaccepted_due"] = (
+                counts.get("unaccepted_due", 0)
+                + unaccepted_total - len(unaccepted)
+            )
     sync_overflow()
     limit = max_chars - _budget_reserve(max_chars)
     while _size(brief) > limit and brief.get("needs_review"):
@@ -409,6 +440,10 @@ def render_compact(
         sync_overflow()
     if _size(brief) > limit:
         brief.pop("needs_review", None)
+    while _size(brief) > limit and len(brief.get("unaccepted_due") or []) > 1:
+        brief["unaccepted_due"].pop()
+        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
+        sync_overflow()
     while _size(brief) > limit and brief["open_commitments"]:
         if brief["open_commitments"][-1].get("protected"):
             break
@@ -431,7 +466,10 @@ def render_compact(
             brief.pop("unreadable_captures", None)
     # Last resort at tiny budgets: shorten titles rather than drop a
     # protected obligation or the last missed reminder.
-    titled = lambda: brief["open_commitments"] + brief.get("missed_reminders", [])  # noqa: E731
+    titled = lambda: (  # noqa: E731
+        brief["open_commitments"] + brief.get("missed_reminders", [])
+        + brief.get("unaccepted_due", [])
+    )
     while _size(brief) > limit and any(len(e["title"]) > 9 for e in titled()):
         longest = max(titled(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
@@ -443,7 +481,12 @@ def render_compact(
         sync_overflow()
     while _size(brief) > limit and brief.get("missed_reminders"):
         brief["missed_reminders"].pop()
+    while _size(brief) > limit and brief.get("unaccepted_due"):
+        brief["unaccepted_due"].pop()
+        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
+        sync_overflow()
     if _size(brief) > limit:
+        brief.pop("unaccepted_due", None)
         # The numeric overflow stays; only its spoken line yields.
         brief.pop("overflow_line", None)
     for entry in brief["open_commitments"]:

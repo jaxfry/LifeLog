@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
@@ -58,6 +59,9 @@ class ObligationPreview(BaseModel):
     # updates that commitment's date (moved deadline); uncertain =
     # possible duplicate, flagged and never bulk-accepted/auto-merged.
     moved_deadline: dict[str, Any] | None = None
+    # Ignored-Inbox escalation: "overdue" / "due_within_48h" while pending.
+    escalation: str | None = None
+    days_until_due: int | None = None
     source_available: bool = False
     confident: bool = False
     blockers: list[str] = Field(default_factory=list)
@@ -106,9 +110,13 @@ async def list_inbox(
     if status == "pending":
         # A reminder whose time passed unsynced never fired; surface it here
         # prominently instead of letting it disappear into the schedule.
+        from app.services.escalation import sweep_inbox_escalations
         from app.services.reminder_reliability import sweep_missed_reminders
 
         await sweep_missed_reminders(session, user.id)
+        # Unaccepted deadlines approaching due rise to high priority and
+        # surface one capped digest — ignoring the Inbox cannot lose them.
+        await sweep_inbox_escalations(session, user.id)
         await session.commit()
     statement = select(ReviewItem).where(ReviewItem.user_id == user.id)
     if capture_id is not None:
@@ -119,6 +127,13 @@ async def list_inbox(
         (
             await session.execute(
                 statement.order_by(
+                    # Escalated (high-priority) items first: priority is a
+                    # ranking signal, not decoration.
+                    case(
+                        (ReviewItem.priority == "high", 0),
+                        (ReviewItem.priority == "normal", 1),
+                        else_=2,
+                    ),
                     col(ReviewItem.consequential).desc(),
                     col(ReviewItem.created_at).asc(),
                 ).limit(limit)

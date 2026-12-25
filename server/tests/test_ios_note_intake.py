@@ -75,7 +75,7 @@ async def test_erasing_compatibility_note_removes_task_and_cannot_resurrect_on_r
     excluded = await async_client.patch(f"/api/v1/captures/{capture.id}/privacy", json={"excluded": True})
     assert excluded.status_code == 200, excluded.text
     erased = await async_client.delete(f"/api/v1/captures/{capture.id}")
-    assert erased.status_code == 204, erased.text
+    assert erased.status_code == 200, erased.text
     await process_log(session, log.id)
     await session.refresh(log)
     assert "Sensitive" not in str(log.payload)

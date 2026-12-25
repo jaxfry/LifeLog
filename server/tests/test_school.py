@@ -944,7 +944,7 @@ async def test_class_recap_keeps_exact_timestamped_evidence(
     summary_id = summary.id
     span_id = span.id
     erased = await async_client.delete(f"/api/v1/captures/{capture.id}")
-    assert erased.status_code == 204, erased.text
+    assert erased.status_code == 200, erased.text
     await session.refresh(meeting)
     assert meeting.capture_id is None and meeting.summary_id is None
     session.expire_all()
