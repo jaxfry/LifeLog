@@ -255,10 +255,13 @@ def render_compact(
     missed_count honesty signal go last.
     """
     # Zero/empty fields are omitted: skeleton chars are spoken-token budget.
+    # Obligations keep the full brief's key in every mode/budget: a client
+    # that asked for max_chars=500 must not silently lose open_commitments
+    # to a shape switch (harness BRIEF-trimming caught exactly that).
     brief: dict[str, Any] = {
         "moment": moment,
         "mode": "compact",
-        "due": [
+        "open_commitments": [
             {
                 "title": entry["title"],
                 "due": entry.get("due_date") or entry.get("due_at"),
@@ -297,25 +300,25 @@ def render_compact(
         # the honesty signal when the detail list was trimmed away).
         brief.pop("pending_inbox_count", None)
         brief.pop("needs_review", None)
-    while _size(brief) > limit and brief["due"]:
-        if brief["due"][-1].get("protected"):
+    while _size(brief) > limit and brief["open_commitments"]:
+        if brief["open_commitments"][-1].get("protected"):
             break
-        brief["due"].pop()
+        brief["open_commitments"].pop()
     # Missed detail yields beyond the first entry; missed_count stays.
     while _size(brief) > limit and len(brief.get("missed_reminders", [])) > 1:
         brief["missed_reminders"].pop()
     # Last resort at tiny budgets: shorten titles rather than drop a
     # protected obligation or the last missed reminder.
-    titled = lambda: brief["due"] + brief.get("missed_reminders", [])  # noqa: E731
+    titled = lambda: brief["open_commitments"] + brief.get("missed_reminders", [])  # noqa: E731
     while _size(brief) > limit and any(len(e["title"]) > 9 for e in titled()):
         longest = max(titled(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
         cut = max(8, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
-    while _size(brief) > limit and brief["due"]:
-        brief["due"].pop()
+    while _size(brief) > limit and brief["open_commitments"]:
+        brief["open_commitments"].pop()
     while _size(brief) > limit and brief.get("missed_reminders"):
         brief["missed_reminders"].pop()
-    for entry in brief["due"]:
+    for entry in brief["open_commitments"]:
         entry.pop("protected", None)
     return _with_budget(brief, max_chars)

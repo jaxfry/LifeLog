@@ -24,7 +24,7 @@ async def wake(client: httpx.AsyncClient, token: str) -> str | None:
                 lines.append(f"Missed reminder: {title} — your phone never synced it")
         if data.get("missed_count") and not data.get("missed_reminders"):
             lines.append(f"{data['missed_count']} missed reminder(s) — phone never synced")
-        for entry in data.get("due") or []:
+        for entry in data.get("open_commitments") or []:
             title = " ".join(str(entry.get("title") or "").split())
             if title:
                 lines.append(f"{title} (due {entry['due']})" if entry.get("due") else title)

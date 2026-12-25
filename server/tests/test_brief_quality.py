@@ -65,7 +65,7 @@ async def _commitments(
 
 
 def _due_titles(brief: dict) -> list[str]:
-    entries = brief.get("open_commitments") or brief.get("due") or []
+    entries = brief.get("open_commitments") or []
     return [entry.get("title") or entry.get("t") for entry in entries]
 
 
@@ -134,13 +134,13 @@ async def test_compact_wake_brief_is_speakable_and_small(
         session, grant, moment="wake", max_chars=4000, mode="compact",
     )
     assert brief["mode"] == "compact"
-    assert [entry["title"] for entry in brief["due"]] == TITLES
+    assert [entry["title"] for entry in brief["open_commitments"]] == TITLES
     # Source refs retained for every spoken line.
-    assert all(entry["ref"] for entry in brief["due"])
-    assert {entry["ref"] for entry in brief["due"]} == {
+    assert all(entry["ref"] for entry in brief["open_commitments"])
+    assert {entry["ref"] for entry in brief["open_commitments"]} == {
         row.data["capture_ids"][0] for row in rows
     }
-    assert all(entry["due"] for entry in brief["due"])
+    assert all(entry["due"] for entry in brief["open_commitments"])
     # Typical morning: ~100-150 tokens.
     assert brief["budget"]["approx_tokens"] <= 150, brief
     assert len(json.dumps(brief)) <= 600

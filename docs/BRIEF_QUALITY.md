@@ -13,7 +13,7 @@ worrying — and stop being reminded of things you already dismissed
   captures, `pending_inbox_count`, `unreadable_captures`, pull-tools.
 - **Compact** (`?mode=compact` / MCP `mode:"compact"`): speakable wake
   shape — `missed_reminders`/`missed_count` first when a reminder never
-  synced to the phone (B5), `due:[{title,due,ref}]`, plus
+  synced to the phone (B5), `open_commitments:[{title,due,ref}]` (same key as full mode), plus
   `needs_review`/`needs_review_count`,
   `unreadable_captures`, `pending_inbox_count` only when nonzero.
   Typical morning (4 commitments): ~526 chars / ~131 tokens.

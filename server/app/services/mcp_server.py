@@ -840,7 +840,7 @@ async def compile_context_brief(
                 missed_reminders=missed_reminders,
                 max_chars=max_chars,
             )
-            if len(compact.get("due", [])) > len(trimmed.get("open_commitments", [])):
+            if len(compact.get("open_commitments", [])) > len(trimmed.get("open_commitments", [])):
                 return compact
         return trimmed
     # The full skeleton cannot fit this budget: speak compact instead of
