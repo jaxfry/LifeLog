@@ -376,6 +376,7 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
 
     patterns = await load_suppression_patterns(session, user_id)
+    retrieval_stats: dict = {}
     hits = await retrieve(
         session,
         args.query,
@@ -387,6 +388,7 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         occurred_until=args.occurred_until,
         allow_semantic=args.allow_semantic,
         exclude_source_ids=set(args.exclude_source_ids),
+        stats=retrieval_stats,
     )
     import re as _re
 
@@ -400,6 +402,8 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         return best[:300]
 
     return {
+        "truncated": bool(retrieval_stats.get("candidates_truncated")),
+        "candidates_considered": retrieval_stats.get("candidates_considered", 0),
         "hits": [
             {
                 "source_type": hit.source_type,
@@ -922,17 +926,14 @@ async def _inspect_evidence(
         )
     ).scalars().all()
     if user_id is not None:
-        spans = [
-            span
-            for span in spans
-            if await target_visible(
-                session,
-                user_id=user_id,
-                target_type="evidence_span",
-                target_id=span.id,
-                area_id=area_id,
-            )
-        ]
+        from app.services.context import visible_targets
+
+        visible_spans = await visible_targets(
+            session, user_id=user_id,
+            targets=[("evidence_span", span.id) for span in spans],
+            area_ids=[area_id] if area_id is not None else None,
+        )
+        spans = [span for span in spans if ("evidence_span", span.id) in visible_spans]
         visible_document_ids = {span.document_id for span in spans}
         documents = [document for document in documents if document.id in visible_document_ids]
         if not spans:
@@ -997,17 +998,14 @@ async def _inspect_claim_history(
         )
     ).scalars().all()
     if user_id is not None:
-        claims = [
-            claim
-            for claim in claims
-            if await target_visible(
-                session,
-                user_id=user_id,
-                target_type="memory_claim",
-                target_id=claim.id,
-                area_id=area_id,
-            )
-        ]
+        from app.services.context import visible_targets
+
+        visible_claims = await visible_targets(
+            session, user_id=user_id,
+            targets=[("memory_claim", claim.id) for claim in claims],
+            area_ids=[area_id] if area_id is not None else None,
+        )
+        claims = [claim for claim in claims if ("memory_claim", claim.id) in visible_claims]
     evidence_rows = (
         await session.execute(
             select(ClaimEvidence, EvidenceSpan)
@@ -1190,6 +1188,13 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
     # keyword filter over observations.
     observations = [] if args.key else (await session.execute(statement.order_by(
         MemoryClaim.learned_at.desc()).limit(30))).scalars().all()
+    from app.services.context import visible_targets
+
+    visible_observations = await visible_targets(
+        session, user_id=user_id,
+        targets=[("memory_claim", claim.id) for claim in observations],
+        area_ids=[area_id] if area_id is not None else None,
+    )
     return {"declarations": [{"id": str(record.id), "kind": record.kind, "key": record.key,
         "content": record.content[:2000], "content_truncated": len(record.content) > 2000,
         "revision": record.revision, "source_capture_id": str(record.source_capture_id),
@@ -1199,11 +1204,9 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
                           "statement": claim.data.get("statement"), "quote": claim.data.get("quote"),
                           "observed_at": claim.data.get("observed_at"), "polarity": claim.polarity,
                           "modality": claim.modality} for claim in observations
-                         if not (matches_suppression(str(claim.data.get("statement") or ""), _patterns)
-                                 or matches_suppression(str(claim.data.get("quote") or ""), _patterns))
-                         and await target_visible(
-                              session, user_id=user_id, target_type="memory_claim", target_id=claim.id,
-                              area_id=area_id)],
+                         if ("memory_claim", claim.id) in visible_observations
+                         and not (matches_suppression(str(claim.data.get("statement") or ""), _patterns)
+                                  or matches_suppression(str(claim.data.get("quote") or ""), _patterns))],
         "interpretation": "Declarations are explicit profile records. Observations are grounded readings of "
                           "user statements. "
                           "Preserve temporal scope, negation and contradictions. Neither establishes external facts."}

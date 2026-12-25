@@ -57,11 +57,14 @@ async def operational_readiness(
             )
         )
     ).scalar_one()
+    from app.services.workflows import default_stuck_threshold, stuck_job_clause
+
+    # Includes lease-less running jobs past the threshold, which a plain
+    # lease-expiry check cannot see (NULL never compares true).
     expired_leases = (
         await db_session.execute(
             select(func.count()).select_from(ProcessingJob).where(
-                ProcessingJob.status == "running",
-                ProcessingJob.lease_expires_at < now,
+                stuck_job_clause(now, default_stuck_threshold()),
             )
         )
     ).scalar_one()

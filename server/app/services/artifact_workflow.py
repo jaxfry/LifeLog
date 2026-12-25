@@ -38,6 +38,14 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+class UnsupportedStageError(ValueError):
+    """Dispatch bug: a queued stage/target pair with no handler.
+
+    Deterministic — retrying can never succeed — so the worker fails it
+    immediately and job health counts it separately from data failures.
+    """
+
+
 async def queue_artifact_workflow(
     session: AsyncSession, attachment: FileAttachment, capture_id: uuid.UUID | None,
 ) -> ProcessingJob:
@@ -134,6 +142,13 @@ async def run_artifact_workflow_job(session: AsyncSession, job: ProcessingJob) -
                     "observations": len(reading.observations),
                 },
             )
+            # Silent abstention guard: read successfully, tracked nothing,
+            # but the text looks obligation-bearing.
+            from app.services.abstention import maybe_surface_abstention
+
+            await maybe_surface_abstention(
+                session, capture, tracked_count=len(reading.observations),
+            )
         await refresh_capture_status(session, capture.id)
     elif job.stage == "action_reconciliation" and job.target_type == "memory_reading":
         from app.models.intelligence import MemoryReading
@@ -184,8 +199,67 @@ async def run_artifact_workflow_job(session: AsyncSession, job: ProcessingJob) -
         await _classify_stage(session, job)
     elif job.stage == "span_enrichment" and job.target_type == "content_chunk":
         await _enrich_span_stage(session, job)
+    elif job.stage == "memory_enrichment" and job.target_type == "file_attachment":
+        await _memory_enrichment_root_stage(session, job)
     else:
-        raise ValueError(f"Unsupported artifact workflow stage {job.stage}/{job.target_type}")
+        raise UnsupportedStageError(
+            f"Unsupported artifact workflow stage {job.stage}/{job.target_type}"
+        )
+
+
+async def _memory_enrichment_root_stage(session: AsyncSession, job: ProcessingJob) -> None:
+    """The enrichment root is a barrier over per-span children, not work itself.
+
+    Normally ``_finalize_enrichment`` completes it inline when the last
+    span child finishes and nobody queues it directly. If it is dispatched
+    anyway (generic job drivers did, producing 22 "Unsupported stage"
+    errors per sim), defer while children are live and finalize once they
+    are terminal — never error, never silently complete early.
+    """
+    attachment = await session.get(FileAttachment, job.target_id)
+    if attachment is None:
+        raise ValueError("artifact no longer exists")
+    capture = await session.get(Capture, job.capture_id) if job.capture_id else None
+    chunk_ids = (await session.execute(select(ContentChunk.id).where(
+        ContentChunk.file_id == attachment.id,
+    ))).scalars().all()
+    children = []
+    if chunk_ids:
+        children = list((await session.execute(select(ProcessingJob).where(
+            ProcessingJob.target_type == "content_chunk",
+            ProcessingJob.stage == "span_enrichment",
+            ProcessingJob.input_version == job.input_version,
+            ProcessingJob.target_id.in_(chunk_ids),
+        ))).scalars().all())
+    if children and all(child.status in ("completed", "skipped", "failed", "cancelled")
+                         for child in children):
+        from app.services.jobs import StageBlockedError
+
+        try:
+            await _finalize_enrichment(session, attachment, capture, job.input_version)
+        except StageBlockedError:
+            # Dependency rows missing/incomplete but every span child is
+            # terminal: the barrier's work is done either way.
+            pass
+        await session.refresh(job)
+        if job.status not in ("completed", "skipped"):
+            await complete_job(session, job, output_refs={"span_job_ids": [str(c.id) for c in children]})
+        return
+    defer_count = int((job.output_refs or {}).get("enrichment_defer_count") or 0) + 1
+    if defer_count > 80:
+        raise RuntimeError(
+            "memory_enrichment barrier waited too long for span children; "
+            "failing loudly instead of deferring forever"
+        )
+    job.status, job.available_at = "pending", _now() + timedelta(seconds=15)
+    job.lease_token, job.lease_expires_at = None, None
+    job.attempts = max(0, job.attempts - 1)
+    job.output_refs = {**(job.output_refs or {}), "enrichment_defer_count": defer_count,
+                       "coverage": "deferred", "reason": "waiting_for_span_enrichment"}
+    session.add(job)
+    await queue_processing_job(
+        session, job, reason_key=f"enrichment-wait:{defer_count}:{job.available_at.isoformat()}",
+    )
 
 
 async def _extract_content_stage(

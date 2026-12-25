@@ -137,16 +137,24 @@ async def sweep_stuck(
     body: StuckSweepRequest | None = None,
     session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
 ) -> dict:
-    """Surface the owner's stuck captures as loud Inbox items (idempotent)."""
+    """Surface stuck captures loudly and reclaim the owner's stuck jobs."""
     from datetime import timedelta
 
     from app.services.capture_failures import sweep_stuck_captures
+    from app.services.workflows import recover_interrupted_jobs
 
     threshold = timedelta(minutes=body.threshold_minutes) if body and body.threshold_minutes else None
+    # Reclaim first: a lease-less/expired running job goes back to pending
+    # with a fresh dispatch (or fails loudly), so the capture sweep below
+    # only surfaces captures that still have no live work coming.
+    reclaimed = await recover_interrupted_jobs(
+        session, threshold=threshold, user_id=user.id,
+    )
     surfaced = await sweep_stuck_captures(session, user_id=user.id, threshold=threshold)
     await session.commit()
     return {"surfaced_capture_ids": [str(capture_id) for capture_id in surfaced],
-            "surfaced_count": len(surfaced)}
+            "surfaced_count": len(surfaced),
+            "reclaimed_job_count": reclaimed}
 
 
 @router.get("/health")

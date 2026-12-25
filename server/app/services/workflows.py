@@ -74,9 +74,61 @@ async def queue_processing_job(
     return event
 
 
-async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) -> int:
-    """Re-dispatch expired workers even when their original queue message was consumed."""
-    now = _now()
+def stuck_job_clause(now: datetime, threshold: timedelta):
+    """A running job nobody is actually working on.
+
+    Two shapes: a claimed job whose lease expired, and a job that was
+    marked ``running`` at queue time (``start_job``) but never claimed, so
+    it has no lease at all. The second shape is invisible to a plain
+    ``lease_expires_at <= now`` check (NULL never compares true) — that is
+    how 49 ``conversation_reading`` jobs sat ``running`` for 14 sim-days.
+    Lease-less jobs only count once they are older than ``threshold``, so
+    a just-queued job awaiting its first claim is not "stuck".
+    """
+    from sqlalchemy import and_, func, or_
+
+    return and_(
+        ProcessingJob.status == "running",
+        or_(
+            and_(
+                ProcessingJob.lease_expires_at.is_not(None),
+                ProcessingJob.lease_expires_at <= now,
+            ),
+            and_(
+                ProcessingJob.lease_expires_at.is_(None),
+                func.coalesce(ProcessingJob.started_at, ProcessingJob.updated_at)
+                <= now - threshold,
+            ),
+        ),
+    )
+
+
+def default_stuck_threshold(threshold: timedelta | None = None) -> timedelta:
+    if threshold is not None:
+        return threshold
+    from app.core.config import settings
+
+    return timedelta(minutes=settings.CAPTURE_STUCK_THRESHOLD_MINUTES)
+
+
+async def recover_interrupted_jobs(
+    session: AsyncSession,
+    *,
+    limit: int = 50,
+    now: datetime | None = None,
+    threshold: timedelta | None = None,
+    user_id: uuid.UUID | None = None,
+) -> int:
+    """Re-dispatch stuck workers even when their original queue message was consumed.
+
+    Covers expired leases and lease-less ``running`` jobs older than the
+    threshold (see ``stuck_job_clause``). Jobs with retry budget go back
+    to ``pending`` with a fresh outbox dispatch; exhausted jobs fail
+    loudly (capture Inbox item / conversation unavailable marker) instead
+    of running forever. ``now``/``threshold`` are injectable for tests.
+    """
+    now = now or _now()
+    threshold = default_stuck_threshold(threshold)
     from app.models.ingest import RawLog
     from app.services.ingestion import ensure_normalization_intent
 
@@ -88,9 +140,14 @@ async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) ->
     ).limit(limit))).scalars().all()
     for raw in missing:
         await ensure_normalization_intent(session, raw)
-    jobs = (await session.execute(select(ProcessingJob).where(
-        ProcessingJob.status == "running", ProcessingJob.lease_expires_at <= now,
-    ).order_by(ProcessingJob.lease_expires_at).limit(limit).with_for_update(skip_locked=True))).scalars().all()
+    statement = select(ProcessingJob).where(stuck_job_clause(now, threshold))
+    if user_id is not None:
+        from app.services.job_health import _owned_job_ids
+
+        statement = statement.where(col(ProcessingJob.id).in_(_owned_job_ids(user_id)))
+    jobs = (await session.execute(
+        statement.order_by(ProcessingJob.started_at).limit(limit).with_for_update(skip_locked=True)
+    )).scalars().all()
     recovered = 0
     for job in jobs:
         if job.stage == "incremental_interpretation":
@@ -98,18 +155,31 @@ async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) ->
 
             await fail_target_derivations(session, target_type=job.target_type, target_id=job.target_id,
                                           error=RuntimeError("Worker lease expired during interpretation"))
-        token = job.lease_token
+        lease_less = job.lease_expires_at is None
         job.lease_token = None
         job.lease_expires_at = None
         job.updated_at = now
-        job.error_type, job.error_message = "WorkerInterrupted", "Worker lease expired; preserved input can retry"
         if job.attempts >= job.max_attempts:
             job.status = "failed"
             job.completed_at = now
+            job.error_type = "StuckJobExpired"
+            job.error_message = (
+                "Job was stuck running with no live worker and no retry budget remains"
+            )
         else:
             job.status = "pending"
             job.available_at = now
-            await queue_processing_job(session, job, reason_key=f"recover:{token}")
+            job.error_type = "StuckJobReclaimed"
+            job.error_message = (
+                "Job was marked running but never claimed; requeued for a worker"
+                if lease_less else
+                "Worker lease expired; preserved input can retry"
+            )
+            # Unique per reclaim: a fixed key would dedupe against the
+            # already-dispatched outbox row and strand the job again.
+            await queue_processing_job(
+                session, job, reason_key=f"recover:{now.isoformat()}:{job.attempts}",
+            )
             recovered += 1
         session.add(job)
         if job.capture_id:
@@ -119,9 +189,14 @@ async def recover_interrupted_jobs(session: AsyncSession, *, limit: int = 50) ->
         if job.status == "failed":
             from app.services.capture_failures import report_job_failure
 
-            await report_job_failure(
-                session, job, RuntimeError("Worker lease expired; preserved input can retry"),
-            )
+            await report_job_failure(session, job, RuntimeError(job.error_message))
+            if job.stage == "conversation_reading" and job.target_type == "conversation_turn":
+                from app.models.assistant_context import ConversationTurn
+                from app.services.conversation_memory import mark_conversation_reading_unavailable
+
+                turn = await session.get(ConversationTurn, job.target_id)
+                if turn is not None:
+                    await mark_conversation_reading_unavailable(session, turn, job.error_message)
     await session.flush()
     return recovered
 

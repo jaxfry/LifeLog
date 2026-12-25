@@ -241,13 +241,23 @@ async def retrieve(
     allow_semantic: bool = True,
     match_any_term: bool = False,
     exclude_source_ids: set[uuid.UUID] | None = None,
+    candidate_multiplier: int = 12,
+    stats: dict | None = None,
 ) -> list[RecallHit]:
-    """Hybrid lexical/semantic retrieval with reciprocal-rank fusion."""
-    candidate_multiplier = 12
+    """Hybrid lexical/semantic retrieval with reciprocal-rank fusion.
+
+    Candidates are capped deterministically at ``limit *
+    candidate_multiplier`` after SQL-side scoring, so exact matches are
+    ranked before the cut, never dropped by insertion order. When
+    ``stats`` is passed it is filled with the cap accounting
+    (``candidates_considered``/``candidates_truncated``/``visible_dropped``)
+    so callers can signal truncation instead of silently narrowing.
+    """
+    candidate_cap = limit * candidate_multiplier
     lexical = await _lexical_documents(
         session,
         query,
-        limit * candidate_multiplier,
+        candidate_cap,
         source_types,
         occurred_from=occurred_from,
         occurred_until=occurred_until,
@@ -258,6 +268,7 @@ async def retrieve(
         exclude_source_ids=exclude_source_ids,
         match_any_term=match_any_term,
     )
+    lexical_considered = len(lexical)
     lexical = await _filter_scoped_documents(
         session,
         lexical,
@@ -265,6 +276,16 @@ async def retrieve(
         area_id=area_id,
         require_owner_metadata=require_owner_metadata,
     )
+    if stats is not None:
+        stats.update(
+            candidate_cap=candidate_cap,
+            candidates_considered=lexical_considered,
+            # Cap hit means more matching documents may exist beyond the
+            # ranked cut; exact/phrase matches rank first in SQL, so this
+            # signals breadth truncation, not exact-match loss.
+            candidates_truncated=lexical_considered >= candidate_cap,
+            visible_dropped=lexical_considered - len(lexical),
+        )
     semantic: list[tuple[SearchDocument, float]] = []
     # A precise multiword name already found verbatim does not need a remote
     # embedding request to rediscover it. The agent can broaden a later query
@@ -305,7 +326,7 @@ async def retrieve(
                 .join(EmbeddingRecord, EmbeddingRecord.search_document_id == SearchDocument.id)
                 .where(SearchDocument.is_superseded == False, EmbeddingRecord.is_current == True)
                 .order_by(distance)
-                .limit(limit * candidate_multiplier)
+                .limit(candidate_cap)
             )
             if exclude_source_ids:
                 statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
@@ -336,7 +357,7 @@ async def retrieve(
                     ),
                 )
                 .order_by(legacy_distance)
-                .limit(limit * candidate_multiplier)
+                .limit(candidate_cap)
             )
             if exclude_source_ids:
                 legacy_statement = legacy_statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
@@ -358,7 +379,7 @@ async def retrieve(
             semantic_rows.sort(key=lambda row: float(row[1]))
             semantic = [
                 (doc, max(0.0, 1.0 - float(distance_value)))
-                for doc, distance_value in semantic_rows[: limit * candidate_multiplier]
+                for doc, distance_value in semantic_rows[: candidate_cap]
             ]
             semantic = await _filter_scoped_documents(
                 session,
@@ -393,12 +414,21 @@ async def retrieve(
     }
     query_terms = set(re.findall(r"[\w'-]+", query.casefold()))
     query_terms = {term for term in query_terms if len(term) >= 3}
-    def relevance(item: tuple[SearchDocument, float, list[str]]) -> float:
-        terms = set(re.findall(r"[\w'-]+", item[0].content.casefold()))
+    # Tokenize each candidate once; relevance/novelty previously re-ran
+    # the regex over full content three times per candidate.
+    term_sets: dict[uuid.UUID, set[str]] = {}
+    relevance_by_id: dict[uuid.UUID, float] = {}
+    for document, score, _reasons in fused.values():
+        terms = set(re.findall(r"[\w'-]+", document.content.casefold()))
+        term_sets[document.id] = terms
         coverage = len(terms & query_terms) / max(len(query_terms), 1)
-        return item[1] + source_boost.get(item[0].source_type, 0.005) + coverage * 0.1
+        relevance_by_id[document.id] = (
+            score + source_boost.get(document.source_type, 0.005) + coverage * 0.1
+        )
 
-    candidates = sorted(fused.values(), key=relevance, reverse=True)
+    candidates = sorted(
+        fused.values(), key=lambda item: relevance_by_id[item[0].id], reverse=True,
+    )
     ordered = []
     per_type: dict[str, int] = {}
     selected_terms: set[str] = set()
@@ -407,11 +437,11 @@ async def retrieve(
         source_type = candidate[0].source_type
         if source_type == "event" and per_type.get(source_type, 0) >= event_cap:
             continue
-        candidate_terms = set(re.findall(r"[\w'-]+", candidate[0].content.casefold()))
+        candidate_terms = term_sets[candidate[0].id]
         novelty = len(candidate_terms - selected_terms) / max(len(candidate_terms), 1)
         # Stable deterministic reranking: query coverage wins, while novelty
         # prevents one repetitive source from consuming the whole answer.
-        candidate = (candidate[0], relevance(candidate) + novelty * 0.005, candidate[2])
+        candidate = (candidate[0], relevance_by_id[candidate[0].id] + novelty * 0.005, candidate[2])
         ordered.append(candidate)
         per_type[source_type] = per_type.get(source_type, 0) + 1
         selected_terms |= candidate_terms
@@ -488,11 +518,9 @@ async def graph_context(
     if not entities:
         return []
     ids = [entity.id for entity in entities]
-    from app.services.kernel import entity_family_ids
+    from app.services.kernel import entity_family_ids_many
 
-    family_ids: set[uuid.UUID] = set()
-    for entity_id in ids:
-        family_ids |= await entity_family_ids(session, entity_id)
+    family_ids = await entity_family_ids_many(session, ids)
     relation_statement = (
         select(Relation)
         .where(Relation.is_superseded == False, Relation.invalidated_at.is_(None))
@@ -510,6 +538,22 @@ async def graph_context(
         relation_statement = relation_statement.where(Relation.occurred_from < occurred_until)
     relations = (await session.execute(relation_statement)).scalars().all()
     if user_id is not None:
+        # One bulk visibility pass over every lineage source instead of a
+        # recursive-CTE target_visible per relation per source.
+        lineage_targets = [
+            (source_type, source_id)
+            for relation in relations
+            for source_type, source_id in (
+                ("event", relation.source_event_id),
+                ("file_attachment", relation.source_file_id),
+                ("artifact_chunk", relation.source_chunk_id),
+            )
+            if source_id is not None
+        ]
+        visible_lineage = await visible_targets(
+            session, user_id=user_id, targets=lineage_targets,
+            area_ids=[area_id] if area_id is not None else None,
+        )
         scoped_relations = []
         for relation in relations:
             lineage = [
@@ -518,16 +562,11 @@ async def graph_context(
                 ("artifact_chunk", relation.source_chunk_id),
             ]
             visible = area_id is None and not any(source_id for _, source_id in lineage)
-            for source_type, source_id in lineage:
-                if source_id is not None and await target_visible(
-                    session,
-                    user_id=user_id,
-                    target_type=source_type,
-                    target_id=source_id,
-                    area_id=area_id,
-                ):
-                    visible = True
-                    break
+            if not visible:
+                visible = any(
+                    source_id is not None and (source_type, source_id) in visible_lineage
+                    for source_type, source_id in lineage
+                )
             if visible:
                 scoped_relations.append(relation)
         relations = scoped_relations
@@ -551,16 +590,33 @@ async def graph_context(
         for event in (await session.execute(select(Event).where(col(Event.id).in_(list(event_ids))))).scalars().all()
     }
 
-    async def display_name(entity_id: uuid.UUID) -> str:
+    # Batch-resolve superseded display names level by level instead of a
+    # session.get chain per relation endpoint.
+    superseded = [e for e in names.values() if e.is_superseded and e.superseded_by]
+    frontier = [e.superseded_by for e in superseded if e.superseded_by not in names]
+    while frontier:
+        rows = (await session.execute(
+            select(Entity).where(col(Entity.id).in_(frontier))
+        )).scalars().all()
+        frontier = []
+        for row in rows:
+            if row.id not in names:
+                names[row.id] = row
+                if row.superseded_by is not None and row.superseded_by not in names:
+                    frontier.append(row.superseded_by)
+
+    def display_name(entity_id: uuid.UUID) -> str:
         entity = names.get(entity_id)
         if entity is None:
             return str(entity_id)
-        if not entity.is_superseded:
-            return entity.name or str(entity_id)
-        from app.services.kernel import resolve_current_entity
-
-        current = await resolve_current_entity(session, entity_id)
-        return (current.name or entity.name) if current is not None else (entity.name or str(entity_id))
+        current, seen = entity, set()
+        while current.superseded_by is not None and current.id not in seen:
+            seen.add(current.id)
+            nxt = names.get(current.superseded_by)
+            if nxt is None:
+                break
+            current = nxt
+        return current.name or entity.name or str(entity_id)
 
     def event_display_name(event_id: uuid.UUID) -> str:
         event = graph_events.get(event_id)
@@ -574,13 +630,13 @@ async def graph_context(
     return [
         {
             "subject": (
-                await display_name(relation.subject_id)
+                display_name(relation.subject_id)
                 if relation.subject_type == "entity"
                 else event_display_name(relation.subject_id)
             ),
             "predicate": relation.predicate,
             "object": (
-                await display_name(relation.object_id)
+                display_name(relation.object_id)
                 if relation.object_type == "entity"
                 else event_display_name(relation.object_id)
             ),
@@ -675,7 +731,12 @@ async def _lexical_documents(
     exclude_source_ids: set[uuid.UUID] | None = None,
     match_any_term: bool = False,
 ) -> list[tuple[SearchDocument, float]]:
-    statement = select(SearchDocument).where(SearchDocument.is_superseded == False)
+    from sqlalchemy.orm import defer
+
+    # Never drag the 768-float embedding column through candidate ranking.
+    statement = select(SearchDocument).where(
+        SearchDocument.is_superseded == False,
+    ).options(defer(SearchDocument.embedding))
     if exclude_source_ids:
         statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
     if user_id is not None:
@@ -714,13 +775,22 @@ async def _lexical_documents(
         return []
     # Score in SQL before the candidate cut: an unordered LIMIT silently
     # dropped exact matches that happened to be inserted late (SQLite/dev
-    # path; Postgres ranks with ts_rank_cd above). Occurrence count mirrors
-    # the Python scoring below.
+    # path; Postgres ranks with ts_rank_cd above). Exact phrase first, then
+    # distinct-term presence -- instr() presence avoids the previous
+    # length/replace occurrence count, which rebuilt every matching
+    # document's text once per term. Occurrence ranking still happens in
+    # Python over the bounded candidate set below.
+    from sqlalchemy import case
+
     lowered = func.lower(SearchDocument.content)
+    phrase = " ".join(terms)
     score_expr = sum(
-        (func.length(lowered) - func.length(func.replace(lowered, term, ""))) / len(term)
-        for term in terms
+        case((func.instr(lowered, term) > 0, 1), else_=0) for term in terms
     )
+    if len(terms) > 1:
+        score_expr = score_expr + case(
+            (func.instr(lowered, phrase) > 0, len(terms) + 1), else_=0,
+        )
     documents = (
         (
             await session.execute(
