@@ -6,7 +6,7 @@ import re
 import shutil
 from datetime import datetime
 
-from app.services.date_phrases import find_deadline_phrase, resolve_obligation_deadline
+from app.services.date_phrases import find_deadline_phrase, resolve_obligation_deadline_detailed
 
 
 async def recognize_text(jpeg: bytes) -> str | None:
@@ -33,7 +33,13 @@ async def recognize_text(jpeg: bytes) -> str | None:
 
 
 def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[str, str, str]]:
-    """Only suggest lines with an explicit title and a single resolvable due date."""
+    """Suggest lines with an explicit title and a defensible due date.
+
+    Abbreviated board dates ("due Fri Jan 8", "due Jan. 8") count. Past and
+    format-ambiguous ("due 1/9") lines are suggested too: they land in the
+    Inbox flagged, which beats silently dropping them. Self-contradictory
+    (weekday conflict) and unresolvable lines are not suggested.
+    """
     candidates = []
     for line in text.splitlines():
         quote = line.strip()
@@ -56,10 +62,12 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
         ):
             continue
         expression = quote[start:end] + suffix
-        _, _, precision = resolve_obligation_deadline(
+        resolution = resolve_obligation_deadline_detailed(
             expression, observed_at=observed_at, timezone_name=timezone, evidence_quote=quote,
         )
-        if precision != "unknown" and (not suffix or precision == "exact"):
+        if resolution.status in {"resolved", "past", "ambiguous"} and (
+            not suffix or resolution.precision == "exact"
+        ):
             candidates.append((quote, title, expression))
         if len(candidates) >= 12:
             break
