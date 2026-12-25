@@ -121,8 +121,17 @@ export default function Dashboard({ workOnly = false }) {
   const step = next?.step?.grounded ? next.step : null;
   const work = <section className="space-y-4">
     <div className="flex justify-between items-center gap-3"><h2 className="section-title">{workOnly ? 'Open commitments' : 'Up next'}</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
+    {workload.data?.missed_reminders > 0 && <Link to="/inbox" className="block rounded-xl border border-rose-200 bg-rose-50 p-4 break-words">
+      <p className="text-xs font-medium text-rose-900">Missed reminder{workload.data.missed_reminders === 1 ? '' : 's'}</p>
+      <p className="mt-1 font-medium text-stone-900">
+        {workload.data.missed_reminders} reminder{workload.data.missed_reminders === 1 ? '' : 's'} never reached your phone, so {workload.data.missed_reminders === 1 ? 'it' : 'they'} did not fire. Review in your Inbox →
+      </p>
+    </Link>}
     {decision && <Link to={`/inbox?review=${decision.id}`} className="block rounded-xl border border-amber-200 bg-amber-50 p-4 break-words">
-      <p className="text-xs font-medium text-amber-900">Needs your input</p>
+      <p className="text-xs font-medium text-amber-900">{
+        decision.kind === 'missed_reminder' ? 'Missed reminder'
+        : decision.kind === 'capture_processing_failure' ? 'Couldn’t read a capture'
+        : 'Needs your input'}</p>
       <p className="mt-1 font-medium text-stone-900">{decision.title}</p>
       {decision.summary && <p className="mt-1 text-sm text-stone-600 line-clamp-2">{decision.summary}</p>}
     </Link>}
@@ -140,7 +149,8 @@ export default function Dashboard({ workOnly = false }) {
     {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={visibleTasks} />}
     {workload.isSuccess && !tasks.length && !next && <p className="text-sm text-stone-500">No open tasks.</p>}
     {workload.data?.truncated && <p className="text-sm text-stone-500">Only part of your list is available here.</p>}
-    {workload.data?.pending_decisions > (decision ? 1 : 0) && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision{workload.data.pending_decisions === 1 ? '' : 's'} to review →</Link>}
+    {workload.data?.pending_decisions > 0 && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision{workload.data.pending_decisions === 1 ? '' : 's'} waiting in your Inbox →</Link>}
+    {workload.isSuccess && workload.data?.pending_decisions === 0 && <p className="text-sm text-stone-500">Inbox clear — nothing waiting for a decision.</p>}
   </section>;
   if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
   return <div className="max-w-6xl mx-auto space-y-7">

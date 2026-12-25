@@ -98,7 +98,60 @@ const DATE_FLAG_LABELS = {
   date_conflict: 'Two different dates in one phrase',
   model_normalized: 'Date reading was expanded by the model — check it',
   needs_review: 'Date needs your review',
+  moved_deadline: 'This moves an existing deadline — see below',
+  possible_duplicate: 'Possible duplicate of something already tracked — check before tracking',
+  ambiguous_match: 'Matches more than one tracked item — check before tracking',
 };
+
+function MovedDeadlineLine({ moved }) {
+  if (!moved) return null;
+  const from = moved.from_due_date ? formatDate(moved.from_due_date, 'MMM d, yyyy') : null;
+  const to = moved.to_due_date ? formatDate(moved.to_due_date, 'MMM d, yyyy') : null;
+  if (moved.match === 'confident') {
+    return <p className="text-teal-900">
+      {moved.date_changed && from && to
+        ? <>Deadline moved: {from} → {to}. Accepting updates “{moved.title}” — no duplicate is created.</>
+        : <>Already tracked as “{moved.title}”{to ? ` (due ${to})` : ''}. Accepting updates it — no duplicate is created.</>}
+    </p>;
+  }
+  return <p className="text-amber-800">
+    Possible duplicate of “{moved.title}”{from ? ` (currently due ${from})` : ''}.
+    Accepting creates a separate item, so check first — this is never bulk-accepted.
+  </p>;
+}
+
+// A capture LifeLog couldn't read is not a generic decision: the original is
+// safe, nothing from it is tracked yet, and the way out is retry, typing the
+// obligation in by hand, or dismissing. The form feeds the manual_entry
+// choice, which the server rejects without at least a title.
+function CaptureFailurePanel({ item, manual, onManualChange }) {
+  const payload = item.payload || {};
+  return <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50/70 p-4 space-y-3 text-sm text-stone-800">
+    <p className="font-medium text-rose-900">
+      Nothing from this {payload.filename ? `(${payload.filename}) ` : ''}is being tracked yet.
+    </p>
+    {payload.attempts > 1 && <p className="text-stone-600">Reading was tried {payload.attempts} times.</p>}
+    <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_180px]">
+      <label className="block text-stone-700">
+        Type it in myself — what is due?
+        <input className="input-field mt-1" aria-label="Manual obligation title"
+          placeholder="e.g. Physics problem set 7"
+          value={manual.title}
+          onChange={event => onManualChange({ ...manual, title: event.target.value })} />
+      </label>
+      <label className="block text-stone-700">
+        Due date
+        <input type="date" className="input-field mt-1" aria-label="Manual obligation due date"
+          value={manual.dueDate}
+          onChange={event => onManualChange({ ...manual, dueDate: event.target.value })} />
+      </label>
+    </div>
+    <p className="text-xs text-stone-500">
+      “Type it in myself” tracks exactly what you enter here, linked to the original.
+      Retry re-reads the original; dismiss leaves it saved but untracked.
+    </p>
+  </div>;
+}
 
 function ObligationPreview({ obligation }) {
   if (!obligation) return null;
@@ -111,6 +164,9 @@ function ObligationPreview({ obligation }) {
       {due ? ` · ${due}` : ''}
     </p>
     {obligation.due_phrase && <p className="text-stone-700">From “{obligation.due_phrase}”</p>}
+    {obligation.quote && obligation.quote !== obligation.due_phrase &&
+      <blockquote className="border-l-2 border-teal-300 pl-3 text-stone-600">“{obligation.quote}”</blockquote>}
+    <MovedDeadlineLine moved={obligation.moved_deadline} />
     {(obligation.flags || []).map(flag => DATE_FLAG_LABELS[flag] &&
       <p key={flag} className="text-amber-800">{DATE_FLAG_LABELS[flag]}</p>)}
     {(obligation.date_candidates || []).length > 1 &&
@@ -150,6 +206,7 @@ export default function Inbox() {
   const [params] = useSearchParams();
   const [labels, setLabels] = useState({});
   const [dueDates, setDueDates] = useState({});
+  const [manualEntries, setManualEntries] = useState({});
   const selected = params.get('review');
   const query = useQuery({ queryKey: ['inbox', 'pending'], queryFn: () => inboxAPI.list('pending'), refetchInterval: 15000 });
   const items = [...(query.data || [])].sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
@@ -164,6 +221,12 @@ export default function Inbox() {
       } else if (item.kind === 'source_obligation' && decision === 'accept') {
         const corrected = dueDates[item.id];
         if (corrected && corrected !== item.obligation?.due_date) value = { due_date: corrected };
+      } else if (item.kind === 'capture_processing_failure' && decision === 'manual_entry') {
+        const manual = manualEntries[item.id] || {};
+        value = { obligations: [{
+          title: (manual.title || '').trim(),
+          ...(manual.dueDate ? { due_date: manual.dueDate } : {}),
+        }] };
       }
       return inboxAPI.decide(item.id, decision, value);
     },
@@ -197,6 +260,9 @@ export default function Inbox() {
         {item.summary && <p className="text-stone-600 mt-2 whitespace-pre-wrap">{item.summary}</p>}
         <DecisionContext item={item} />
         {item.kind === 'source_obligation' && <ObligationPreview obligation={item.obligation} />}
+        {item.kind === 'capture_processing_failure' && <CaptureFailurePanel item={item}
+          manual={manualEntries[item.id] || { title: '', dueDate: '' }}
+          onManualChange={manual => setManualEntries({ ...manualEntries, [item.id]: manual })} />}
         {item.capture_id && <Link className="text-sm text-teal-800 underline mt-4 inline-block" to={`/captures/${item.capture_id}`}>Read original</Link>}
         {item.kind === 'classification' && <input className="input-field mt-4" value={labels[item.id] ?? item.payload?.suggested_label ?? ''}
           onChange={event => setLabels({ ...labels, [item.id]: event.target.value })} aria-label="Classification label" />}
@@ -207,8 +273,10 @@ export default function Inbox() {
             onChange={event => setDueDates({ ...dueDates, [item.id]: event.target.value })} />
         </label>}
         <div className="flex flex-wrap gap-2 mt-5">{(item.choices?.length ? item.choices : [{ id: 'accept', label: 'Accept' }, { id: 'reject', label: 'Reject' }]).map(choice =>
-          <button key={choice.id} className={choice.id === 'accept' ? 'btn-primary' : 'btn-secondary'}
-            disabled={decide.isPending} onClick={() => decide.mutate({ item, decision: choice.id })}>{choice.label || choice.id}</button>)}</div>
+          <button key={choice.id} className={choice.id === 'accept' || choice.id === 'retry' ? 'btn-primary' : 'btn-secondary'}
+            disabled={decide.isPending
+              || (choice.id === 'manual_entry' && !(manualEntries[item.id]?.title || '').trim())}
+            onClick={() => decide.mutate({ item, decision: choice.id })}>{choice.label || choice.id}</button>)}</div>
       </article>)}
   </div>;
 }

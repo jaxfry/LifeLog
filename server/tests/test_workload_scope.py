@@ -87,3 +87,44 @@ async def test_workload_prioritizes_a_startable_task_not_only_the_nearest_deadli
     assert by_id[str(startable.id)]["remaining_minutes"] == 10
     assert by_id[str(urgent.id)]["remaining_minutes"] == 120
     assert by_id[str(startable.id)]["priority_score"] > by_id[str(urgent.id)]["priority_score"]
+
+
+@pytest.mark.integration
+async def test_workload_counts_pending_and_missed_reminders(
+    session: AsyncSession, mock_user: User,
+) -> None:
+    """Dashboard honesty: pending total, missed-reminder count, decision kind."""
+    import uuid
+
+    from app.models.context import ReviewItem
+    from app.services.workload import current_workload
+
+    session.add_all([
+        ReviewItem(
+            user_id=mock_user.id, kind="missed_reminder",
+            source_type="missed_reminder", source_id=uuid.uuid4(),
+            title="Missed reminder: Math quiz", status="pending",
+            consequential=True, priority="high",
+            choices=[{"id": "accept", "label": "Got it"}],
+        ),
+        ReviewItem(
+            user_id=mock_user.id, kind="capture_processing_failure",
+            source_type="capture_failure", source_id=uuid.uuid4(),
+            title="Couldn't read this photo", status="pending",
+            consequential=True, priority="high",
+            choices=[{"id": "retry", "label": "Retry reading it"}],
+        ),
+        ReviewItem(
+            user_id=mock_user.id, kind="missed_reminder",
+            source_type="missed_reminder", source_id=uuid.uuid4(),
+            title="Missed reminder: already decided", status="accepted",
+        ),
+    ])
+    await session.commit()
+
+    workload = await current_workload(session, owner_user_id=mock_user.id)
+    assert workload["pending_decisions"] == 2
+    assert workload["missed_reminders"] == 1
+    assert {decision["kind"] for decision in workload["decisions"]} == {
+        "missed_reminder", "capture_processing_failure",
+    }
