@@ -86,6 +86,40 @@ function ProposedActionPreview({ action, proposedBy }) {
   );
 }
 
+const DATE_FLAG_LABELS = {
+  ambiguous: 'Date is ambiguous — check the day below before tracking',
+  ambiguous_numeric: 'Numeric date could be month/day or day/month',
+  unresolved: 'Couldn’t read a date from this — set the day below before tracking',
+  past: 'This date is already past',
+  past_due: 'This date was already past when captured',
+  low_confidence: 'Low confidence reading',
+  conflict: 'The date contradicts itself — pick the right day below',
+  weekday_conflict: 'Weekday and month/day disagree',
+  date_conflict: 'Two different dates in one phrase',
+  model_normalized: 'Date reading was expanded by the model — check it',
+  needs_review: 'Date needs your review',
+};
+
+function ObligationPreview({ obligation }) {
+  if (!obligation) return null;
+  const due = obligation.due_date || obligation.due_at
+    ? dueLabel({ due_at: obligation.due_at, due_date: obligation.due_date })
+    : null;
+  return <div className="mt-4 rounded-xl border border-teal-200 bg-teal-50/70 p-4 space-y-1.5 text-sm text-stone-800">
+    <p className="font-medium text-stone-900">
+      {obligation.context ? `${obligation.context} — ` : ''}{obligation.title}
+      {due ? ` · ${due}` : ''}
+    </p>
+    {obligation.due_phrase && <p className="text-stone-700">From “{obligation.due_phrase}”</p>}
+    {(obligation.flags || []).map(flag => DATE_FLAG_LABELS[flag] &&
+      <p key={flag} className="text-amber-800">{DATE_FLAG_LABELS[flag]}</p>)}
+    {(obligation.date_candidates || []).length > 1 &&
+      <p className="text-amber-800">Could be: {obligation.date_candidates.join(' or ')}</p>}
+    {obligation.confidence != null &&
+      <p className="text-xs text-stone-500">Confidence {Math.round(obligation.confidence * 100)}%</p>}
+  </div>;
+}
+
 function DecisionContext({ item }) {
   const data = item.payload || {};
   if (data.current_quote && data.prior_quote) return <Comparison before="Earlier" after="Later"
@@ -115,14 +149,30 @@ export default function Inbox() {
   const client = useQueryClient();
   const [params] = useSearchParams();
   const [labels, setLabels] = useState({});
+  const [dueDates, setDueDates] = useState({});
   const selected = params.get('review');
   const query = useQuery({ queryKey: ['inbox', 'pending'], queryFn: () => inboxAPI.list('pending'), refetchInterval: 15000 });
   const items = [...(query.data || [])].sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
+  const confidentCount = items.filter(item => item.obligation?.confident).length;
+  const invalidate = () => Promise.all(['inbox', 'captures', 'capture-understanding', 'current-work', 'commitment', 'threads',
+    'user-context', 'school-workload', 'school-work', 'school-today'].map(key => client.invalidateQueries({ queryKey: [key] })));
   const decide = useMutation({
-    mutationFn: ({ item, decision }) => inboxAPI.decide(item.id, decision,
-      item.kind === 'classification' ? { label: labels[item.id] || item.payload?.suggested_label } : {}),
-    onSuccess: () => Promise.all(['inbox', 'captures', 'capture-understanding', 'current-work', 'commitment', 'threads',
-      'user-context', 'school-workload', 'school-work', 'school-today'].map(key => client.invalidateQueries({ queryKey: [key] }))),
+    mutationFn: ({ item, decision }) => {
+      let value = {};
+      if (item.kind === 'classification') {
+        value = { label: labels[item.id] || item.payload?.suggested_label };
+      } else if (item.kind === 'source_obligation' && decision === 'accept') {
+        const corrected = dueDates[item.id];
+        if (corrected && corrected !== item.obligation?.due_date) value = { due_date: corrected };
+      }
+      return inboxAPI.decide(item.id, decision, value);
+    },
+    onSuccess: invalidate,
+    onError: () => query.refetch(),
+  });
+  const bulkAccept = useMutation({
+    mutationFn: () => inboxAPI.bulkAccept({}),
+    onSuccess: invalidate,
     onError: () => query.refetch(),
   });
   return <div className="max-w-3xl mx-auto space-y-6">
@@ -131,6 +181,13 @@ export default function Inbox() {
     </header>
     {decide.isError && <p role="alert" className="text-rose-700">{decide.error.response?.data?.detail || 'Couldn’t save your decision. Try again.'}</p>}
     {decide.isSuccess && <p role="status" className="text-teal-800">Decision saved.</p>}
+    {bulkAccept.isError && <p role="alert" className="text-rose-700">Couldn’t bulk-accept. Try again.</p>}
+    {bulkAccept.isSuccess && <p role="status" className="text-teal-800">
+      Tracked {bulkAccept.data.accepted.length} obligation{bulkAccept.data.accepted.length === 1 ? '' : 's'}.
+      {bulkAccept.data.skipped.length ? ` ${bulkAccept.data.skipped.length} still need${bulkAccept.data.skipped.length === 1 ? 's' : ''} a look below.` : ''}
+    </p>}
+    {confidentCount > 1 && <button className="btn-primary" disabled={bulkAccept.isPending}
+      onClick={() => bulkAccept.mutate()}>Track all {confidentCount} clear obligations</button>}
     {query.isLoading ? <Loader2 aria-label="Loading decisions" className="animate-spin" /> : query.isError ?
       <p role="alert" className="memory-card">Couldn’t check for decisions. <button className="underline" onClick={() => query.refetch()}>Try again</button></p>
       : !items.length ? <div className="memory-card text-center text-stone-600">
@@ -139,9 +196,16 @@ export default function Inbox() {
         <h2 className="section-title">{item.title}</h2>
         {item.summary && <p className="text-stone-600 mt-2 whitespace-pre-wrap">{item.summary}</p>}
         <DecisionContext item={item} />
+        {item.kind === 'source_obligation' && <ObligationPreview obligation={item.obligation} />}
         {item.capture_id && <Link className="text-sm text-teal-800 underline mt-4 inline-block" to={`/captures/${item.capture_id}`}>Read original</Link>}
         {item.kind === 'classification' && <input className="input-field mt-4" value={labels[item.id] ?? item.payload?.suggested_label ?? ''}
           onChange={event => setLabels({ ...labels, [item.id]: event.target.value })} aria-label="Classification label" />}
+        {item.kind === 'source_obligation' && <label className="block mt-4 text-sm text-stone-700">
+          Due date (correct it here if the reading is wrong)
+          <input type="date" className="input-field mt-1" aria-label="Due date"
+            value={dueDates[item.id] ?? item.obligation?.due_date ?? ''}
+            onChange={event => setDueDates({ ...dueDates, [item.id]: event.target.value })} />
+        </label>}
         <div className="flex flex-wrap gap-2 mt-5">{(item.choices?.length ? item.choices : [{ id: 'accept', label: 'Accept' }, { id: 'reject', label: 'Reject' }]).map(choice =>
           <button key={choice.id} className={choice.id === 'accept' ? 'btn-primary' : 'btn-secondary'}
             disabled={decide.isPending} onClick={() => decide.mutate({ item, decision: choice.id })}>{choice.label || choice.id}</button>)}</div>

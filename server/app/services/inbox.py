@@ -1,7 +1,8 @@
 import difflib
 import re
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -70,6 +71,325 @@ async def upsert_review_item(
     return item
 
 
+# --- Source-obligation trust surface -------------------------------------
+# The one review moment must show what the system extracted before the user
+# accepts it. Previews are derived at read time from the grounded claim, so
+# date-resolution improvements apply to already-pending items and no stale
+# snapshot can disagree with what accept will actually do.
+
+CONFIDENT_CONFIDENCE_THRESHOLD = 0.8
+
+CORRECTION_FIELDS = frozenset({"due_date", "due_at", "title", "deadline_timezone"})
+
+
+def validate_obligation_correction(value: dict) -> dict:
+    """Normalize an accept-time correction; unknown fields fail loudly.
+
+    Silently ignoring a correction is the failure this guards against: the
+    user believes they fixed the date while the system kept the extracted
+    one. ``due_date: null`` / ``due_at: null`` explicitly clears the date.
+    """
+    unknown = sorted(set(value) - CORRECTION_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"Unsupported correction field(s): {', '.join(unknown)}. "
+            f"Supported: {', '.join(sorted(CORRECTION_FIELDS))}"
+        )
+    correction: dict = {}
+    if "title" in value:
+        title = str(value["title"] or "").strip()
+        if not title or len(title) > 500:
+            raise ValueError("title correction must be 1-500 characters")
+        correction["title"] = title
+    if "deadline_timezone" in value:
+        correction["deadline_timezone"] = _validate_timezone(value["deadline_timezone"])
+    if value.get("due_date") and value.get("due_at"):
+        raise ValueError("Specify either due_date or due_at, not both")
+    if "due_date" in value:
+        raw = value["due_date"]
+        if raw is None:
+            correction["due_date"] = None
+        else:
+            try:
+                parsed = date.fromisoformat(str(raw).strip())
+            except ValueError as exc:
+                raise ValueError(f"due_date must be an ISO date (YYYY-MM-DD): {raw!r}") from exc
+            if not 2000 <= parsed.year <= 2100:
+                raise ValueError("due_date year must be between 2000 and 2100")
+            correction["due_date"] = parsed.isoformat()
+    if "due_at" in value:
+        raw = value["due_at"]
+        if raw is None:
+            correction["due_at"] = None
+        else:
+            try:
+                parsed_at = _parse_action_datetime(raw)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"due_at must be an ISO datetime: {raw!r}") from exc
+            if not 2000 <= parsed_at.year <= 2100:
+                raise ValueError("due_at year must be between 2000 and 2100")
+            correction["due_at"] = parsed_at.isoformat()
+    return correction
+
+
+def _obligation_preview(item: ReviewItem, claim: object | None, capture: object | None,
+                        photo_file_id: uuid.UUID | None, *, now: datetime) -> dict:
+    """What a client needs to render one source obligation before accept.
+
+    Date fields come from the detailed date resolution (same call accept
+    makes), so status/flags/candidates shown here are exactly what accept
+    will store — no separate phrase heuristic that can disagree.
+    """
+    from app.services.date_phrases import resolve_obligation_deadline_detailed
+
+    preview: dict = {
+        "title": None, "context": None, "quote": None, "due_phrase": None,
+        "deadline_quote": None, "due_date": None, "due_at": None,
+        "date_precision": "none", "date_status": "none", "flags": [],
+        "date_candidates": [], "date_reason": None, "normalized_due_phrase": None,
+        "confidence": item.confidence, "timezone": None, "observed_at": None,
+        "capture_id": str(item.capture_id) if item.capture_id else None,
+        "capture_kind": None, "captured_at": None,
+        "photo_file_id": str(photo_file_id) if photo_file_id else None,
+        "photo_download_path": f"/api/v1/files/{photo_file_id}/download" if photo_file_id else None,
+        "commitment_id": (item.payload or {}).get("commitment_id"),
+        "source_available": False, "confident": False, "blockers": ["source_unavailable"],
+    }
+    if capture is not None:
+        preview["capture_kind"] = capture.kind
+        preview["captured_at"] = capture.captured_at.isoformat() if capture.captured_at else None
+        preview["capture_id"] = str(capture.id)
+    if claim is None or claim.owner_user_id != item.user_id or claim.invalidated_at \
+            or claim.reconciliation_status in {"rejected", "superseded"}:
+        return preview
+    proposal = (claim.data or {}).get("proposed_action") or {}
+    if not proposal.get("title"):
+        return preview
+    preview["source_available"] = True
+    preview["title"] = proposal.get("title")
+    preview["context"] = proposal.get("context")
+    preview["quote"] = (claim.data or {}).get("quote") or item.summary
+    preview["due_phrase"] = proposal.get("due_expression")
+    preview["deadline_quote"] = proposal.get("deadline_quote")
+    if preview["confidence"] is None:
+        preview["confidence"] = claim.conclusion_confidence
+    timezone_name = (claim.data or {}).get("timezone") or "UTC"
+    preview["timezone"] = timezone_name
+    observed_raw = (claim.data or {}).get("observed_at")
+    preview["observed_at"] = observed_raw
+    try:
+        observed_at = datetime.fromisoformat(observed_raw) if observed_raw else item.created_at
+    except ValueError:
+        observed_at = item.created_at
+    if preview["capture_id"] is None and (claim.data or {}).get("capture_id"):
+        preview["capture_id"] = str(claim.data["capture_id"])
+    if preview["commitment_id"] is None and claim.canonical_target_type == "commitment" \
+            and claim.canonical_target_id:
+        preview["commitment_id"] = str(claim.canonical_target_id)
+
+    flags: list[str] = []
+    blockers: list[str] = []
+    phrase = preview["due_phrase"]
+    preview["normalized_due_phrase"] = proposal.get("due_expression_normalized")
+    if not phrase:
+        preview["date_status"] = "none"
+        blockers.append("no_due_date")
+    else:
+        resolution = resolve_obligation_deadline_detailed(
+            phrase, observed_at=observed_at, timezone_name=timezone_name,
+            evidence_quote=proposal.get("deadline_quote"),
+            normalized_phrase=proposal.get("due_expression_normalized"),
+        )
+        preview["due_at"] = resolution.due_at.isoformat() if resolution.due_at else None
+        # Ambiguous keeps its provisional reading (what accept would store),
+        # flagged with every candidate; conflict/unknown commit no date.
+        preview["due_date"] = resolution.due_date
+        preview["date_precision"] = resolution.precision
+        preview["date_status"] = resolution.status
+        preview["date_candidates"] = list(resolution.candidates)
+        preview["date_reason"] = resolution.reason
+        flags.extend(resolution.flags)
+        # Legacy aliases clients already label; B1 flags above stay verbatim.
+        if resolution.status == "ambiguous":
+            flags.append("ambiguous")
+            blockers.append("ambiguous_date")
+        elif resolution.status == "conflict":
+            flags.append("conflict")
+            blockers.append("date_conflict")
+        elif resolution.status == "unknown":
+            flags.append("unresolved")
+            blockers.append("unresolved_date")
+        # Past is judged twice: past at capture (resolution status) and
+        # past by decision time (a pending item can age past its date).
+        # Either blocks bulk accept; neither is silently rolled forward.
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        local_today = now.replace(tzinfo=UTC).astimezone(zone).date()
+        is_past = resolution.status == "past" or "past_due" in resolution.flags or (
+            resolution.due_date is not None
+            and date.fromisoformat(resolution.due_date) < local_today
+        ) or (resolution.due_at is not None and resolution.due_at < now)
+        if is_past and resolution.status != "unknown":
+            flags.append("past")
+            blockers.append("past_date")
+    if claim.reconciliation_status == "conflicting":
+        flags.append("conflict")
+        blockers.append("conflict")
+    if not (claim.data or {}).get("grounding_exact"):
+        blockers.append("ungrounded")
+    confidence = preview["confidence"]
+    if confidence is not None and confidence < CONFIDENT_CONFIDENCE_THRESHOLD:
+        flags.append("low_confidence")
+        blockers.append("low_confidence")
+    preview["flags"] = list(dict.fromkeys(flags))
+    preview["blockers"] = list(dict.fromkeys(blockers))
+    preview["confident"] = not blockers
+    return preview
+
+
+async def obligation_previews(
+    session: AsyncSession, items: list[ReviewItem], *, now: datetime | None = None,
+) -> dict[uuid.UUID, dict]:
+    """Batch previews for source_obligation items (owner-scoped by caller)."""
+    from app.models.captures import Capture, CaptureArtifact
+    from app.models.claims import MemoryClaim
+
+    targets = [item for item in items if item.kind == "source_obligation"]
+    if not targets:
+        return {}
+    claims = {
+        claim.id: claim
+        for claim in (await session.execute(
+            select(MemoryClaim).where(col(MemoryClaim.id).in_([item.source_id for item in targets]))
+        )).scalars().all()
+    }
+    capture_ids = {item.capture_id for item in targets if item.capture_id}
+    capture_ids |= {
+        uuid.UUID(str(claims[item.source_id].data["capture_id"]))
+        for item in targets
+        if item.source_id in claims and (claims[item.source_id].data or {}).get("capture_id")
+    }
+    captures = {}
+    photo_by_capture: dict[uuid.UUID, uuid.UUID] = {}
+    if capture_ids:
+        captures = {
+            capture.id: capture
+            for capture in (await session.execute(
+                select(Capture).where(col(Capture.id).in_(list(capture_ids)))
+            )).scalars().all()
+            if capture.user_id in {item.user_id for item in targets}
+        }
+        artifacts = (await session.execute(
+            select(CaptureArtifact)
+            .where(col(CaptureArtifact.capture_id).in_(list(captures)))
+            .order_by(col(CaptureArtifact.sequence), col(CaptureArtifact.created_at))
+        )).scalars().all()
+        for artifact in artifacts:
+            # Prefer the original photo; first artifact otherwise.
+            if artifact.role == "original":
+                photo_by_capture.setdefault(artifact.capture_id, artifact.file_id)
+        for artifact in artifacts:
+            photo_by_capture.setdefault(artifact.capture_id, artifact.file_id)
+    moment = now or _now()
+    previews: dict[uuid.UUID, dict] = {}
+    for item in targets:
+        claim = claims.get(item.source_id)
+        capture_id = item.capture_id
+        if capture_id is None and claim is not None and (claim.data or {}).get("capture_id"):
+            try:
+                capture_id = uuid.UUID(str(claim.data["capture_id"]))
+            except ValueError:
+                capture_id = None
+        capture = captures.get(capture_id) if capture_id else None
+        if capture is not None and capture.user_id != item.user_id:
+            capture = None
+        photo_id = photo_by_capture.get(capture.id) if capture else None
+        if capture is not None and capture.kind not in {"photo", "scan"}:
+            photo_id = None
+        previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
+    return previews
+
+
+async def bulk_accept_confident(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    item_ids: list[uuid.UUID] | None = None,
+    capture_id: uuid.UUID | None = None,
+    limit: int = 100,
+) -> dict:
+    """Accept every confident pending source obligation; report the rest.
+
+    Confident means: source available, a resolved non-past due date, no
+    ambiguity/conflict flags, and confidence at or above
+    CONFIDENT_CONFIDENCE_THRESHOLD when present. Anything else is skipped
+    with reasons, never silently accepted. Each accept is isolated in a
+    savepoint so one failure cannot roll back its neighbours.
+    """
+    statement = select(ReviewItem).where(ReviewItem.user_id == user_id)
+    if item_ids is not None:
+        statement = statement.where(col(ReviewItem.id).in_(item_ids))
+    else:
+        statement = statement.where(
+            ReviewItem.kind == "source_obligation", ReviewItem.status == "pending",
+        )
+        if capture_id is not None:
+            statement = statement.where(ReviewItem.capture_id == capture_id)
+        statement = statement.order_by(col(ReviewItem.created_at).asc()).limit(limit)
+    found = {item.id: item for item in (await session.execute(statement)).scalars().all()}
+    if item_ids is not None:
+        ordered_ids = list(dict.fromkeys(item_ids))
+    else:
+        ordered_ids = [item.id for item in sorted(found.values(), key=lambda row: row.created_at)]
+    previews = await obligation_previews(
+        session, [found[item_id] for item_id in ordered_ids if item_id in found],
+    )
+    # Plain data only from here: savepoint rollbacks expire ORM objects.
+    plan = []
+    for item_id in ordered_ids:
+        item = found.get(item_id)
+        if item is None:
+            plan.append({"item_id": item_id, "reasons": ["not_found"]})
+        elif item.kind != "source_obligation":
+            plan.append({"item_id": item_id, "reasons": ["not_source_obligation"]})
+        elif item.status != "pending":
+            plan.append({"item_id": item_id, "reasons": ["not_pending"]})
+        else:
+            preview = previews.get(item_id) or {}
+            plan.append({
+                "item_id": item_id,
+                "reasons": [] if preview.get("confident") else list(preview.get("blockers") or ["not_confident"]),
+                "title": preview.get("title"), "due_date": preview.get("due_date"),
+                "due_at": preview.get("due_at"),
+            })
+    accepted: list[dict] = []
+    skipped: list[dict] = []
+    failed: list[dict] = []
+    for entry in plan:
+        item_id = entry["item_id"]
+        if entry["reasons"]:
+            skipped.append({"item_id": str(item_id), "reasons": entry["reasons"]})
+            continue
+        try:
+            async with session.begin_nested():
+                item = await session.get(ReviewItem, item_id)
+                if item is None or item.user_id != user_id or item.status != "pending":
+                    raise ValueError("Review item is no longer pending")
+                await decide_review_item(session, item, "accept", {})
+                commitment_id = (item.payload or {}).get("commitment_id")
+            accepted.append({
+                "item_id": str(item_id), "commitment_id": commitment_id,
+                "title": entry.get("title"), "due_date": entry.get("due_date"),
+                "due_at": entry.get("due_at"),
+            })
+        except Exception as exc:  # per-item isolation is the contract
+            session.expire_all()
+            failed.append({"item_id": str(item_id), "error": str(exc)})
+    return {"accepted": accepted, "skipped": skipped, "failed": failed}
+
+
 async def decide_review_item(
     session: AsyncSession,
     item: ReviewItem,
@@ -87,6 +407,8 @@ async def decide_review_item(
     if choice_ids and decision not in choice_ids:
         raise ValueError(f"decision must be one of {choice_ids}")
     if decision == "dismiss":
+        if item.kind == "source_obligation" and value:
+            raise ValueError("Corrections only apply when accepting an obligation")
         item.status = "dismissed"
         if item.kind == "entity_merge":
             item.expires_at = _now() + timedelta(days=30)
@@ -390,12 +712,23 @@ async def decide_review_item(
         from app.services.commitments import confirm_source_obligation
 
         if decision == "accept":
-            record = await confirm_source_obligation(session, owner=item.user_id, claim_id=item.source_id,
-                                                       area_id=item.life_area_id)
-            item.payload = {**item.payload, "commitment_id": str(record.id)}
+            correction = validate_obligation_correction(value)
+            record = await confirm_source_obligation(
+                session, owner=item.user_id, claim_id=item.source_id,
+                area_id=item.life_area_id, correction=correction or None,
+            )
+            payload = {**item.payload, "commitment_id": str(record.id)}
+            if correction:
+                # Audit: what the user changed and what extraction had said.
+                payload["correction"] = (record.data or {}).get("user_correction") or correction
+            item.payload = payload
             item.status = "accepted"
-        else:
+        elif decision == "reject":
+            if value:
+                raise ValueError("Corrections only apply when accepting an obligation")
             item.status = "rejected"
+        else:
+            raise ValueError("Source obligations must be accepted or rejected")
     elif item.kind == "note_actions":
         from app.models.captures import Capture
         from app.models.intelligence import MemoryReading

@@ -1,5 +1,5 @@
 import uuid
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -123,6 +123,10 @@ class CommitmentUpdate(BaseModel):
     description: str | None = None
     status: CommitmentStatus | None = None
     due_at: datetime | None = None
+    # Date-only deadline (no fictional clock time). Setting it clears due_at;
+    # explicit null clears the date. Mutually exclusive with a set due_at.
+    due_date: date | None = None
+    deadline_timezone: str | None = Field(default=None, max_length=100)
     not_before: datetime | None = None
 
 
@@ -290,11 +294,41 @@ async def update_commitment(
     if commitment is None:
         raise HTTPException(status_code=404, detail="Commitment not found")
     updates = body.model_dump(exclude_unset=True)
+    if body.due_date is not None and body.due_at is not None:
+        raise HTTPException(status_code=400, detail="Specify either due_date or due_at, not both")
     previous_due_at, previous_not_before = commitment.due_at, commitment.not_before
     previous_due_date = commitment.data.get("due_date")
-    if "due_at" in updates:
-        commitment.data = {**commitment.data, "due_date": None, "date_precision": "exact" if body.due_at else "unknown"}
+    if "deadline_timezone" in updates and body.deadline_timezone:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(body.deadline_timezone)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=422, detail="Unknown timezone") from exc
+        commitment.data = {**commitment.data, "deadline_timezone": body.deadline_timezone}
+    if "due_date" in updates:
+        if body.due_date is not None:
+            commitment.due_at = None
+            commitment.data = {**commitment.data, "due_date": body.due_date.isoformat(),
+                               "date_precision": "date", "user_confirmed": True,
+                               "date_status": "resolved", "date_flags": [],
+                               "date_candidates": [body.due_date.isoformat()],
+                               "date_needs_review": False,
+                               "date_reason": "date edited by user"}
+        elif "due_at" not in updates:
+            commitment.data = {**commitment.data, "due_date": None, "date_precision": "unknown",
+                               "date_status": "none", "date_flags": [], "date_candidates": [],
+                               "date_needs_review": False, "date_reason": "date cleared by user"}
+    if "due_at" in updates and body.due_date is None:
+        commitment.data = {**commitment.data, "due_date": None,
+                           "date_precision": "exact" if body.due_at else "unknown",
+                           "date_status": "resolved" if body.due_at else "none",
+                           "date_flags": [], "date_needs_review": False,
+                           "date_candidates": [body.due_at.date().isoformat()] if body.due_at else [],
+                           "date_reason": "date edited by user" if body.due_at else "date cleared by user"}
     for key, value in updates.items():
+        if key in {"due_date", "deadline_timezone"}:
+            continue
         if key in {"due_at", "not_before"}:
             value = _normalize_dt(value)
         setattr(commitment, key, value)

@@ -1366,6 +1366,7 @@ async def _review_source_obligations(
             title=(f"Check the photo before tracking: {action['title']}" if claim.data.get("attribution") == "local_ocr"
                    else f"Track this obligation? {action['title']}"),
             summary=summary, consequential=True, life_area_id=deps.area, capture_id=capture_id,
+            confidence=claim.conclusion_confidence,
             payload={"claim_id": str(claim.id),
                      "due_expression": action.get("due_expression"),
                      "due_date": resolution.due_date,

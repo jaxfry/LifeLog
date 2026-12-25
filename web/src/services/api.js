@@ -305,6 +305,7 @@ export const inboxAPI = {
   decide: async (id, decision, value = {}) => (
     await api.post(`/inbox/${id}/decision`, { decision, value })
   ).data,
+  bulkAccept: async (body = {}) => (await api.post('/inbox/bulk-accept', body)).data,
 };
 
 export const capturesAPI = {
