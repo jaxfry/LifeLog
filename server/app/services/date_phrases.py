@@ -399,7 +399,10 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
                 candidates=(day.isoformat(), _nearest_weekday(day, weekday).isoformat()),
                 reason="weekday disagrees with relative date",
             )
-        return _finish(day, anchor=anchor, timezone=timezone, clock=clock, precision=precision)
+        return _finish(
+            day, anchor=anchor, timezone=timezone, clock=clock,
+            precision="exact" if clock else precision,
+        )
 
     if weekday is not None:
         # Bare/"this" weekday: the coming occurrence, today included.

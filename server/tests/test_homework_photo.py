@@ -117,8 +117,15 @@ async def test_one_photo_two_deadlines(
     assert (await async_client.get(base)).json()[0]["processing"]["actions"] == "needs_review"
     assert (await async_client.get(f"/api/v1/inbox?capture_id={uuid.uuid4()}")).json() == []
     inbox = (await async_client.get(f"/api/v1/inbox?capture_id={capture_id}")).json()
-    proposals = {item["summary"]: item for item in inbox if item["kind"] == "source_obligation"}
+    proposals = {
+        item["summary"].splitlines()[0]: item
+        for item in inbox if item["kind"] == "source_obligation"
+    }
     assert set(proposals) == {first, second}
+    # The parsed date is visible in the Inbox summary before accept.
+    assert f"Due {due}" in proposals[first]["summary"]
+    assert proposals[first]["payload"]["due_date"] == due
+    assert proposals[first]["payload"]["date_status"] == "resolved"
     assert all(item["capture_id"] == capture_id for item in proposals.values())
     assert (await async_client.get("/api/v1/workload")).json()["items"] == []
     for quote, decision in [(first, "accept"), (second, "reject")]:
