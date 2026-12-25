@@ -125,6 +125,60 @@ async def entity_family_ids(
     return ids
 
 
+async def entity_family_ids_many(
+    session: AsyncSession,
+    entity_ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Bulk ``entity_family_ids``: resolve currents and predecessors level-wise.
+
+    Same result as unioning the per-entity walk, without one chain of
+    queries per entity (graph search resolved up to 8 entities serially).
+    """
+    if not entity_ids:
+        return set()
+    known: dict[uuid.UUID, Entity] = {}
+    frontier = list(dict.fromkeys(entity_ids))
+    # Forward: load supersession chains level by level.
+    while frontier:
+        rows = (await session.execute(
+            select(Entity).where(Entity.id.in_(frontier))
+        )).scalars().all()
+        next_frontier = []
+        for row in rows:
+            if row.id in known:
+                continue
+            known[row.id] = row
+            if row.superseded_by is not None and row.superseded_by not in known:
+                next_frontier.append(row.superseded_by)
+        frontier = next_frontier
+    currents: set[uuid.UUID] = set()
+    for entity_id in entity_ids:
+        current = known.get(entity_id)
+        if current is None:
+            currents.add(entity_id)
+            continue
+        seen: set[uuid.UUID] = set()
+        while current.superseded_by is not None and current.id not in seen:
+            seen.add(current.id)
+            nxt = known.get(current.superseded_by)
+            if nxt is None:
+                break
+            current = nxt
+        currents.add(current.id)
+    ids = set(currents)
+    frontier_set = set(currents)
+    while frontier_set:
+        predecessors = set((await session.execute(
+            select(Entity.id).where(Entity.superseded_by.in_(frontier_set))
+        )).scalars().all())
+        new = predecessors - ids
+        if not new:
+            break
+        ids |= new
+        frontier_set = new
+    return ids
+
+
 async def get_current_entity_by_name(
     session: AsyncSession,
     entity_type: str,

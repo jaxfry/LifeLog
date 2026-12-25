@@ -45,6 +45,7 @@ async def search(
 ) -> dict:
     if life_area_id is not None and await get_owned_area(db_session, life_area_id, current_user.id) is None:
         raise HTTPException(status_code=404, detail="Life Area not found")
+    retrieval_stats: dict = {}
     hits = await retrieve(
         db_session,
         q,
@@ -52,6 +53,7 @@ async def search(
         source_types=set(source_type) if source_type else None,
         user_id=current_user.id,
         area_id=life_area_id,
+        stats=retrieval_stats,
     )
     graph = (
         await graph_context(
@@ -105,17 +107,28 @@ async def search(
             .limit(limit)
         )
     ).scalars().all()
-    from app.services.context import target_visible
+    # One bulk visibility pass for all compatibility projections; the
+    # per-item target_visible loop cost a recursive CTE per row and was
+    # the search endpoint's corpus-driven growth.
+    from app.services.context import visible_targets
 
-    timeline = [item for item in timeline if await target_visible(db_session, user_id=current_user.id,
-        target_type="timeline", target_id=item.id, area_id=life_area_id)]
-    files = [item for item in files if await target_visible(db_session, user_id=current_user.id,
-        target_type="file_attachment", target_id=item.id, area_id=life_area_id)]
-    chunks = [item for item in chunks if await target_visible(db_session, user_id=current_user.id,
-        target_type="artifact_chunk", target_id=item.id, area_id=life_area_id)]
+    visible = await visible_targets(
+        db_session, user_id=current_user.id,
+        targets=(
+            [("timeline", item.id) for item in timeline]
+            + [("file_attachment", item.id) for item in files]
+            + [("artifact_chunk", item.id) for item in chunks]
+        ),
+        area_ids=[life_area_id] if life_area_id is not None else None,
+    )
+    timeline = [item for item in timeline if ("timeline", item.id) in visible]
+    files = [item for item in files if ("file_attachment", item.id) in visible]
+    chunks = [item for item in chunks if ("artifact_chunk", item.id) in visible]
     return {
         "query": q,
         "mode": "hybrid" if await semantic_recall_available(db_session) else "lexical_graph",
+        "retrieval_truncated": bool(retrieval_stats.get("candidates_truncated")),
+        "candidates_considered": retrieval_stats.get("candidates_considered", 0),
         "hits": [
             SearchHitResponse(
                 source_type=hit.source_type,

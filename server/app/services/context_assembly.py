@@ -8,7 +8,7 @@ from sqlmodel import select
 
 from app.models.assistant_context import UserContext
 from app.services.experience import selected_original
-from app.services.retrieval import RecallHit, retrieve
+from app.services.retrieval import retrieve
 
 # Only a ranking aid. Normal multilingual search remains available to the agent.
 _COMMON = set("""
@@ -38,10 +38,13 @@ async def starting_evidence(
     chosen: list[dict] = []
 
     async def collect(words: list[str], count: int, route: str) -> None:
+        # First-look only (agent can search deeper): a smaller candidate
+        # cap keeps chat latency flat as the corpus grows. SQL scoring
+        # still ranks exact matches before the cut.
         hits = await retrieve(
             session, " ".join(words), user_id=owner, area_id=area, source_types={"capture", "evidence_span"},
-            require_owner_metadata=True, limit=10, match_any_term=True, allow_semantic=False,
-            exclude_source_ids=seen,
+            require_owner_metadata=True, limit=8, match_any_term=True, allow_semantic=False,
+            exclude_source_ids=seen, candidate_multiplier=6,
         )
         if not hits:
             return
@@ -50,11 +53,17 @@ async def starting_evidence(
             UserContext.source_capture_id.in_([h.source_id for h in hits]),
         )))
 
-        def rank(hit: RecallHit) -> tuple[int, str]:
-            return len(set(words).intersection(_words(hit.content[:900]))), str(hit.occurred_at or "")
+        word_set = set(words)
+        ranks = {
+            hit.source_id: (
+                len(word_set.intersection(_words(hit.content[:900]))),
+                str(hit.occurred_at or ""),
+            )
+            for hit in hits
+        }
 
-        for hit in sorted(hits, key=rank, reverse=True):
-            if hit.source_id in stale or hit.source_id in seen or not rank(hit)[0]:
+        for hit in sorted(hits, key=lambda hit: ranks[hit.source_id], reverse=True):
+            if hit.source_id in stale or hit.source_id in seen or not ranks[hit.source_id][0]:
                 continue
             original = await selected_original(
                 session, owner=owner, area=area, kind=hit.source_type, identifier=hit.source_id,

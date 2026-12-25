@@ -1159,6 +1159,35 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
                 actions = {"status": "completed", "commitment_ids": [], "review_required": False}
             capture.classification = {**capture.classification, "reading": state, "actions": actions}
             session.add(capture)
+            if output["coverage"] == "processed":
+                # Silent abstention guard: interpretation completed but
+                # produced no reading for this capture. If its text (or
+                # OCR spans) look obligation-bearing and nothing else is
+                # tracked, surface a quiet "nothing tracked — check?".
+                from app.services.abstention import maybe_surface_abstention
+
+                tracked = sum(
+                    len(reading.observations) for reading in readings
+                    if reading.capture_id == capture.id
+                )
+                span_text = None
+                if not capture.text_content:
+                    doc_ids = {
+                        span.document_id for span in deps.spans.values()
+                    }
+                    capture_docs = set((await session.execute(
+                        select(EvidenceDocument.id).where(
+                            EvidenceDocument.id.in_(doc_ids),
+                            EvidenceDocument.capture_id == capture.id,
+                        )
+                    )).scalars().all()) if doc_ids else set()
+                    span_text = "\n".join(
+                        span.text for span in deps.spans.values()
+                        if span.document_id in capture_docs
+                    ) or None
+                await maybe_surface_abstention(
+                    session, capture, tracked_count=tracked, text=span_text,
+                )
     scope.status = "resolved"
     session.add(scope)
     if output["coverage"] == "processed":

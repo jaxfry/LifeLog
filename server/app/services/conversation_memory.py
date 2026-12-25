@@ -189,6 +189,14 @@ async def ensure_conversation_reading_job(
         "completed",
         "skipped",
     }:
+        if existing.status == "running":
+            # A lease-less/expired running job is not work in progress; it
+            # is stranded. Reclaim it here instead of returning it forever
+            # (the worker sweep also reclaims, this makes re-ensure heal).
+            from app.services.workflows import recover_interrupted_jobs
+
+            await recover_interrupted_jobs(session, user_id=conversation.owner_user_id)
+            await session.refresh(existing)
         return existing
     job = await start_job(
         session,

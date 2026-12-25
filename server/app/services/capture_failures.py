@@ -131,7 +131,10 @@ def is_non_retryable(error: Exception) -> bool:
     delays the moment the user learns their photo was never read. Fail
     immediately and loudly instead — manual retry stays available.
     """
-    return isinstance(error, ModelConfigurationError) or type(error).__name__ == "DailyBudgetReached"
+    return (
+        isinstance(error, ModelConfigurationError)
+        or type(error).__name__ in {"DailyBudgetReached", "UnsupportedStageError"}
+    )
 
 
 def _title_for(capture: Capture) -> str:
@@ -465,8 +468,12 @@ async def processing_health(
     failed = len(list((await session.execute(select(Capture.id).where(
         Capture.user_id == user_id, Capture.status.in_(("failed", "partially_ready")),
     ))).scalars().all()))
+    from app.services.job_health import job_health
+
+    jobs = await job_health(session, user_id, now=now, threshold=threshold)
     attention = bool(
-        stuck or needs_attention or not config["photo_reading_available"] or not config["llm_configured"]
+        stuck or needs_attention or jobs["stuck_count"] or jobs["processing_failure_count"]
+        or not config["photo_reading_available"] or not config["llm_configured"]
     )
     return {
         **config,
@@ -476,6 +483,12 @@ async def processing_health(
         "stuck_threshold_minutes": int(stuck_threshold(threshold).total_seconds() // 60),
         "needs_attention_count": needs_attention,
         "failed_capture_count": failed,
+        # Job-ledger truth (stuck by stage, failed incl. unsupported-stage,
+        # oldest stuck age). Failure counts must never read zero while
+        # failed/stuck jobs exist — that masking hid 49 stuck jobs.
+        "jobs": jobs,
+        "processing_failure_count": jobs["processing_failure_count"],
+        "stuck_job_count": jobs["stuck_count"],
     }
 
 

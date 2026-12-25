@@ -868,7 +868,7 @@ async def decide_review_item(
             item.status = "rejected"
         else:
             raise ValueError("Academic results must be accepted or rejected")
-    elif item.kind in {"processing_quality", "capture_processing_failure"}:
+    elif item.kind in {"processing_quality", "capture_processing_failure", "reader_abstention"}:
         # Loud-failure item: retry the read, type obligations in by hand, or
         # (legacy quality items) acknowledge and keep the original as is.
         from app.models.captures import Capture, CaptureArtifact
