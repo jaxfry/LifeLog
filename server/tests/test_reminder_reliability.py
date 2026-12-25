@@ -122,12 +122,19 @@ async def test_missed_reminder_surfaces_in_inbox_brief_and_ledger(
     )
     assert issued.status_code == 201, issued.text
     token = issued.json()["token"]
+    # B14: bare moment=wake is the compact speakable shape, missed first;
+    # the headline prose lives in explicit mode=full.
     brief = (await async_client.get(
         "/api/v1/clients/brief?moment=wake", headers={"Authorization": f"Bearer {token}"},
     )).json()
+    assert brief["mode"] == "compact"
     assert brief["missed_reminders"], brief
     assert brief["missed_reminders"][0]["title"] == "Chemistry lab report"
-    assert "Missed reminder" in brief["headline"]
+    full = (await async_client.get(
+        "/api/v1/clients/brief?moment=wake&mode=full",
+        headers={"Authorization": f"Bearer {token}"},
+    )).json()
+    assert "Missed reminder" in full["headline"]
 
     ledger = (await async_client.get("/api/v1/notifications/ledger")).json()
     assert [r["state"] for r in ledger["reminders"]] == ["missed"]

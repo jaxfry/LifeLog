@@ -214,7 +214,9 @@ async def test_brief_suppression_salience_decay_and_solace_wake_with_llg_token(
     headers = {"Authorization": f"Bearer {token}"}
 
     # REST wake brief excludes muted "lemons" and 30-day-old "camping", includes fresh note & deadline!
-    brief_resp = await async_client.get("/api/v1/clients/brief?moment=wake", headers=headers)
+    # B14: moment=wake defaults to compact; headline lives in explicit full.
+    brief_resp = await async_client.get(
+        "/api/v1/clients/brief?moment=wake&mode=full", headers=headers)
     assert brief_resp.status_code == 200
     brief = brief_resp.json()
     raw_text = json.dumps(brief)

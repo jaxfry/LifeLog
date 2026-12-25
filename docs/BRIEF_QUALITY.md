@@ -6,7 +6,14 @@ worrying — and stop being reminded of things you already dismissed
 
 ## Shapes
 
-- **Full** (`GET /api/v1/clients/brief`, MCP `lifelog_context_brief`):
+- **Default (B14)**: `moment=wake`/`morning` with no `mode` returns
+  **compact** capped at 900 chars (~200 tok; overflow counted out loud) on
+  both REST and MCP — the wave-2 sim persona asked wake with no mode and
+  got a ~919-tok full brief every morning. Explicit `mode=full` always wins, and an explicit
+  `max_chars` with no mode also keeps full at that size; non-wake moments default to full.
+  Compact trimming never shortens a title below ~16 chars; below
+  that, lines yield to counted overflow (tomorrow first) instead.
+- **Full** (`GET /api/v1/clients/brief?mode=full`, MCP `mode:"full"`):
   headline, highlights, declared context, `open_commitments` (confident
   only, each with `source_ref` + `salience`), `needs_review` (flagged
   obligations with `reason`), answered questions, active threads, recent
