@@ -153,6 +153,7 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         "photo_file_id": str(photo_file_id) if photo_file_id else None,
         "photo_download_path": f"/api/v1/files/{photo_file_id}/download" if photo_file_id else None,
         "commitment_id": (item.payload or {}).get("commitment_id"),
+        "moved_deadline": None,
         "source_available": False, "confident": False, "blockers": ["source_unavailable"],
     }
     if capture is not None:
@@ -309,7 +310,162 @@ async def obligation_previews(
         if capture is not None and capture.kind not in {"photo", "scan"}:
             photo_id = None
         previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
+    # Moved-deadline surface: if this restates an open commitment, say so
+    # before accept — "moved Jan 12 -> Jan 14, updates existing" for a
+    # confident match, "possible duplicate" (never bulk-accepted) for an
+    # uncertain one. Matching is owner/area scoped in find_obligation_match.
+    from app.services.commitments import find_obligation_match
+
+    for item in targets:
+        preview = previews[item.id]
+        preview["moved_deadline"] = None
+        if not preview.get("source_available") or not preview.get("title"):
+            continue
+        match = await find_obligation_match(
+            session, owner=item.user_id, title=preview["title"],
+            area_id=item.life_area_id,
+        )
+        if match is None or str(match["record"].id) == preview.get("commitment_id"):
+            continue
+        record = match["record"]
+        from_due = (record.data or {}).get("due_date") or (
+            record.due_at.date().isoformat() if record.due_at else None)
+        to_due = preview.get("due_date") or (
+            preview["due_at"][:10] if preview.get("due_at") else None)
+        preview["moved_deadline"] = {
+            "commitment_id": str(record.id), "title": record.title,
+            "match": match["match"], "similarity": match["similarity"],
+            "from_due_date": from_due, "to_due_date": to_due,
+            "date_changed": bool(from_due and to_due and from_due != to_due),
+        }
+        if match["match"] == "confident":
+            if preview["moved_deadline"]["date_changed"]:
+                preview["flags"] = list(dict.fromkeys([*preview["flags"], "moved_deadline"]))
+        elif match["match"] == "ambiguous_exact":
+            preview["flags"] = list(dict.fromkeys([*preview["flags"], "ambiguous_match"]))
+        else:
+            preview["flags"] = list(dict.fromkeys([*preview["flags"], "possible_duplicate"]))
+            preview["blockers"] = list(dict.fromkeys(
+                [*preview["blockers"], "possible_duplicate"]))
+            preview["confident"] = False
     return previews
+
+
+async def review_source_obligation_claim(
+    session: AsyncSession, *, owner: uuid.UUID, claim: object,
+    capture_id: uuid.UUID | None = None, area_id: uuid.UUID | None = None,
+) -> ReviewItem | None:
+    """Surface one grounded third-party obligation in the Inbox.
+
+    The single trust surface for board photos, email clips, calendar
+    entries, and reported obligations quoted in the user's own notes:
+    verbatim quote, parsed date with flags, source capture link, and a
+    moved-deadline note when it restates open work. Returns None when the
+    claim is not a trackable obligation.
+    """
+    from app.services.commitments import action_policy, find_obligation_match
+    from app.services.date_phrases import (
+        describe_resolution,
+        resolve_obligation_deadline_detailed,
+    )
+
+    if await action_policy(session, owner) == "off":
+        return None
+    action = (claim.data or {}).get("proposed_action")
+    if (not action or action.get("intent") != "obligation"
+            or action.get("operation", "track") != "track"
+            or not (claim.data or {}).get("grounding_exact")):
+        return None
+    capture = None
+    resolved_capture_id = capture_id
+    if resolved_capture_id is None and (claim.data or {}).get("capture_id"):
+        try:
+            resolved_capture_id = uuid.UUID(str(claim.data["capture_id"]))
+        except ValueError:
+            resolved_capture_id = None
+    if resolved_capture_id is not None:
+        from app.models.captures import Capture
+
+        capture = await session.get(Capture, resolved_capture_id)
+        if capture is not None and capture.user_id != owner:
+            capture = None
+    if not action.get("due_expression") and capture is not None \
+            and (capture.intent or "").strip().casefold() == "calendar" \
+            and capture.text_content:
+        # A calendar entry's explicit timestamp is deterministic evidence,
+        # not a model guess: use it verbatim as the due expression so the
+        # preview/accept date resolution is exact. Routine events still
+        # need a reader-proposed obligation; this only supplies its time.
+        stamp = re.search(
+            r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?\b",
+            capture.text_content,
+        )
+        if stamp:
+            line = next((ln.strip() for ln in capture.text_content.splitlines()
+                         if stamp.group() in ln), stamp.group())
+            action = {**action, "due_expression": stamp.group(),
+                      "deadline_quote": line[:4000]}
+            claim.data = {**claim.data, "proposed_action": action}
+            session.add(claim)
+    kind = (claim.data or {}).get("observation_kind")
+    if kind not in {"commitment", "open_loop", "obligation"} and not (
+        kind == "event" and action.get("due_expression")
+    ):
+        return None
+    resolution = resolve_obligation_deadline_detailed(
+        action.get("due_expression"),
+        observed_at=datetime.fromisoformat(claim.data["observed_at"]),
+        timezone_name=claim.data.get("timezone") or "UTC",
+        evidence_quote=action.get("deadline_quote"),
+        normalized_phrase=action.get("due_expression_normalized"),
+    )
+    quote = claim.data.get("quote") or ""
+    summary = quote
+    if action.get("due_expression"):
+        summary = f"{quote}\n{describe_resolution(resolution, action['due_expression'])}"
+    payload: dict = {
+        "claim_id": str(claim.id),
+        "due_expression": action.get("due_expression"),
+        "due_date": resolution.due_date,
+        "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
+        **resolution.as_data(),
+    }
+    match = await find_obligation_match(
+        session, owner=owner, title=action["title"], area_id=area_id)
+    if match is not None:
+        record = match["record"]
+        from_due = (record.data or {}).get("due_date") or (
+            record.due_at.date().isoformat() if record.due_at else None)
+        to_due = resolution.due_date or (
+            resolution.due_at.date().isoformat() if resolution.due_at else None)
+        payload["moved_deadline"] = {
+            "commitment_id": str(record.id), "title": record.title,
+            "match": match["match"], "similarity": match["similarity"],
+            "from_due_date": from_due, "to_due_date": to_due,
+        }
+        if match["match"] == "confident" and from_due and to_due and from_due != to_due:
+            summary += (f"\nMoved deadline: {from_due} -> {to_due}. "
+                        f"Accepting updates \"{record.title}\" instead of duplicating it.")
+        elif match["match"] == "uncertain":
+            summary += (f"\nPossible duplicate of \"{record.title}\""
+                        f"{f' (due {from_due})' if from_due else ''}. "
+                        "Accepting tracks it separately; nothing is auto-merged.")
+    item = await upsert_review_item(
+        session, user_id=owner, kind="source_obligation",
+        source_type="memory_claim", source_id=claim.id,
+        title=(f"Check the photo before tracking: {action['title']}"
+               if claim.data.get("attribution") == "local_ocr"
+               else f"Track this obligation? {action['title']}"),
+        summary=summary, consequential=True, life_area_id=area_id,
+        capture_id=resolved_capture_id, confidence=claim.conclusion_confidence,
+        payload=payload,
+        choices=[{"id": "accept", "label": "Track obligation"},
+                 {"id": "reject", "label": "Keep as memory"}],
+    )
+    from app.services.memory_dependencies import depend
+
+    await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+    return item
 
 
 async def bulk_accept_confident(

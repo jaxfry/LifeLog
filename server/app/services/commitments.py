@@ -518,6 +518,94 @@ def _apply_user_correction(
     return audit
 
 
+# --- Moved-deadline reconciliation ---------------------------------------
+# The same assignment reappearing with a new date (board re-photo, teacher
+# email) must update the existing commitment, not duplicate it. Matching
+# is deliberately conservative: a false merge silently destroys a real
+# obligation, a duplicate is visible and fixable. Uncertain matches are
+# flagged for the user and never auto-merged or bulk-accepted.
+
+_TITLE_STOPWORDS = frozenset({
+    "submit", "please", "the", "a", "an", "for", "to", "of", "due", "by",
+    "assignment", "homework", "task",
+})
+
+
+def _content_tokens(title: str) -> set[str]:
+    return {token for token in commitment_identity_tokens(title)
+            if token.isalnum() and token not in _TITLE_STOPWORDS}
+
+
+def title_similarity(left: str, right: str) -> float:
+    """Jaccard over content tokens; numbered items never look identical."""
+    a, b = _content_tokens(left), _content_tokens(right)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _numeric_tokens(title: str) -> set[str]:
+    return {token for token in _content_tokens(title) if any(ch.isdigit() for ch in token)}
+
+
+async def find_obligation_match(
+    session: AsyncSession, *, owner: uuid.UUID, title: str,
+    area_id: uuid.UUID | None = None,
+) -> dict | None:
+    """Best existing open commitment this title may restate, with grade.
+
+    Returns {record, match: confident|uncertain, similarity} or None.
+    Confident = exact normalized title, or content-token Jaccard >= 0.8
+    with >= 3 shared tokens, identical numeric tokens (problem set 7 is
+    never problem set 8), and a unique best candidate. Anything weaker
+    but plausible (>= 0.55, >= 2 shared) is uncertain. Candidates are
+    owner- and Life-Area-visibility scoped exactly like confirm.
+    """
+    from app.services.context import target_visible
+
+    candidates = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner,
+        Commitment.status.in_(["planned", "in_progress"]),
+    ))).scalars())
+    scored: list[tuple[float, Commitment]] = []
+    for row in candidates:
+        if (row.data or {}).get("source_withdrawn"):
+            continue
+        if not await target_visible(session, user_id=owner, target_type="commitment",
+                                    target_id=row.id, area_id=area_id):
+            continue
+        if commitment_identity_tokens(row.title) == commitment_identity_tokens(title):
+            scored.append((1.0, row))
+            continue
+        similarity = title_similarity(row.title, title)
+        shared = _content_tokens(row.title) & _content_tokens(title)
+        if similarity >= 0.55 and len(shared) >= 2:
+            scored.append((similarity, row))
+    if not scored:
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    exact_matches = [row for _, row in scored
+                     if commitment_identity_tokens(row.title)
+                     == commitment_identity_tokens(title)]
+    if len(exact_matches) > 1:
+        # Ambiguous identity: confirm must fail loudly (existing contract),
+        # never pick one. Preview flags it; bulk isolation reports it.
+        return {"record": exact_matches[0], "match": "ambiguous_exact",
+                "similarity": 1.0}
+    best_similarity, best = scored[0]
+    exact = commitment_identity_tokens(best.title) == commitment_identity_tokens(title)
+    shared = _content_tokens(best.title) & _content_tokens(title)
+    unique = len(scored) == 1 or scored[1][0] < best_similarity - 0.15
+    confident = unique and (
+        exact or (
+            best_similarity >= 0.8 and len(shared) >= 3
+            and _numeric_tokens(best.title) == _numeric_tokens(title)
+        )
+    )
+    return {"record": best, "match": "confident" if confident else "uncertain",
+            "similarity": round(best_similarity, 3)}
+
+
 async def confirm_source_obligation(
     session: AsyncSession, *, owner: uuid.UUID, claim_id: uuid.UUID,
     area_id: uuid.UUID | None = None, correction: dict | None = None,
@@ -582,18 +670,20 @@ async def confirm_source_obligation(
         existing = await session.get(Commitment, claim.canonical_target_id)
         if existing and existing.owner_user_id == owner:
             return await correct_existing(existing) if correction else existing
-    wanted = commitment_identity_tokens(proposal.title)
-    candidates = list((await session.execute(select(Commitment).where(
-        Commitment.owner_user_id == owner, Commitment.status.in_(["planned", "in_progress"]),
-    ))).scalars())
-    matches = [row for row in candidates if commitment_identity_tokens(row.title) == wanted
-               and await target_visible(session, user_id=owner, target_type="commitment",
-                                         target_id=row.id, area_id=area_id)]
-    if len(matches) > 1:
-        raise ValueError("Several existing obligations match; choose their identity before confirming")
-    created = not matches
-    record = matches[0] if matches else Commitment(owner_user_id=owner, title=proposal.title,
+    match = await find_obligation_match(
+        session, owner=owner, title=proposal.title, area_id=area_id)
+    if match is not None and match["match"] == "ambiguous_exact":
+        raise ValueError(
+            "Several existing obligations match; choose their identity before confirming")
+    confident_match = match if match and match["match"] == "confident" else None
+    created = confident_match is None
+    record = confident_match["record"] if confident_match else Commitment(
+        owner_user_id=owner, title=proposal.title,
         status="planned", data={"auto_activated": True, "user_confirmed": True, "source": "confirmed_source"})
+    if created and match is not None:
+        # Uncertain resemblance: keep both, visibly. False merge is worse.
+        record.data = {**record.data, "possible_duplicate_of": str(match["record"].id),
+                       "possible_duplicate_similarity": match["similarity"]}
     # A confirmation links support to independent existing work without
     # overwriting its fields — unless the user explicitly corrected a field
     # at accept time, which is their own edit and must apply.
@@ -653,6 +743,55 @@ async def confirm_source_obligation(
         await regenerate_current_plan(session, owner)
     elif correction:
         await correct_existing(record)
+    elif confident_match is not None and proposal.due_expression and (
+        record.due_at != due_at or (record.data or {}).get("due_date") != due_date
+    ):
+        # Moved deadline, confirmed by the user accepting this item: move
+        # the existing commitment. Old reminder is superseded by
+        # ensure_due_reminder, old date lands in due_history, and the move
+        # itself is audited with its source claim/capture.
+        previous_due_at, previous_not_before = record.due_at, record.not_before
+        previous_due_date = (record.data or {}).get("due_date")
+        record.due_at = due_at
+        record.data = {
+            **record.data, "due_date": due_date, "date_precision": precision,
+            **resolution.as_data(),
+            "date_needs_review": resolution.needs_review,
+            "original_due_phrase": proposal.due_expression,
+            "normalized_due_phrase": proposal.due_expression_normalized,
+            "deadline_timezone": timezone_name,
+            "deadline_observed_at": observed_at.isoformat(),
+            "user_confirmed": True,
+            "capture_ids": sorted(set((record.data or {}).get("capture_ids", []))
+                                   | ({str(claim.data["capture_id"])}
+                                      if claim.data.get("capture_id") else set())),
+            "moved_deadline": {
+                "from_due_date": previous_due_date,
+                "from_due_at": previous_due_at.isoformat() if previous_due_at else None,
+                "to_due_date": due_date,
+                "to_due_at": due_at.isoformat() if due_at else None,
+                "claim_id": str(claim.id),
+                "capture_id": claim.data.get("capture_id"),
+                "similarity": confident_match["similarity"],
+                "confirmed_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+            },
+        }
+        session.add(record)
+        await session.flush()
+        await record_schedule_change(
+            session, record, previous_due_at, previous_not_before,
+            previous_due_date=previous_due_date, observed_at=observed_at,
+        )
+        record.data = {**record.data, "user_confirmed": True}
+        session.add(record)
+        # Never copy the new source's policy onto existing work: that could
+        # widen (or narrow) its visibility. The claim link + capture_ids
+        # are the audit edge; the commitment keeps its own scoping.
+        await apply_deadline_default(session, record)
+        await ensure_due_reminder(session, record)
+        from app.services.planning import regenerate_current_plan
+
+        await regenerate_current_plan(session, owner)
     return record
 
 
@@ -1014,6 +1153,7 @@ async def matching_capture_commitments(
             cited = prior.canonical_target_id
     wanted = commitment_identity_tokens(title)
     matches = []
+    similar: list[tuple[float, Commitment]] = []
     records = (await session.execute(select(Commitment).where(
         Commitment.owner_user_id == capture.user_id,
     ).order_by(Commitment.created_at, Commitment.id))).scalars()
@@ -1030,4 +1170,19 @@ async def matching_capture_commitments(
             continue
         if wanted and commitment_identity_tokens(candidate.title) == wanted:
             matches.append(candidate)
-    return matches
+        elif candidate.status in {"planned", "in_progress"}:
+            similarity = title_similarity(candidate.title, title)
+            shared = _content_tokens(candidate.title) & _content_tokens(title)
+            if similarity >= 0.8 and len(shared) >= 3 \
+                    and _numeric_tokens(candidate.title) == _numeric_tokens(title):
+                similar.append((similarity, candidate))
+    if matches:
+        return matches
+    # Conservative restatement match (e.g. "Chemistry titration lab report"
+    # vs "Submit Chemistry titration lab report"): unique best only. A
+    # changed deadline still goes through review in the caller; this only
+    # prevents a duplicate commitment for the same assignment.
+    similar.sort(key=lambda pair: pair[0], reverse=True)
+    if similar and (len(similar) == 1 or similar[1][0] < similar[0][0] - 0.15):
+        return [similar[0][1]]
+    return []

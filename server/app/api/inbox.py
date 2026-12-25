@@ -54,6 +54,10 @@ class ObligationPreview(BaseModel):
     photo_file_id: str | None = None
     photo_download_path: str | None = None
     commitment_id: str | None = None
+    # Set when this restates an open commitment: confident = accepting
+    # updates that commitment's date (moved deadline); uncertain =
+    # possible duplicate, flagged and never bulk-accepted/auto-merged.
+    moved_deadline: dict[str, Any] | None = None
     source_available: bool = False
     confident: bool = False
     blockers: list[str] = Field(default_factory=list)
