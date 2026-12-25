@@ -2,7 +2,7 @@ from app.models.accounting import AIUsage
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.attention import AttentionPolicy, QuestionEvidence, QuestionLinkDecision
 from app.models.auth import Device, User
-from app.models.brief import BriefGrant
+from app.models.brief import BriefGrant, SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import (
     ClaimEvidence,
@@ -105,6 +105,7 @@ __all__ = [
     "SourceConnection",
     "SourceRecord",
     "SourceSecret",
+    "SuppressedTopic",
     "SystemConfig",
     "TimelineEntry",
     "UploadSession",

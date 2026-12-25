@@ -390,6 +390,23 @@ async def bulk_accept_confident(
     return {"accepted": accepted, "skipped": skipped, "failed": failed}
 
 
+async def _mark_obligation_decision(session: AsyncSession, item: ReviewItem, decision: str) -> None:
+    """Record the owner's obligation decision on the claim itself.
+
+    Rejecting used to flip only the ReviewItem; the claim kept surfacing as
+    an "active thread" in the wake brief (the club-announcement lemons bug).
+    The fact stays as memory/searchable — it just stops being unprompted.
+    """
+    if item.kind != "source_obligation":
+        return
+    from app.models.claims import MemoryClaim
+
+    claim = await session.get(MemoryClaim, item.source_id)
+    if claim is not None and claim.owner_user_id == item.user_id:
+        claim.data = {**(claim.data or {}), "obligation_decision": decision}
+        session.add(claim)
+
+
 async def decide_review_item(
     session: AsyncSession,
     item: ReviewItem,
@@ -410,6 +427,7 @@ async def decide_review_item(
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")
         item.status = "dismissed"
+        await _mark_obligation_decision(session, item, "dismissed")
         if item.kind == "entity_merge":
             item.expires_at = _now() + timedelta(days=30)
     elif item.kind in {"commitment_acceptance", "commitment_update"}:
@@ -791,10 +809,12 @@ async def decide_review_item(
                 payload["correction"] = (record.data or {}).get("user_correction") or correction
             item.payload = payload
             item.status = "accepted"
+            await _mark_obligation_decision(session, item, "accepted")
         elif decision == "reject":
             if value:
                 raise ValueError("Corrections only apply when accepting an obligation")
             item.status = "rejected"
+            await _mark_obligation_decision(session, item, "rejected")
         else:
             raise ValueError("Source obligations must be accepted or rejected")
     elif item.kind == "note_actions":
