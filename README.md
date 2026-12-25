@@ -1,13 +1,18 @@
 # LifeLog
 
-LifeLog is a private, owner-controlled **personal context vault for your whole
-life**—like Apple Health, but for your thoughts, memories, projects, schedules,
-and everyday moments. Snap a photo, speak for five seconds, or save a note and
-put your phone away. LifeLog keeps your originals safe, connects what matters
-over time, reminds you before deadlines slip, and lets any app, device, or AI
-you choose start already knowing you—under 1-tap permissions you can revoke
-anytime.
+LifeLog exists so you can **stop remembering things without worrying
+that they'll be forgotten**. Photograph the board, put your phone away.
+LifeLog keeps the original safe, reads what matters, shows you its
+reading before it tracks anything, reminds you when it matters — and
+says so plainly when a reminder can't reach your phone or a photo
+couldn't be read. Silence is the one unforgivable failure: anything
+LifeLog couldn't do becomes a visible Inbox item with a way out, never
+limbo. Apps, devices, and AIs you choose (Solace, MCP clients) can start
+already knowing what's due, under scoped, revocable grants — the vault
+and the dashboard serve that trust, not the other way round.
 
+- [The experience contract (2026-12-24)](docs/EXPERIENCE_2026-12-24.md) — the thesis, the guarantees, required config, known limits.
+- [Real-device proving run](docs/PROVING_RUN.md) — photograph a board, phone away, verify reminder + brief + source, revoke the grant.
 - [The LifeLog experience](docs/LIFELOG_EXPERIENCE.md) — product direction, examples and limits.
 - [Product model](docs/PRODUCT_MODEL.md) — how one memory serves projects, relationships, school, health, and work without silos.
 - [Connected apps & MCP](docs/LIFELOG_MCP.md) — how scoped, revocable per-app access works under the hood (including MCP for Claude, Cursor, T3 Code, and Solace).
@@ -20,7 +25,7 @@ anytime.
 ## Current shape
 
 - `server/` — FastAPI modular monolith, ARQ worker, Alembic migrations, and connector SDK.
-- `web/` — React 19 + React Router 7 dashboard for captures, Life Areas, Inbox, sources, timeline, files, and AI insights.
+- `web/` — React 19 + React Router 7 web app: Today, the Inbox trust surface, captures, Life Areas, sources, timeline, files, and AI insights.
 - `lifelog_client/` — Python collection client and ActivityWatch adapter.
 - `ios/` — native SwiftUI offline-first capture and School client.
 - `docs/` — product model, architecture, assistant constraints, extension contract, and intelligence upgrade plan.
@@ -33,7 +38,7 @@ checkpoint; its recording-first priorities do not define the current daily loop.
 
 ## Local development
 
-LifeLog requires Python 3.12, Node 20+, `uv`, and Docker for PostgreSQL/pgvector and Redis. Copy `.env.example` to `.env` and set a non-default `SECRET_KEY`.
+LifeLog requires Python 3.12, Node 20+, `uv`, and Docker for PostgreSQL/pgvector and Redis. Copy `.env.example` to `.env` and set a non-default `SECRET_KEY`. Set `VISION_MODEL` (plus a provider key such as `OPENROUTER_API_KEY`) or photos are never read — that failure is loud (Inbox item + `GET /api/v1/health/processing`), but the board-photo loop needs a vision model. See the [experience contract](docs/EXPERIENCE_2026-12-24.md#configuration-required) for required config and known limits (no APNs yet; iOS compile and Postgres migrations 041/042 unverified as of 2026-12-24).
 
 ```bash
 cd server
