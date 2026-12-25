@@ -590,6 +590,7 @@ def _numeric_tokens(title: str) -> set[str]:
 async def find_obligation_match(
     session: AsyncSession, *, owner: uuid.UUID, title: str,
     area_id: uuid.UUID | None = None,
+    source_capture_id: uuid.UUID | None = None,
 ) -> dict | None:
     """Best existing open commitment this title may restate, with grade.
 
@@ -645,15 +646,28 @@ async def find_obligation_match(
         # An untagged source must not confidently merge into work that
         # lives in a specific Life Area (cross-area false merge); the
         # user can still accept it as a separate/possible-duplicate item.
+        # But an untagged *item* whose capture is linked to the same area
+        # as the commitment is not cross-area: board rephotos carry no
+        # life_area_id on the item while capture+commitment are both
+        # School-linked, and downgrading those duplicated the commitment
+        # and fired the stale reminder (sim-final centripetal).
         from app.models.context import ContextLink
 
-        linked = (await session.execute(
-            select(ContextLink.id).where(
+        linked_areas = set((await session.execute(
+            select(ContextLink.life_area_id).where(
                 ContextLink.target_type == "commitment",
-                ContextLink.target_id == best.id).limit(1)
-        )).scalars().first()
-        if linked is not None:
-            confident = False
+                ContextLink.target_id == best.id)
+        )).scalars())
+        if linked_areas:
+            source_areas: set[uuid.UUID] = set()
+            if source_capture_id is not None:
+                source_areas = set((await session.execute(
+                    select(ContextLink.life_area_id).where(
+                        ContextLink.target_type == "capture",
+                        ContextLink.target_id == source_capture_id)
+                )).scalars())
+            if not (linked_areas & source_areas):
+                confident = False
     return {"record": best, "match": "confident" if confident else "uncertain",
             "similarity": round(best_similarity, 3)}
 
@@ -722,8 +736,13 @@ async def confirm_source_obligation(
         existing = await session.get(Commitment, claim.canonical_target_id)
         if existing and existing.owner_user_id == owner:
             return await correct_existing(existing) if correction else existing
+    try:
+        _claim_capture = uuid.UUID(str((claim.data or {}).get("capture_id")))
+    except (ValueError, TypeError):
+        _claim_capture = None
     match = await find_obligation_match(
-        session, owner=owner, title=proposal.title, area_id=area_id)
+        session, owner=owner, title=proposal.title, area_id=area_id,
+        source_capture_id=_claim_capture)
     if match is not None and match["match"] == "ambiguous_exact":
         raise ValueError(
             "Several existing obligations match; choose their identity before confirming")

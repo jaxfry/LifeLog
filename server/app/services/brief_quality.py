@@ -335,6 +335,8 @@ def render_compact(
     today: date | None = None,
     unaccepted_due: list[dict[str, Any]] | None = None,
     unaccepted_due_count: int | None = None,
+    abstention_count: int = 0,
+    adaptive: bool = False,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -348,8 +350,29 @@ def render_compact(
     restate another field (``needs_review_count``, ``unreadable_captures``);
     pending/missed counts and overflow (dict + spoken line — the only
     signal more obligations exist than are shown) are trust-critical and
-    never yield to a due line.
+    never yield to a due line. ``abstention_count`` (reader hints) is
+    reported separately and never inflates ``pending_inbox_count``.
+    With ``adaptive`` (the wake/morning default budget, not an explicit
+    caller cap), a heavy morning raises the cap toward 1600 chars so
+    every due-today line is named; overflow counting is the fallback
+    only beyond that. Exact-time deadlines today sort before date-only
+    ones, so an 23:59 deadline is never the alphabetical tail dropped.
     """
+    # Exact-deadline-today first among protected lines (stable otherwise):
+    # trimming pops from the end, so ordering decides who survives.
+    def _exact_today(entry: dict[str, Any]) -> bool:
+        return bool(entry.get("protected") and entry.get("due_at")
+                    and _entry_bucket(entry, today) == "due_today")
+
+    due = sorted(due, key=lambda e: 0 if _exact_today(e) else 1)
+    protected_today = sum(
+        1 for entry in due
+        if entry.get("protected")
+        and _entry_bucket(entry, today) in {"overdue", "due_today"}
+    )
+    effective_max = max_chars
+    if adaptive and max_chars >= 900 and protected_today > 5:
+        effective_max = min(1600, max(max_chars, 900 + 110 * (protected_today - 5)))
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -366,6 +389,7 @@ def render_compact(
             for entry in due
         ],
         "pending_inbox_count": pending_inbox_count,
+        **({"abstention_count": abstention_count} if abstention_count else {}),
     }
     # Compact overflow tracks only what a wake brief must not lose:
     # protected buckets and needs-review. Far/dateless omissions are in
@@ -433,7 +457,7 @@ def render_compact(
                 + unaccepted_total - len(unaccepted)
             )
     sync_overflow()
-    limit = max_chars - _budget_reserve(max_chars)
+    limit = effective_max - _budget_reserve(effective_max)
     while _size(brief) > limit and brief.get("needs_review"):
         brief["needs_review"].pop()
         counts["needs_review"] = counts.get("needs_review", 0) + 1
@@ -448,6 +472,15 @@ def render_compact(
         if brief["open_commitments"][-1].get("protected"):
             break
         brief["open_commitments"].pop()
+    # Tomorrow names yield before today titles shorten: a counted
+    # "+2 more due tomorrow" beats mangling every due-today name to fit
+    # tomorrow's lines in (Jan 15 sim shape).
+    while protected_today > 5 and _size(brief) > limit \
+            and brief["open_commitments"] and \
+            _entry_bucket(brief["open_commitments"][-1], today) == "due_tomorrow":
+        brief["open_commitments"].pop()
+        counts["due_tomorrow"] = counts.get("due_tomorrow", 0) + 1
+        sync_overflow()
     # Missed detail yields beyond the first entry; missed_count stays.
     while _size(brief) > limit and len(brief.get("missed_reminders", [])) > 1:
         brief["missed_reminders"].pop()
@@ -475,7 +508,8 @@ def render_compact(
     # beats seven mangled titles a clock cannot read aloud (B14). An
     # explicitly tiny budget (<700) keeps the old max-lines behaviour:
     # there the caller asked for as many protected lines as fit (B9).
-    title_floor = 16 if max_chars >= 700 else 8
+    # Heavy mornings shorten harder (12) before any due-today name drops.
+    title_floor = (12 if protected_today > 5 else 16) if effective_max >= 700 else 8
     while _size(brief) > limit and any(
         len(e["title"]) > title_floor + 1 for e in titled()
     ):
@@ -499,4 +533,4 @@ def render_compact(
         brief.pop("overflow_line", None)
     for entry in brief["open_commitments"]:
         entry.pop("protected", None)
-    return _with_budget(brief, max_chars)
+    return _with_budget(brief, effective_max)

@@ -9,15 +9,18 @@ This is the cheap safety net: when processing completes with zero
 tracked obligations/claims for a capture whose text is conservatively
 obligation-like, surface one quiet Inbox hint with manual-entry and
 dismiss choices. Ordinary notes must not nag, so the heuristic requires
-both an obligation signal and a time signal (or an explicit due/deadline
-phrase with a date-ish token). Dismissal is respected for the same text;
-tracked work resolves the hint.
+a due/deadline phrase with a date, or a task noun plus an action verb
+plus a date — a weekday next to "final" or "project" is not an
+obligation (sim-final: 23 hints in 14 days). Dismissal is respected for
+the same text; tracked work resolves the hint; hints expire after
+``ABSTENTION_TTL_DAYS`` and never inflate the headline pending count
+(the brief reports them as a separate ``abstention_count``).
 """
 
 import hashlib
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -28,8 +31,10 @@ from app.models.files import Commitment
 
 ABSTENTION_KIND = "reader_abstention"
 ABSTENTION_SOURCE_TYPE = "capture_abstention"
+ABSTENTION_TTL_DAYS = 7
 ABSTENTION_CHOICES = [
     {"id": "manual_entry", "label": "Type in what's owed"},
+    {"id": "accept", "label": "Checked — nothing to track"},
     {"id": "dismiss", "label": "Nothing to track"},
 ]
 
@@ -46,26 +51,34 @@ _DUE_PHRASE = re.compile(
     r"must be (?:in|done|submitted)|no later than)\b",
     re.IGNORECASE,
 )
-_TASK_SIGNAL = re.compile(
+_TASK_NOUN = re.compile(
     r"\b(?:homework|assignment|lab report|essay|quiz|exam|midterm|final|project|"
     r"presentation|application|form|permission slip|worksheet|problem set|"
-    r"reading response|submit|hand in|turn in|finish|complete|prepare|study for|"
-    r"remember to|don't forget|do not forget|need to|have to|must)\b",
+    r"reading response|deadline)\b",
+    re.IGNORECASE,
+)
+_ACTION_VERB = re.compile(
+    r"\b(?:submit|hand in|turn in|finish|complete|prepare|study for|"
+    r"remember to|don't forget|do not forget|need to|have to|must|"
+    r"sign|pay|register|apply|write)\b",
     re.IGNORECASE,
 )
 
 
 def obligation_like(text: str | None) -> bool:
-    """Conservative: due-phrase + date, or task signal + date.
+    """Conservative: due-phrase + date, or task noun + action + date.
 
-    "Due to the rain…" has no date-ish token; "I like chemistry" has
-    neither signal; both stay quiet.
+    "The final exam schedule for Friday is posted" (noun + weekday, no
+    action owed) and "Must be nice, see you Friday" (modal + weekday, no
+    task) stay quiet; both fired under the old noun-or-modal heuristic.
     """
     if not text or not text.strip():
         return False
     if not _DATEISH.search(text):
         return False
-    return bool(_DUE_PHRASE.search(text) or _TASK_SIGNAL.search(text))
+    if _DUE_PHRASE.search(text):
+        return True
+    return bool(_TASK_NOUN.search(text) and _ACTION_VERB.search(text))
 
 
 def _now() -> datetime:
@@ -73,21 +86,32 @@ def _now() -> datetime:
 
 
 async def _already_tracked(session: AsyncSession, capture: Capture) -> bool:
-    """Any live commitment or pending obligation card for this capture?"""
-    tracked = (await session.execute(select(Commitment.id).where(
+    """Any live commitment or surfaced obligation card for this capture?
+
+    Commitments link captures via ``data["capture_ids"]`` (a list) — the
+    old check read ``data["capture_id"]`` (singular), which commitments
+    never store, so re-reading an already-accepted capture spawned a
+    "nothing tracked" hint for tracked work (the sim's 23 items). A
+    decided obligation card also counts: the owner already saw this
+    capture's obligation and chose; do not re-nag as an abstention.
+    """
+    capture_id = str(capture.id)
+    rows = (await session.execute(select(Commitment.data).where(
         Commitment.owner_user_id == capture.user_id,
-        Commitment.status.in_(("suggested", "planned", "in_progress")),
-        Commitment.data["capture_id"].as_string() == str(capture.id),
-    ).limit(1))).scalars().first()
-    if tracked is not None:
-        return True
-    pending = (await session.execute(select(ReviewItem.id).where(
+        Commitment.status.in_(("suggested", "planned", "in_progress", "completed")),
+    ))).scalars()
+    for data in rows:
+        data = data or {}
+        linked = data.get("capture_ids") or []
+        if capture_id in [str(value) for value in linked] \
+                or str(data.get("capture_id") or "") == capture_id:
+            return True
+    surfaced = (await session.execute(select(ReviewItem.id).where(
         ReviewItem.user_id == capture.user_id,
         ReviewItem.capture_id == capture.id,
-        ReviewItem.status == "pending",
         ReviewItem.kind != ABSTENTION_KIND,
     ).limit(1))).scalars().first()
-    return pending is not None
+    return surfaced is not None
 
 
 async def maybe_surface_abstention(
@@ -127,8 +151,28 @@ async def maybe_surface_abstention(
     if not obligation_like(body):
         return None
     if await _already_tracked(session, capture):
+        # Self-clear: later processing (or an accept) tracked this capture
+        # after the hint was created; the hint must not linger.
+        if item is not None and item.status == "pending":
+            item.status = "accepted"
+            item.decided_at = _now()
+            item.updated_at = _now()
+            item.payload = {**(item.payload or {}), "resolved_by": "tracked_work"}
+            session.add(item)
+            await session.flush()
+            return item
         return None
     signature = hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
+    # Dedupe per text across captures: the same board/email saved twice
+    # is one hint, not two. A decided hint for this text also suppresses.
+    siblings = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == capture.user_id,
+        ReviewItem.kind == ABSTENTION_KIND,
+        ReviewItem.source_id != capture.id,
+    ))).scalars()
+    for sibling in siblings:
+        if (sibling.payload or {}).get("text_signature") == signature:
+            return sibling if sibling.status == "pending" else None
     if item is not None and item.status != "pending":
         if (item.payload or {}).get("text_signature") == signature:
             return item  # user already said nothing to track for this text
@@ -150,8 +194,13 @@ async def maybe_surface_abstention(
     )
     item.choices = list(ABSTENTION_CHOICES)
     item.consequential = False
-    item.priority = "normal"
+    item.priority = "low"
     item.capture_id = capture.id
+    if item.expires_at is None:
+        base = item.created_at or _now()
+        item.expires_at = base + timedelta(days=ABSTENTION_TTL_DAYS)
+    if item.expires_at < _now():  # resurrected hint gets a fresh window
+        item.expires_at = _now() + timedelta(days=ABSTENTION_TTL_DAYS)
     item.payload = {
         **(item.payload or {}),
         "capture_id": str(capture.id),
@@ -163,6 +212,73 @@ async def maybe_surface_abstention(
     session.add(item)
     await session.flush()
     return item
+
+
+async def expire_stale_abstentions(
+    session: AsyncSession, user_id: uuid.UUID, *, now: datetime | None = None,
+) -> int:
+    """Auto-dismiss abstention hints older than the TTL; returns count.
+
+    A hint is a question, not an obligation: if a week passes with no
+    manual entry, the capture stays saved/searchable and the nag ends.
+    Legacy hints without ``expires_at`` age from ``created_at``.
+    """
+    moment = now or _now()
+    items = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == ABSTENTION_KIND,
+        ReviewItem.status == "pending",
+    ))).scalars()
+    expired = 0
+    for item in items:
+        deadline = item.expires_at or (
+            (item.created_at or moment) + timedelta(days=ABSTENTION_TTL_DAYS))
+        if deadline <= moment:
+            item.status = "dismissed"
+            item.decided_at = moment
+            item.updated_at = moment
+            item.payload = {**(item.payload or {}), "resolved_by": "expired"}
+            session.add(item)
+            expired += 1
+    if expired:
+        await session.flush()
+    return expired
+
+
+# Kinds a bulk-dismiss may touch: non-consequential hints only. Real
+# obligations (source_obligation, note_actions, ...) are never bulk-eaten.
+BULK_DISMISSABLE_KINDS = frozenset({ABSTENTION_KIND, "processing_quality"})
+
+
+async def bulk_dismiss_hints(
+    session: AsyncSession, *, user_id: uuid.UUID,
+    kind: str | None = None, item_ids: list[uuid.UUID] | None = None,
+    limit: int = 500,
+) -> dict:
+    """Dismiss pending hints of one dismissable kind (or explicit ids)."""
+    statement = select(ReviewItem).where(
+        ReviewItem.user_id == user_id, ReviewItem.status == "pending",
+    )
+    if item_ids is not None:
+        statement = statement.where(ReviewItem.id.in_(item_ids))
+    else:
+        statement = statement.where(
+            ReviewItem.kind == (kind or ABSTENTION_KIND)).limit(limit)
+    dismissed: list[str] = []
+    skipped: list[dict] = []
+    for item in (await session.execute(statement)).scalars():
+        if item.kind not in BULK_DISMISSABLE_KINDS:
+            skipped.append({"item_id": str(item.id), "reasons": ["not_bulk_dismissable"]})
+            continue
+        item.status = "dismissed"
+        item.decided_at = _now()
+        item.updated_at = _now()
+        item.payload = {**(item.payload or {}), "resolved_by": "bulk_dismiss"}
+        session.add(item)
+        dismissed.append(str(item.id))
+    await session.flush()
+    return {"dismissed": dismissed, "dismissed_count": len(dismissed),
+            "skipped": skipped}
 
 
 async def resolve_abstention(session: AsyncSession, capture_id: uuid.UUID) -> bool:
