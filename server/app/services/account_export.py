@@ -8,6 +8,7 @@ large media vaults never OOM the API worker):
 - memories.json (derived interpretations, kept separate from raw originals)
 - about_me.json (structured owner declarations; LIFE.md is the rendering)
 - suppressions.json (owner "stop mentioning X" rules; restored on import)
+- open_loops.json (follow-up loops incl. dropped-loop tombstones + drafts)
 - review_items.json (pending Inbox decisions; unaccepted obligations
   must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
@@ -41,6 +42,7 @@ from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
+from app.models.open_loops import OpenLoop
 from app.models.planning import WorkBreakdownItem
 from app.services.assistant_context import render_life_markdown
 
@@ -146,6 +148,7 @@ def _write_export_zip_sync(
     links_payload: list[dict],
     policies_payload: list[dict],
     review_items_payload: list[dict],
+    open_loops_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -220,6 +223,7 @@ def _write_export_zip_sync(
         write_json(archive, "context_links.json", links_payload)
         write_json(archive, "memory_policies.json", policies_payload)
         write_json(archive, "review_items.json", review_items_payload)
+        write_json(archive, "open_loops.json", open_loops_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -238,6 +242,7 @@ def _write_export_zip_sync(
                 "context_links": len(links_payload),
                 "memory_policies": len(policies_payload),
                 "pending_review_items": len(review_items_payload),
+                "open_loops": len(open_loops_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -373,6 +378,47 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             )
         ).scalars()
     )
+    open_loop_rows = list(
+        (
+            await session.execute(
+                select(OpenLoop)
+                .where(OpenLoop.owner_user_id == user.id)
+                .order_by(col(OpenLoop.created_at))
+            )
+        ).scalars()
+    )
+    open_loops_payload = [
+        {
+            "id": str(loop.id),
+            "kind": loop.kind,
+            "state": loop.state,
+            "origin": loop.origin,
+            "dedupe_key": loop.dedupe_key,
+            "counterparty_key": loop.counterparty_key,
+            "counterparty_label": loop.counterparty_label,
+            "title": loop.title,
+            "evidence": loop.evidence,
+            "topic_tokens": loop.topic_tokens,
+            "confidence": loop.confidence,
+            "opened_at": loop.opened_at.isoformat(),
+            "due_at": loop.due_at.isoformat() if loop.due_at else None,
+            "cadence_baseline_hours": loop.cadence_baseline_hours,
+            "why_now": loop.why_now,
+            "closure_state": loop.closure_state,
+            "closure_evidence": loop.closure_evidence,
+            "closed_at": loop.closed_at.isoformat() if loop.closed_at else None,
+            "resolution_label": loop.resolution_label,
+            "snoozed_until": loop.snoozed_until.isoformat() if loop.snoozed_until else None,
+            "snooze_count": loop.snooze_count,
+            "surface_history": loop.surface_history,
+            "draft_text": loop.draft_text,
+            "draft_state": loop.draft_state,
+            "data": loop.data,
+            "created_at": loop.created_at.isoformat(),
+            "updated_at": loop.updated_at.isoformat(),
+        }
+        for loop in open_loop_rows
+    ]
     breakdown_rows = list(
         (
             await session.execute(
@@ -720,6 +766,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             links_payload=links_payload,
             policies_payload=policies_payload,
             review_items_payload=review_items_payload,
+            open_loops_payload=open_loops_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

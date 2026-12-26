@@ -34,6 +34,7 @@ from app.models.intelligence import (
     MemorySummary,
 )
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
+from app.models.open_loops import OpenLoop
 from app.models.ownership import AgentAuditEvent
 from app.models.planning import (
     AvailabilityWindow,
@@ -89,6 +90,7 @@ __all__ = [
     "MemoryReading",
     "MemorySummary",
     "Notification",
+    "OpenLoop",
     "PlanBlock",
     "PlannerRun",
     "PlanningProfile",
