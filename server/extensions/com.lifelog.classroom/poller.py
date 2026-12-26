@@ -172,7 +172,7 @@ async def _access_token(context: PollContext, client: httpx.AsyncClient) -> str:
         return access_token
     refresh_token = context.require_secret("refresh_token")
     client_secret = context.require_secret("client_secret")
-    client_id = str(context.config.get("client_id") or context.secrets.get("client_id") or "")
+    client_id = str(context.config.get("oauth_client_id") or context.config.get("client_id") or context.secrets.get("client_id") or "")
     if not client_id:
         raise ValueError("Google Classroom source requires config.client_id")
     response = await client.post(

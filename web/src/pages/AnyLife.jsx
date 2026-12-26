@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import {
   anylifeAPI, capturesAPI, openLoopsAPI, personalDayAPI,
 } from '../services/api';
+import { confidenceWord } from '../utils/confidenceWords';
 
 // Any-life surface (cycle 4 impl V). The machinery — personal day,
 // commitment shapes, attribution, open loops, voice ratification —
@@ -132,8 +133,8 @@ function PersonalDaySection({ data, invalidate, labels }) {
         I think your day starts around <strong>{proposal.boundary_time}</strong>
         {proposal.sleep_start && proposal.sleep_end
           ? <> and you sleep roughly {proposal.sleep_start}–{proposal.sleep_end}</> : null}
-        {proposal.confidence != null
-          ? <> (confidence {Math.round(proposal.confidence * 100)}%)</> : null}.
+        {confidenceWord(proposal.confidence)
+          ? <> ({confidenceWord(proposal.confidence)})</> : null}.
       </p>
       {proposal.evidence && <p className="text-xs text-teal-900">
         Evidence: {Array.isArray(proposal.evidence)
@@ -234,7 +235,8 @@ function ShapesSection({ data, invalidate, labels, language }) {
             <p className="text-sm text-stone-700">{proposalLine(proposal, language)}</p>
             <p className="text-xs text-stone-600">
               From your capture: “{proposal.evidence}”
-              {' '}· confidence {Math.round(proposal.confidence * 100)}%
+              {confidenceWord(proposal.confidence)
+                ? ` · ${confidenceWord(proposal.confidence)}` : ''}
             </p>
             <button type="button" className="btn-primary" disabled={accept.isPending}
               onClick={() => accept.mutate(proposal)}>
@@ -351,8 +353,8 @@ function AttributionSection({ queue, invalidate, labels }) {
             <p className="text-xs text-stone-500">
               Currently: from {item.actor_label || item.actor_kind},
               about {item.subject_label || item.subject_kind}
-              {item.attribution_confidence != null
-                ? ` · ${Math.round(item.attribution_confidence * 100)}% sure` : ''}
+              {confidenceWord(item.attribution_confidence)
+                ? ` · ${confidenceWord(item.attribution_confidence)}` : ''}
               {' '}· <Link className="underline" to={`/captures/${item.capture_id}`}>
                 open capture</Link>
             </p>
@@ -430,6 +432,11 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
         <p className="text-xs text-stone-600">
           Not built yet: {walls.not_built.join('; ')}. Derived claims and
           threads fail closed behind a wall rather than crossing it.</p>
+        <p className="text-xs text-stone-600">
+          Add a person, record their permission, scope an app to them, or
+          end a partition under{' '}
+          <Link className="underline" to="/settings?tab=clients">
+            Connected Apps</Link>.</p>
       </div>
     </section>
   </>;
@@ -448,19 +455,19 @@ function ReminderTimingSection({ data, labels, language }) {
             ? <>D’après vos habitudes ({learned.sample_count} signaux), les
               rappels arrivent {learned.lead_days > 0
                 ? `${learned.lead_days} jour(s) avant, ` : 'le jour même, '}
-              vers {learned.local_time}. Choisissez un préréglage pour
-              remplacer cet apprentissage.</>
+              vers {learned.local_time}. Touchez « Trop tôt » ou
+              « Trop tard » sur un rappel et cela s’ajuste.</>
             : <>From your habits ({learned.sample_count} signals), reminders
               land {learned.lead_days > 0
                 ? `${learned.lead_days} day(s) before, ` : 'the same day, '}
-              around {learned.local_time}. Choosing a preset overrides
-              this learning.</>}
+              around {learned.local_time}. Tap “Too early” or “Too late”
+              on a reminder and this adapts.</>}
         </p>
       : <p className="text-sm text-stone-700">
           {data.preset_chosen
             ? (fr
-              ? `Préréglage choisi : ${data.preset}. L’apprentissage ne le remplace jamais.`
-              : `Chosen preset: ${data.preset}. Learning never overrides it.`)
+              ? 'Vous avez choisi un horaire fixe; l’apprentissage ne le remplace jamais. Vous pouvez le lui rendre dans Réglages.'
+              : 'You chose a fixed timing earlier, so learning never overrides it. You can hand it back to learning in Settings.')
             : (fr
               ? 'Pas encore assez d’habitudes observées; les rappels suivent le matin même, vers 09:00.'
               : 'Not enough observed habit yet; reminders use the standard morning-of, around 09:00.')}

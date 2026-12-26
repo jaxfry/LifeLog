@@ -1,15 +1,15 @@
-import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, KeyRound, Plus, Shield, Trash2 } from 'lucide-react';
-import { clientGrantsAPI, lifeAreasAPI } from '../services/api';
+import { clientGrantsAPI, lifeAreasAPI, subjectsAPI } from '../services/api';
+import SubjectsPanel from './SubjectsPanel';
 import { formatDate } from '../utils/dateUtils';
 
 const PERMISSION_OPTIONS = [
   {
     id: 'read',
     label: 'See what I share',
-    detail: 'Read memories, upcoming deadlines, and your life map within your chosen areas.',
+    detail: 'Read memories, upcoming deadlines, and your life map within the scope you choose below.',
   },
   {
     id: 'capture',
@@ -38,8 +38,12 @@ const PERMISSION_BADGES = {
 export default function ConnectedClientsTab() {
   const queryClient = useQueryClient();
   const [name, setName] = useState('');
-  const [scopeAll, setScopeAll] = useState(false);
+  // Proposed scope, not a blank form: just me, read-only (below),
+  // expiring. Widening to a person, an area, or everyone is a choice
+  // the owner makes against that proposal (REAUDIT-c7 item 20).
+  const [scopeMode, setScopeMode] = useState('self');
   const [selectedAreas, setSelectedAreas] = useState([]);
+  const [selectedSubjects, setSelectedSubjects] = useState([]);
   const [capabilities, setCapabilities] = useState(['read']);
   const [expiresInDays, setExpiresInDays] = useState('30');
   const [stepUpPassword, setStepUpPassword] = useState('');
@@ -53,6 +57,10 @@ export default function ConnectedClientsTab() {
   const areasQuery = useQuery({
     queryKey: ['life-areas'],
     queryFn: lifeAreasAPI.list,
+  });
+  const subjectsQuery = useQuery({
+    queryKey: ['subjects'],
+    queryFn: subjectsAPI.list,
   });
 
   const createGrant = useMutation({
@@ -74,13 +82,16 @@ export default function ConnectedClientsTab() {
 
   const areas = areasQuery.data || [];
   const areaNames = Object.fromEntries(areas.map((a) => [a.id, a.name]));
+  const subjects = (subjectsQuery.data || []).filter((s) => s.kind !== 'self');
+  const openSubjects = subjects.filter(
+    (s) => s.consent_status === 'granted' && !s.ended_at);
+  const subjectNames = Object.fromEntries(
+    subjects.map((s) => [s.id, s.display_name]));
   const grants = grantsQuery.data || [];
-
-  useEffect(() => {
-    if (areasQuery.isSuccess && areas.length === 0) {
-      setScopeAll(true);
-    }
-  }, [areasQuery.isSuccess, areas.length]);
+  const needsStepUp = scopeMode === 'self' || scopeMode === 'whole';
+  const scopeReady = scopeMode === 'subjects'
+    ? selectedSubjects.length > 0
+    : scopeMode === 'areas' ? selectedAreas.length > 0 : true;
 
   const toggleItem = (list, setter, value) => {
     setter(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
@@ -111,18 +122,23 @@ export default function ConnectedClientsTab() {
 
   const handleSubmit = (event) => {
     event.preventDefault();
-    if (!name.trim()) return;
-    if (!scopeAll && selectedAreas.length === 0) return;
-    if (capabilities.length === 0) return;
-    if (scopeAll && !stepUpPassword) return;
+    if (!name.trim() || capabilities.length === 0 || !scopeReady) return;
+    if (needsStepUp && !stepUpPassword) return;
+    // Subject scope is the wall; areas are only a lens inside your own
+    // records. A person-scoped grant needs no Life Area at all.
+    const scope = {
+      self: { scope_all_areas: true, area_ids: [], subject_ids: [], scope_all_subjects: false },
+      subjects: { scope_all_areas: false, area_ids: [], subject_ids: selectedSubjects, scope_all_subjects: false },
+      areas: { scope_all_areas: false, area_ids: selectedAreas, subject_ids: [], scope_all_subjects: false },
+      whole: { scope_all_areas: true, area_ids: [], subject_ids: [], scope_all_subjects: true },
+    }[scopeMode];
     createGrant.mutate({
       name: name.trim(),
       client_type: 'mcp',
-      scope_all_areas: scopeAll,
-      area_ids: scopeAll ? [] : selectedAreas,
+      ...scope,
       capabilities,
       expires_in_days: Number(expiresInDays),
-      ...(scopeAll ? { stepUpPassword } : {}),
+      ...(needsStepUp ? { stepUpPassword } : {}),
     });
   };
 
@@ -175,6 +191,8 @@ export default function ConnectedClientsTab() {
           Claude, or Cursor. Revoke access anytime and they immediately lose access while your memories stay yours.
         </p>
       </div>
+
+      <SubjectsPanel />
 
       {issued && (
         <div className="rounded-2xl border border-teal-200 bg-teal-50/70 p-5 space-y-4">
@@ -283,45 +301,74 @@ export default function ConnectedClientsTab() {
           </div>
         </div>
 
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-stone-700">What it can see</p>
-          <label className="flex items-center gap-2 text-sm text-stone-800 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={scopeAll}
-              onChange={(e) => setScopeAll(e.target.checked)}
-            />
-            Whole life (anything marked private stays hidden)
-          </label>
-          {!scopeAll && (
+        <fieldset className="space-y-2">
+          <legend className="text-xs font-medium text-stone-700">What it can see</legend>
+          <p className="text-[11px] text-stone-500">
+            Proposed: just you, read-only, expiring. Widen it only if this
+            app genuinely needs more.
+          </p>
+          {[
+            { id: 'self', label: 'Just me', detail: 'Your own records. Other people’s walled-off records stay hidden.' },
+            { id: 'subjects', label: 'One person I keep records for', detail: 'Only that person’s partition — not yours, not anyone else’s. No folder or Life Area needed.' },
+            { id: 'areas', label: 'Part of my life', detail: 'Only the areas you pick, and only your own records inside them.' },
+            { id: 'whole', label: 'Everyone and everything', detail: 'Your records and every person’s partition. Anything marked private still stays hidden.' },
+          ].map((option) => (
+            <label key={option.id} className={`flex gap-2 rounded-xl border p-3 cursor-pointer text-xs ${
+              scopeMode === option.id
+                ? 'border-teal-600 bg-white text-stone-900'
+                : 'border-stone-200 bg-white/60 text-stone-600'}`}>
+              <input type="radio" name="grant-scope" value={option.id}
+                checked={scopeMode === option.id}
+                onChange={() => setScopeMode(option.id)} />
+              <span>
+                <span className="font-medium">{option.label}</span>
+                <span className="block text-[11px] text-stone-500 mt-0.5">{option.detail}</span>
+              </span>
+            </label>
+          ))}
+          {scopeMode === 'subjects' && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {openSubjects.length === 0 ? (
+                <p className="text-xs text-stone-600">
+                  Nobody is open for sharing yet. Add a person above and
+                  record their permission first — an app can never be
+                  scoped to someone whose permission is not recorded.
+                </p>
+              ) : openSubjects.map((subject) => (
+                <label key={subject.id} className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs cursor-pointer ${
+                  selectedSubjects.includes(subject.id)
+                    ? 'border-teal-600 bg-teal-50 text-teal-900 font-medium'
+                    : 'border-stone-300 bg-white text-stone-700'}`}>
+                  <input type="checkbox"
+                    checked={selectedSubjects.includes(subject.id)}
+                    onChange={() => toggleItem(selectedSubjects, setSelectedSubjects, subject.id)} />
+                  {subject.display_name}
+                </label>
+              ))}
+            </div>
+          )}
+          {scopeMode === 'areas' && (
             <div className="flex flex-wrap gap-2 pt-1">
               {areas.length === 0 ? (
                 <p className="text-xs text-stone-600">
-                  No Life Areas yet — leave “Whole life” checked above, or{' '}
-                  <Link to="/life-areas" className="text-teal-800 underline">create a Life Area</Link> to share just one part of your life.
+                  No areas have formed yet, so there is nothing to pick.
+                  “Just me” above covers your own records; areas appear on
+                  their own as LifeLog learns the shape of your life.
                 </p>
-              ) : (
-                areas.map((area) => (
-                  <label
-                    key={area.id}
-                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs cursor-pointer ${
-                      selectedAreas.includes(area.id)
-                        ? 'border-teal-600 bg-teal-50 text-teal-900 font-medium'
-                        : 'border-stone-300 bg-white text-stone-700'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedAreas.includes(area.id)}
-                      onChange={() => toggleItem(selectedAreas, setSelectedAreas, area.id)}
-                    />
-                    {area.name}
-                  </label>
-                ))
-              )}
+              ) : areas.map((area) => (
+                <label key={area.id} className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs cursor-pointer ${
+                  selectedAreas.includes(area.id)
+                    ? 'border-teal-600 bg-teal-50 text-teal-900 font-medium'
+                    : 'border-stone-300 bg-white text-stone-700'}`}>
+                  <input type="checkbox"
+                    checked={selectedAreas.includes(area.id)}
+                    onChange={() => toggleItem(selectedAreas, setSelectedAreas, area.id)} />
+                  {area.name}
+                </label>
+              ))}
             </div>
           )}
-        </div>
+        </fieldset>
 
         <div className="space-y-2">
           <p className="text-xs font-medium text-stone-700">Permissions</p>
@@ -349,10 +396,10 @@ export default function ConnectedClientsTab() {
           </div>
         </div>
 
-        {scopeAll && (
+        {needsStepUp && (
           <div>
             <label className="block text-xs font-medium text-stone-700 mb-1" htmlFor="mcp-step-up-password">
-              Confirm your password for whole-life access
+              Confirm your password for {scopeMode === 'whole' ? 'everyone-and-everything' : 'whole-life'} access
             </label>
             <input
               id="mcp-step-up-password"
@@ -363,7 +410,7 @@ export default function ConnectedClientsTab() {
               className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
             />
             <p className="text-[11px] text-stone-500 mt-1">
-              Whole-life access is powerful, so LifeLog asks for your password again. Access always expires within 90 days.
+              This scope reaches across your whole life, so LifeLog asks for your password again. Access always expires within 90 days.
             </p>
           </div>
         )}
@@ -380,8 +427,8 @@ export default function ConnectedClientsTab() {
             createGrant.isPending ||
             !name.trim() ||
             capabilities.length === 0 ||
-            (!scopeAll && selectedAreas.length === 0) ||
-            (scopeAll && !stepUpPassword)
+            !scopeReady ||
+            (needsStepUp && !stepUpPassword)
           }
           className="inline-flex items-center gap-2 rounded-xl bg-teal-800 px-4 py-2 text-sm font-medium text-white hover:bg-teal-900 disabled:opacity-50"
         >
@@ -422,9 +469,13 @@ export default function ConnectedClientsTab() {
                   </div>
                   <div className="flex flex-wrap gap-1.5 text-xs">
                     <span className="rounded-full bg-teal-50 text-teal-900 px-2.5 py-0.5">
-                      {grant.scope_all_areas
-                        ? 'Whole life'
-                        : (grant.area_ids || []).map((id) => areaNames[id] || 'Scoped area').join(', ')}
+                      {grant.scope_all_subjects
+                        ? 'Everyone and everything'
+                        : (grant.subject_ids || []).length > 0
+                          ? `Only: ${(grant.subject_ids || []).map((id) => subjectNames[id] || 'one person').join(', ')}`
+                          : grant.scope_all_areas
+                            ? 'Just me'
+                            : (grant.area_ids || []).map((id) => areaNames[id] || 'Scoped area').join(', ')}
                     </span>
                     {(grant.capabilities || []).map((cap) => (
                       <span key={cap} className="rounded-full bg-stone-100 text-stone-700 px-2.5 py-0.5">

@@ -151,6 +151,36 @@ def _apply_schedule(request: Request, connection: SourceConnection) -> None:
         )
 
 
+async def _ensure_schedule(
+    session: AsyncSession, request: Request, connection: SourceConnection,
+) -> None:
+    """A connected source polls on its adapter's cadence by default.
+
+    Connections created before the manifest cadence was honoured (or
+    through the old secrets-and-cron form with the field left blank)
+    have no schedule; completing OAuth is the moment to give them the
+    adapter's own, never a cron string the owner had to invent.
+    Caller commits.
+    """
+    if connection.schedule_cron:
+        _apply_schedule(request, connection)
+        return
+    extension = await session.get(Extension, connection.extension_id)
+    cadence = None
+    if extension is not None:
+        cadence = extension.scheduler_cron
+        if not cadence:
+            try:
+                cadence = ExtensionManifest.model_validate(
+                    extension.config).poll_cadence_hint
+            except ValueError:
+                cadence = None
+    if cadence:
+        connection.schedule_cron = cadence
+        session.add(connection)
+    _apply_schedule(request, connection)
+
+
 @router.post("/sources", response_model=SourceConnectionResponse, status_code=status.HTTP_201_CREATED)
 async def create_source_connection(
     body: SourceConnectionCreate,
@@ -173,7 +203,9 @@ async def create_source_connection(
         extension_id=body.extension_id,
         name=body.name,
         config=body.config,
-        schedule_cron=body.schedule_cron or extension.scheduler_cron,
+        schedule_cron=(
+            body.schedule_cron or extension.scheduler_cron
+            or manifest.poll_cadence_hint),
     )
     session.add(connection)
     await session.flush()
@@ -455,6 +487,7 @@ async def complete_source_oauth(
         # so a code/state pair can never be replayed.
         await session.commit()
         raise _oauth_http_error(exc) from exc
+    await _ensure_schedule(session, request, connection)
     await session.commit()
     return result
 
@@ -555,6 +588,7 @@ async def browser_source_oauth_callback(
             ok=False, heading="Connection not completed",
             message=f"{exc} Start connecting again from LifeLog.",
             status_code=429 if isinstance(exc, ConnectorRateLimited) else 400)
+    await _ensure_schedule(session, request, connection)
     await session.commit()
     provider = str(result.get("provider") or "source").replace("_", " ")
     return _oauth_callback_page(

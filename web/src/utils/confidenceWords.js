@@ -8,3 +8,13 @@ export function confidenceWords(value) {
   if (confidence >= 0.6) return 'I think this is right, but it is worth a check';
   return "I'm not sure about this reading";
 }
+
+// Short inline form for "· fairly sure" next to a reading. Same bands,
+// same rule: words, never a percentage.
+export function confidenceWord(value) {
+  if (value == null || Number.isNaN(Number(value))) return null;
+  const confidence = Number(value);
+  if (confidence >= 0.85) return 'fairly sure';
+  if (confidence >= 0.6) return 'worth a check';
+  return 'not sure';
+}

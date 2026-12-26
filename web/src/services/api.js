@@ -290,6 +290,52 @@ export const sourcesAPI = {
   update: async (id, changes) => (await api.patch(`/sources/${id}`, changes)).data,
   sync: async (id) => (await api.post(`/sources/${id}/sync`)).data,
   disconnect: async (id) => api.delete(`/sources/${id}`),
+  // OAuth broker (megaloop Q/AA): the browser is sent to the provider
+  // and returns to the API's GET callback, which stores tokens as
+  // secrets. No token, secret, or cron is ever typed into the web UI
+  // on the normal path.
+  oauthStart: async (id) => {
+    const base = new URL(api.defaults.baseURL, window.location.origin);
+    const redirectUri = new URL(
+      `${base.pathname.replace(/\/$/, '')}/sources/${id}/oauth/callback`,
+      base.origin,
+    ).toString();
+    return (await api.post(`/sources/${id}/oauth/start`, {
+      redirect_uri: redirectUri,
+    })).data;
+  },
+  oauthStatus: async (id) => (await api.get(`/sources/${id}/oauth/status`)).data,
+  oauthRevoke: async (id) => (await api.post(`/sources/${id}/oauth/revoke`)).data,
+  // Bring-your-own OAuth client only (self-hosted Gmail/Spotify):
+  // the id is public config, the secret goes to the secrets endpoint.
+  setSecret: async (id, key, value) => {
+    await api.put(`/sources/${id}/secrets/${key}`, { value });
+  },
+};
+
+// Subject partitions (megaloop Y): people/clients whose records are
+// walled off from the owner's own. Consent is recorded, never assumed.
+export const subjectsAPI = {
+  list: async () => (await api.get('/subjects')).data,
+  create: async (subject) => (await api.post('/subjects', subject)).data,
+  recordConsent: async (id, basis, note = null) => (
+    await api.post(`/subjects/${id}/consent`, { basis, note })
+  ).data,
+  revokeConsent: async (id) => (await api.post(`/subjects/${id}/revoke-consent`)).data,
+  end: async (id, reason = null) => (
+    await api.post(`/subjects/${id}/end`, { reason })
+  ).data,
+  exportZip: async (id, stepUpPassword) => (await api.get(
+    `/subjects/${id}/export`,
+    {
+      responseType: 'blob',
+      headers: { 'X-LifeLog-Step-Up-Password': stepUpPassword },
+    },
+  )).data,
+  erase: async (id, stepUpPassword) => (await api.delete(
+    `/subjects/${id}/partition`,
+    { headers: { 'X-LifeLog-Step-Up-Password': stepUpPassword } },
+  )).data,
 };
 
 export const lifeAreasAPI = {
@@ -487,6 +533,11 @@ export const personalAPI = {
   progress: async (id, value) => (await api.post(`/commitments/${id}/progress`, value)).data,
   outcome: async (id, state) => (await api.post(`/commitments/${id}/outcome`, { state })).data,
   setReminder: async (id, payload) => (await api.patch(`/commitments/${id}/reminder`, payload)).data,
+  // One tap on the reminder itself: too early / too late / never.
+  // The server moves this reminder one step and learns from the tap.
+  reminderFeedback: async (id, label) => (
+    await api.post(`/commitments/${id}/reminder-feedback`, { label })
+  ).data,
   reminderDefault: async () => (await api.get('/commitments/reminder-default')).data,
   saveReminderDefault: async (preset) => (await api.put('/commitments/reminder-default', {
     preset, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,

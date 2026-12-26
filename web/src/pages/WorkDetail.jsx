@@ -28,6 +28,10 @@ export default function WorkDetail() {
     mutationFn: (payload) => personalAPI.setReminder(id, { ...payload, deadline_timezone: detail.data?.data?.deadline_timezone || Intl.DateTimeFormat().resolvedOptions().timeZone }),
     onSuccess: invalidate,
   });
+  const feedback = useMutation({
+    mutationFn: (label) => personalAPI.reminderFeedback(id, label),
+    onSuccess: invalidate,
+  });
   const addStep = useMutation({
     mutationFn: (title) => personalAPI.addBreakdown(id, { title }),
     onSuccess: () => { setNewStep(''); invalidate(); },
@@ -56,31 +60,47 @@ export default function WorkDetail() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-semibold text-stone-900">Reminder</h2>
         {current?.reminder_at ?
-          <span className="text-sm text-teal-800">{formatDate(current.reminder_at, 'MMM d, yyyy · p')}{current.reminder_default === 'instructions' ? ' · From what you told LifeLog' : current.reminder_default ? ' · From your settings' : ''}</span>
+          <span className="text-sm text-teal-800">{formatDate(current.reminder_at, 'MMM d, yyyy · p')}{current.reminder_default === 'learned' ? ' · Timed from your habits' : current.reminder_default === 'instructions' ? ' · From what you told LifeLog' : current.reminder_default ? ' · Your chosen timing' : ''}</span>
           : current?.reminder_disabled ? <span className="text-sm text-stone-500">Off</span>
           : current ? <span className="text-sm text-stone-500">No upcoming reminder</span> : null}
       </div>
       {current?.reminder_message && current.reminder_state !== 'none' &&
         <p role="status" className={`text-sm ${['awaiting_phone_sync', 'missed'].includes(current.reminder_state) ? 'text-amber-800' : 'text-stone-600'}`}>{current.reminder_message}</p>}
+      {/* Correct the reminder where it lives, not in a settings maze:
+          one tap moves this reminder and teaches the learned timing. */}
       <div className="flex flex-wrap gap-2">
         {[
-          { label: 'Day before (9 AM)', payload: { reminder_phrase: 'the day before' } },
-          { label: 'Evening before (7 PM)', payload: { reminder_phrase: 'evening before' } },
-          { label: 'Morning of (9 AM)', payload: { reminder_phrase: 'morning of' } },
-          ...(record.due_at ? [{ label: '2 hours before', payload: { reminder_phrase: '2 hours before' } }] : []),
-          { label: 'Off', payload: { clear: true } },
+          { label: 'Too early', value: 'too_early' },
+          { label: 'Too late', value: 'too_late' },
+          { label: 'Never for this', value: 'never' },
         ].map((opt) => (
-          <button
-            key={opt.label}
-            type="button"
-            disabled={reminder.isPending}
-            onClick={() => reminder.mutate(opt.payload)}
-            className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:border-teal-600 hover:text-teal-900 disabled:opacity-50"
-          >
+          <button key={opt.value} type="button" disabled={feedback.isPending}
+            onClick={() => feedback.mutate(opt.value)}
+            className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:border-teal-600 hover:text-teal-900 disabled:opacity-50">
             {opt.label}
           </button>
         ))}
       </div>
+      {feedback.isSuccess && <p role="status" className="text-xs text-teal-800">{feedback.data?.cleared ? 'No reminder for this. LifeLog will not learn silence from that — it only applies here.' : feedback.data?.scheduled_for ? `Moved to ${formatDate(feedback.data.scheduled_for, 'MMM d, yyyy · p')}. Future reminders will lean that way too.` : 'Noted.'}</p>}
+      {feedback.isError && <p role="alert" className="text-xs text-rose-700">Could not adjust that reminder.</p>}
+      <details>
+        <summary className="cursor-pointer text-xs text-stone-500 hover:text-stone-800">Set an exact time instead</summary>
+        <div className="flex flex-wrap gap-2 mt-2">
+          {[
+            { label: 'Day before (9 AM)', payload: { reminder_phrase: 'the day before' } },
+            { label: 'Evening before (7 PM)', payload: { reminder_phrase: 'evening before' } },
+            { label: 'Morning of (9 AM)', payload: { reminder_phrase: 'morning of' } },
+            ...(record.due_at ? [{ label: '2 hours before', payload: { reminder_phrase: '2 hours before' } }] : []),
+            { label: 'Off', payload: { clear: true } },
+          ].map((opt) => (
+            <button key={opt.label} type="button" disabled={reminder.isPending}
+              onClick={() => reminder.mutate(opt.payload)}
+              className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:border-teal-600 hover:text-teal-900 disabled:opacity-50">
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </details>
       {reminder.isSuccess && <p role="status" className="text-xs text-teal-800">{reminder.data?.cleared ? 'Pending reminder cleared.' : reminder.data?.scheduled_for ? `Reminder scheduled for ${formatDate(reminder.data.scheduled_for, 'MMM d, yyyy · p')}.` : 'Reminder preference saved. It will activate once this task is confirmed.'}</p>}
       {reminder.isError && <p role="alert" className="text-xs text-rose-700">Could not update reminder timing.</p>}
     </section>}

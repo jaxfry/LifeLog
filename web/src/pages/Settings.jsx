@@ -89,7 +89,7 @@ const Settings = () => {
     queryKey: ['reminder-default'], queryFn: personalAPI.reminderDefault, enabled: activeTab === 'attention',
   });
   const saveDefault = useMutation({
-    mutationFn: personalAPI.saveReminderDefault,
+    mutationFn: (preset) => personalAPI.saveReminderDefault(preset),
     onSuccess: (result) => queryClient.setQueryData(['reminder-default'], result),
   });
   const actionMutation = useMutation({ mutationFn: personalAPI.saveActionPolicy,
@@ -309,21 +309,44 @@ const Settings = () => {
               <p className="text-sm text-stone-500 mb-6">Clear tasks appear in Things to do while rough ideas stay in your memories. LifeLog never sends messages or acts externally without you.</p>
               {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this setting. Please try again.</p>}
               <div className="mb-7">
-                <label htmlFor="deadline-default" className="text-sm font-medium text-stone-700">Remind me about new deadlines</label>
-                <select id="deadline-default" className="input-field max-w-2xl mt-2 mb-2" value={reminderDefault.data?.preset || 'standard'}
-                  disabled={!reminderDefault.data || saveDefault.isPending} onChange={(event) => saveDefault.mutate(event.target.value)}>
-                  <option value="standard">Use normal timing</option>
-                  <option value="instructions">Follow matching instructions you told LifeLog</option>
-                  <option value="previous_morning">Day before at 9 AM</option>
-                  <option value="previous_evening">Evening before at 7 PM</option>
-                  <option value="same_morning">Due day at 9 AM</option>
-                </select>
-                <p className="text-sm text-stone-500">Applies to new deadlines from notes and confirmed photos in the deadline’s time zone. Normal timing keeps automatically tracked notes quiet. Existing reminders keep their settings.</p>
-                {reminderDefault.data?.preset === 'instructions' && <p className="text-sm text-teal-900 mt-3">
-                  On <Link className="underline" to="/life-map">your life map</Link>, tell LifeLog directly, like “Whenever I borrow something, remind me the day before.” LifeLog checks new dated obligations in your notes. It can miss a match. Check the reminder on the task.
-                </p>}
-                {(saveDefault.error || reminderDefault.error) && <p role="alert" className="text-sm text-rose-700">Couldn’t sync your reminder setting.</p>}
-                {saveDefault.isSuccess && <p role="status" className="text-sm text-teal-800">Saved for new deadlines.</p>}
+                <h3 className="text-sm font-medium text-stone-700">When reminders land</h3>
+                {/* No preset list, no prose instructions to maintain
+                    (REAUDIT-c7 item 9): timing is learned from how the
+                    owner actually responds, and corrected on the
+                    reminder itself (too early / too late / never). */}
+                {reminderDefault.data?.learned && reminderDefault.data?.learned_applies ? (
+                  <p className="text-sm text-stone-600 mt-2 max-w-2xl">
+                    From your habits ({reminderDefault.data.learned.sample_count} signals),
+                    reminders land {reminderDefault.data.learned.lead_days > 0
+                      ? `${reminderDefault.data.learned.lead_days} day(s) before, `
+                      : 'the same day, '}
+                    around {reminderDefault.data.learned.local_time}. If one
+                    lands wrong, tap “Too early” or “Too late” on it and
+                    LifeLog adjusts — there is nothing to configure here.
+                  </p>
+                ) : reminderDefault.data?.preset_chosen ? (
+                  <>
+                    <p className="text-sm text-stone-600 mt-2 max-w-2xl">
+                      You chose a fixed reminder timing earlier, so LifeLog
+                      is not learning from your habits. You can hand timing
+                      back to learning whenever you like.
+                    </p>
+                    <button type="button" className="btn-secondary text-sm mt-3"
+                      disabled={saveDefault.isPending}
+                      onClick={() => saveDefault.mutate('learned')}>
+                      Learn from my habits instead
+                    </button>
+                  </>
+                ) : (
+                  <p className="text-sm text-stone-600 mt-2 max-w-2xl">
+                    Not enough habit observed yet, so reminders use the
+                    morning of, around 9 AM. As you snooze, finish, or tap
+                    “Too early” / “Too late” on reminders, timing adapts to
+                    your actual day — there is nothing to configure here.
+                  </p>
+                )}
+                {(saveDefault.error || reminderDefault.error) && <p role="alert" className="text-sm text-rose-700 mt-2">Couldn’t load how your reminders are timed.</p>}
+                {saveDefault.isSuccess && <p role="status" className="text-sm text-teal-800 mt-2">Saved. Reminder timing will learn from your habits.</p>}
               </div>
               <h2 className="text-xl font-semibold text-stone-900 mb-2">Quiet hours &amp; proactive nudges</h2>
               <p className="text-stone-600 mb-6">

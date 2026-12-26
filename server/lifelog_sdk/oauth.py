@@ -89,6 +89,31 @@ PROVIDERS: dict[str, OAuthProvider] = {
         client_secret_required=True,
         extra_authorization_params=(("access_type", "offline"), ("prompt", "consent")),
     ),
+    # Classroom was the original paste-a-refresh-token source; it joins
+    # the broker so deleting that form does not strand it (AH). The
+    # poller reads courses, coursework, materials, and the student's
+    # own submissions — read-only scopes for exactly those.
+    "google_classroom": OAuthProvider(
+        key="google_classroom",
+        extension_id="com.lifelog.classroom",
+        authorization_url="https://accounts.google.com/o/oauth2/v2/auth",
+        token_url="https://oauth2.googleapis.com/token",
+        revocation_url="https://oauth2.googleapis.com/revoke",
+        allowed_scopes=frozenset({
+            "https://www.googleapis.com/auth/classroom.courses.readonly",
+            "https://www.googleapis.com/auth/classroom.coursework.me.readonly",
+            "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
+            "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
+        }),
+        default_scopes=(
+            "https://www.googleapis.com/auth/classroom.courses.readonly",
+            "https://www.googleapis.com/auth/classroom.coursework.me.readonly",
+            "https://www.googleapis.com/auth/classroom.student-submissions.me.readonly",
+            "https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly",
+        ),
+        client_secret_required=True,
+        extra_authorization_params=(("access_type", "offline"), ("prompt", "consent")),
+    ),
     "spotify": OAuthProvider(
         key="spotify",
         extension_id="com.lifelog.spotify",

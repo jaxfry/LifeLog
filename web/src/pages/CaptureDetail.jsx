@@ -4,6 +4,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { capturesAPI, filesAPI, lifeAreasAPI } from '../services/api';
 import CaptureUnderstanding from '../components/CaptureUnderstanding';
 import { formatDate } from '../utils/dateUtils';
+import { confidenceWord } from '../utils/confidenceWords';
 
 export default function CaptureDetail() {
   const { id } = useParams();
@@ -70,8 +71,8 @@ export default function CaptureDetail() {
       <p className="text-sm text-stone-600">
         From {capture.actor_label || capture.actor_kind || 'you'}, about{' '}
         {capture.subject_label || capture.subject_kind || 'you'}
-        {capture.attribution_confidence != null
-          ? ` · ${Math.round(capture.attribution_confidence * 100)}% sure` : ''}
+        {confidenceWord(capture.attribution_confidence)
+          ? ` · ${confidenceWord(capture.attribution_confidence)}` : ''}
         {capture.attribution_source ? ` · ${capture.attribution_source}` : ''}.
         {capture.actor_kind && capture.actor_kind !== 'owner'
           ? ' While it is attributed to someone else it stays out of your brief.'
