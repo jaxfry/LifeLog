@@ -77,6 +77,7 @@ async def generate_daily_summary(
     ]
     day_captures = day_captures[:20]
     day_claims = await _day_claims(db_session, owner_user_id, logical_date) if owner_user_id else []
+    patterns: list[str] = []
     if owner_user_id:
         # Suppression covers DayStory too: suppressed topics and
         # brief-muted captures never enter the summarizer prompt, so a
@@ -122,7 +123,7 @@ async def generate_daily_summary(
         await session.commit()
         return summary
     fingerprint = hashlib.sha256(
-        (entries_text + "\n" + captures_text + claims_text + "day-story-v3").encode()
+        (entries_text + "\n" + captures_text + claims_text + "day-story-v4").encode()
     ).hexdigest()
     if existing and existing.status == "completed" and not force:
         from app.models.retrieval import SearchDocument
@@ -171,8 +172,12 @@ Return one JSON object with exactly these fields:
   "mood": null,
   "inferences": ["interpretations not directly established by evidence"],
   "episodes": [{{"title": "human-readable activity", "description": "concise factual account",
-                "entry_ids": ["exact IDs of supporting timeline entries"]}}]
+                "entry_ids": ["exact IDs of supporting timeline entries"]}}],
+  "commitment_claim_ids": ["claim_ids of commitment observations represented above"],
+  "dropped_commitment_ids": ["commitment claim_ids deliberately not represented"]
 }}
+Every commitment observation must appear in commitment_claim_ids or
+dropped_commitment_ids; silent omission fails a deterministic post-check.
 Reconcile overlapping entries and continuations across processing batches into
 distinct episodes. Use semantic continuity, not just similar application names.
 Every episode needs exact entry_ids from the timeline. Do not assign an entry to
@@ -192,10 +197,11 @@ of the summary and place them in inferences. Return JSON only.
         "entries_hash": hashlib.sha256(entries_text.encode()).hexdigest(),
         "captures_hash": hashlib.sha256(captures_text.encode()).hexdigest(),
         "claims_hash": hashlib.sha256(claims_text.encode()).hexdigest(),
-        "output_contract": 3,
+        "output_contract": 4,
     }
     cache_key = _cache_key("summary", cache_data)
 
+    story_mode = "llm"
     try:
         content = await call_llm(
             db_session=db_session,
@@ -213,28 +219,53 @@ of the summary and place them in inferences. Return JSON only.
             role=ModelRole.SUMMARIZATION,
         )
     except RuntimeError:
-        logger.error("Failed to generate daily summary for %s", logical_date)
-        if existing:
-            existing.status = "failed"
-            existing.last_touched_at = datetime.now(UTC).replace(tzinfo=None)
-            db_session.add(existing)
-            await db_session.commit()
-            return existing
-        summary = DailySummary(
-            owner_user_id=owner_user_id,
-            logical_date=logical_date,
-            summary_text="Summary generation failed.",
-            status="failed",
-        )
-        db_session.add(summary)
-        await db_session.commit()
-        return summary
+        # BK DayStory: model-down is extractive fallback, not a failed
+        # (invisible) day. Input was suppression pre-filtered above.
+        logger.error("Daily summary model unavailable for %s; extractive", logical_date)
+        content = "{}"
+        story_mode = "extractive"
 
     structured = _parse_summary_output(
         content,
         entries,
         evidence_text=f"{entries_text}\n{captures_text}\n{claims_text}",
     )
+    # Deterministic DayStory post-checks (BK): citations, suppressed
+    # leak, commitment omission. Leak/omission fall back to extractive
+    # over the pre-filtered log; the rest are recorded, not fatal.
+    from app.services.day_story import (
+        extractive_story,
+        omission_metric,
+        post_check_story,
+    )
+
+    day_events = _day_events(entries, day_claims)
+    cited_ids, dropped_ids = _commitment_citations(content, day_claims)
+    episodes = _parse_episodes(content, entries)
+    episode_citations = [eid for ep in episodes for eid in ep["entry_ids"]]
+    post_errors = post_check_story(
+        structured["summary"],
+        episode_citations + cited_ids,
+        day_events,
+        patterns,
+        dropped_ids,
+    ) if story_mode == "llm" else []
+    omission = omission_metric(day_events, cited_ids, dropped_ids)
+    if story_mode == "extractive" or {
+        "suppressed_topic_leak", "commitment_omitted",
+    } & set(post_errors):
+        fallback = extractive_story(day_events)
+        structured = {
+            "summary": fallback.text or "No activities recorded.",
+            "key_activities": [e.activity for e in entries if e.activity][:6],
+            "open_loops": structured["open_loops"] if story_mode == "llm" else [],
+            "productivity_score": None,
+            "mood": None,
+            "inferences": [],
+        }
+        story_mode = "extractive"
+        omission = fallback.omission
+        episodes = []
 
     if existing:
         existing.summary_text = structured["summary"]
@@ -272,11 +303,17 @@ of the summary and place them in inferences. Return JSON only.
     indexed = (await db_session.execute(select(SearchDocument).where(
         SearchDocument.source_type == "daily_summary", SearchDocument.source_id == current.id,
     ))).scalars().first()
-    indexed.metadata_ = {**indexed.metadata_, "input_fingerprint": fingerprint,
-                         "episodes": _parse_episodes(content, entries),
+    indexed.metadata_ = {**indexed.metadata_,
+                         # Extractive days carry no fingerprint, so the
+                         # next run retries the LLM instead of caching
+                         # the fallback as the day's story.
+                         "input_fingerprint": fingerprint if story_mode == "llm" else None,
+                         "episodes": episodes,
                          "coverage": {"timeline_entries": len(entries), "total_timeline_entries": entry_count,
                                       "observations": len(day_claims), "captures": len(day_captures),
-                                      "exhaustive": False}}
+                                      "exhaustive": False, "story_mode": story_mode,
+                                      "omission": omission,
+                                      "post_check_errors": post_errors}}
     db_session.add(indexed)
     for entry in entries:
         await depend(db_session, owner_user_id, "timeline", entry.id, "daily_summary", current.id)
@@ -287,6 +324,43 @@ of the summary and place them in inferences. Return JSON only.
     await db_session.commit()
     logger.info("Generated daily summary for %s", logical_date)
     return current
+
+
+def _day_events(entries: list[TimelineEntry], claims: list[MemoryClaim]) -> list:
+    """Pre-filtered day log as DayEvents; commitment claims are tracked."""
+    from app.services.day_story import DayEvent
+
+    events = [
+        DayEvent(
+            id=str(entry.id),
+            text=" ".join(part for part in [entry.activity, entry.notes or ""] if part)[:400],
+            salience=max(0.0, (entry.end_time - entry.start_time).total_seconds() / 3600),
+        )
+        for entry in entries
+    ]
+    events.extend(
+        DayEvent(
+            id=str(claim.id),
+            text=str((claim.data or {}).get("statement") or "")[:400],
+            salience=2.0,
+            kind="commitment",
+        )
+        for claim in claims if claim.kind == "commitment"
+    )
+    return [event for event in events if event.text.strip()]
+
+
+def _commitment_citations(content: str, claims: list[MemoryClaim]) -> tuple[list[str], list[str]]:
+    try:
+        value = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
+    except (ValueError, AttributeError):
+        return [], []
+    if not isinstance(value, dict):
+        return [], []
+    known = {str(claim.id) for claim in claims if claim.kind == "commitment"}
+    cited = [str(c) for c in value.get("commitment_claim_ids") or [] if str(c) in known]
+    dropped = [str(c) for c in value.get("dropped_commitment_ids") or [] if str(c) in known]
+    return cited, dropped
 
 
 async def _index_summary(db_session: AsyncSession, summary: DailySummary) -> None:
