@@ -22,6 +22,7 @@ import {
   historyAPI,
   inboxAPI,
   lifeAreasAPI,
+  lifemapAPI,
   personalAPI,
   schoolAPI,
   summariesAPI,
@@ -50,6 +51,7 @@ vi.mock('../services/api', () => ({
   },
   aiChatAPI: { checkHealth: vi.fn(), sendMessage: vi.fn(), setMemoryMode: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
+  lifemapAPI: { get: vi.fn(), decide: vi.fn() },
 }));
 
 afterEach(cleanup);
@@ -78,6 +80,7 @@ beforeEach(() => {
   schoolAPI.readiness.mockResolvedValue({ status: 'ready', capabilities: [] });
   schoolAPI.planningProfile.mockResolvedValue({});
   lifeAreasAPI.list.mockResolvedValue([]);
+  lifemapAPI.get.mockResolvedValue({ proposals: [] });
   aiChatAPI.checkHealth.mockResolvedValue({ configured: true });
   window.matchMedia = () => ({ matches: false });
 });
@@ -159,14 +162,19 @@ describe('First use without setup', () => {
     await screen.findByText('No open tasks.');
     expect(screen.queryByRole('link', { name: 'School' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Toggle navigation' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByText('Explore & manage').parentElement.open).toBe(false);
+    expect(screen.getByText('More').parentElement.open).toBe(false);
     const toggle = screen.getByRole('button', { name: 'Toggle navigation' });
     const nav = screen.getByRole('navigation', { name: 'Main navigation' }).closest('aside');
     expect(nav.hasAttribute('inert')).toBe(true);
     await userEvent.click(toggle);
     expect(nav.hasAttribute('inert')).toBe(false);
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close navigation' }));
-    expect(screen.getByRole('link', { name: 'Timeline' })).toBeTruthy();
+    // Four primary doors only; admin/developer surfaces are not primary
+    for (const name of ['Today', 'Capture', 'Ask LifeLog', 'Things to do']) {
+      expect(screen.getByRole('link', { name })).toBeTruthy();
+    }
+    expect(screen.queryByRole('link', { name: 'Analytics' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Daily Summaries' })).toBeNull();
     await userEvent.keyboard('{Escape}');
     expect(nav.hasAttribute('inert')).toBe(true);
     expect(document.activeElement).toBe(toggle);
@@ -252,28 +260,16 @@ describe('First use without setup', () => {
     await screen.findByDisplayValue(/2026-10-20.*Project review.*entry-1/);
     expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
   });
-  it('distinguishes an empty day from activity that failed to load', async () => {
-    historyAPI.time.mockRejectedValue(new Error('Offline'));
-    view(<Dashboard />);
-    await screen.findByText(/Couldn’t check app activity/);
-    historyAPI.time.mockResolvedValue({ observation_count: 0, groups: [] });
-    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    await screen.findByText('No app activity recorded today.');
-    expect(screen.queryByText('Automatic tracking ready')).toBeNull();
-  });
-  it('shows live automatic tracked time and top apps on Home without manual input', async () => {
+  it('does not grade Today with tracked time or app-activity counts', async () => {
     historyAPI.time.mockResolvedValue({
       total_seconds: 4500,
       observation_count: 18,
-      groups: [
-        { label: 'VS Code', seconds: 3000 },
-        { label: 'Microsoft Teams', seconds: 1500 },
-      ],
+      groups: [{ label: 'VS Code', seconds: 3000 }],
     });
     view(<Dashboard />);
-    expect(await screen.findByText('1h 15m tracked automatically today')).toBeTruthy();
-    expect(screen.getByText('VS Code')).toBeTruthy();
-    expect(screen.getByText('Microsoft Teams')).toBeTruthy();
+    await screen.findByText('No open tasks.');
+    expect(screen.queryByText(/tracked automatically|observations|VS Code/)).toBeNull();
+    expect(historyAPI.time).not.toHaveBeenCalled();
   });
 });
 
@@ -297,7 +293,6 @@ describe('Coming back to a memory', () => {
     expect(screen.getByText('half complete')).toBeTruthy();
     expect(experienceAPI.threads).toHaveBeenCalledWith({ highlights: true });
     expect(historyAPI.list.mock.calls[0][0].moments_only).toBe(true);
-    expect(experienceAPI.conversations).toHaveBeenCalledWith(0, true);
     expect(screen.queryByText('Secret')).toBeNull();
     expect(screen.queryByText('Exam draft')).toBeNull();
     await userEvent.click(screen.getByRole('link', { name: 'Ask about this' }));
@@ -372,7 +367,7 @@ describe('Coming back to a memory', () => {
     }]);
     view(<Inbox />);
     await screen.findByRole('alert');
-    expect(screen.queryByText('You’re all caught up.')).toBeNull();
+    expect(screen.queryByText('Nothing here needs you.')).toBeNull();
     await userEvent.click(screen.getByText('Try again'));
     await screen.findByText(/Dec 18/);
     expect(screen.getByText(/Dec 21/)).toBeTruthy();

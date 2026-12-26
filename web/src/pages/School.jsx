@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle,
   ArrowLeft,
   BookOpen,
   CalendarDays,
@@ -9,7 +8,6 @@ import {
   CheckCircle2,
   ChevronRight,
   Circle,
-  Clock3,
   GraduationCap,
   Loader2,
   Mic,
@@ -37,12 +35,6 @@ function formatDateTime(value) {
   }).format(new Date(`${value}${value.endsWith('Z') ? '' : 'Z'}`));
 }
 
-function minutesLabel(min, max) {
-  if (min == null && max == null) return 'Estimate not set';
-  if (max == null || min === max) return `${min ?? max} min`;
-  return `${min ?? 0}-${max} min`;
-}
-
 function TermForm({ onDone, onClose }) {
   const [form, setForm] = useState({ name: '', starts_on: '', ends_on: '', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
   const mutation = useMutation({ mutationFn: schoolAPI.setup, onSuccess: onDone });
@@ -57,8 +49,8 @@ function TermForm({ onDone, onClose }) {
 }
 
 function WorkCard({ item, onComplete, onFocus, step }) {
-  const { academic_work: work, commitment, course, is_overdue: overdue } = item;
-  return <article className={`bg-white rounded-2xl border p-4 flex gap-4 ${overdue ? 'border-rose-200' : 'border-slate-200'}`}>
+  const { academic_work: work, commitment, course } = item;
+  return <article className="bg-white rounded-2xl border p-4 flex gap-4 border-slate-200">
     <button aria-label={`Mark work finished for ${commitment.title}; submission is separate`} onClick={() => onComplete(item)} className="mt-0.5 text-slate-400 hover:text-emerald-600"><Circle size={22} /></button>
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap gap-2 items-center">
@@ -68,11 +60,10 @@ function WorkCard({ item, onComplete, onFocus, step }) {
       </div>
       <h3 className="font-semibold text-slate-900 mt-1">{commitment.title}</h3>
       {commitment.description && <p className="text-sm text-slate-600 mt-1 line-clamp-2">{commitment.description}</p>}
-      <div className={`flex flex-wrap gap-x-4 gap-y-1 mt-3 text-sm ${overdue ? 'text-rose-700 font-medium' : 'text-slate-500'}`}>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 mt-3 text-sm text-slate-500">
         <span className="flex items-center gap-1"><CalendarDays size={15} />{dueLabel(commitment)}</span>
-        <span className="flex items-center gap-1"><Clock3 size={15} />{minutesLabel(work.estimate_min_minutes, work.estimate_max_minutes)}</span>
       </div>
-      <button onClick={() => onFocus(item, step)} className="mt-3 text-sm font-semibold text-indigo-700 flex items-center gap-1"><Target size={15} /> {step ? `Start: ${step.title}` : 'Focus now'}</button>
+      <button onClick={() => onFocus(item, step)} className="mt-3 text-sm font-semibold text-indigo-700 flex items-center gap-1"><Target size={15} /> {step ? `Start: ${step.title}` : 'Start'}</button>
     </div>
     <Link aria-label={`Open ${commitment.title}`} to={`/school/work/${work.id}`} className="text-slate-300 hover:text-indigo-600 mt-1"><ChevronRight size={20} /></Link>
   </article>;
@@ -90,7 +81,6 @@ function WorkDetail({ id }) {
   const client = useQueryClient();
   const detail = useQuery({ queryKey: ['school-work-detail', id], queryFn: () => schoolAPI.workDetail(id) });
   const [step, setStep] = useState('');
-  const [workedMinutes, setWorkedMinutes] = useState(15);
   const addStep = useMutation({
     mutationFn: () => schoolAPI.addBreakdown(detail.data.commitment.id, { title: step, estimated_minutes: 15 }),
     onSuccess: () => { setStep(''); client.invalidateQueries({ queryKey: ['school-work-detail', id] }); },
@@ -109,16 +99,14 @@ function WorkDetail({ id }) {
   if (detail.error) return <DetailShell title="Schoolwork unavailable" eyebrow="School work"><p className="card text-rose-700">{detail.error.response?.data?.detail || detail.error.message}</p></DetailShell>;
   const item = detail.data;
   return <DetailShell title={item.commitment.title} eyebrow={`${item.course.display_name} · ${item.academic_work.kind}`}>
-    <section className="card border border-slate-200 grid sm:grid-cols-3 gap-5">
+    <section className="card border border-slate-200 grid sm:grid-cols-2 gap-5">
       <div><p className="text-xs uppercase font-semibold text-slate-500">Due</p><p className="font-semibold mt-1">{dueLabel(item.commitment)}</p></div>
-      <div><p className="text-xs uppercase font-semibold text-slate-500">Effort</p><p className="font-semibold mt-1">{minutesLabel(item.academic_work.estimate_min_minutes, item.academic_work.estimate_max_minutes)}</p></div>
       <div><p className="text-xs uppercase font-semibold text-slate-500">State</p><p className="font-semibold mt-1 capitalize">{item.commitment.status.replace('_', ' ')}</p></div>
-      {item.commitment.description && <p className="sm:col-span-3 text-slate-700 whitespace-pre-wrap">{item.commitment.description}</p>}
-      {item.commitment.data?.completion_verification && <div className="sm:col-span-3 rounded-xl bg-slate-50 p-3 text-sm"><p className="font-semibold capitalize">Outcome: {item.commitment.data.completion_verification.state}</p><p className="text-slate-500 mt-1">{item.commitment.data.completion_verification.verified ? 'Verified by an authoritative source receipt.' : 'Reported by you; not source-verified.'}</p></div>}
-      {outcome.error && <p className="sm:col-span-3 text-sm text-rose-700">{outcome.error.response?.data?.detail || outcome.error.message}</p>}
-      <div className="sm:col-span-3 flex flex-wrap items-end gap-2">
-        <label className="text-sm font-medium">Minutes worked<input type="number" min="1" max="240" className="input-field mt-1 w-28" value={workedMinutes} onChange={(event) => setWorkedMinutes(Number(event.target.value))} /></label>
-        <button className="btn-secondary" onClick={() => outcome.mutate({ state: 'worked', minutes: workedMinutes })} disabled={outcome.isPending}>Log work</button>
+      {item.commitment.description && <p className="sm:col-span-2 text-slate-700 whitespace-pre-wrap">{item.commitment.description}</p>}
+      {item.commitment.data?.completion_verification && <div className="sm:col-span-2 rounded-xl bg-slate-50 p-3 text-sm"><p className="font-semibold capitalize">Outcome: {item.commitment.data.completion_verification.state}</p><p className="text-slate-500 mt-1">{item.commitment.data.completion_verification.verified ? 'Verified by an authoritative source receipt.' : 'Reported by you; not source-verified.'}</p></div>}
+      {outcome.error && <p className="sm:col-span-2 text-sm text-rose-700">{outcome.error.response?.data?.detail || outcome.error.message}</p>}
+      <div className="sm:col-span-2 flex flex-wrap items-end gap-2">
+        <button className="btn-secondary" onClick={() => outcome.mutate({ state: 'worked' })} disabled={outcome.isPending}>I worked on it</button>
         <button className="btn-primary" onClick={() => outcome.mutate({ state: 'finished' })} disabled={outcome.isPending}>I finished it</button>
         <button className="btn-primary" onClick={() => outcome.mutate({ state: 'submitted' })} disabled={outcome.isPending}>I submitted it</button>
       </div>
@@ -129,8 +117,8 @@ function WorkDetail({ id }) {
       {!!item.source_links.length && <p className="text-sm text-slate-600 mt-3">Connected source revision: {item.source_links[0].external_revision || 'initial observation'}</p>}
     </section>
     <div className="grid md:grid-cols-2 gap-5">
-      <section className="card border border-slate-200"><h2 className="font-bold text-lg">Small steps</h2><div className="space-y-2 mt-3">{item.breakdown.map((part) => <div key={part.id} className="rounded-xl bg-slate-50 p-3 flex justify-between"><span>{part.title}</span><span className="text-sm text-slate-500">{part.estimated_minutes} min</span></div>)}</div><form className="flex gap-2 mt-3" onSubmit={(event) => { event.preventDefault(); if (step.trim()) addStep.mutate(); }}><input className="input-field" value={step} onChange={(event) => setStep(event.target.value)} placeholder="One concrete next step" /><button className="btn-secondary">Add</button></form></section>
-      <section className="card border border-slate-200"><h2 className="font-bold text-lg">Progress and plan</h2><p className="text-sm text-slate-500 mt-1">Only confirmed work counts toward completion.</p><div className="space-y-2 mt-3">{item.progress.map((entry) => <div key={entry.id} className="text-sm flex justify-between"><span>{entry.note || entry.origin || 'Progress'}</span><span>{entry.amount} {entry.unit}</span></div>)}{item.plan_blocks.map((block) => <div key={block.id} className="rounded-xl bg-slate-50 p-3"><p className="font-medium">{formatDateTime(block.start_at)}</p><p className="text-xs capitalize text-slate-500">{block.status} · {block.rationale || 'planned before the deadline'}</p></div>)}</div>{!item.progress.length && !item.plan_blocks.length && <p className="text-slate-500 mt-4">No confirmed progress or planned blocks yet.</p>}</section>
+      <section className="card border border-slate-200"><h2 className="font-bold text-lg">Small steps</h2><div className="space-y-2 mt-3">{item.breakdown.map((part) => <div key={part.id} className="rounded-xl bg-slate-50 p-3 flex justify-between"><span>{part.title}</span></div>)}</div><form className="flex gap-2 mt-3" onSubmit={(event) => { event.preventDefault(); if (step.trim()) addStep.mutate(); }}><input className="input-field" value={step} onChange={(event) => setStep(event.target.value)} placeholder="One concrete next step" /><button className="btn-secondary">Add</button></form></section>
+      <section className="card border border-slate-200"><h2 className="font-bold text-lg">Progress and plan</h2><div className="space-y-2 mt-3">{item.progress.map((entry) => <div key={entry.id} className="text-sm flex justify-between"><span>{entry.note || entry.origin || 'Progress'}</span></div>)}{item.plan_blocks.map((block) => <div key={block.id} className="rounded-xl bg-slate-50 p-3"><p className="font-medium">{formatDateTime(block.start_at)}</p><p className="text-xs capitalize text-slate-500">{block.status} · {block.rationale || 'planned before the deadline'}</p></div>)}</div>{!item.progress.length && !item.plan_blocks.length && <p className="text-slate-500 mt-4">No confirmed progress or planned blocks yet.</p>}</section>
     </div>
     <section className="card border border-slate-200"><h2 className="font-bold text-lg">Submission history</h2>{item.submission_history.length ? <div className="space-y-2 mt-3">{item.submission_history.map((state) => <div key={state.id} className="flex justify-between text-sm"><span className="capitalize">{state.state}</span><span className="text-slate-500">{formatDateTime(state.observed_at)}</span></div>)}</div> : <p className="text-slate-500 mt-2">No submission receipt has been observed.</p>}</section>
   </DetailShell>;
@@ -240,8 +228,7 @@ function AddWork({ courses, terms, onClose }) {
     <label className="text-sm font-medium sm:col-span-2">Instructions<textarea className="input-field mt-1" rows="6" placeholder="Paste the complete Teams assignment instructions so LifeLog can suggest a grounded first step." value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
     <label className="text-sm font-medium sm:col-span-2">Due<input type="datetime-local" className="input-field mt-1" value={form.due_at} onChange={(event) => setForm({ ...form, due_at: event.target.value })} /></label>
     <label className="text-sm font-medium">How is it submitted?<input className="input-field mt-1" placeholder="Teams, paper, upload" value={form.submission_method} onChange={(event) => setForm({ ...form, submission_method: event.target.value })} /></label>
-<details className="sm:col-span-2"><summary className="text-sm text-slate-600 cursor-pointer">Optional effort estimate</summary><div className="flex gap-2"><label className="text-sm font-medium">Min estimate (min)<input type="number" min="0" className="input-field mt-1" value={form.estimate_min_minutes} onChange={(event) => setForm({ ...form, estimate_min_minutes: event.target.value })} /></label><label className="text-sm font-medium">Max estimate (min)<input type="number" min="0" className="input-field mt-1" value={form.estimate_max_minutes} onChange={(event) => setForm({ ...form, estimate_max_minutes: event.target.value })} /></label></div></details>
-    {mutation.error && <p className="sm:col-span-2 text-rose-700">{typeof mutation.error.response?.data?.detail === 'string' ? mutation.error.response.data.detail : 'Could not save. Check the course, due date and estimates, then try again.'}</p>}
+    {mutation.error && <p className="sm:col-span-2 text-rose-700">{typeof mutation.error.response?.data?.detail === 'string' ? mutation.error.response.data.detail : 'Could not save. Check the course and due date, then try again.'}</p>}
     <button className="btn-primary" disabled={mutation.isPending}>Save assignment</button><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
   </form>;
 }
@@ -373,8 +360,8 @@ export default function School() {
   return <div className="max-w-6xl mx-auto space-y-6">
     {focus && <section className="sticky top-20 z-20 rounded-2xl bg-slate-950 text-white p-4 shadow-xl flex flex-col sm:flex-row sm:items-center gap-4">
       <div className="w-11 h-11 rounded-full bg-indigo-500 flex items-center justify-center"><Target /></div>
-      <div className="flex-1"><p className="text-xs font-semibold text-indigo-300">FOCUS SESSION</p><p className="font-semibold">{focus.item.commitment.title}</p><p className="text-xs text-slate-400">{focus.step?.title || `${focus.session.planned_minutes || 25} minute intention`} · progress is recorded when you finish</p></div>
-      <div className="flex flex-wrap gap-2"><button className="bg-white text-slate-950 rounded-xl font-semibold px-4 py-2" onClick={() => finishFocus.mutate({ status: 'completed' })} disabled={finishFocus.isPending}>Done block</button><button className="bg-emerald-400 text-slate-950 rounded-xl font-semibold px-4 py-2" onClick={() => finishFocus.mutate({ status: 'completed', outcome: 'finished' })} disabled={finishFocus.isPending}>Finished assignment</button><button className="border border-slate-600 rounded-xl px-4 py-2" onClick={() => finishFocus.mutate({ status: 'blocked' })} disabled={finishFocus.isPending}>Blocked</button><button className="border border-slate-600 rounded-xl px-4 py-2" onClick={() => finishFocus.mutate({ status: 'abandoned' })} disabled={finishFocus.isPending}>Skip</button></div>
+      <div className="flex-1"><p className="text-xs font-semibold text-indigo-300">WORKING ON</p><p className="font-semibold">{focus.item.commitment.title}</p><p className="text-xs text-slate-400">{focus.step?.title || 'Progress is recorded when you finish'}</p></div>
+      <div className="flex flex-wrap gap-2"><button className="bg-white text-slate-950 rounded-xl font-semibold px-4 py-2" onClick={() => finishFocus.mutate({ status: 'completed' })} disabled={finishFocus.isPending}>Done for now</button><button className="bg-emerald-400 text-slate-950 rounded-xl font-semibold px-4 py-2" onClick={() => finishFocus.mutate({ status: 'completed', outcome: 'finished' })} disabled={finishFocus.isPending}>Finished assignment</button><button className="border border-slate-600 rounded-xl px-4 py-2" onClick={() => finishFocus.mutate({ status: 'blocked' })} disabled={finishFocus.isPending}>Blocked</button><button className="border border-slate-600 rounded-xl px-4 py-2" onClick={() => finishFocus.mutate({ status: 'abandoned' })} disabled={finishFocus.isPending}>Skip</button></div>
     </section>}
     <header className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
       <div><p className="text-sm font-semibold uppercase tracking-wider text-indigo-600">Your learning</p><h1 className="text-3xl font-bold text-slate-950">School</h1><p className="text-slate-600 mt-1">One calm place for what happened, what is due, and what to do next.</p></div>
@@ -389,21 +376,23 @@ export default function School() {
         <div><p className="text-indigo-100 text-sm font-semibold">NEXT CLASS</p><h2 className="text-2xl font-bold mt-1">{courseById[next.course_section_id]?.display_name || 'Upcoming class'}</h2><p className="text-indigo-100 mt-1">{formatDateTime(next.scheduled_start_at)} · {courseById[next.course_section_id]?.room || 'Room not set'}</p></div>
         <Link to="/captures" className="bg-white text-indigo-700 font-semibold rounded-xl px-5 py-3 flex items-center justify-center gap-2"><Mic size={18} /> Start class capture</Link>
       </section> : <section className="rounded-2xl bg-indigo-50 border border-indigo-100 p-5"><p className="font-semibold text-indigo-900">Add what you need to do.</p><p className="text-indigo-700 text-sm mt-1">Start with an assignment and its full instructions. Courses and terms can be organized later.</p></section>}
-      <div className="grid md:grid-cols-3 gap-4">
-        <div className="card border border-slate-200 shadow-sm"><Target className="text-indigo-600" /><p className="text-sm text-slate-500 mt-3">Open work</p><p className="text-3xl font-bold">{today.data?.open_work.length || 0}</p></div>
-        <div className="card border border-slate-200 shadow-sm"><AlertTriangle className={today.data?.overdue_count ? 'text-rose-600' : 'text-emerald-600'} /><p className="text-sm text-slate-500 mt-3">Overdue</p><p className="text-3xl font-bold">{today.data?.overdue_count || 0}</p></div>
-        <div className="card border border-slate-200 shadow-sm"><Sparkles className="text-amber-500" /><p className="text-sm text-slate-500 mt-3">Best next step</p><p className="font-semibold mt-1 line-clamp-2">{nextAction?.step?.title || nextAction?.title || 'No suggested start yet'}</p></div>
-      </div>
       {nextAction && nextWork && <section className="card border border-indigo-200 bg-indigo-50/50">
         <div className="flex flex-col sm:flex-row sm:items-center gap-4">
           <div className="w-11 h-11 rounded-2xl bg-indigo-600 text-white flex items-center justify-center"><Sparkles size={20} /></div>
-          <div className="flex-1"><p className="text-xs font-semibold uppercase tracking-wide text-indigo-700">Suggested start · {nextAction.start_minutes} min</p><h2 className="text-xl font-bold mt-1">{nextAction.step?.title || nextAction.title}</h2><p className="text-sm text-slate-600 mt-1">{nextAction.step?.uncertainty || nextAction.reason}</p>{nextAction.step?.evidence_quote && <blockquote className="border-l-4 border-indigo-400 pl-3 text-sm text-slate-700 mt-2">{nextAction.step.evidence_quote}</blockquote>}</div>
+          <div className="flex-1"><p className="text-xs font-semibold uppercase tracking-wide text-indigo-700">Suggested start</p><h2 className="text-xl font-bold mt-1">{nextAction.step?.title || nextAction.title}</h2><p className="text-sm text-slate-600 mt-1">{nextAction.step?.uncertainty || nextAction.reason}</p>{nextAction.step?.evidence_quote && <blockquote className="border-l-4 border-indigo-400 pl-3 text-sm text-slate-700 mt-2">{nextAction.step.evidence_quote}</blockquote>}</div>
           <button className="btn-primary" onClick={() => startFocus.mutate({ item: nextWork, step: nextAction.step })} disabled={startFocus.isPending}>Begin</button>
         </div>
       </section>}
       <details className="card border border-slate-200"><summary className="cursor-pointer text-sm font-semibold text-slate-500">Connection and processing status</summary><div className="flex items-center justify-between gap-3 mt-3"><div><h2 className="text-xl font-bold">School readiness</h2><p className="text-sm text-slate-500">Each part fails independently, so a provider outage never hides your originals.</p></div><span className={`rounded-full px-3 py-1 text-sm font-semibold ${readiness.data?.status === 'ready' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{readiness.data?.status === 'ready' ? 'Core ready' : 'Check status'}</span></div><div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2 mt-4">{readiness.data?.capabilities.map((capability) => <div key={capability.key} className="rounded-xl bg-slate-50 p-3"><div className="flex items-center gap-2"><span className={`w-2.5 h-2.5 rounded-full ${capability.status === 'ready' ? 'bg-emerald-500' : capability.status === 'limited' || capability.status === 'device_check' ? 'bg-amber-500' : 'bg-rose-500'}`} /><p className="font-semibold text-sm">{capability.label}</p></div><p className="text-xs text-slate-500 mt-1">{capability.detail}</p></div>)}</div></details>
-      <section><div className="flex justify-between items-center mb-3"><h2 className="text-xl font-bold">What needs attention</h2><button className="text-indigo-700 font-medium flex gap-1 items-center" onClick={() => { setTab('Work'); setComposer('work'); }}><Plus size={17} /> Add</button></div><div className="space-y-3">{today.isLoading ? <Loader2 className="animate-spin" /> : today.data?.open_work.length ? today.data.open_work.slice(0, 5).map((item) => <WorkCard key={item.academic_work.id} item={item} onComplete={(value) => complete.mutate(value)} onFocus={focusItem} step={nextAction?.commitment_id === item.commitment.id ? nextAction.step : null} />) : <div className="card text-center text-slate-500"><CheckCircle2 className="mx-auto text-emerald-500 mb-2" />Nothing urgent right now.</div>}</div></section>
-      <section className="card border border-slate-200"><div className="flex flex-wrap justify-between items-center gap-3"><div><h2 className="text-xl font-bold">Study plan</h2><p className="text-sm text-slate-500">Suggested blocks respect deadlines, availability, capacity, and your protected buffer.</p></div><button className="btn-secondary" onClick={() => generatePlan.mutate()} disabled={generatePlan.isPending}>{generatePlan.isPending ? 'Planning…' : 'Plan the next 7 days'}</button></div>{generatePlan.error && <p className="mt-3 text-sm text-amber-700">{generatePlan.error.response?.data?.detail || generatePlan.error.message}</p>}<div className="mt-4 space-y-2">{plan.data?.slice(0, 8).map((block) => <div key={block.id} className="rounded-xl bg-slate-50 p-3 flex flex-col sm:flex-row sm:items-center gap-3"><div className="flex-1"><p className="font-semibold">{(work.data || []).find((entry) => entry.commitment.id === block.commitment_id)?.commitment.title || 'Study block'}</p><p className="text-sm text-slate-500">{formatDateTime(block.start_at)} · {Math.round((new Date(`${block.end_at}Z`) - new Date(`${block.start_at}Z`)) / 60000)} min</p><p className="text-xs text-slate-500 mt-1">{block.rationale || 'Scheduled before the deadline'}</p></div>{block.status === 'suggested' ? <button className="btn-secondary" onClick={() => acceptBlock.mutate(block.id)}>Keep this block</button> : <span className="text-sm font-semibold text-emerald-700 capitalize">{block.status}</span>}</div>)}{!plan.data?.length && <p className="text-slate-500">Generate a plan after adding estimates and availability. If it cannot fit, LifeLog explains why instead of making an impossible schedule.</p>}</div></section>
+      <section><div className="flex justify-between items-center mb-3"><h2 className="text-xl font-bold">Open schoolwork</h2><button className="text-indigo-700 font-medium flex gap-1 items-center" onClick={() => { setTab('Work'); setComposer('work'); }}><Plus size={17} /> Add</button></div><div className="space-y-3">{today.isLoading ? <Loader2 className="animate-spin" /> : today.data?.open_work.length ? today.data.open_work.slice(0, 5).map((item) => <WorkCard key={item.academic_work.id} item={item} onComplete={(value) => complete.mutate(value)} onFocus={focusItem} step={nextAction?.commitment_id === item.commitment.id ? nextAction.step : null} />) : <div className="card text-center text-slate-500"><CheckCircle2 className="mx-auto text-emerald-500 mb-2" />Nothing open right now.</div>}</div></section>
+      <section className="text-sm text-slate-600 space-y-2">
+        {plan.data?.length ? <p>
+          A possible time for <span className="font-medium text-slate-900">{(work.data || []).find((entry) => entry.commitment.id === plan.data[0].commitment_id)?.commitment.title || 'your next piece of work'}</span>: {formatDateTime(plan.data[0].start_at)}.
+          {plan.data[0].status === 'suggested' && <button className="text-indigo-700 font-medium ml-2" onClick={() => acceptBlock.mutate(plan.data[0].id)}>Keep that time</button>}
+        </p> : <p>No times suggested right now — your deadlines are remembered either way.</p>}
+        <button className="text-indigo-700 font-medium" onClick={() => generatePlan.mutate()} disabled={generatePlan.isPending}>{generatePlan.isPending ? 'Thinking…' : 'Suggest times for the week'}</button>
+        {generatePlan.error && <p className="text-amber-700">{generatePlan.error.response?.data?.detail || generatePlan.error.message}</p>}
+      </section>
     </div>}
 
     {tab === 'Work' && <div className="space-y-4"><div className="flex items-center justify-between"><div><h2 className="text-xl font-bold">Schoolwork</h2><p className="text-sm text-slate-500">Assignments, tests, readings, and projects in due-date order.</p></div><button className="btn-primary flex gap-2 items-center" onClick={() => setComposer(composer === 'work' ? null : 'work')}><Plus size={17} /> Add assignment</button></div>{noteWork.length > 0 && <WorkItems items={noteWork} />}{composer === 'work' && <AddWork terms={terms.data || []} courses={courses.data || []} onClose={() => setComposer(null)} />}<div className="space-y-3">{work.data?.map((item) => <WorkCard key={item.academic_work.id} item={item} onComplete={(value) => complete.mutate(value)} onFocus={focusItem} step={nextAction?.commitment_id === item.commitment.id ? nextAction.step : null} />)}</div></div>}

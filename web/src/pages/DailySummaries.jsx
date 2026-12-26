@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { dailySummaryAPI } from '../services/api';
 import { formatDate, formatDateForAPI } from '../utils/dateUtils';
-import { Calendar, Star, TrendingUp, ChevronLeft, ChevronRight, CircleAlert, Brain } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, CircleAlert, Brain } from 'lucide-react';
 
 const DailySummaries = () => {
   // Default to yesterday in UTC to avoid showing today's summary prematurely
@@ -44,18 +44,6 @@ const DailySummaries = () => {
 
   const handleGenerate = () => {
     generateMutation.mutate(dateStr);
-  };
-
-  const getMoodEmoji = (mood) => {
-    const moodMap = {
-      happy: '😊',
-      neutral: '😐',
-      sad: '😢',
-      excited: '🤗',
-      tired: '😴',
-      productive: '💪',
-    };
-    return moodMap[mood?.toLowerCase()] || '😊';
   };
 
   return (
@@ -112,50 +100,7 @@ const DailySummaries = () => {
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Summary Stats */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {summary.productivity_score !== null && (
-              <div className="card">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 bg-green-100 rounded-lg flex items-center justify-center">
-                    <TrendingUp className="text-green-600" size={20} />
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-600">Productivity</p>
-                    <p className="text-2xl font-bold text-gray-900">{summary.productivity_score}/10</p>
-                  </div>
-                </div>
-              </div>
-            )}
-            
-            {summary.mood && (
-              <div className="card">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 bg-yellow-100 rounded-lg flex items-center justify-center text-2xl">
-                    {getMoodEmoji(summary.mood)}
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-600">Mood</p>
-                    <p className="text-xl font-semibold text-gray-900 capitalize">{summary.mood}</p>
-                  </div>
-                </div>
-              </div>
-            )}
-            
-            {summary.key_activities && summary.key_activities.length > 0 && (
-              <div className="card">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 bg-blue-100 rounded-lg flex items-center justify-center">
-                    <Star className="text-blue-600" size={20} />
-                  </div>
-                  <div>
-                    <p className="text-sm text-gray-600">Activities</p>
-                    <p className="text-2xl font-bold text-gray-900">{summary.key_activities.length}</p>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+          {summary.mood && <p className="text-sm text-gray-600">The day felt <span className="font-medium text-gray-900">{summary.mood}</span>.</p>}
 
           {/* Summary Text */}
           <div className="card">

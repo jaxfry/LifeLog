@@ -53,20 +53,21 @@ describe('Shared work without School setup', () => {
     expect(personalAPI.outcome.mock.calls[1]).toEqual(['task', 'submitted']);
     expect(screen.getByText(/Reported by you; not independently verified/)).toBeTruthy();
   });
-  it('restores a running focus session after reopening the page', async () => {
+  it('restores work in progress after reopening the page, with no minutes asked', async () => {
     personalAPI.activeFocus.mockResolvedValue({ id: 'saved-session', commitment_id: 'task' });
     view();
-    await screen.findByRole('button', { name: 'Finish focus block' });
+    await screen.findByRole('button', { name: 'Finish for now' });
     expect(personalAPI.startFocus).not.toHaveBeenCalled();
     expect(screen.getByRole('status')).toBeTruthy();
   });
-  it('starts and finishes a focus block without marking the whole obligation completed', async () => {
+  it('starts and finishes work without marking the whole obligation completed or asking minutes', async () => {
     const user = userEvent.setup(); personalAPI.startFocus.mockResolvedValue({ id: 'session' });
     personalAPI.finishFocus.mockResolvedValue({ id: 'session', status: 'completed' });
     view(); await screen.findByRole('button', { name: 'Start work' });
+    expect(screen.queryByLabelText('Minutes')).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Start work' }));
     await screen.findByRole('status');
-    await user.click(screen.getByRole('button', { name: 'Finish focus block' }));
+    await user.click(screen.getByRole('button', { name: 'Finish for now' }));
     await screen.findByRole('button', { name: 'Start work' });
     expect(personalAPI.startFocus.mock.calls[0][0]).toMatchObject({ commitment_id: 'task', planned_minutes: 15 });
     expect(personalAPI.finishFocus.mock.calls[0]).toEqual(['session', { status: 'completed' }]);

@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Inbox as InboxIcon, Loader2 } from 'lucide-react';
 import { inboxAPI } from '../services/api';
 import { dueLabel } from '../utils/commitmentDates';
+import { confidenceWords } from '../utils/confidenceWords';
 import { formatDate } from '../utils/dateUtils';
 
 function Comparison({ earlier, proposed, before = 'Current', after = 'Proposed' }) {
@@ -171,8 +172,8 @@ function ObligationPreview({ obligation }) {
       <p key={flag} className="text-amber-800">{DATE_FLAG_LABELS[flag]}</p>)}
     {(obligation.date_candidates || []).length > 1 &&
       <p className="text-amber-800">Could be: {obligation.date_candidates.join(' or ')}</p>}
-    {obligation.confidence != null &&
-      <p className="text-xs text-stone-500">Confidence {Math.round(obligation.confidence * 100)}%</p>}
+    {confidenceWords(obligation.confidence) &&
+      <p className="text-xs text-stone-500">{confidenceWords(obligation.confidence)}.</p>}
   </div>;
 }
 
@@ -239,22 +240,22 @@ export default function Inbox() {
     onError: () => query.refetch(),
   });
   return <div className="max-w-3xl mx-auto space-y-6">
-    <header><p className="eyebrow">Decisions</p><h1 className="page-title mt-2">Inbox</h1>
-      <p className="page-description">Check the evidence before changing what LifeLog remembers or tracks.</p>
+    <header><p className="eyebrow">Only when it matters</p><h1 className="page-title mt-2">Inbox</h1>
+      <p className="page-description">Only things where getting it wrong would change what LifeLog does — a missed reminder, a moved deadline, something it couldn't read. Everything else stays tentative without you, and nothing here is counting down.</p>
     </header>
     {decide.isError && <p role="alert" className="text-rose-700">{decide.error.response?.data?.detail || 'Couldn’t save your decision. Try again.'}</p>}
     {decide.isSuccess && <p role="status" className="text-teal-800">Decision saved.</p>}
     {bulkAccept.isError && <p role="alert" className="text-rose-700">Couldn’t bulk-accept. Try again.</p>}
     {bulkAccept.isSuccess && <p role="status" className="text-teal-800">
-      Tracked {bulkAccept.data.accepted.length} obligation{bulkAccept.data.accepted.length === 1 ? '' : 's'}.
-      {bulkAccept.data.skipped.length ? ` ${bulkAccept.data.skipped.length} still need${bulkAccept.data.skipped.length === 1 ? 's' : ''} a look below.` : ''}
+      Tracked the clear ones.
+      {bulkAccept.data.skipped.length ? ' The rest still need a look below.' : ''}
     </p>}
     {confidentCount > 1 && <button className="btn-primary" disabled={bulkAccept.isPending}
-      onClick={() => bulkAccept.mutate()}>Track all {confidentCount} clear obligations</button>}
+      onClick={() => bulkAccept.mutate()}>Track the clear ones</button>}
     {query.isLoading ? <Loader2 aria-label="Loading decisions" className="animate-spin" /> : query.isError ?
       <p role="alert" className="memory-card">Couldn’t check for decisions. <button className="underline" onClick={() => query.refetch()}>Try again</button></p>
       : !items.length ? <div className="memory-card text-center text-stone-600">
-        <InboxIcon className="mx-auto mb-3" /><p>You’re all caught up.</p><Link className="text-teal-800 inline-block mt-4" to="/">Back to today →</Link>
+        <InboxIcon className="mx-auto mb-3" /><p>Nothing here needs you.</p><Link className="text-teal-800 inline-block mt-4" to="/">Back to today →</Link>
       </div> : items.map(item => <article key={item.id} className={`memory-card break-words ${item.id === selected ? 'ring-2 ring-teal-700' : ''}`}>
         <h2 className="section-title">{item.title}</h2>
         {item.summary && <p className="text-stone-600 mt-2 whitespace-pre-wrap">{item.summary}</p>}

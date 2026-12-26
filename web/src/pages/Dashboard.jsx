@@ -1,17 +1,16 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { Activity, ArrowUpRight, Calendar, Search } from 'lucide-react';
+import { ArrowUpRight, Calendar, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import WorkItems from '../components/WorkItems';
 import CaptureComposer from '../components/CaptureComposer';
 import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
 import ReturnPoints from '../components/ReturnPoints';
-import { experienceAPI, historyAPI, personalAPI } from '../services/api';
+import LifeMapProposalCard from '../components/LifeMapProposalCard';
+import { experienceAPI, personalAPI } from '../services/api';
 import { dueLabel } from '../utils/commitmentDates';
 import { formatDate } from '../utils/dateUtils';
-
-const BAR_COLORS = ['bg-teal-600', 'bg-amber-500', 'bg-indigo-500', 'bg-emerald-500', 'bg-stone-400'];
 
 function greetingForHour(hour) {
   if (hour < 12) return 'Good morning';
@@ -19,15 +18,7 @@ function greetingForHour(hour) {
   return 'Good evening';
 }
 
-function formatDuration(seconds) {
-  const total = Math.round(seconds || 0);
-  if (total < 60) return total > 0 ? `${total}s` : '0m';
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
-}
-
-function isDueTodayOrOverdue(item, todayStr) {
+function isDueByToday(item, todayStr) {
   if (item.is_overdue || item.is_due_today) return true;
   if (item.is_overdue === false && item.is_due_today === false) return false;
   const dueDate = item.due_date || item.data?.due_date;
@@ -49,69 +40,6 @@ function formatCalendarTime(item) {
   return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 }
 
-function LiveDayPulse({ day }) {
-  const start = new Date(`${day}T00:00:00`);
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
-  const pulse = useQuery({
-    queryKey: ['day-pulse', day],
-    queryFn: () => historyAPI.time({
-      start_at: start.toISOString(),
-      end_at: end.toISOString(),
-      event_types: 'app_usage',
-      group_by: 'app',
-    }),
-    refetchInterval: 15000,
-  });
-  if (pulse.isError) return <p role="alert" className="text-sm text-stone-600">
-    Couldn’t check app activity. <button className="underline" onClick={() => pulse.refetch()}>Try again</button>
-  </p>;
-  if (pulse.isLoading) return <p role="status" className="text-sm text-stone-500">Checking app activity…</p>;
-  const data = pulse.data;
-  const groups = (data?.groups || []).filter(group => group.seconds > 0 && group.label !== 'Unknown app');
-  const top = groups.slice(0, 5);
-  const sumTop = top.reduce((acc, item) => acc + item.seconds, 0) || 1;
-  if (!data?.observation_count) return <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-stone-600">
-    <span>No app activity recorded today.</span>
-    <Link to="/sources" className="text-teal-800 underline">Check sources</Link>
-  </div>;
-  return <section className="rounded-2xl border border-stone-200 bg-white px-5 py-4 space-y-3" aria-label="Automatic activity today">
-    <div className="flex items-center justify-between gap-3 flex-wrap">
-      <div className="flex items-center gap-2.5">
-        <Activity size={16} className="text-teal-700" />
-        <p className="text-sm font-medium text-stone-800">
-          {`${formatDuration(data.total_seconds)} tracked automatically today`}
-        </p>
-      </div>
-      <div className="flex items-center gap-3 text-xs text-stone-500">
-        <span>{data.observation_count} observations</span>
-        <Link className="text-teal-800 font-medium hover:underline" to={`/timeline?day=${day}`}>Timeline →</Link>
-      </div>
-    </div>
-    {top.length > 0 && <>
-      <div className="flex h-2 w-full overflow-hidden rounded-full bg-stone-100">
-        {top.map((group, index) => (
-          <div
-            key={group.label}
-            className={`${BAR_COLORS[index % BAR_COLORS.length]} transition-all`}
-            style={{ width: `${Math.max(4, (group.seconds / sumTop) * 100)}%` }}
-            title={`${group.label}: ${formatDuration(group.seconds)}`}
-          />
-        ))}
-      </div>
-      <div className="flex flex-wrap gap-2">
-        {top.map((group, index) => (
-          <span key={group.label} className="inline-flex items-center gap-1.5 rounded-full bg-stone-50 border border-stone-200/80 px-2.5 py-1 text-xs text-stone-700">
-            <span className={`h-2 w-2 rounded-full ${BAR_COLORS[index % BAR_COLORS.length]}`} />
-            <span className="font-medium">{group.label}</span>
-            <span className="text-stone-500">{formatDuration(group.seconds)}</span>
-          </span>
-        ))}
-      </div>
-    </>}
-  </section>;
-}
-
 export default function Dashboard({ workOnly = false }) {
   const [search, setSearch] = useState('');
   const searchInput = useRef(null);
@@ -131,18 +59,19 @@ export default function Dashboard({ workOnly = false }) {
   }, [workOnly]);
   const workload = useQuery({ queryKey: ['current-work'], queryFn: personalAPI.workload, refetchInterval: 15000 });
   const threads = useQuery({ queryKey: ['threads', 'home'], queryFn: () => experienceAPI.threads({ highlights: true }), enabled: !workOnly, refetchInterval: 15000 });
-  const conversations = useQuery({ queryKey: ['conversations', 'home'], queryFn: () => experienceAPI.conversations(0, true), enabled: !workOnly });
   const next = workload.data?.next_action;
   const tasks = workload.data?.items || [];
   const calendarToday = workload.data?.calendar_today || [];
-  const decision = workload.data?.decisions?.[0];
-  const recentChats = conversations.data?.items.filter(item => item.memory_mode === 'contribute'
-    && !item.area_id && !item.memory_mode_changed_at).slice(0, 2);
+  // Inbox keeps consequences only (REAUDIT-c3 item 8): a missed reminder
+  // or an unreadable capture may surface here; generic decisions wait
+  // quietly in the Inbox with no count anywhere.
+  const decision = workload.data?.decisions?.find(item =>
+    ['missed_reminder', 'capture_processing_failure'].includes(item.kind));
   const today = formatDate(new Date(), 'yyyy-MM-dd');
   const suggested = next && tasks.find(item => item.id === next.commitment_id);
   const remainingTasks = tasks.filter(item => item !== suggested);
-  const urgentTasks = remainingTasks.filter(item => isDueTodayOrOverdue(item, today));
-  const laterTasks = remainingTasks.filter(item => !isDueTodayOrOverdue(item, today));
+  const urgentTasks = remainingTasks.filter(item => isDueByToday(item, today));
+  const laterTasks = remainingTasks.filter(item => !isDueByToday(item, today));
   const visibleTasks = workOnly
     ? tasks
     : urgentTasks.length >= 2
@@ -153,23 +82,22 @@ export default function Dashboard({ workOnly = false }) {
   const work = <section className="space-y-4">
     <div className="flex justify-between items-center gap-3"><h2 className="section-title">{workOnly ? 'Open commitments' : 'Up next'}</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
     {workload.data?.missed_reminders > 0 && <Link to="/inbox" className="block rounded-xl border border-rose-200 bg-rose-50 p-4 break-words">
-      <p className="text-xs font-medium text-rose-900">Missed reminder{workload.data.missed_reminders === 1 ? '' : 's'}</p>
+      <p className="text-xs font-medium text-rose-900">Missed reminder</p>
       <p className="mt-1 font-medium text-stone-900">
-        {workload.data.missed_reminders} reminder{workload.data.missed_reminders === 1 ? '' : 's'} never reached your phone, so {workload.data.missed_reminders === 1 ? 'it' : 'they'} did not fire. Review in your Inbox →
+        A reminder never reached your phone, so it did not fire. See what it was →
       </p>
     </Link>}
     {decision && <Link to={`/inbox?review=${decision.id}`} className="block rounded-xl border border-amber-200 bg-amber-50 p-4 break-words">
       <p className="text-xs font-medium text-amber-900">{
         decision.kind === 'missed_reminder' ? 'Missed reminder'
         : decision.kind === 'capture_processing_failure' ? 'Couldn’t read a capture'
-        : 'Needs your input'}{workload.data?.pending_decisions > 1
-          ? ` · ${workload.data.pending_decisions} waiting` : ''}</p>
+        : 'Needs your input'}</p>
       <p className="mt-1 font-medium text-stone-900">{decision.title}</p>
       {decision.summary && <p className="mt-1 text-sm text-stone-600 line-clamp-2">{decision.summary}</p>}
     </Link>}
     {workload.data?.availability_warning && <p className="text-sm text-stone-600">{workload.data.availability_warning}</p>}
     {next && <article className="rounded-2xl bg-teal-900 text-white p-6 break-words">
-      <p className="text-xs font-medium text-teal-200 uppercase tracking-widest">{step ? `Suggested start · ${next.start_minutes} min` : "Next on your list"}</p>
+      <p className="text-xs font-medium text-teal-200 uppercase tracking-widest">{step ? 'Suggested start' : 'Next on your list'}</p>
       <h3 className="font-semibold text-xl mt-3">{step?.title || suggested?.title || next.title}</h3>
       {suggested && step?.title && step.title !== suggested.title && <p className="mt-2 text-sm font-medium">{suggested.title}</p>}
       {step?.evidence_quote && <blockquote className="mt-3 text-sm border-l-2 border-teal-400 pl-3 text-teal-50 line-clamp-3">“{step.evidence_quote}”</blockquote>}
@@ -182,8 +110,6 @@ export default function Dashboard({ workOnly = false }) {
     {hiddenTaskCount > 0 && <Link className="inline-block text-sm font-medium text-teal-800 hover:underline" to="/work">+ {hiddenTaskCount} more upcoming →</Link>}
     {workload.isSuccess && !tasks.length && !next && <p className="text-sm text-stone-500">No open tasks.</p>}
     {workload.data?.truncated && <p className="text-sm text-stone-500">Only part of your list is available here.</p>}
-    {workload.data?.pending_decisions > 0 && <Link className="inline-block text-sm text-teal-800" to="/inbox">{workload.data.pending_decisions} decision{workload.data.pending_decisions === 1 ? '' : 's'} waiting in your Inbox →</Link>}
-    {workload.isSuccess && workload.data?.pending_decisions === 0 && <p className="text-sm text-stone-500">Inbox clear — nothing waiting for a decision.</p>}
   </section>;
   if (workOnly) return <div className="max-w-4xl mx-auto space-y-8"><header><p className="eyebrow">Make room for what matters</p><h1 className="page-title mt-2">Things to do</h1><p className="page-description">Your recorded commitments, progress and possible next steps.</p></header>{work}</div>;
   return <div className="max-w-6xl mx-auto space-y-7">
@@ -214,6 +140,7 @@ export default function Dashboard({ workOnly = false }) {
       </div>
     )}
     <CaptureComposer today hero />
+    <LifeMapProposalCard />
     <div className="grid gap-7 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-10">
       <div className="contents lg:block lg:min-w-0 lg:space-y-8">
         <ReturnPoints query={threads} />
@@ -252,19 +179,6 @@ export default function Dashboard({ workOnly = false }) {
             </div>
           </section>
         )}
-        <section className="order-3 min-w-0 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="section-title">Ask LifeLog</h2>
-            <Link className="text-sm text-teal-800" to="/ai-insights?new=1">New chat →</Link>
-          </div>
-          <Link to="/ai-insights?new=1" state={{ draft: 'What changed since yesterday? Show me the evidence and flag anything still uncertain.' }}
-            className="block rounded-xl bg-white border border-stone-200 p-4 text-sm text-teal-900 hover:border-teal-400">
-            What changed since yesterday? ↗
-          </Link>
-          {recentChats?.map(item => <Link className="block text-sm text-stone-600 hover:text-teal-800 truncate"
-            to={`/ai-insights?conversation=${item.id}`} key={item.id}>{item.title}</Link>)}
-        </section>
-        <div className="order-4"><LiveDayPulse day={today} /></div>
       </aside>
     </div>
   </div>;
