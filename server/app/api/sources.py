@@ -106,6 +106,20 @@ class SourceSyncResponse(BaseModel):
     status: Literal["queued"] = "queued"
 
 
+class OAuthStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    redirect_uri: str = Field(min_length=1, max_length=2000)
+    scopes: list[str] | None = None
+
+
+class OAuthCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=4000)
+    state: str = Field(min_length=1, max_length=1000)
+
+
 async def _owned_connection(
     session: AsyncSession,
     connection_id: uuid.UUID,
@@ -375,6 +389,133 @@ async def sync_source_connection(
         _job_id=f"source-poll:{connection.id}",
     )
     return SourceSyncResponse(connection_id=connection.id)
+
+
+def _oauth_http_error(exc: Exception) -> HTTPException:
+    from lifelog_sdk.connectors import ConnectorRateLimited
+
+    if isinstance(exc, ConnectorRateLimited):
+        return HTTPException(status_code=429, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/sources/{connection_id}/oauth/start")
+async def start_source_oauth(
+    connection_id: uuid.UUID,
+    body: OAuthStartRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Begin authorization-code+PKCE (BYO client id in config wins).
+
+    Returns the provider authorize URL; tokens never appear in responses.
+    """
+    from app.services.oauth_broker import start_oauth
+    from lifelog_sdk.connectors import ConnectorAuthError, ConnectorConfigError
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await start_oauth(
+            session, connection, user_id=user.id,
+            redirect_uri=body.redirect_uri, scopes=body.scopes)
+    except (ConnectorAuthError, ConnectorConfigError) as exc:
+        await session.rollback()
+        raise _oauth_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
+@router.post("/sources/{connection_id}/oauth/callback")
+async def complete_source_oauth(
+    connection_id: uuid.UUID,
+    body: OAuthCallbackRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Exchange the provider code (state is single-use) and store tokens."""
+    from app.services.oauth_broker import complete_oauth
+    from lifelog_sdk.connectors import (
+        ConnectorAuthError,
+        ConnectorConfigError,
+        ConnectorRateLimited,
+    )
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await complete_oauth(
+            session, connection, user_id=user.id, code=body.code,
+            state=body.state,
+            transport=getattr(request.app.state, "oauth_transport", None))
+    except (ConnectorAuthError, ConnectorConfigError, ConnectorRateLimited) as exc:
+        # Pending flow consumption must persist even when exchange fails,
+        # so a code/state pair can never be replayed.
+        await session.commit()
+        raise _oauth_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
+@router.get("/sources/{connection_id}/oauth/status")
+async def source_oauth_status(
+    connection_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.oauth_broker import oauth_status
+
+    connection = await _owned_connection(session, connection_id, user)
+    return await oauth_status(session, connection)
+
+
+@router.post("/sources/{connection_id}/oauth/refresh")
+async def refresh_source_oauth(
+    connection_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.oauth_broker import refresh_oauth
+    from lifelog_sdk.connectors import (
+        ConnectorAuthError,
+        ConnectorConfigError,
+        ConnectorRateLimited,
+    )
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await refresh_oauth(
+            session, connection, force=True,
+            transport=getattr(request.app.state, "oauth_transport", None))
+    except (ConnectorAuthError, ConnectorConfigError, ConnectorRateLimited) as exc:
+        # Persist the visible reconnect state refresh_oauth recorded.
+        await session.commit()
+        raise _oauth_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
+@router.post("/sources/{connection_id}/oauth/revoke")
+async def revoke_source_oauth(
+    connection_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.oauth_broker import revoke_oauth
+    from lifelog_sdk.connectors import ConnectorConfigError
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await revoke_oauth(
+            session, connection,
+            transport=getattr(request.app.state, "oauth_transport", None))
+    except ConnectorConfigError as exc:
+        await session.rollback()
+        raise _oauth_http_error(exc) from exc
+    await session.commit()
+    _apply_schedule(request, connection)
+    return result
 
 
 @router.get("/sources/{connection_id}/checkpoints", response_model=list[SourceCheckpoint])

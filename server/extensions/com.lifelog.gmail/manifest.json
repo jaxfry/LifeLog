@@ -1,0 +1,26 @@
+{
+  "api_version": "2",
+  "capabilities": [
+    "collector",
+    "normalizer"
+  ],
+  "event_types": [
+    "comms.email.observed.v1",
+    "comms.email_thread.observed.v1"
+  ],
+  "fake_available": true,
+  "id": "com.lifelog.gmail",
+  "name": "Gmail",
+  "oauth": {
+    "byo_client_id": true,
+    "provider": "google_gmail",
+    "scopes": [
+      "https://www.googleapis.com/auth/gmail.readonly"
+    ]
+  },
+  "permissions": [],
+  "provenance_required": true,
+  "real_poller": false,
+  "sim": true,
+  "version": "0.1.0"
+}
