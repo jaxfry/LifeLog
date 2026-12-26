@@ -1,5 +1,4 @@
 import json
-import re
 import uuid
 from datetime import UTC, date, datetime, time
 
@@ -17,6 +16,7 @@ from app.services.evidence_authority import (
     claim_evidence_authority,
     claim_interpretation_confidence,
 )
+from app.services.textnorm import canonical_key
 
 
 async def reconcile_claim(
@@ -973,7 +973,7 @@ async def _project_accepted_claim(
                 due_at, due_date = None, None
         # A confirmed task must converge on the existing obligation instead of
         # creating a second copy of work the user already tracks.
-        canonical = " ".join(re.findall(r"[a-z0-9]+", title.casefold()))
+        canonical = canonical_key(title)
         existing = (
             await session.execute(
                 select(Commitment).where(
@@ -986,7 +986,7 @@ async def _project_accepted_claim(
             (
                 candidate
                 for candidate in existing
-                if " ".join(re.findall(r"[a-z0-9]+", candidate.title.casefold()))
+                if canonical_key(candidate.title)
                 == canonical
             ),
             None,

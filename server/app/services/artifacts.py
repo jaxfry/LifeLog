@@ -43,6 +43,8 @@ from app.services.media import extract_pdf_layout, transcribe_media
 from app.services.model_router import ModelConfigurationError, ModelRole
 from app.services.reconciliation import reconcile_claim
 from app.services.retrieval import upsert_search_document
+from app.services.textnorm import canonical_key
+from app.services.textnorm import tokens as text_tokens
 
 logger = get_logger(__name__)
 
@@ -109,7 +111,7 @@ _LAYOUT_TOKENS = {
 
 
 def _canonical_name(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 def _meaningful_entity(name: str) -> bool:
@@ -124,7 +126,7 @@ def _meaningful_entity(name: str) -> bool:
         return False
     if re.match(r"^[^\w]*\d+(?:\.\d+)?\s*(?:g|mg|kg|ml|l|cm|mm|m|s|sec|min|h|°c|c)\b", lowered):
         return False
-    tokens = re.findall(r"[a-z0-9]+", lowered)
+    tokens = text_tokens(lowered)
     if not tokens:
         return False
     if len(tokens) > 12:
@@ -1367,8 +1369,8 @@ async def retrieve_artifact_context(
         statement = statement.where(and_(*temporal_conditions))
     if terms and not temporal_conditions:
         if session.bind is not None and session.bind.dialect.name == "postgresql":
-            document = func.to_tsvector("english", ContentChunk.content)
-            search_query = func.websearch_to_tsquery("english", query)
+            document = func.to_tsvector("simple", ContentChunk.content)
+            search_query = func.websearch_to_tsquery("simple", query)
             statement = statement.where(document.op("@@")(search_query)).order_by(
                 func.ts_rank(document, search_query).desc()
             )

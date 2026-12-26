@@ -1,10 +1,10 @@
 """Cycle-1 integration: overlapping lane semantics stay coherent.
 
-Far-future bulk blockers came from two lanes: c1-ocr blocks photo/scan
-obligations >120d past capture (misread month), c1-adv blocks any
-obligation >365d from today (far-year typo). Integration keeps both
-tiers: the stricter photo rule must not leak onto other sources, and
-the bulk rule must still catch non-photo far-year dates.
+Far-future tiers came from two lanes: c1-ocr flagged photo/scan
+obligations >120d past capture (misread month), c1-adv flagged any
+obligation >365d from today (far-year typo). Since the anti-hardcode
+audit (D7) both tiers are flag-only, never bulk blockers; the tiers
+still decide when the flag shows.
 """
 
 import uuid
@@ -35,7 +35,10 @@ async def _preview_for(session: AsyncSession, user: User, *, kind: str,
                       captured_at=now, timezone=ZONE)
     session.add(capture)
     await session.flush()
-    quote = f"Lab report due {_phrase(days)}"
+    # Distinct title per case: same-title siblings at different dates
+    # are a pending_conflict, which would mask the far-future verdict.
+    title = f"Lab report {kind} {days}"
+    quote = f"{title} due {_phrase(days)}"
     claim = MemoryClaim(
         owner_user_id=user.id, kind="commitment", predicate="obligation",
         extractor="test", extraction_version=1, ontology_version="test",
@@ -45,7 +48,7 @@ async def _preview_for(session: AsyncSession, user: User, *, kind: str,
             "observed_at": now.isoformat(), "timezone": ZONE,
             "capture_id": str(capture.id), "observation_kind": "commitment",
             "proposed_action": {
-                "title": "Lab report", "context": "Physics",
+                "title": title, "context": "Physics",
                 "intent": "obligation", "operation": "track",
                 "due_expression": _phrase(days), "deadline_quote": quote,
             },
@@ -64,30 +67,31 @@ async def _preview_for(session: AsyncSession, user: User, *, kind: str,
 async def test_far_future_tiers_photo_stricter_than_bulk(
     session: AsyncSession, mock_user: User,
 ) -> None:
-    # Photo at 200d: stricter capture-relative tier only.
+    # Audit D7: far-future is a flag, never a bulk blocker — a visa or
+    # lease 8-14 months out is ordinary life. Tiers only decide when
+    # the flag shows.
+    # Photo at 200d: capture-relative tier flags it; still confident.
     preview = await _preview_for(session, mock_user, kind="photo", days=200)
-    assert preview["confident"] is False
-    assert "far_future" in preview["blockers"]
-    assert "far_future_date" not in preview["blockers"]
-
-    # Non-photo at 200d: neither tier fires; stays bulk-acceptable.
-    preview = await _preview_for(session, mock_user, kind="note", days=200)
-    assert "far_future" not in preview["blockers"], preview
-    assert "far_future_date" not in preview["blockers"], preview
+    assert "far_future" in preview["flags"]
+    assert "far_future" not in preview["blockers"]
     assert preview["confident"] is True, preview
 
-    # Non-photo at 400d: bulk far-year tier only.
-    preview = await _preview_for(session, mock_user, kind="note", days=400)
-    assert preview["confident"] is False
-    assert "far_future_date" in preview["blockers"]
-    assert "far_future" not in preview["blockers"]
+    # Non-photo at 200d: neither tier fires.
+    preview = await _preview_for(session, mock_user, kind="note", days=200)
+    assert "far_future" not in preview["flags"], preview
+    assert preview["confident"] is True, preview
 
-    # Photo at 400d: both tiers, one shared flag.
+    # Non-photo at 400d: today-relative tier flags it; still confident.
+    preview = await _preview_for(session, mock_user, kind="note", days=400)
+    assert "far_future" in preview["flags"]
+    assert "far_future" not in preview["blockers"]
+    assert preview["confident"] is True, preview
+
+    # Photo at 400d: both tiers, one shared flag, no blocker.
     preview = await _preview_for(session, mock_user, kind="photo", days=400)
-    assert preview["confident"] is False
-    assert "far_future" in preview["blockers"]
-    assert "far_future_date" in preview["blockers"]
     assert preview["flags"].count("far_future") == 1
+    assert "far_future" not in preview["blockers"]
+    assert preview["confident"] is True, preview
 
 
 @pytest.mark.unit

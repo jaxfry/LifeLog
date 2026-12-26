@@ -1,6 +1,5 @@
 import hashlib
 import json
-import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +12,7 @@ from app.models.evidence import EvidenceSpan
 from app.services.context import copy_context, copy_policy
 from app.services.grounding import GroundingMatch, align_evidence_quote
 from app.services.ontology import ontology_registry
+from app.services.textnorm import canonical_key
 
 
 @dataclass
@@ -65,6 +65,9 @@ async def persist_artifact_claims(
                 normalized_text=_normalize_name(payload["name"]),
                 entity_type=normalized_type,
                 attributes={
+                    # Raw type preserved alongside canonical (audit E1):
+                    # coercion to "concept" must not destroy the claim.
+                    "raw_entity_type": payload["entity_type"],
                     "proposed_entity_type": payload["entity_type"],
                     "ontology_type_known": known_type,
                     "grounding_method": match.method,
@@ -130,6 +133,7 @@ async def persist_artifact_claims(
                 ontology_version=ontology_registry.version,
                 derivation_key=derivation_key,
                 data={
+                    "raw_predicate": payload["predicate"],
                     "original_predicate": payload["predicate"],
                     "ontology_predicate_known": known_predicate,
                     "schema_valid": schema_valid,
@@ -439,7 +443,7 @@ def _quality_score(
 
 
 def _normalize_name(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 def _fingerprint(*parts: object) -> str:

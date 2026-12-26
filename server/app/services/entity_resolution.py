@@ -1,4 +1,3 @@
-import re
 import uuid
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
@@ -9,6 +8,7 @@ from sqlmodel import select
 from app.models.claims import EntityMention, EntityResolutionDecision, MemoryClaim
 from app.models.context import ReviewItem
 from app.models.kernel import Entity, EntityAlias
+from app.services.textnorm import canonical_key
 
 
 def _now() -> datetime:
@@ -16,7 +16,7 @@ def _now() -> datetime:
 
 
 def _key(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 async def resolve_mention(

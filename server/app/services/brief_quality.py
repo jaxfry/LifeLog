@@ -19,7 +19,6 @@ Everything here is pure and deterministic; ``now`` is injected so decay is
 testable without sleeping or mocking clocks.
 """
 
-import re
 import uuid
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -27,6 +26,8 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
+from app.services.textnorm import canonical_key
 
 # A plain thread halves in salience every week; below the floor it leaves the
 # brief (it stays searchable — decay is about unprompted surfacing only).
@@ -167,7 +168,7 @@ def _entry_bucket(entry: dict[str, Any], today: date | None) -> str:
 
 @lru_cache(maxsize=512)
 def _fold(text: str) -> str:
-    return " ".join(re.findall(r"[^\W_]+", text.casefold(), flags=re.UNICODE))
+    return canonical_key(text)
 
 
 def folded_pattern_length(pattern: str) -> int:

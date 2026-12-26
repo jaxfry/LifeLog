@@ -1,6 +1,5 @@
 """Conservative, deterministic passive progress candidate generation."""
 
-import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -9,6 +8,7 @@ from app.models.files import Commitment, CommitmentProgress
 from app.models.ingest import Event
 from app.models.school import AcademicWork, CourseSection
 from app.services.progress import propose_progress
+from app.services.textnorm import tokens as text_tokens
 
 _STOP_WORDS = {
     "about", "after", "before", "class", "document", "google", "homework", "school",
@@ -91,6 +91,6 @@ def _duration_seconds(event: Event) -> float:
 def _tokens(value: str) -> set[str]:
     return {
         token
-        for token in re.findall(r"[a-z0-9]+", value.casefold())
+        for token in text_tokens(value)
         if len(token) >= 3 and token not in _STOP_WORDS
     }

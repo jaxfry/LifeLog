@@ -9,6 +9,9 @@ from sqlmodel import col, select
 
 from app.models.context import ReviewDecision, ReviewItem
 from app.models.kernel import Entity, EntityAlias
+from app.services.gate_log import log_gate_outcome, stamp_gate_outcome
+from app.services.textnorm import ABBREVIATIONS, DATE_STOPWORDS, slugify
+from app.services.textnorm import tokens as text_tokens
 
 
 def _now() -> datetime:
@@ -152,8 +155,16 @@ _CONDITIONAL_OBLIGATION = re.compile(
 
 _WORK_NOUNS = (
     r"(essay|homework|assignment|project|report|presentation|lab|forms?|"
-    r"application|worksheet|quiz|test|exam|portfolio|thesis|dissertation)"
+    r"application|worksheet|quiz|test|exam|portfolio|thesis|dissertation|"
+    # Non-school lives owe these too (audit A4): "the client's invoice"
+    # and "my manager's report" must reach the same human check.
+    r"invoice|shift|rent|renewal|appointment|deadline|payment|booking)"
 )
+# A name in any script: accented, hyphenated, apostrophied, CJK. The old
+# [A-Z][a-z]+ shape missed exactly the names a non-English life has
+# (audit B4), including ALL-CAPS board writing.
+_NAME_TOKEN = r"[^\W\d_][^\W\d_'\u2019-]*"
+_APOSTROPHE = r"['\u2019]"
 # Possessives that are not another person's obligation ("Teacher's
 # assignment", "School's forms"). Everything else title-initial
 # possessive + work noun is flagged for a human; bulk-only, single
@@ -162,6 +173,8 @@ _NON_PERSON_POSSESSORS = frozenset({
     "teacher", "school", "class", "club", "team", "principal", "coach",
     "counselor", "counsellor", "mom", "dad", "mother", "father", "parent",
     "guardian", "library", "district", "board", "today", "tomorrow",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "group",
 })
 
 
@@ -180,18 +193,19 @@ def _other_person_obligation(
     # where Maya is the reported source. A teacher attribution assigning
     # work to the owner does not match either shape.
     if attribution:
-        for name in re.findall(r"[A-Z][a-z]+", attribution):
+        for name in re.findall(_NAME_TOKEN, attribution):
             if name.casefold() in _NON_PERSON_POSSESSORS | {
                     "ms", "mr", "mrs", "dr", "teacher", "source"}:
                 continue
-            if re.search(rf"\b{re.escape(name)}'s\b", text):
+            if re.search(rf"\b{re.escape(name)}{_APOSTROPHE}s\b", text):
                 return True
             if re.search(
                     rf"\b{re.escape(name)}\s+(needs?|must|has to|should submit|"
                     rf"will submit|is responsible)\b", text):
                 return True
     possessive = re.match(
-        rf"^\s*([A-Z][a-z]+)'s\s+(\w+\s+){{0,2}}{_WORK_NOUNS}\b", title)
+        rf"^\s*({_NAME_TOKEN}){_APOSTROPHE}s\s+(\w+\s+){{0,2}}{_WORK_NOUNS}\b",
+        title)
     if possessive and possessive.group(1).casefold() not in _NON_PERSON_POSSESSORS:
         return True
     return False
@@ -249,33 +263,13 @@ def validate_obligation_correction(value: dict) -> dict:
     return correction
 
 
-_GROUNDING_STOPWORDS = frozenset({
-    "due", "by", "on", "at", "the", "a", "an", "for", "to", "of", "in",
-    "submit", "please", "january", "february", "march", "april", "may",
-    "june", "july", "august", "september", "october", "november", "december",
-    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct",
-    "nov", "dec", "monday", "tuesday", "wednesday", "thursday", "friday",
-    "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur",
-    "thurs", "fri", "sat", "sun", "tomorrow", "tmrw", "today", "tonight",
-    "am", "pm", "eod",
-    # French date words are date evidence, not title content.
-    "janvier", "janv", "février", "fevrier", "févr", "fevr", "mars",
-    "avril", "avr", "mai", "juin", "juillet", "juil", "août", "aout",
-    "septembre", "octobre", "novembre", "décembre", "decembre", "déc",
-    "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
-    "dimanche", "demain", "le", "la", "remettre",
-})
-_ABBREVIATIONS = {
-    "hwk": "homework", "homework": "hwk", "rpt": "report", "report": "rpt",
-    "phys": "physics", "physics": "phys", "chem": "chemistry",
-    "chemistry": "chem", "bio": "biology", "biology": "bio",
-    "calc": "calculus", "calculus": "calc", "eng": "english",
-    "english": "eng", "q": "question", "question": "q",
-}
+# Shared vocabulary (textnorm): date words are evidence of when, not
+# title content. Grounding additionally ignores submission verbs.
+_GROUNDING_STOPWORDS = DATE_STOPWORDS | {"submit", "please", "remettre"}
 
 
 def _grounding_tokens(text: str | None, *, keep_numbers: bool = True) -> list[str]:
-    tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
+    tokens = text_tokens(text)
     return [
         token for token in tokens
         if token not in _GROUNDING_STOPWORDS
@@ -284,7 +278,7 @@ def _grounding_tokens(text: str | None, *, keep_numbers: bool = True) -> list[st
 
 
 def _token_grounded(token: str, source: set[str]) -> bool:
-    if token in source or _ABBREVIATIONS.get(token) in source:
+    if token in source or ABBREVIATIONS.get(token) in source:
         return True
     if token.rstrip("s") in {item.rstrip("s") for item in source}:
         return True
@@ -325,18 +319,18 @@ def _deadline_is_bound(quote: str | None, deadline_quote: str | None) -> bool:
     return any(_token_grounded(token, quote_tokens) for token in deadline_tokens)
 
 
-# Far-future bulk blockers, two tiers (integration of c1-ocr + c1-adv):
-# photo/scan obligations use the stricter capture-relative rule — a lone
-# school-board date >120d past capture is often a misread month
-# (Jan->Jun). But a semester is ~135-165d: a course-outline board's
-# January/June final is legitimately >120d out, and blocking exactly the
-# most important dates on the highest-value board of the year is its own
-# failure. So 121-200d with same-capture nearer siblings forming a
-# sequence (course-outline context) is flag-not-block; a lone far date,
-# or anything >200d, stays blocked. Every other source uses the looser
-# bulk rule: >365d from today is a far-year typo.
+# Far-future dates are a FLAG, never a bulk blocker (audit D7). The old
+# two-tier blocker (photo >120d past capture, anything >365d) encoded a
+# semester-shaped life: a wedding, visa, lease, or passport renewal
+# 8-14 months out is ordinary, and bulk-blocking it punished exactly
+# the non-school lives the audit flagged. The flag stays visible on the
+# card ("far future — check the year?") and gate-outcome logging
+# records how often owners accept flagged cards, which is the data a
+# future horizon policy would need. Thresholds only decide when the
+# flag shows: photo/scan dates are capture-relative (a lone board date
+# far past capture is often a misread month), everything else is
+# today-relative.
 FAR_FUTURE_DAYS = 120
-SEMESTER_FAR_FUTURE_DAYS = 200
 BULK_FAR_FUTURE_DAYS = 365
 
 
@@ -481,12 +475,9 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
             zone = ZoneInfo("UTC")
         local_today = now.replace(tzinfo=UTC).astimezone(zone).date()
         if (date.fromisoformat(preview["due_date"]) - local_today).days > BULK_FAR_FUTURE_DAYS:
-            # A far-year typo (2028 for 2027) must not bulk-accept as a
-            # confident obligation a year out; single accept stays open.
-            # Photo/scan items additionally hit the stricter >120d
-            # capture-relative blocker below.
+            # Far-year typo or a genuinely distant life date (visa,
+            # lease, wedding): flag for the owner's eye, never block.
             flags.append("far_future")
-            blockers.append("far_future_date")
     if (_INSTRUCTION_SHAPED_TITLE.search(preview["title"] or "")
             or _INSTRUCTION_SHAPED_QUOTE.search(preview["quote"] or "")):
         # Instruction-shaped source text is data, never a command; flag it
@@ -500,19 +491,31 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         # obligation until a human says it is.
         flags.append("other_person")
         blockers.append("other_person_obligation")
-    if (claim.polarity == "negative"
-            or _NEGATED_OBLIGATION.search(preview["title"] or "")
-            or _NEGATED_OBLIGATION.search(preview["quote"] or "")):
+    # Semantic regexes are recall hints for the one human review moment
+    # (audit A3): they can keep a card out of bulk-accept, never delete
+    # or reclassify it, and single accept stays open. The flag records
+    # whether the reader concurred or the regex fired alone, so gate
+    # outcomes can show whether regex-only blocks earn their keep
+    # before anyone demotes them on vibes.
+    negated_regex = bool(
+        _NEGATED_OBLIGATION.search(preview["title"] or "")
+        or _NEGATED_OBLIGATION.search(preview["quote"] or ""))
+    if claim.polarity == "negative" or negated_regex:
         # "No homework / quiz cancelled" extracted as a task would buzz
         # the owner for work that explicitly does not exist.
         flags.append("negated")
+        if negated_regex and claim.polarity != "negative":
+            flags.append("negated_regex_only")
         blockers.append("negated_obligation")
-    if (claim.modality in {"possible", "uncertain"}
-            or _CONDITIONAL_OBLIGATION.search(preview["title"] or "")
-            or _CONDITIONAL_OBLIGATION.search(preview["quote"] or "")):
+    conditional_regex = bool(
+        _CONDITIONAL_OBLIGATION.search(preview["title"] or "")
+        or _CONDITIONAL_OBLIGATION.search(preview["quote"] or ""))
+    if claim.modality in {"possible", "uncertain"} or conditional_regex:
         # Conditional work ("if the teacher confirms...") needs the
         # condition resolved by a human before it becomes a reminder.
         flags.append("conditional")
+        if conditional_regex and claim.modality not in {"possible", "uncertain"}:
+            flags.append("conditional_regex_only")
         blockers.append("conditional_obligation")
     if claim.reconciliation_status == "conflicting":
         flags.append("conflict")
@@ -587,7 +590,6 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         )
         if (date.fromisoformat(preview["due_date"]) - observed_local).days > FAR_FUTURE_DAYS:
             flags.append("far_future")
-            blockers.append("far_future")
     # Gate on interpretation confidence (how sure the reader is it read
     # the board), not conclusion confidence: the latter multiplies in the
     # reported-third-party authority weight (0.83), so a 0.80 threshold on
@@ -622,62 +624,6 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         elif days <= 2:
             preview["escalation"] = "due_within_48h"
     return preview
-
-
-async def _downgrade_semester_far_future(
-    session: AsyncSession, targets: list[ReviewItem], previews: dict[uuid.UUID, dict],
-) -> None:
-    """Course-outline context turns the photo far-future blocker into a flag.
-
-    A due date 121-200d past capture whose own capture also carries a
-    nearer dated obligation reads as the end of a semester sequence
-    (Sep board: quiz, midterm, project, January final), not a lone
-    misread month. The far_future flag stays visible; bulk-accept may
-    take it. Lone far dates and >200d stay blocked.
-    """
-    flagged = [
-        item for item in targets
-        if "far_future" in (previews[item.id].get("blockers") or [])
-        and previews[item.id].get("due_date")
-        and previews[item.id].get("captured_at")
-        and item.capture_id is not None
-    ]
-    if not flagged:
-        return
-    capture_ids = list({item.capture_id for item in flagged})
-    siblings = list((await session.execute(
-        select(ReviewItem).where(
-            col(ReviewItem.capture_id).in_(capture_ids),
-            ReviewItem.kind == "source_obligation",
-            col(ReviewItem.status).notin_(["rejected", "dismissed"]),
-        )
-    )).scalars())
-    sibling_due: dict[uuid.UUID, list[date]] = {}
-    for sibling in siblings:
-        raw = (sibling.payload or {}).get("due_date") or (
-            sibling.payload or {}).get("due_local_date")
-        if not raw:
-            continue
-        try:
-            sibling_due.setdefault(sibling.capture_id, []).append(
-                date.fromisoformat(str(raw)))
-        except ValueError:
-            continue
-    for item in flagged:
-        preview = previews[item.id]
-        due = date.fromisoformat(preview["due_date"])
-        captured = datetime.fromisoformat(preview["captured_at"]).date()
-        horizon = (due - captured).days
-        if not FAR_FUTURE_DAYS < horizon <= SEMESTER_FAR_FUTURE_DAYS:
-            continue
-        nearer = [day for day in sibling_due.get(item.capture_id, [])
-                  if captured <= day < due]
-        if not nearer:
-            continue
-        preview["blockers"] = [
-            blocker for blocker in preview["blockers"] if blocker != "far_future"]
-        preview["flags"] = list(dict.fromkeys([*preview["flags"], "far_future"]))
-        preview["confident"] = not preview["blockers"]
 
 
 async def _apply_capture_level_blockers(
@@ -828,7 +774,6 @@ async def obligation_previews(
         if capture is not None and capture.kind not in {"photo", "scan"}:
             photo_id = None
         previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
-    await _downgrade_semester_far_future(session, targets, previews)
     await _apply_capture_level_blockers(session, targets, previews)
     if not include_moved:
         return previews
@@ -1263,6 +1208,10 @@ async def bulk_accept_confident(
             plan.append({
                 "item_id": item_id,
                 "reasons": _bulk_reasons(preview),
+                "flags": preview.get("flags") or [],
+                "score": preview.get("interpretation_confidence")
+                if preview.get("interpretation_confidence") is not None
+                else preview.get("confidence"),
                 "title": preview.get("title"), "due_date": preview.get("due_date"),
                 "due_at": preview.get("due_at"),
                 "moved_commitment_id": (
@@ -1275,6 +1224,14 @@ async def bulk_accept_confident(
     for entry in plan:
         item_id = entry["item_id"]
         if entry["reasons"]:
+            # Gate outcome for calibration: which blockers actually
+            # keep cards out of bulk, at what confidence.
+            log_gate_outcome(
+                "bulk_accept", "skipped", score=entry.get("score"),
+                threshold=CONFIDENT_CONFIDENCE_THRESHOLD,
+                blockers=entry["reasons"], flags=entry.get("flags") or [],
+                item_kind="source_obligation", via="bulk",
+            )
             skipped.append({"item_id": str(item_id), "reasons": entry["reasons"]})
             continue
         # Recheck against current state: an earlier accept in this same
@@ -1290,6 +1247,12 @@ async def bulk_accept_confident(
                 if fresh_moved.get("match") == "confident" else None)
             fresh_reasons = _bulk_reasons(fresh)
             if fresh_reasons:
+                log_gate_outcome(
+                    "bulk_accept", "skipped", score=entry.get("score"),
+                    threshold=CONFIDENT_CONFIDENCE_THRESHOLD,
+                    blockers=fresh_reasons, flags=fresh.get("flags") or [],
+                    item_kind="source_obligation", via="bulk_recheck",
+                )
                 skipped.append({"item_id": str(item_id), "reasons": fresh_reasons})
                 continue
             if fresh_target and (
@@ -1318,7 +1281,10 @@ async def bulk_accept_confident(
                 item = await session.get(ReviewItem, item_id)
                 if item is None or item.user_id != user_id or item.status != "pending":
                     raise ValueError("Review item is no longer pending")
-                await decide_review_item(session, item, "accept", {})
+                await decide_review_item(
+                    session, item, "accept", {},
+                    gate_context={"blockers": [], "flags": entry.get("flags") or [],
+                                  "score": entry.get("score"), "via": "bulk"})
                 commitment_id = (item.payload or {}).get("commitment_id")
             if entry.get("moved_commitment_id"):
                 merged_into.add(str(entry["moved_commitment_id"]))
@@ -1548,10 +1514,31 @@ async def decide_review_item(
     item: ReviewItem,
     decision: str,
     value: dict | None = None,
+    *,
+    gate_context: dict | None = None,
 ) -> None:
     if item.status != "pending":
         raise ValueError("Review item has already been decided")
     value = value or {}
+    # Calibration (audit G3): record what the gates said at decision
+    # time vs what the owner did — accepting despite a blocker is the
+    # signal that demotes or keeps that blocker. Best-effort: logging
+    # must never break a decision. Bulk passes its full preview as
+    # gate_context; single decisions compute a light preview.
+    if gate_context is None and item.kind == "source_obligation":
+        try:
+            preview = (await obligation_previews(
+                session, [item], include_moved=False)).get(item.id) or {}
+            gate_context = {
+                "blockers": preview.get("blockers") or [],
+                "flags": preview.get("flags") or [],
+                "score": preview.get("interpretation_confidence")
+                if preview.get("interpretation_confidence") is not None
+                else preview.get("confidence"),
+                "via": "single",
+            }
+        except Exception:
+            gate_context = None
     choice_ids = [
         str(choice["id"])
         for choice in (item.choices or [])
@@ -2115,6 +2102,17 @@ async def decide_review_item(
 
     item.decided_at = _now()
     item.updated_at = _now()
+    context = gate_context or {}
+    stamp_gate_outcome(item, log_gate_outcome(
+        "review_decision", decision,
+        score=context.get("score", item.confidence),
+        threshold=CONFIDENT_CONFIDENCE_THRESHOLD
+        if item.kind == "source_obligation" else None,
+        blockers=context.get("blockers") or [],
+        flags=context.get("flags") or [],
+        item_kind=item.kind,
+        via=context.get("via") or "single",
+    ))
     session.add(item)
     session.add(ReviewDecision(review_item_id=item.id, decision=decision, value=value))
     await session.flush()
@@ -2624,7 +2622,7 @@ _SECTION_QUALIFIERS = {
 
 
 def _tokens(name: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", name.casefold())
+    return text_tokens(name)
 
 
 def _known_distinct_identities(first: Entity, second: Entity) -> bool:
@@ -2638,7 +2636,7 @@ def _known_distinct_identities(first: Entity, second: Entity) -> bool:
 
 
 def _strip(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", name.casefold())
+    return slugify(name, separator="")
 
 
 def _generic_name(name: str | None) -> bool:

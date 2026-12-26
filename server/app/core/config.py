@@ -181,6 +181,12 @@ class Settings(BaseSettings):
     DOCUMENT_RUN_TIMEOUT_SECONDS: float = Field(default=240, gt=0, le=600)
     DOCUMENT_REASONING_EFFORT: str = "high"
     MEMORY_AUTO_ACCEPT_CONFIDENCE: float = 0.9
+    # Abstention second pass (audit A1): when the reader proposes
+    # nothing for a dated capture the regex hint does not recognize
+    # (rent, shift swaps, French boards), one cheap model check asks
+    # whether anything is owed before staying silent. Bounded to
+    # zero-proposal + date-hint captures; regex remains a recall hint.
+    ABSTENTION_SECOND_PASS_ENABLED: bool = True
     MAX_ARTIFACT_SIZE_MB: int = 1024
     UPLOAD_SESSION_TTL_HOURS: int = 24
     DEFAULT_REMINDER_LEAD_MINUTES: int = 1440

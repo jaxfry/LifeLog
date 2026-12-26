@@ -19,6 +19,7 @@ from app.services.context import (
     normalize_slug,
     target_visible,
 )
+from app.services.textnorm import slug_variants
 
 router = APIRouter()
 
@@ -73,7 +74,8 @@ async def create_life_area(
     slug = normalize_slug(body.slug or body.name)
     existing = (
         await session.execute(
-            select(LifeArea).where(LifeArea.user_id == user.id, LifeArea.slug == slug)
+            select(LifeArea).where(LifeArea.user_id == user.id,
+                                   LifeArea.slug.in_(slug_variants(body.slug or body.name)))
         )
     ).scalars().first()
     if existing is not None:

@@ -33,6 +33,7 @@ from app.services.model_router import (
     openrouter_reasoning,
 )
 from app.services.query_planning import QueryIntent, plan_query
+from app.services.textnorm import tokens as text_tokens
 from app.services.tools import execute_tool
 from app.services.usage_accounting import AccountedModel, response_price
 
@@ -701,7 +702,7 @@ def _requires_personal_citation(
         "with",
         "would",
     }
-    sentence_terms = {token for token in re.findall(r"[a-z0-9][a-z0-9_-]{3,}", lowered) if token not in stopwords}
+    sentence_terms = {token for token in text_tokens(lowered) if len(token) >= 4 and token not in stopwords}
     overlap = {term for term in sentence_terms if term in corpus}
     factual_verb = bool(
         re.search(

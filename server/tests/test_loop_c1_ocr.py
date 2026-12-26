@@ -190,7 +190,7 @@ async def test_bound_deadline_and_grounded_title_stay_confident(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_far_future_photo_date_is_bulk_blocked(
+async def test_far_future_photo_date_is_flagged_not_blocked(
     session: AsyncSession, mock_user: User,
 ) -> None:
     capture = await _capture(session, mock_user)
@@ -199,9 +199,10 @@ async def test_far_future_photo_date_is_bulk_blocked(
                          title="Lab report", due=_phrase(200))
     item = await _surface(session, mock_user, capture, claim)
     preview = await _preview(session, item)
-    assert preview["confident"] is False
-    assert "far_future" in preview["blockers"]
+    # Audit D7: flag, never bulk-block.
     assert "far_future" in preview["flags"]
+    assert "far_future" not in preview["blockers"]
+    assert preview["confident"] is True, preview
 
 
 @pytest.mark.unit

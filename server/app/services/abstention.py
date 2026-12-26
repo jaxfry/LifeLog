@@ -8,7 +8,11 @@ looks saved; the deadline is simply not tracked.
 This is the cheap safety net: when processing completes with zero
 tracked obligations/claims for a capture whose text is conservatively
 obligation-like, surface one quiet Inbox hint with manual-entry and
-dismiss choices. Ordinary notes must not nag, so the heuristic requires
+dismiss choices. The regex is a recall hint, not the gate (audit A1):
+its noun list is school-shaped, so a dated capture it does not
+recognize (rent, shift swap, French board) gets one model second pass
+— "anything owed here?" with a verbatim-quote requirement — before
+silence. Ordinary notes must not nag, so the regex still requires
 a due/deadline phrase with a date, or a task noun plus an action verb
 plus a date — a weekday next to "final" or "project" is not an
 obligation (sim-final: 23 hints in 14 days). Dismissal is respected for
@@ -18,8 +22,10 @@ the same text; tracked work resolves the hint; hints expire after
 """
 
 import hashlib
+import json
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +34,13 @@ from sqlmodel import select
 from app.models.captures import Capture
 from app.models.context import ReviewItem
 from app.models.files import Commitment
+from app.services.gate_log import log_gate_outcome, stamp_gate_outcome
+from app.services.textnorm import (
+    ABBREVIATION_EXPANSIONS,
+    DATE_STOPWORDS,
+    canonical_key,
+)
+from app.services.textnorm import tokens as text_tokens
 
 ABSTENTION_KIND = "reader_abstention"
 ABSTENTION_SOURCE_TYPE = "capture_abstention"
@@ -43,12 +56,18 @@ _DATEISH = re.compile(
     r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+[0-9lios]{1,2}\b"
     r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"
     r"|\b\d{4}-\d{2}-\d{2}\b"
-    r"|\b(?:tomorrow|tmrw|tmrrw|tonight|next week|this week|eod|end of (?:the )?(?:day|week|month))\b",
+    r"|\b(?:tomorrow|tmrw|tmrrw|tonight|next week|this week|eod|end of (?:the )?(?:day|week|month))\b"
+    r"|\b(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|demain)\b"
+    r"|\b(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|"
+    r"septembre|octobre|novembre|décembre|decembre)\.?\s+\d{1,2}\b"
+    r"|\b\d{1,2}\s+(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|"
+    r"août|aout|septembre|octobre|novembre|décembre|decembre)\b",
     re.IGNORECASE,
 )
 _DUE_PHRASE = re.compile(
     r"\b(?:due|deadline|submit(?:ted)? by|hand in by|turn in by|expires?|"
-    r"must be (?:in|done|submitted)|no later than)\b",
+    r"must be (?:in|done|submitted)|no later than"
+    r"|à remettre|remettre avant|échéance|date limite)\b",
     re.IGNORECASE,
 )
 _TASK_NOUN = re.compile(
@@ -146,12 +165,74 @@ async def _already_tracked(session: AsyncSession, capture: Capture) -> bool:
     return surfaced is not None
 
 
+def has_date_hint(text: str | None) -> bool:
+    """Any date-shaped mention (EN/FR/numeric). Bounds the second pass."""
+    return bool(text and _DATEISH.search(text))
+
+
+async def _model_second_pass(
+    session: AsyncSession, capture: Capture, text: str,
+) -> dict | None:
+    """Ask the model: anything owed in this text that nothing tracked?
+
+    Audit A1: the regex noun list is a school-shaped safety net; rent,
+    shift swaps, passport renewals, and French boards fall through it
+    silently. This check runs only on zero-proposal captures with a
+    date hint that the regex did not recognize — bounded, rare-path.
+    The verdict must cite a verbatim quote or it is ignored (grounding
+    is format, checked deterministically). Any failure returns None:
+    the regex hint remains the fallback, never a new silent failure.
+    """
+    from app.core.config import settings
+    from app.services.model_router import ModelRole, model_router
+
+    if not settings.ABSTENTION_SECOND_PASS_ENABLED:
+        return None
+    if not model_router.deployments_for(ModelRole.EXTRACTION):
+        return None
+    from app.services.ai import call_llm
+
+    try:
+        raw = await call_llm(
+            session,
+            "You check whether a saved note contains something its owner "
+            "owes or must do by a date (any kind of life: work, home, "
+            "health, money, school, family, in any language). Reply with "
+            'JSON only: {"owed": true|false, "quote": "<verbatim excerpt '
+            'or null>"}. owed=true only when the owner personally owes '
+            "an action; other people's tasks, questions, and plain "
+            "events are owed=false.",
+            text[:8000],
+            session_context={"owner_user_id": str(capture.user_id),
+                             "operation": "abstention_second_pass"},
+            max_tokens=256,
+            role=ModelRole.EXTRACTION,
+        )
+        verdict = json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
+    except Exception:
+        log_gate_outcome("abstention_second_pass", "unavailable",
+                         item_kind=ABSTENTION_KIND, via="model")
+        return None
+    if not isinstance(verdict, dict) or verdict.get("owed") is not True:
+        log_gate_outcome("abstention_second_pass", "nothing_owed",
+                         item_kind=ABSTENTION_KIND, via="model")
+        return None
+    quote = str(verdict.get("quote") or "")
+    if not quote or canonical_key(quote) not in canonical_key(text):
+        log_gate_outcome("abstention_second_pass", "ungrounded_quote",
+                         item_kind=ABSTENTION_KIND, via="model")
+        return None
+    return {"owed": True, "quote": quote}
+
+
 async def maybe_surface_abstention(
     session: AsyncSession,
     capture: Capture,
     *,
     tracked_count: int,
     text: str | None = None,
+    second_pass: Callable[[AsyncSession, Capture, str], Awaitable[dict | None]]
+    | None = None,
 ) -> ReviewItem | None:
     """Surface/resolve the abstention hint for one processed capture.
 
@@ -180,8 +261,21 @@ async def maybe_surface_abstention(
             await session.flush()
         return item
     body = text if text is not None else capture.text_content
+    hint_source = "regex"
+    second_pass_quote: str | None = None
     if not obligation_like(body):
-        return None
+        # Regex is a recall hint, not the gate (audit A1): a dated
+        # capture it does not recognize gets one model second pass
+        # before silence. No date hint, no call — ordinary notes and
+        # undated text never pay for this.
+        if not has_date_hint(body):
+            return None
+        checker = second_pass or _model_second_pass
+        verdict = await checker(session, capture, body or "")
+        if not verdict:
+            return None
+        hint_source = "second_pass"
+        second_pass_quote = verdict.get("quote")
     if await _already_tracked(session, capture):
         # Self-clear: later processing (or an accept) tracked this capture
         # after the hint was created; the hint must not linger.
@@ -236,11 +330,16 @@ async def maybe_surface_abstention(
     item.payload = {
         **(item.payload or {}),
         "capture_id": str(capture.id),
+        "hint_source": hint_source,
+        "second_pass_quote": second_pass_quote,
         "text_signature": signature,
         "manual_entry_endpoint": f"/api/v1/captures/{capture.id}/manual-obligations",
         "last_seen_at": _now().isoformat(),
     }
     item.updated_at = _now()
+    stamp_gate_outcome(item, log_gate_outcome(
+        "abstention_hint", "surfaced", item_kind=ABSTENTION_KIND,
+        via=hint_source))
     session.add(item)
     await session.flush()
     return item
@@ -306,6 +405,9 @@ async def bulk_dismiss_hints(
         item.decided_at = _now()
         item.updated_at = _now()
         item.payload = {**(item.payload or {}), "resolved_by": "bulk_dismiss"}
+        stamp_gate_outcome(item, log_gate_outcome(
+            "abstention_hint", "bulk_dismissed", item_kind=item.kind,
+            via=(item.payload or {}).get("hint_source")))
         session.add(item)
         dismissed.append(str(item.id))
     await session.flush()
@@ -338,33 +440,21 @@ async def resolve_abstention(session: AsyncSession, capture_id: uuid.UUID) -> bo
 
 COVERAGE_SOURCE_TYPE = "capture_coverage"
 
-_LINE_STOPWORDS = frozenset({
-    "due", "by", "on", "at", "the", "a", "an", "for", "to", "of", "in",
-    "january", "february", "march", "april", "may", "june", "july",
-    "august", "september", "october", "november", "december", "jan", "feb",
-    "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
-    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
-    "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri",
-    "sat", "sun", "tomorrow", "tmrw", "today", "tonight", "am", "pm", "eod",
-})
-
-
-_LINE_ABBREVIATIONS = {
-    "hwk": "homework", "q": "question", "rpt": "report", "chem": "chemistry",
-    "phys": "physics", "bio": "biology", "calc": "calculus", "eng": "english",
-}
+# Shared vocabulary (textnorm) — was a divergent hand-rolled copy.
+_LINE_STOPWORDS = DATE_STOPWORDS
+_LINE_ABBREVIATIONS = ABBREVIATION_EXPANSIONS
 
 
 def _line_tokens(text: str | None) -> set[str]:
     return {
         _LINE_ABBREVIATIONS.get(token, token)
-        for token in re.findall(r"[a-z0-9]+", (text or "").casefold())
+        for token in text_tokens(text)
         if token not in _LINE_STOPWORDS and not token.isdigit()
     }
 
 
 def _normalized_line(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+    return canonical_key(text)
 
 
 _MONTH_NUMBER = {

@@ -1,4 +1,3 @@
-import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -25,6 +24,7 @@ from app.models.school import (
 from app.services.commitments import deadline_boundary, ensure_due_reminder
 from app.services.context import link_target, normalize_slug
 from app.services.kernel import create_entity, get_current_entity_by_name
+from app.services.textnorm import slug_variants, slugify
 
 
 def _utcnow() -> datetime:
@@ -47,7 +47,7 @@ def current_schoolwork_clause(current: datetime) -> ColumnElement[bool]:
 
 
 def school_slug(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
+    slug = slugify(value)
     if not slug:
         raise ValueError("Name must contain letters or numbers")
     return slug[:80]
@@ -101,7 +101,7 @@ async def create_term(
         await session.execute(
             select(AcademicTerm).where(
                 AcademicTerm.owner_user_id == owner_user_id,
-                AcademicTerm.slug == normalized_slug,
+                AcademicTerm.slug.in_(slug_variants(slug or name)),
             )
         )
     ).scalars().first()
@@ -173,7 +173,7 @@ async def create_course_section(
             select(CourseSection).where(
                 CourseSection.owner_user_id == owner_user_id,
                 CourseSection.term_id == term.id,
-                CourseSection.slug == normalized_slug,
+                CourseSection.slug.in_(slug_variants(slug or code or display_name)),
             )
         )
     ).scalars().first()
@@ -251,13 +251,14 @@ async def resolve_manual_course(
 ) -> CourseSection:
     """Select/create a course atomically with a manually entered assignment."""
     name = (course_name or "General schoolwork").strip()
-    slug = school_slug(name)
+    school_slug(name)  # validate: name must contain letters or numbers
     term = await resolve_manual_term(
         session, owner_user_id=owner_user_id, term_id=term_id, timezone=timezone,
     )
     course = (await session.execute(select(CourseSection).where(
         CourseSection.owner_user_id == owner_user_id,
-        CourseSection.term_id == term.id, CourseSection.slug == slug,
+        CourseSection.term_id == term.id,
+        CourseSection.slug.in_(slug_variants(name)),
         CourseSection.is_active == True,
     ))).scalars().first()
     if course is not None:

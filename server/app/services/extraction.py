@@ -1,4 +1,3 @@
-import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -27,6 +26,7 @@ from app.services.kernel import (
 )
 from app.services.measurements import create_measurement, measurement_exists
 from app.services.ontology import ontology_registry
+from app.services.textnorm import slugify
 
 logger = get_logger(__name__)
 
@@ -714,6 +714,7 @@ async def _get_or_create_entity(
     owner_user_id: uuid.UUID | None,
     identity_namespace: str | None = None,
     external_identity: str | None = None,
+    data: dict | None = None,
 ) -> tuple[Entity, bool]:
     """Find an existing entity by (type, name) or create one.
 
@@ -749,7 +750,7 @@ async def _get_or_create_entity(
         entity_type=entity_type,
         name=name,
         confidence=confidence,
-        data=None,
+        data=data,
         owner_user_id=owner_user_id,
         identity_namespace=identity_namespace,
         external_identity=external_identity,
@@ -768,10 +769,15 @@ async def persist_inferred_concepts(
     created_relations = 0
     for concept in concepts:
         name = str(concept.get("name") or "").strip()
-        raw_type = re.sub(r"[^a-z]+", "_", str(concept.get("type") or "topic").casefold()).strip("_")
+        raw_type = slugify(str(concept.get("type") or "topic"), separator="_")
+        # Aliases map synonyms to canonical types. "task" is generic
+        # life, not schoolwork (audit E2): it maps to commitment, not
+        # assignment. Unknown types are NOT dropped — they persist as
+        # "concept" with the raw type preserved in entity data, so the
+        # schema is never the ceiling on what a life contains.
         type_aliases = {
             "academic_task": "assignment",
-            "task": "assignment",
+            "task": "commitment",
             "club": "organization",
             "extracurricular": "organization",
             "literary_work": "media",
@@ -785,17 +791,15 @@ async def persist_inferred_concepts(
             "tool": "application",
         }
         entity_type = type_aliases.get(raw_type, raw_type)
-        allowed_types = {
-            "course", "assignment", "project", "person", "organization",
-            "topic", "place", "media", "activity", "application", "resource",
-        }
+        if entity_type not in ontology_registry.entity_types | {"resource"}:
+            entity_type = "concept"
         refs = [str(ref) for ref in concept.get("evidence_refs", [])]
         evidence_events = [
             event_by_id[event_id]
             for ref in refs
             if (event_id := evidence_map.get(ref)) in event_by_id
         ]
-        if not name or not evidence_events or entity_type not in allowed_types:
+        if not name or not evidence_events:
             continue
         first_log = await session.get(RawLog, evidence_events[0].source_log_id)
         if first_log is None:
@@ -808,6 +812,9 @@ async def persist_inferred_concepts(
             name=name,
             confidence=confidence,
             owner_user_id=owner_user_id,
+            data={"raw_entity_type": raw_type,
+                  "ontology_type_known": entity_type == raw_type
+                  or raw_type in type_aliases},
         )
         for event in evidence_events:
             extractor = "timeline:concepts:v1"

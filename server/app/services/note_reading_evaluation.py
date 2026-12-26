@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.services.textnorm import canonical_key
+
 _TEMPORAL = re.compile(
     r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
     r"today|tomorrow|yesterday|next week|next month|"
@@ -372,7 +374,7 @@ def _duplicate_commitments(commitments: list[Any]) -> list[str]:
 
 
 def _normalize(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 def _local_date(value: datetime | None, zone: ZoneInfo) -> str | None:

@@ -1,4 +1,3 @@
-import re
 import uuid
 from datetime import UTC, datetime
 
@@ -10,6 +9,7 @@ from sqlmodel import select
 
 from app.core.lifecycle_lock import lock_memory
 from app.models.context import ContextLink, LifeArea, MemoryPolicy
+from app.services.textnorm import slugify
 
 
 def capture_processable(capture: object) -> bool:
@@ -130,7 +130,7 @@ async def has_restrictions(
 
 
 def normalize_slug(value: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
+    slug = slugify(value)
     if not slug or len(slug) > 80:
         raise ValueError("Life Area slug must contain letters or numbers and be at most 80 characters")
     return slug

@@ -33,10 +33,11 @@ from app.services.context import copy_context, copy_policy, link_target, scoped_
 from app.services.jobs import complete_job, skip_job, start_job
 from app.services.planning_inputs import PlanningInputs
 from app.services.school import create_academic_work, ensure_school_area, owned_course
+from app.services.textnorm import canonical_key
 
 
 def _key(value: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 async def school_active(session: AsyncSession, user_id: uuid.UUID) -> bool:
