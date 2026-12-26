@@ -573,6 +573,7 @@ async def record_existing_ask(
     surface: str,
     surfaced_at: datetime,
     value_score: float = 0.0,
+    batch_id: uuid.UUID | None = None,
 ) -> AskLedgerEntry:
     """Backfill a ledger row for an ask surfaced before the ledger existed.
 
@@ -591,8 +592,8 @@ async def record_existing_ask(
     entry = AskLedgerEntry(
         owner_user_id=owner_user_id, ask_class=ask_class,
         subject_type=subject_type, subject_id=subject_id, surface=surface,
-        budget_phase=phase, value_score=float(value_score),
-        surfaced_at=surfaced_at,
+        batch_id=batch_id, budget_phase=phase,
+        value_score=float(value_score), surfaced_at=surfaced_at,
     )
     session.add(entry)
     await session.flush()
@@ -648,6 +649,214 @@ async def record_ask_verdict(
     session.add(entry)
     await session.flush()
     return entry
+
+
+# --------------------------------------------------------------------------
+# §1 completeness (megaloop O): commitment/conflict/map asks charge here.
+#
+# Every system-initiated verdict request is an ask whatever lane created
+# it. ReviewItem kinds map to ledger classes below; kinds absent from the
+# map are not verdict asks (capture failures, abstention hints, missed
+# reminders, processing-quality notices) and stay uncharged.
+#
+# Due-escalation carve-out (§1.1): an ask about an obligation due within
+# DUE_ESCALATION_WINDOW (or already overdue) is ledger-logged but never
+# budget-denied -- escalation states a deadline, it must not be starved
+# by structure/commitment caps. It still counts in the rolling windows,
+# so it displaces later non-urgent asks, never the reverse.
+#
+# User-captured obligation batches (one photographed board, one note)
+# share one charge via batch_id=capture_id (§1.5): each card gets its own
+# audit row, the batch spends budget once. They are also never
+# budget-denied: §1.1 defines an ask as *system-initiated*, and a card
+# confirming work the owner just captured is user-requested processing
+# (like an explicit reminder) -- ledger-logged, counts in the windows,
+# but hiding homework the owner photographed would starve the due
+# obligation the ledger exists to protect. System-initiated commitment/
+# conflict asks (claim confirmation/conflict, source revisions, agent
+# proposals) are the budgeted ones, with the due carve-out above.
+# --------------------------------------------------------------------------
+
+REVIEW_ASK_CLASSES: dict[str, str] = {
+    "source_obligation": "commitment",
+    "note_actions": "commitment",
+    "claim_confirmation": "commitment",
+    "claim_conflict": "commitment",
+    "commitment_revision": "commitment",
+    "commitment_update": "commitment",
+    "commitment_acceptance": "commitment",
+    "entity_merge": "merge_split",
+    "entity_resolution": "merge_split",
+}
+_BATCHED_REVIEW_KINDS = frozenset({"source_obligation", "note_actions"})
+DUE_ESCALATION_WINDOW = timedelta(hours=72)
+
+
+def review_ask_class(item) -> str | None:
+    """Ledger class for a ReviewItem, or None if it is not a verdict ask."""
+    ask_class = REVIEW_ASK_CLASSES.get(str(getattr(item, "kind", "") or ""))
+    if ask_class is not None:
+        return ask_class
+    if getattr(item, "kind", None) == "proposed_action":
+        action = ((getattr(item, "payload", None) or {}).get("action") or {})
+        if action.get("action_type") == "create_commitment":
+            return "commitment"
+    return None
+
+
+def _parse_due_value(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        from datetime import UTC as _UTC
+
+        parsed = parsed.astimezone(_UTC).replace(tzinfo=None)
+    if len(text) == 10:  # date only: due end of that day
+        parsed = parsed.replace(hour=23, minute=59)
+    return parsed
+
+
+def review_item_due_at(item) -> datetime | None:
+    """Earliest obligation deadline named on a review item, if any."""
+    payload = getattr(item, "payload", None) or {}
+    candidates = [
+        payload.get("due_at"), payload.get("new_due_at"),
+        payload.get("due_date"), payload.get("due_local_date"),
+        (payload.get("moved_deadline") or {}).get("to_due_date"),
+        (payload.get("cancellation") or {}).get("due_date"),
+        (payload.get("restated_completed") or {}).get("new_due_date"),
+    ]
+    action = payload.get("action") or {}
+    candidates += [action.get("due_at"), action.get("due_date")]
+    parsed = [d for d in (_parse_due_value(c) for c in candidates) if d]
+    return min(parsed) if parsed else None
+
+
+async def charge_review_item_ask(
+    session: AsyncSession,
+    item,
+    *,
+    now: datetime | None = None,
+) -> tuple[AskLedgerEntry | None, str | None]:
+    """Charge a pending ReviewItem ask before it is visible (§1.2).
+
+    Returns ``(entry, None)`` when the ask may surface (including the
+    due-escalation carve-out and non-ask kinds, entry None) and
+    ``(None, reason)`` when budget denies it; the caller must then keep
+    it invisible (payload ``ask_deferred``) until a later surfacing
+    attempt succeeds. Re-charging an outstanding ask reuses its row.
+    """
+    ask_class = review_ask_class(item)
+    if ask_class is None or getattr(item, "status", "pending") != "pending":
+        return None, None
+    moment = now or _now()
+    existing = await outstanding_ask(
+        session, item.user_id, subject_type="review_item",
+        subject_id=item.id, surface="inbox",
+    )
+    if existing is not None:
+        _clear_ask_deferred(item)
+        return existing, None
+    due_at = review_item_due_at(item)
+    due_escalation = due_at is not None and due_at <= moment + DUE_ESCALATION_WINDOW
+    user_captured = item.kind in _BATCHED_REVIEW_KINDS
+    if due_escalation or user_captured:
+        entry = await record_existing_ask(
+            session, item.user_id, ask_class=ask_class,
+            subject_type="review_item", subject_id=item.id, surface="inbox",
+            surfaced_at=moment,
+            value_score=float(getattr(item, "confidence", None) or 0.0),
+            batch_id=(item.capture_id
+                      if item.kind in _BATCHED_REVIEW_KINDS and item.capture_id
+                      else None),
+        )
+        item.payload = {
+            **(item.payload or {}),
+            "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
+                           "due_escalation_exempt": due_escalation,
+                           "user_captured_exempt": user_captured},
+        }
+        _clear_ask_deferred(item)
+        session.add(item)
+        await session.flush()
+        return entry, None
+    batch_id = (
+        item.capture_id
+        if item.kind in _BATCHED_REVIEW_KINDS and item.capture_id
+        else None
+    )
+    entry, reason = await check_and_record_ask(
+        session, item.user_id, ask_class=ask_class,
+        subject_type="review_item", subject_id=item.id, surface="inbox",
+        value_score=float(getattr(item, "confidence", None) or 0.0),
+        batch_id=batch_id, now=moment,
+    )
+    if entry is None:
+        item.payload = {
+            **(item.payload or {}),
+            "ask_deferred": {"reason": reason, "at": moment.isoformat()},
+        }
+        session.add(item)
+        await session.flush()
+        return None, reason
+    item.payload = {
+        **(item.payload or {}),
+        "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
+                       "due_escalation_exempt": False},
+    }
+    _clear_ask_deferred(item)
+    session.add(item)
+    await session.flush()
+    return entry, None
+
+
+def _clear_ask_deferred(item) -> None:
+    payload = getattr(item, "payload", None) or {}
+    if "ask_deferred" in payload:
+        item.payload = {k: v for k, v in payload.items() if k != "ask_deferred"}
+
+
+def ask_is_deferred(item) -> bool:
+    return bool((getattr(item, "payload", None) or {}).get("ask_deferred"))
+
+
+async def charge_subject_ask(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    ask_class: str,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    surface: str,
+    value_score: float = 0.0,
+    now: datetime | None = None,
+) -> tuple[AskLedgerEntry | None, str | None]:
+    """Charge an ask on a non-Inbox surface, reusing any outstanding row.
+
+    The same ask shown on the map and in the Inbox is one ask (§1.1:
+    surface is irrelevant to counting), so an outstanding row on any
+    surface satisfies the charge instead of double-spending budget.
+    """
+    existing = await outstanding_ask(
+        session, owner_user_id, subject_type=subject_type,
+        subject_id=subject_id,
+    )
+    if existing is not None:
+        return existing, None
+    return await check_and_record_ask(
+        session, owner_user_id, ask_class=ask_class,
+        subject_type=subject_type, subject_id=subject_id, surface=surface,
+        value_score=value_score, now=now,
+    )
 
 
 def serialize_ask_entry(entry: AskLedgerEntry) -> dict:

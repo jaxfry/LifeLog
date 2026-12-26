@@ -154,6 +154,20 @@ async def list_inbox(
             )
         ).scalars().all()
     )
+    if status == "pending":
+        # Ask-ledger surfacing gate (§1): a commitment/conflict ask over
+        # budget stays invisible until budget frees or its deadline enters
+        # the due-escalation window; legacy uncharged asks charge here,
+        # before visibility. Due obligations are never hidden by budget.
+        from app.services.amendments import charge_review_item_ask
+
+        visible = []
+        for item in items:
+            _entry, reason = await charge_review_item_ask(session, item)
+            if reason is None:
+                visible.append(item)
+        await session.commit()
+        items = visible
     return await _serialize(session, items)
 
 

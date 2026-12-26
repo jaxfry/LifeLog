@@ -252,7 +252,7 @@ async def test_deliverable_artifact_only_proposes_closure(session):
     # Extracted kind: grey-out pending ratification, never silent close.
     assert result.closed == [] and len(result.closure_proposed) == 1
     assert loop.state == "ratified" and loop.closure_state == "proposed"
-    items, _ = await svc.brief_open_loops(session, user.id, now=NOW)
+    items, _, _ = await svc.brief_open_loops(session, user.id, now=NOW)
     assert items[0]["closure_proposed"] is True
     done = await svc.mark_done(session, user.id, loop.id, label="handled_elsewhere")
     assert done.state == "closed" and done.resolution_label == "handled_elsewhere"
@@ -355,10 +355,14 @@ async def test_brief_open_loops_labels_proposals(session):
             text="I'll send the budget spreadsheet by Thursday."),
     ]
     await svc.sync_open_loops(session, user.id, mail, now=NOW)
-    items, total = await svc.brief_open_loops(session, user.id, now=NOW)
-    assert total == 2
+    items, total, proposal_count = await svc.brief_open_loops(session, user.id, now=NOW)
+    # Tracked total excludes proposals; proposals are proposal-only asks.
+    assert total == 1 and proposal_count == 1
     by_kind = {item["kind"]: item for item in items}
     assert by_kind["owe_deliverable"]["proposal"] is True
+    assert by_kind["owe_deliverable"]["proposal_only"] is True
+    assert by_kind["owe_deliverable"]["title"].startswith("Proposal only")
+    assert by_kind["waiting_on_them"]["ratification"] == "auto_applied_mechanical"
     assert by_kind["waiting_on_them"]["next_step"].startswith("Draft a bump")
     assert by_kind["waiting_on_them"]["evidence_quote"]
 

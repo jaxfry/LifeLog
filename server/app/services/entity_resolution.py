@@ -423,4 +423,8 @@ async def _upsert_review(
         item.updated_at = _now()
         session.add(item)
         await session.flush()
+    # Merge/split-class ask: charge the one ledger before visibility.
+    from app.services.amendments import charge_review_item_ask
+
+    await charge_review_item_ask(session, item)
     return item

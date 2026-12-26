@@ -183,9 +183,12 @@ def _is_identity_item(item: ReviewItem) -> bool:
 def _ask_class_for(item: ReviewItem) -> str:
     if item.kind in {
         "source_obligation", "commitment_acceptance", "commitment_update",
-        "claim_conflict",
+        "claim_conflict", "claim_confirmation", "commitment_revision",
+        "note_actions",
     }:
         return "commitment"
+    if item.kind in {"entity_merge", "entity_resolution"}:
+        return "merge_split"
     return "scope"
 
 
@@ -220,6 +223,8 @@ async def _candidates(
             continue
         if _item_suppressed_for_voice(item, now=now):
             continue
+        if (item.payload or {}).get("ask_deferred"):
+            continue  # over ask budget: invisible on every surface (§1)
         choice_ids = {
             str(choice.get("id")) for choice in (item.choices or []) if choice.get("id")
         }
