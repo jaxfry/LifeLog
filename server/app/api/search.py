@@ -54,6 +54,10 @@ async def search(
         user_id=current_user.id,
         area_id=life_area_id,
         stats=retrieval_stats,
+        # Owner explicit whole-life search finds their selected-area
+        # records; private/excluded stay hidden. Area-filtered search
+        # and all agent recall remain scope-bound.
+        include_selected_areas=life_area_id is None,
     )
     graph = (
         await graph_context(
@@ -62,6 +66,7 @@ async def search(
             limit=limit,
             user_id=current_user.id,
             area_id=life_area_id,
+            include_selected_areas=life_area_id is None,
         )
         if include_graph
         else []
@@ -120,6 +125,7 @@ async def search(
             + [("artifact_chunk", item.id) for item in chunks]
         ),
         area_ids=[life_area_id] if life_area_id is not None else None,
+        include_selected_areas=life_area_id is None,
     )
     timeline = [item for item in timeline if ("timeline", item.id) in visible]
     files = [item for item in files if ("file_attachment", item.id) in visible]

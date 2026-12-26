@@ -243,6 +243,7 @@ async def retrieve(
     exclude_source_ids: set[uuid.UUID] | None = None,
     candidate_multiplier: int = 12,
     stats: dict | None = None,
+    include_selected_areas: bool = False,
 ) -> list[RecallHit]:
     """Hybrid lexical/semantic retrieval with reciprocal-rank fusion.
 
@@ -267,6 +268,7 @@ async def retrieve(
         area_id=area_id,
         exclude_source_ids=exclude_source_ids,
         match_any_term=match_any_term,
+        include_selected_areas=include_selected_areas,
     )
     lexical_considered = len(lexical)
     lexical = await _filter_scoped_documents(
@@ -275,6 +277,7 @@ async def retrieve(
         user_id=user_id,
         area_id=area_id,
         require_owner_metadata=require_owner_metadata,
+        include_selected_areas=include_selected_areas,
     )
     if stats is not None:
         stats.update(
@@ -309,7 +312,8 @@ async def retrieve(
         )
         if user_id is not None:
             eligible = eligible.where(SearchDocument.owner_user_id == user_id,
-                disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
+                disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                    include_selected_areas=include_selected_areas))
         if source_types:
             eligible = eligible.where(col(SearchDocument.source_type).in_(source_types))
         if exclude_source_ids:
@@ -334,7 +338,8 @@ async def retrieve(
                 statement = statement.where(col(SearchDocument.source_type).in_(source_types))
             if user_id is not None:
                 statement = statement.where(SearchDocument.owner_user_id == user_id,
-                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
+                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                    include_selected_areas=include_selected_areas))
             statement = _apply_temporal_filter(
                 statement,
                 occurred_from=occurred_from,
@@ -367,7 +372,8 @@ async def retrieve(
                 )
             if user_id is not None:
                 legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id,
-                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
+                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                    include_selected_areas=include_selected_areas))
             legacy_statement = _apply_temporal_filter(
                 legacy_statement,
                 occurred_from=occurred_from,
@@ -387,6 +393,7 @@ async def retrieve(
                 user_id=user_id,
                 area_id=area_id,
                 require_owner_metadata=require_owner_metadata,
+                include_selected_areas=include_selected_areas,
             )
         except Exception as exc:
             logger.info("Semantic retrieval unavailable: %s", exc)
@@ -483,6 +490,7 @@ async def graph_context(
     area_id: uuid.UUID | None = None,
     occurred_from: datetime | None = None,
     occurred_until: datetime | None = None,
+    include_selected_areas: bool = False,
 ) -> list[dict]:
     """Discover relevant entities, then return current facts around them."""
     terms = [term for term in re.findall(r"[\w.-]+", query.casefold()) if len(term) >= 3]
@@ -553,6 +561,7 @@ async def graph_context(
         visible_lineage = await visible_targets(
             session, user_id=user_id, targets=lineage_targets,
             area_ids=[area_id] if area_id is not None else None,
+            include_selected_areas=include_selected_areas,
         )
         scoped_relations = []
         for relation in relations:
@@ -730,6 +739,7 @@ async def _lexical_documents(
     area_id: uuid.UUID | None = None,
     exclude_source_ids: set[uuid.UUID] | None = None,
     match_any_term: bool = False,
+    include_selected_areas: bool = False,
 ) -> list[tuple[SearchDocument, float]]:
     from sqlalchemy.orm import defer
 
@@ -741,7 +751,8 @@ async def _lexical_documents(
         statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
     if user_id is not None:
         statement = statement.where(SearchDocument.owner_user_id == user_id,
-            disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id))
+            disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                    include_selected_areas=include_selected_areas))
     if source_types:
         statement = statement.where(col(SearchDocument.source_type).in_(source_types))
     statement = _apply_temporal_filter(
@@ -846,6 +857,7 @@ async def _filter_scoped_documents(
     user_id: uuid.UUID | None,
     area_id: uuid.UUID | None,
     require_owner_metadata: bool = False,
+    include_selected_areas: bool = False,
 ) -> list[tuple[SearchDocument, float]]:
     if user_id is None:
         return ranked if area_id is None else []
@@ -854,6 +866,7 @@ async def _filter_scoped_documents(
         session, user_id=user_id,
         targets=[(doc.source_type, doc.source_id) for doc, _score in owned],
         area_ids=[area_id] if area_id is not None else None,
+        include_selected_areas=include_selected_areas,
     )
     return [
         (doc, score) for doc, score in owned

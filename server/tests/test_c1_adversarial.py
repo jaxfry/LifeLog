@@ -331,3 +331,82 @@ async def test_bulk_poison_far_future_instruction_and_redate_skipped(
     assert "moved_deadline_redate" in skipped[str(redate.id)], skipped
     await session.refresh(existing)
     assert existing.data["due_date"] == (_today() + timedelta(days=10)).isoformat()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_restore_pending_obligation_area_remap_and_owner_search(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A8: pending obligation survives restore (agent proposal reported
+    skipped), capture privacy area UUIDs remap, owner whole-life search
+    finds the selected-area note, and the restored item accepts."""
+    from tests.test_inbox_trust import seed_obligation
+
+    for module in ("app.core.files", "app.services.account_export",
+                   "app.services.account_import"):
+        monkeypatch.setattr(f"{module}.UPLOAD_DIR", tmp_path, raising=False)
+    session.add(mock_user)
+    await session.commit()
+    personal = await _area(async_client, "Personal")
+    await _note(
+        async_client, "Personal restored secret CANARYRESTORE diary.",
+        life_area_ids=[personal],
+        privacy={"visibility": "selected_areas", "allowed_area_ids": [personal]})
+    pending = await seed_obligation(
+        session, mock_user, title="Pending restored essay",
+        due_expression=_phrase(9))
+    session.add(ReviewItem(
+        user_id=mock_user.id, kind="proposed_action",
+        source_type="proposed_action", source_id=uuid.uuid4(),
+        title="Agent staged preference", status="pending",
+        payload={"action": {"type": "save_user_context"},
+                 "proposed_by": "old-agent", "grant_id": str(uuid.uuid4())},
+        choices=[{"id": "accept", "label": "Confirm"}],
+    ))
+    await session.commit()
+
+    exported = await async_client.get("/api/v1/account/export")
+    assert exported.status_code == 200, exported.text
+    fresh = User(username="restored-c1", hashed_password="x")
+    session.add(fresh)
+    await session.commit()
+    from app.core.dependencies import CaptureActor, get_capture_actor, get_current_user
+    from app.main import app
+
+    app.dependency_overrides[get_current_user] = lambda: fresh
+    app.dependency_overrides[get_capture_actor] = lambda: CaptureActor(user=fresh)
+    imported = await async_client.post(
+        "/api/v1/account/import",
+        files={"file": ("export.zip", exported.content, "application/zip")})
+    assert imported.status_code == 200, imported.text
+    summary = imported.json()
+    assert summary["pending_review_items"] == 1, summary
+    assert any("Agent staged preference" in entry
+               for entry in summary["skipped"]), summary
+
+    items = await _pending_obligations(async_client)
+    assert len(items) == 1 and "Pending restored essay" in items[0]["title"], items
+    assert items[0]["id"] != str(pending.id)
+
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == fresh.id))).scalars())
+    scoped = next(c for c in captures if c.text_content
+                  and "CANARYRESTORE" in c.text_content)
+    allowed = scoped.privacy.get("allowed_area_ids") or []
+    assert len(allowed) == 1 and allowed[0] != personal, scoped.privacy
+    from app.models.context import LifeArea
+
+    areas = list((await session.execute(select(LifeArea).where(
+        LifeArea.user_id == fresh.id))).scalars())
+    assert allowed == [str(areas[0].id)]
+
+    search = await async_client.get(
+        "/api/v1/search", params={"q": "CANARYRESTORE", "limit": 20})
+    assert search.status_code == 200, search.text
+    assert "canaryrestore" in str(search.json()["hits"]).lower(), search.text
+
+    decided = await async_client.post(
+        f"/api/v1/inbox/{items[0]['id']}/decision", json={"decision": "accept"})
+    assert decided.status_code == 200, decided.text
