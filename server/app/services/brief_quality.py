@@ -207,6 +207,65 @@ _DISPLAY_RANK = {
 }
 
 
+# Deterministic brief status gate (audit-BI): a done/cancelled obligation
+# with a known status signal is never named, whatever its due bucket --
+# this gate alone removed all 31 known brief lemons in BI, zero LLM.
+# The query layer already filters open statuses; the gate lives here too
+# so every admission caller (and every future entry source) inherits it.
+CLOSED_ENTRY_STATUSES = frozenset({
+    "completed", "cancelled", "canceled", "done", "dismissed",
+    "rejected", "superseded", "ended", "closed",
+})
+
+# Cached LLM stakes tier (stakes_gate, nightly) as admission tiebreak /
+# overflow rule only -- admission itself stays deterministic law (BI
+# HYBRID: named 134->80, S3 named 44->4, due recall 1.0 throughout).
+# Unknown tier (model down / unclassified) is the legacy floor: named
+# exactly as before BQ, so a missing tier can never silence an S1.
+_TIER_RANK = {"A": 0, "B": 1, None: 2, "C": 3, "none": 4}
+# Overdue beyond this many days is named only at tier A: most of it is
+# done-but-unrecorded (BI stale-completed 11->6 under this rule).
+STALE_OVERDUE_DAYS = 3
+
+
+def entry_tier(entry: dict[str, Any]) -> str | None:
+    tier = entry.get("stakes_tier")
+    if tier is None and isinstance(entry.get("stakes"), dict):
+        tier = entry["stakes"].get("tier")
+    return tier if tier in _TIER_RANK and tier is not None else None
+
+
+def is_closed_entry(entry: dict[str, Any]) -> bool:
+    return str(entry.get("status") or "").casefold() in CLOSED_ENTRY_STATUSES
+
+
+def named_in_brief(entry: dict[str, Any], today: date) -> bool:
+    """May this entry be *named* (vs counted in overflow) in the brief?
+
+    Status gate first, then the stakes overflow rules: tier C/none is
+    named only when due today/tomorrow; overdue >3d is named only at
+    tier A (unknown tier keeps legacy naming). Cap competition is
+    admit_obligations' job, not this predicate's.
+    """
+    if is_closed_entry(entry):
+        return False
+    tier = entry_tier(entry)
+    if tier is None:
+        return True
+    group = obligation_group(entry, today)
+    if tier in {"C", "none"} and group not in {"due_today", "due_tomorrow"}:
+        return False
+    if group in {"overdue_recent", "overdue_ancient"} and tier != "A":
+        raw = entry.get("due_date") or entry.get("due") or entry.get("due_at")
+        try:
+            due = date.fromisoformat(str(raw)[:10]) if raw else None
+        except ValueError:
+            due = None
+        if due is not None and (today - due).days > STALE_OVERDUE_DAYS:
+            return False
+    return True
+
+
 def admission_sort_key(entry: dict[str, Any], today: date) -> tuple:
     """Who gets named first when slots are scarce (today/tomorrow win)."""
     group = obligation_group(entry, today)
@@ -220,6 +279,9 @@ def admission_sort_key(entry: dict[str, Any], today: date) -> tuple:
         _ADMISSION_RANK[group],
         due if group not in {"overdue_recent", "overdue_ancient"} else "",
         due_key,
+        # Stakes tier breaks ties within a bucket/due date; it never
+        # outranks due-ness itself (admission is law, tier is polish).
+        _TIER_RANK[entry_tier(entry)],
         -float(entry.get("salience") or 0.0),
         str(entry.get("title") or "").casefold(),
         str(entry.get("id") or ""),
@@ -248,11 +310,16 @@ def admit_obligations(
     Returns (shown in display order, overflow counts by due bucket).
     The named cap grows past the usual 8 only for urgent lines
     (today/tomorrow/recent overdue), never for the ancient pile.
+    Closed entries (status gate) are neither named nor counted -- a
+    completed thing is not owed, and "+2 more due today" must not
+    count it. Tier-overflow entries are counted, never silent.
     """
+    entries = [e for e in entries if not is_closed_entry(e)]
     ordered = sorted(entries, key=lambda e: admission_sort_key(e, today))
     urgent = sum(
         1 for e in ordered
-        if obligation_group(e, today)
+        if named_in_brief(e, today)
+        and obligation_group(e, today)
         in {"due_today", "due_tomorrow", "overdue_recent"}
     )
     named_cap = max(8, min(urgent, cap)) if urgent > 8 else cap
@@ -262,6 +329,9 @@ def admit_obligations(
     for entry in ordered:
         group = obligation_group(entry, today)
         bucket = entry.get("bucket") or _entry_bucket(entry, today)
+        if not named_in_brief(entry, today):
+            overflow[bucket] = overflow.get(bucket, 0) + 1
+            continue
         if group == "overdue_ancient" and ancient_named >= ancient_cap:
             overflow[bucket] = overflow.get(bucket, 0) + 1
             continue

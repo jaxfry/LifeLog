@@ -560,8 +560,25 @@ async def ensure_due_reminder(
         data.get("user_confirmed") or data.get("confirmed_via")
         or data.get("explicit_reminder_requested") or not data.get("auto_activated")
     )
+    # Cached stakes push/no-push (BQ): the nightly model may silence a
+    # system-default reminder, bounded by code floors -- an explicit
+    # owner reminder request and tier A (serious consequence) always
+    # push; unknown/stale cache pushes (legacy floor). Timing and
+    # lead+main structure below remain code's, never the model's.
+    from app.services.stakes_gate import stakes_of
+
+    _stakes = stakes_of(data, commitment.title,
+                        commitment_local_due_date(commitment))
+    stakes_no_push = bool(
+        _stakes is not None
+        and _stakes.get("push") is False
+        and _stakes.get("tier") != "A"
+        and not data.get("explicit_reminder_requested")
+        and not data.get("reminder_at")
+    )
     if (
         scheduled is None or terminal or commitment.status == "suggested"
+        or stakes_no_push
         or data.get("requires_review")
         # A deadline already past at capture is flagged for review, not
         # reminded about — until the user accepts it anyway, at which point
@@ -760,6 +777,15 @@ async def ensure_due_reminder(
     return notification
 
 
+def _stakes_lead(data: dict, commitment: Commitment) -> bool:
+    """Cached stakes verdict says push -> code gives lead+main (BQ)."""
+    from app.services.stakes_gate import stakes_of
+
+    stakes = stakes_of(data, commitment.title,
+                       commitment_local_due_date(commitment))
+    return bool(stakes is not None and stakes.get("push") is True)
+
+
 async def _ensure_lead_reminder(
     session: AsyncSession, commitment: Commitment, *,
     main: Notification, scheduled: datetime, key: str,
@@ -806,12 +832,16 @@ async def _ensure_lead_reminder(
                 lead_at = shifted
     eligible = (
         kind == "commitment_due" and not catch_up
-        # Source-announced obligations only: the owner never chose a
+        # Source-announced obligations: the owner never chose a
         # reminder time for these, so the system default is a pair.
-        # User-entered work keeps the single alert its phrasing implied.
+        # User-entered work keeps the single alert its phrasing implied
+        # -- unless the cached stakes verdict says push (BQ HYBRID2:
+        # everything the model pushes gets code lead+main, tier B
+        # included; the model never decides lead eligibility).
         and bool(data.get("auto_activated")
                  or data.get("source") in {"confirmed_source",
-                                           "coverage_rescue"})
+                                           "coverage_rescue"}
+                 or (_stakes_lead(data, commitment)))
         and not data.get("reminder_at")
         and not data.get("explicit_reminder_requested")
         and data.get("reminder_lead_minutes") is None
