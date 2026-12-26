@@ -1,4 +1,4 @@
-from app.models.accounting import AIUsage
+from app.models.accounting import AIBudgetReservation, AIUsage
 from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.attention import AttentionPolicy, QuestionEvidence, QuestionLinkDecision
@@ -69,6 +69,7 @@ from app.models.school import (
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord, SourceSecret
 
 __all__ = [
+    "AIBudgetReservation",
     "AIUsage",
     "AcademicSourceLink",
     "AcademicSubmission",

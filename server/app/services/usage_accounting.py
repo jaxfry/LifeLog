@@ -27,6 +27,15 @@ from sqlmodel import select
 
 from app.core.config import settings
 from app.models.accounting import AIUsage
+from app.services.cost_controls import (
+    Purpose,
+    Surface,
+    default_surface,
+    purpose_for_operation,
+    shadow_cost_usd,
+    tier_for_provider,
+    to_micro,
+)
 
 _snapshots: ContextVar[list[dict[str, Any]] | None] = ContextVar("ai_usage_snapshots", default=None)
 
@@ -107,7 +116,32 @@ def capture_usage() -> Iterator[list[dict[str, Any]]]:
         _snapshots.reset(token)
 
 
+def enrich_usage(usage: AIUsage) -> AIUsage:
+    """Fill purpose/tier/surface/shadow/micro fields (cost/latency s8.2).
+
+    Shadow pricing applies to every record, free and unknown-cost included,
+    so caps enforcing on max(charged, shadow) never see a silent $0.
+    """
+    purpose = Purpose(usage.purpose) if usage.purpose in {p.value for p in Purpose} \
+        else purpose_for_operation(usage.operation)
+    usage.purpose = purpose.value
+    usage.tier = usage.tier or tier_for_provider(usage.provider, purpose)
+    if usage.surface not in {s.value for s in Surface}:
+        usage.surface = default_surface(purpose).value
+    if not usage.shadow_cost:
+        duration = (usage.data or {}).get("duration_seconds")
+        usage.shadow_cost = shadow_cost_usd(
+            usage.input_tokens, usage.output_tokens, tier=usage.tier,
+            purpose=purpose,
+            duration_seconds=float(duration) if isinstance(duration, (int, float)) else None,
+        )
+    usage.cost_micro_usd = to_micro(usage.cost or 0.0)
+    usage.shadow_cost_micro_usd = to_micro(usage.shadow_cost or 0.0)
+    return usage
+
+
 async def record_usage(session: AsyncSession, usage: AIUsage) -> None:
+    enrich_usage(usage)
     snapshots = _snapshots.get()
     if snapshots is not None:
         snapshots.append(copy.deepcopy(usage.model_dump()))
@@ -138,6 +172,10 @@ def response_price(response: Any, provider: str) -> tuple[float, bool, str]:
 
 
 async def monthly_usage(session: AsyncSession, owner: uuid.UUID) -> dict[str, Any]:
+    """Monthly meter. Warning/ceiling use effective (max charged/shadow) CAD
+    so unknown-cost and free-tier records cannot hide from the ceiling."""
+    from app.services.cost_controls import meter
+
     start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
     spent, requests = (await session.execute(select(
         func.coalesce(func.sum(AIUsage.cost), 0.0), func.count(AIUsage.id),
@@ -147,12 +185,16 @@ async def monthly_usage(session: AsyncSession, owner: uuid.UUID) -> dict[str, An
         or_(AIUsage.data["cost_known"].as_boolean() == False,
             AIUsage.data["cost_known"].as_boolean().is_(None)),
     ))
+    detail = await meter(session, owner)
     cad = float(spent) * settings.AI_USD_TO_CAD
     return {
         "period_start": start.isoformat(), "estimated_usd": float(spent), "estimated_cad": cad,
+        "shadow_usd": detail["shadow_usd"], "effective_usd": detail["effective_usd"],
+        "effective_cad": detail["effective_cad"], "reserved_usd": detail["reserved_usd"],
+        "by_purpose": detail["by_purpose"], "caps": detail["caps"],
+        "degradation": detail["degradation"],
         "usd_to_cad": settings.AI_USD_TO_CAD, "exchange_rate_source": "operator_configuration",
         "usage_records": requests, "unknown_cost_records": unknown,
-        "warning": cad >= settings.AI_MONTHLY_WARNING_CAD,
-        "optional_ceiling_reached": settings.AI_MONTHLY_OPTIONAL_CEILING_CAD is not None
-        and cad >= settings.AI_MONTHLY_OPTIONAL_CEILING_CAD,
+        "warning": detail["warning"],
+        "optional_ceiling_reached": detail["optional_ceiling_reached"],
     }

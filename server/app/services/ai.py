@@ -2,20 +2,31 @@ import hashlib
 import json
 import time
 import uuid
-from datetime import UTC, datetime
 from typing import Any, Union
 
 import litellm
 import tiktoken
 from openai import AsyncOpenAI
-from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
 from app.core.config import settings
 from app.core.logger import get_logger
 from app.models.accounting import AIUsage
+from app.services.cost_controls import (
+    DailyBudgetReached,
+    Purpose,
+    Surface,
+    check_caps,
+    default_surface,
+    estimate_call_usd,
+    purpose_for_operation,
+    release_reservation,
+    reserve_budget,
+    settle_reservation,
+)
 from app.services.model_router import ModelRole, model_router
+
+__all__ = ["DailyBudgetReached"]
 
 logger = get_logger(__name__)
 
@@ -46,7 +57,10 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
     last_error: Exception | None = None
     for deployment in model_router.require(ModelRole.EMBEDDING):
         if db_session is not None:
-            await ensure_ai_budget(db_session, owner_user_id=owner_user_id)
+            await ensure_ai_budget(
+                db_session, owner_user_id=owner_user_id, purpose=Purpose.EMBED,
+                estimated_usd=estimate_call_usd(
+                    sum(len(t) for t in texts) // 3, 0, tier="embedding"))
         started = time.monotonic()
         response = None
         error_type = None
@@ -127,10 +141,19 @@ async def call_llm(
         await lock_memory(db_session, owner_user_id)
         if file_id is not None and not await file_processable(db_session, file_id):
             raise RuntimeError("Source does not permit AI processing")
-        await ensure_ai_budget(
-            db_session,
-            owner_user_id=owner_user_id,
+    purpose = _purpose_for_call(role, session_context)
+    surface = _surface_for_call(purpose, session_context)
+    reservation = None
+    if db_session is not None and owner_user_id is not None:
+        prompt_tokens = _estimate_prompt_tokens(system_prompt, user_prompt)
+        reservation = await reserve_budget(
+            db_session, owner_user_id, purpose=purpose, surface=surface,
+            estimated_usd=estimate_call_usd(prompt_tokens, max(max_tokens, 4096),
+                                            purpose=purpose),
         )
+    elif db_session is not None:
+        await ensure_ai_budget(db_session, owner_user_id=owner_user_id,
+                               purpose=purpose, surface=surface)
     last_error: Exception | None = None
 
     for provider in _provider_candidates(role):
@@ -227,6 +250,8 @@ async def call_llm(
                                                       "reasoning_tokens", 0) or 0},
                     provider=provider_name,
                     model=model,
+                    purpose=purpose.value,
+                    surface=surface.value,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cost=estimated_cost,
@@ -263,6 +288,11 @@ async def call_llm(
                 elapsed_ms,
             )
             _CIRCUITS.pop(circuit_key, None)
+            if db_session is not None:
+                await settle_reservation(
+                    db_session, reservation,
+                    actual_usd=max(estimated_cost, estimate_call_usd(
+                        input_tokens, output_tokens, purpose=purpose)))
             return content
 
         except Exception as exc:
@@ -271,6 +301,7 @@ async def call_llm(
 
                 await record_usage(db_session, AIUsage(owner_user_id=owner_user_id,
                     operation=(session_context or {}).get("operation"), provider=circuit_key[0], model=model,
+                    purpose=purpose.value, surface=surface.value,
                     latency_ms=int((time.monotonic() - request_started) * 1000),
                     data={"request_count": 1, "usage_measured": False, "cost_known": False,
                           "failure": type(exc).__name__}))
@@ -283,6 +314,10 @@ async def call_llm(
             logger.warning("Provider %s failed: %s", model, exc)
             continue
 
+    if db_session is not None:
+        # Failure records carry shadow cost where tokens are known; the
+        # reservation itself is released so it cannot double-count.
+        await release_reservation(db_session, reservation)
     raise ModelProvidersUnavailable(f"All LLM providers failed. Last error: {last_error}") from last_error
 
 
@@ -290,33 +325,50 @@ class ModelProvidersUnavailable(RuntimeError):
     """No configured generation provider returned usable output."""
 
 
-class DailyBudgetReached(RuntimeError):
-    """Optional model work must stop, but permitted local reads remain available."""
+def _purpose_for_call(role: ModelRole, session_context: dict | None) -> Purpose:
+    declared = (session_context or {}).get("purpose")
+    if declared in {p.value for p in Purpose}:
+        return Purpose(declared)
+    operation = (session_context or {}).get("operation")
+    if operation:
+        return purpose_for_operation(operation)
+    return {
+        ModelRole.ASSISTANT: Purpose.RECALL,
+        ModelRole.EMBEDDING: Purpose.EMBED,
+        ModelRole.TRANSCRIPTION: Purpose.STT,
+        ModelRole.VISION: Purpose.VISION,
+        ModelRole.SUMMARIZATION: Purpose.SYNTHESIS,
+    }.get(role, Purpose.EXTRACT)
+
+
+def _surface_for_call(purpose: Purpose, session_context: dict | None) -> Surface:
+    declared = (session_context or {}).get("surface")
+    if declared in {s.value for s in Surface}:
+        return Surface(declared)
+    return default_surface(purpose)
 
 
 async def ensure_ai_budget(
     session: AsyncSession,
     *,
     owner_user_id: uuid.UUID | str | None,
+    purpose: Purpose = Purpose.EXTRACT,
+    surface: Surface | None = None,
+    estimated_usd: float = 0.0,
 ) -> None:
-    """Reject optional AI work after an owner's configured daily spend is exhausted."""
-    if settings.AI_DAILY_BUDGET_USD is None or owner_user_id is None:
+    """Reject metered model work that would breach any nested cap layer.
+
+    Every metered entry point goes through this one gate (vision s6);
+    capture and deterministic reads are never gated here.
+    """
+    if owner_user_id is None:
         return
-    day_start = datetime.now(UTC).replace(
-        hour=0,
-        minute=0,
-        second=0,
-        microsecond=0,
-        tzinfo=None,
-    )
-    spent = await session.scalar(
-        select(func.coalesce(func.sum(AIUsage.cost), 0.0)).where(
-            AIUsage.owner_user_id == owner_user_id,
-            AIUsage.created_at >= day_start,
-        )
-    )
-    if float(spent or 0.0) >= settings.AI_DAILY_BUDGET_USD:
-        raise DailyBudgetReached("Daily AI budget reached; preserved data remains available")
+    owner = owner_user_id if isinstance(owner_user_id, uuid.UUID) else _optional_uuid(owner_user_id)
+    if owner is None:
+        return
+    await check_caps(session, owner, purpose=purpose,
+                     surface=surface or default_surface(purpose),
+                     estimated_usd=estimated_usd)
 
 
 async def transcribe_audio(
@@ -327,7 +379,8 @@ async def transcribe_audio(
     last_error: Exception | None = None
     for provider in _provider_candidates(ModelRole.TRANSCRIPTION):
         if db_session is not None:
-            await ensure_ai_budget(db_session, owner_user_id=owner_user_id)
+            await ensure_ai_budget(db_session, owner_user_id=owner_user_id,
+                                   purpose=Purpose.STT)
         started = time.monotonic()
         try:
             with open(file_path, "rb") as audio_file:
@@ -380,6 +433,22 @@ async def transcribe_audio(
                           "cost_known": False, "token_usage_available": False}))
             logger.warning("Transcription provider failed: %s", exc)
     raise RuntimeError(f"All transcription providers failed. Last error: {last_error}") from last_error
+
+
+def _estimate_prompt_tokens(system_prompt: str, user_prompt: UserPrompt) -> int:
+    """Pre-flight token estimate; images count at the vision anchor
+    (~2.5k tokens/photo), never as base64 text length."""
+    if isinstance(user_prompt, str):
+        return count_tokens(system_prompt + user_prompt)
+    total = count_tokens(system_prompt)
+    for part in user_prompt:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url" or "image_url" in part:
+            total += 2500
+        elif isinstance(part.get("text"), str):
+            total += count_tokens(part["text"])
+    return total
 
 
 def _prompt_to_text(system_prompt: str, user_prompt: UserPrompt) -> str:

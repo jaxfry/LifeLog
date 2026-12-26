@@ -81,7 +81,9 @@ async def synthesize_memory(
 
     if (await monthly_usage(session, owner))["optional_ceiling_reached"]:
         raise RuntimeError("Optional intelligence budget reached")
-    await ensure_ai_budget(session, owner_user_id=owner)
+    from app.services.cost_controls import Purpose
+
+    await ensure_ai_budget(session, owner_user_id=owner, purpose=Purpose.SYNTHESIS)
     model, provider, model_name = _configured_model(ModelRole.SUMMARIZATION)
     model = AccountedModel(model, provider)
     try:

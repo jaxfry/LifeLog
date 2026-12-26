@@ -313,7 +313,11 @@ async def test_budget_defers_without_losing_work_or_consuming_retries(
     assert jobs[0].status == "pending" and jobs[0].output_refs["coverage"] == "deferred"
     assert not calls
     assert jobs[0].attempts == 0
+    # Operator ratifies raising every nested cap layer (monthly ceiling,
+    # background daily, purpose daily); only then may the deferred job run.
     monkeypatch.setattr(settings, "AI_MONTHLY_OPTIONAL_CEILING_CAD", None)
+    monkeypatch.setattr(settings, "AI_BACKGROUND_DAILY_CAP_USD", None)
+    monkeypatch.setattr(settings, "AI_PURPOSE_DAILY_CAP_INTERPRET_USD", None)
     await run_incremental_job(session, jobs[0])
     assert calls and jobs[0].status == "completed"
 
