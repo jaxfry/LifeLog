@@ -12,7 +12,6 @@ from app.models.claims import (
     MemoryClaim,
 )
 from app.models.client_grants import ClientAccessGrant
-from app.models.inference_rules import InferenceRule
 from app.models.config import Extension, Prompt, SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewDecision, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
@@ -31,6 +30,7 @@ from app.models.inference import (
     StructureEvidence,
     UserConstraint,
 )
+from app.models.inference_rules import InferenceRule
 from app.models.ingest import Event, RawLog
 from app.models.intelligence import (
     DerivationAttempt,
@@ -86,12 +86,13 @@ __all__ = [
     "EvidenceDocument",
     "EvidenceSpan",
     "Extension",
-    "InferredStructure",
     "FactEvidence",
     "FileAttachment",
     "InferenceRule",
+    "InferredStructure",
     "LifeArea",
     "Measurement",
+    "MembershipAssignment",
     "MemoryClaim",
     "MemoryDependency",
     "MemoryPolicy",
@@ -118,11 +119,13 @@ __all__ = [
     "SourceConnection",
     "SourceRecord",
     "SourceSecret",
+    "StructureEvidence",
     "SuppressedTopic",
     "SystemConfig",
     "TimelineEntry",
     "UploadSession",
     "User",
+    "UserConstraint",
     "UserContext",
     "WorkBreakdownItem",
     "WorkSession",

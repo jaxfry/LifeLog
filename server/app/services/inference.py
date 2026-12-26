@@ -264,7 +264,7 @@ def _descriptive(pattern: dict) -> str:
     end = pattern.get("median_end_hour")
     when = ""
     if start is not None and end is not None:
-        when = f" {int(start)}:{int((start % 1) * 60):02d}–{int(end)}:{int((end % 1) * 60):02d}"
+        when = f" {int(start)}:{int((start % 1) * 60):02d}-{int(end)}:{int((end % 1) * 60):02d}"
     place = pattern.get("place_key") or ""
     place_text = ""
     if place.startswith("place:"):
