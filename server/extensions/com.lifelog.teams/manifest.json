@@ -1,0 +1,19 @@
+{
+  "id": "com.lifelog.teams",
+  "name": "Microsoft Teams",
+  "version": "0.1.0",
+  "api_version": "2",
+  "capabilities": [
+    "collector",
+    "normalizer"
+  ],
+  "permissions": [],
+  "event_types": [
+    "comms.message.observed.v1",
+    "comms.conversation.observed.v1"
+  ],
+  "provenance_required": true,
+  "sim": true,
+  "fake_available": true,
+  "real_poller": false
+}
