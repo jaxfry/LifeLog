@@ -140,8 +140,23 @@ def _event(
     source_timezone: str | None = None,
     derived: bool = False,
     confidence: float | None = None,
+    subject_kind: str | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
+    # Integration-12 (BP x BO): subject_kind is not authorship. A system
+    # observation of the owner's own account (play, txn, trip) is about
+    # self; a bot/other message is about other; unstated stays unknown
+    # so BO's packet quarantines it instead of egressing as self.
+    # Callers state subject_kind explicitly for system observations.
+    if subject_kind is None:
+        subject_kind = {"self": "self", "other": "other",
+                        "bot": "other"}.get(authorship, "unknown")
+    if subject_kind not in {"self", "other", "unknown"}:
+        subject_kind = "unknown"
+    # Provenance/attribution fields can never ride in via **fields.
+    for reserved in ("authorship", "observation_kind", "sensitivity",
+                     "actor_kind", "subject_kind", "identity_keys"):
+        fields.pop(reserved, None)
     data: dict[str, Any] = {
         "external_id": str(external_id),
         "occurred_at": _iso(occurred_at),
@@ -158,7 +173,7 @@ def _event(
         # Downstream attribution (app.workers.process._attribution): stated,
         # never assumed owner.
         "actor_kind": {"self": "owner", "other": "other", "bot": "other"}.get(authorship, "unknown"),
-        "subject_kind": {"self": "self", "other": "other"}.get(authorship, "unknown"),
+        "subject_kind": subject_kind,
     }
     if end_time is not None:
         data["end_time"] = _iso(end_time)
@@ -242,6 +257,8 @@ def normalize_spotify(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 "media.play.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["played_at"], observed_at=rec["observed_at"],
                 authorship="system", observation_kind="direct", sensitivity="S1",
+                subject_kind=("unknown" if rec.get("shared_account_possible")
+                              else "self"),
                 end_time=rec.get("ended_at"), track_id=rec.get("track_id"),
                 track_name=rec.get("track_name"), artist_name=rec.get("artist_name"),
                 album_name=rec.get("album_name"), context_name=rec.get("context_name"),
@@ -249,11 +266,11 @@ def normalize_spotify(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 shared_account_possible=rec.get("shared_account_possible"),
             ))
         elif kind == "playlist":
-            own = bool(rec.get("owner_is_self"))
+            own = rec.get("owner_is_self")
             events.append(_event(
                 "media.playlist.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
-                authorship="self" if own else "other",
+                authorship="self" if own else "other" if own is False else "unknown",
                 observation_kind="user_authored" if own else "reported", sensitivity="S1",
                 identity_keys=_keys(("spotify_id", rec.get("owner_id")),
                                     ("display_name", rec.get("owner_name"))),
@@ -264,7 +281,7 @@ def normalize_spotify(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
             events.append(_event(
                 "media.top_snapshot.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
-                authorship="system", observation_kind="direct", sensitivity="S1",
+                authorship="system", observation_kind="direct", sensitivity="S1", subject_kind="self",
                 time_range=rec.get("time_range"), top_artists=rec.get("top_artists"),
                 top_tracks=rec.get("top_tracks"),
             ))
@@ -272,7 +289,7 @@ def normalize_spotify(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
             events.append(_event(
                 "media.episode.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["played_at"], observed_at=rec["observed_at"],
-                authorship="system", observation_kind="direct", sensitivity="S1",
+                authorship="system", observation_kind="direct", sensitivity="S1", subject_kind="self",
                 episode_id=rec.get("episode_id"), episode_name=rec.get("episode_name"),
                 show_name=rec.get("show_name"),
             ))
@@ -375,6 +392,7 @@ def normalize_banking(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
         if rec.get("kind") == "txn":
             events.append(_event(
                 "finance.txn.observed.v1", **common, deleted=bool(rec.get("deleted")),
+                subject_kind="unknown" if rec.get("joint_account") else "self",
                 amount_minor=rec.get("amount_minor"), currency=rec.get("currency"),
                 status=rec.get("status"), merchant_raw=rec.get("merchant_raw"),
                 merchant_clean=rec.get("merchant_clean"), memo=rec.get("memo"),
@@ -384,11 +402,12 @@ def normalize_banking(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
             ))
         elif rec.get("kind") == "balance":
             events.append(_event(
-                "finance.balance.observed.v1", **common,
+                "finance.balance.observed.v1", **common, subject_kind="self",
                 balance_minor=rec.get("balance_minor"), currency=rec.get("currency"),
             ))
         elif rec.get("kind") == "account":
             events.append(_event("finance.account.observed.v1", **common,
+                                 subject_kind="self",
                                  deleted=bool(rec.get("deleted"))))
         else:
             raise ValueError(f"unknown banking record kind: {rec.get('kind')!r}")
@@ -403,6 +422,7 @@ def normalize_transit(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
             "source": source, "external_id": rec["external_id"],
             "occurred_at": rec["occurred_at"], "observed_at": rec["observed_at"],
             "authorship": "system", "observation_kind": "authoritative", "sensitivity": "S2",
+            "subject_kind": "self",
             "source_timezone": rec.get("source_timezone"), "card_id": rec.get("card_id"),
         }
         if rec.get("kind") == "trip":
@@ -443,6 +463,7 @@ def normalize_health(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dic
             "source": source, "external_id": rec["external_id"],
             "occurred_at": rec["occurred_at"], "observed_at": rec["observed_at"],
             "authorship": authorship, "observation_kind": "direct", "sensitivity": "S3",
+            "subject_kind": subject if subject in ("self", "other") else "unknown",
             "end_time": rec.get("ended_at"), "source_app": rec.get("source_app"),
             "device_kind": rec.get("device_kind"),  # kind only, never a serial
         }
@@ -463,10 +484,6 @@ def normalize_health(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dic
                                  name=rec.get("name"), dose=rec.get("dose")))
         else:
             raise ValueError(f"unknown health record kind: {kind!r}")
-        if subject == "other":
-            events[-1]["data"]["subject_kind"] = "other"
-        elif subject == "self":
-            events[-1]["data"]["subject_kind"] = "self"
     return events
 
 
@@ -479,7 +496,10 @@ def normalize_anilist(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
             events.append(_event(
                 "media.list_entry.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
-                authorship="self", observation_kind="direct",
+                authorship=("self" if rec.get("author_is_self")
+                            else "other" if rec.get("author_is_self") is False
+                            else "unknown"),
+                observation_kind="direct",
                 # Public list is S0; free-text notes or a private entry are S1.
                 sensitivity="S1" if notes or rec.get("private") else "S0",
                 identity_keys=_keys(("anilist_id", rec.get("user_id")),
@@ -493,11 +513,11 @@ def normalize_anilist(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 started_at=rec.get("started_at"), completed_at=rec.get("completed_at"),
             ))
         elif rec.get("kind") == "activity":
-            own = bool(rec.get("author_is_self"))
+            own = rec.get("author_is_self")
             events.append(_event(
                 "media.activity.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
-                authorship="self" if own else "other",
+                authorship="self" if own else "other" if own is False else "unknown",
                 observation_kind="user_authored" if own else "reported", sensitivity="S0",
                 identity_keys=_keys(("anilist_id", rec.get("author_id")),
                                     ("handle", rec.get("author_name"))),
@@ -523,7 +543,7 @@ def normalize_steam(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict
         if kind == "game_library":
             events.append(_event(
                 "media.game_library.observed.v1", **common,
-                authorship="system", observation_kind="direct",
+                authorship="system", observation_kind="direct", subject_kind="self",
                 appid=rec.get("appid"), game_name=rec.get("game_name"),
                 playtime_forever_minutes=rec.get("playtime_forever_minutes"),
                 playtime_2weeks_minutes=rec.get("playtime_2weeks_minutes"),
@@ -545,7 +565,7 @@ def normalize_steam(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict
         elif kind == "achievement":
             events.append(_event(
                 "media.achievement.observed.v1", **common,
-                authorship="system", observation_kind="authoritative",
+                authorship="system", observation_kind="authoritative", subject_kind="self",
                 appid=rec.get("appid"), game_name=rec.get("game_name"),
                 achievement_api_name=rec.get("achievement_api_name"),
                 achievement_name=rec.get("achievement_name"),

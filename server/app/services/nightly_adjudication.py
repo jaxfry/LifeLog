@@ -118,7 +118,7 @@ async def collect_evidence_items(
             Event.owner_user_id == owner_id,
             col(Event.is_superseded).is_(False),
             Event.start_time >= since,
-        ).order_by(col(Event.start_time).asc())
+        ).order_by(col(Event.start_time).asc(), col(Event.id).asc())
     )).scalars())
     for event in events:
         source_kind = source_kind_for(event)
@@ -143,7 +143,7 @@ async def collect_evidence_items(
             Capture.kind == "note",
             col(Capture.text_content).is_not(None),
             Capture.captured_at >= since,
-        ).order_by(col(Capture.captured_at).asc())
+        ).order_by(col(Capture.captured_at).asc(), col(Capture.id).asc())
     )).scalars())
     for capture in captures:
         if not capture_processable(capture):
@@ -160,7 +160,7 @@ async def collect_evidence_items(
             else "open",
             occurred_at=capture.captured_at.date().isoformat(),
         ))
-    items.sort(key=lambda i: i.occurred_at or "")
+    items.sort(key=lambda i: (i.occurred_at or "", i.source_ref))
     return items[-MAX_EVIDENCE_ITEMS:]
 
 

@@ -12,9 +12,11 @@ commitment/change events must be cited or explicitly dropped.
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date, time
 from typing import Awaitable, Callable
 
 from app.services.brief_quality import matches_suppression
+from app.services.stakes_gate import GateCandidate, Moment, lemons_gate
 
 # Event kinds whose omission is measured. Callers tag these from
 # structured state (commitment/decision records), never from keywords
@@ -31,6 +33,13 @@ class DayEvent:
     salience: float = 0.0
     kind: str = "other"  # commitment|change|decision|confirmation|other
     ended: bool = False  # ended routine: history, not today's story
+    # BQ x BR lemons state (see ask_pipeline): dormant/suppressed/
+    # unknown/expired/off-schedule events never enter story context.
+    state: str = "current"
+    valid_until: date | None = None
+    schedule_weekdays: frozenset[int] = frozenset()
+    schedule_end: time | None = None
+    neighbours: tuple[str, ...] = ()
 
 
 @dataclass
@@ -48,14 +57,28 @@ StoryModel = Callable[[str], Awaitable[str]]
 
 
 def prefilter_events(
-    events: list[DayEvent], suppression_patterns: list[str]
+    events: list[DayEvent], suppression_patterns: list[str],
+    *, day: date | None = None, at: time | None = None,
 ) -> list[DayEvent]:
-    """Drop suppressed-topic and ended events before any context."""
+    """Drop lemons-gated events before any context (gate-first, BQ).
+
+    Suppressed/dormant/ended/unknown/expired/off-schedule events are
+    excluded by the same lemons_gate brief/push use, so neither the
+    LLM story nor the extractive fallback can leak them.
+    """
+    moment = Moment(surface="daystory", day=day or date.today(), at=at)
     return [
         event for event in events
-        if not event.ended
-        and event.text.strip()
-        and not matches_suppression(event.text, suppression_patterns)
+        if event.text.strip()
+        and lemons_gate(
+            GateCandidate(
+                id=event.id, text=event.text,
+                state="ended" if event.ended else event.state,
+                valid_until=event.valid_until,
+                schedule_weekdays=event.schedule_weekdays,
+                schedule_end=event.schedule_end,
+                neighbours=event.neighbours),
+            moment, suppression_patterns=suppression_patterns).admit
     ]
 
 
@@ -152,9 +175,11 @@ async def build_day_story(
     *,
     suppression_patterns: list[str],
     model: StoryModel | None = None,
+    day: date | None = None,
+    at: time | None = None,
 ) -> DayStoryResult:
     """Pre-filter -> LLM -> post-checks, extractive on any failure."""
-    admitted = prefilter_events(events, suppression_patterns)
+    admitted = prefilter_events(events, suppression_patterns, day=day, at=at)
     if not admitted:
         return DayStoryResult(
             text="", citations=[], mode="extractive",

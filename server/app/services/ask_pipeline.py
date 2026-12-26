@@ -22,10 +22,12 @@ they are given (BK), so the cap *is* the policy.
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date, time
 from typing import Awaitable, Callable, Literal
 
 from app.services.amendments import BUDGET_CAPS
 from app.services.brief_quality import matches_suppression
+from app.services.stakes_gate import GateCandidate, Moment, lemons_gate
 
 # PRINCIPLES §4.4: proposal budget <= 3/week. The PROTOCOL 5-per-30d
 # one-shot cap is retired as policy (BK spec-tension note).
@@ -63,6 +65,15 @@ class AskCandidate:
     kind: int = 2
     form: AskForm = "ratify"
     options: tuple[str, ...] = ()
+    # BQ x BR lemons state: dormant/ended/suppressed/unknown candidates
+    # die pre-context, exactly as on brief/push. Tentative is the ask's
+    # whole point and admits hedged. Callers that know state must pass
+    # it; the default preserves pre-BQ candidates as current.
+    state: str = "current"
+    valid_until: date | None = None
+    schedule_weekdays: frozenset[int] = frozenset()
+    schedule_end: time | None = None
+    neighbours: tuple[str, ...] = ()
 
     @property
     def value(self) -> float:
@@ -183,8 +194,10 @@ async def run_ask_pipeline(
     answered_checker: AnsweredChecker,
     phase: str = "cold",
     already_asked_7d: int = 0,
+    moment_day: date | None = None,
+    moment_at: time | None = None,
 ) -> AskPipelineResult:
-    """Run suppression -> answered-check -> rank -> phrase/lint -> cap."""
+    """Run lemons/suppression -> answered-check -> rank -> lint -> cap."""
     result = AskPipelineResult()
 
     # Stage 1: deterministic suppression + kind gate, before any model
@@ -200,6 +213,26 @@ async def run_ask_pipeline(
             [candidate.claim, candidate.evidence, candidate.why_checked,
              *candidate.options]
         )
+        # Gate-first (BQ): state/schedule/validity decided in code
+        # before the checker model sees any text. An ask is proactive;
+        # explicit_query can never be forged here.
+        gate = lemons_gate(
+            GateCandidate(
+                id=candidate.id, text=surface, state=candidate.state,
+                valid_until=candidate.valid_until,
+                schedule_weekdays=candidate.schedule_weekdays,
+                schedule_end=candidate.schedule_end,
+                neighbours=candidate.neighbours),
+            Moment(surface="ask", day=moment_day or date.today(),
+                   at=moment_at),
+            suppression_patterns=suppression_patterns)
+        if not gate.admit:
+            result.dropped.append(
+                {"id": candidate.id,
+                 "stage": ("suppression" if gate.reason == "suppressed"
+                           else "lemons"),
+                 "reason": gate.reason})
+            continue
         if matches_suppression(surface, suppression_patterns):
             result.dropped.append(
                 {"id": candidate.id, "stage": "suppression", "reason": "suppressed_topic"}

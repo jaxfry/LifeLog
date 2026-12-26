@@ -84,6 +84,20 @@ class BoundaryContext:
     currency: str | None = None
 
 
+def _is_self(value: Any, ctx: BoundaryContext, source: str) -> bool | None:
+    """True/False only when both ids are stated; None = unknown.
+
+    Integration-12 (BP x BO): ``str(None) == str(None)`` made a missing
+    author id equal a missing self id, minting authorship=self for
+    unknown senders -- which then egressed in BO's self packet.
+    Unknown identity must stay unknown, never self.
+    """
+    self_id = ctx.self_ids.get(source)
+    if value is None or str(value) == "" or self_id is None or str(self_id) == "":
+        return None
+    return str(value) == str(self_id)
+
+
 @dataclass
 class QuarantinedRecord:
     source: str
@@ -233,7 +247,7 @@ def _adapt_spotify(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
                 # Snapshot observation: occurred == observed, said plainly.
                 "occurred_at": ctx.observed_at,
                 "external_id": f"spotify:playlist:{playlist_id}:{raw.get('snapshot_id') or ''}",
-                "owner_is_self": str(owner.get("id")) == str(ctx.self_ids.get("spotify")),
+                "owner_is_self": _is_self(owner.get("id"), ctx, "spotify"),
                 "owner_id": owner.get("id"), "owner_name": owner.get("display_name"),
                 "name": raw["name"], "track_count": (raw.get("tracks") or {}).get("total"),
                 "snapshot_id": raw.get("snapshot_id")}
@@ -264,6 +278,7 @@ def _adapt_anilist(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
                                              "list entry has no updatedAt")),
                 "external_id": f"anilist:entry:{entry_id}",
                 "user_id": user.get("id"), "username": user.get("name"),
+                "author_is_self": _is_self(user.get("id"), ctx, "anilist"),
                 "media_id": media.get("id"), "media_title": name, "media_type": media.get("type"),
                 "status": raw.get("status"), "progress": raw.get("progress"),
                 "progress_volumes": raw.get("progressVolumes"), "score": raw.get("score"),
@@ -276,7 +291,7 @@ def _adapt_anilist(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
                 "occurred_at": _iso(_require(raw.get("createdAt"), "missing_essential",
                                              "activity has no createdAt")),
                 "external_id": f"anilist:activity:{activity_id}",
-                "author_is_self": str(user.get("id")) == str(ctx.self_ids.get("anilist")),
+                "author_is_self": _is_self(user.get("id"), ctx, "anilist"),
                 "author_id": user.get("id"), "author_name": user.get("name"),
                 "text": raw.get("text")}
     raise QuarantineError("unknown_shape", ["unrecognized anilist raw shape"])
@@ -289,7 +304,9 @@ def _adapt_teams(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
                 "occurred_at": _iso(raw.get("createdDateTime")),
                 "external_id": "teams:transcript:"
                                f"{_require(raw.get('id'), 'missing_essential', 'transcript has no id')}",
-                "authorship": "self" if organizer and organizer == ctx.self_display_name else "other",
+                "authorship": ("self" if organizer and ctx.self_display_name
+                               and organizer == ctx.self_display_name
+                               else "other" if organizer else "unknown"),
                 "organizer_name": organizer, "text": raw.get("transcript")}
     if raw.get("messageType") == "systemEventMessage" or "eventDetail" in raw:
         detail = raw.get("eventDetail") or {}
@@ -303,7 +320,9 @@ def _adapt_teams(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
         if app:
             authorship, author = "bot", {"teams_id": app.get("id"), "display_name": app.get("displayName")}
         elif user:
-            authorship = "self" if str(user.get("id")) == str(ctx.self_ids.get("teams")) else "other"
+            _self = _is_self(user.get("id"), ctx, "teams")
+            authorship = ("self" if _self else "other" if _self is False
+                          else "unknown")
             author = {"teams_id": user.get("id"), "upn": user.get("userPrincipalName"),
                       "display_name": user.get("displayName")}
         else:
@@ -314,7 +333,8 @@ def _adapt_teams(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
         channel = raw.get("channelIdentity") or {}
         mentions = raw.get("mentions") or []
         mentions_user = any(
-            (m.get("mentioned") or {}).get("user", {}).get("id") == ctx.self_ids.get("teams")
+            _is_self((m.get("mentioned") or {}).get("user", {}).get("id"),
+                     ctx, "teams") is True
             or (ctx.self_display_name and m.get("mentionText") == ctx.self_display_name)
             for m in mentions if isinstance(m, dict))
         return {"kind": "message", "observed_at": ctx.observed_at,
@@ -342,14 +362,16 @@ def _adapt_discord(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
         at = _iso(raw.get("timestamp"))
         return {"kind": "reaction", "observed_at": ctx.observed_at, "occurred_at": at,
                 "external_id": f"discord:reaction:{raw.get('message_id')}:{raw.get('user_id')}:{raw.get('emoji')}",
-                "authorship": "self" if str(raw.get("user_id")) == str(ctx.self_ids.get("discord")) else "other",
+                "authorship": ("self" if _is_self(raw.get("user_id"), ctx, "discord")
+                               else "other" if _is_self(raw.get("user_id"), ctx, "discord") is False
+                               else "unknown"),
                 "author_id": raw.get("user_id"), "emoji": raw.get("emoji"),
                 "target_external_id": f"discord:msg:{raw.get('message_id')}"}
     if "author" in raw or "content" in raw:  # API message object
         author = raw.get("author") or {}
         if author.get("bot"):
             authorship = "bot"
-        elif str(author.get("id")) == str(ctx.self_ids.get("discord")):
+        elif _is_self(author.get("id"), ctx, "discord"):
             authorship = "self"
         elif author.get("id"):
             authorship = "other"
@@ -367,7 +389,7 @@ def _adapt_discord(raw: dict[str, Any], ctx: BoundaryContext) -> dict[str, Any]:
                            "display_name": author.get("global_name")},
                 "text": text, "deleted": bool(raw.get("deleted")),
                 "edited": bool(raw.get("edited_timestamp")),
-                "mentions_user": any(str(m.get("id")) == str(ctx.self_ids.get("discord"))
+                "mentions_user": any(_is_self(m.get("id"), ctx, "discord") is True
                                      for m in mentions if isinstance(m, dict)),
                 "container_kind": "channel" if raw.get("guild_id") else "dm",
                 "container_id": raw.get("channel_id"), "parent_id": raw.get("guild_id")}
@@ -937,10 +959,11 @@ class RatifiedAdapter:
         if proposal.kind in ("message", "activity", "reaction"):
             author_id = _dig(raw, "sender_id") or _dig(raw, "author_id") or _dig(raw, "by")
             is_bot = _dig(raw, "is_bot") or _dig(raw, "sender.app_id")
+            _self = _is_self(author_id, ctx, proposal.source)
             record.setdefault("authorship",
                               "bot" if is_bot else
-                              "self" if str(author_id) == str(ctx.self_ids.get(proposal.source)) else
-                              "other" if author_id else "unknown")
+                              "self" if _self else
+                              "other" if _self is False else "unknown")
             if proposal.kind == "activity":
                 record["author_is_self"] = record["authorship"] == "self"
                 record["author_id"] = author_id
@@ -954,7 +977,7 @@ class RatifiedAdapter:
                                   f"{proposal.source}:msg:{target}" if target else None)
         if proposal.kind == "playlist":
             record["occurred_at"] = ctx.observed_at
-            record["owner_is_self"] = str(record.get("owner_id")) == str(ctx.self_ids.get("spotify"))
+            record["owner_is_self"] = _is_self(record.get("owner_id"), ctx, "spotify")
         if proposal.kind == "list_entry":
             record.setdefault("private", False)
         return record

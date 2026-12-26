@@ -120,8 +120,8 @@ def test_same_phrase_routines_and_containment_projects_become_pairs():
 
 def test_possible_word_filtered_but_merge_question_still_cards():
     packet = build_evidence_packet([
-        EvidenceItem("s1", "Harbour Robotics meets Tuesdays"),
-        EvidenceItem("s2", "Priya Nair reviewed the build")])
+        EvidenceItem("s1", "Harbour Robotics meets Tuesdays", subject_kind="self"),
+        EvidenceItem("s2", "Priya Nair reviewed the build", subject_kind="self")])
     result = validate_proposals({"structures": [
         {"kind": "project", "label": "Harbour Robotics",
          "confidence": "possible", "evidence": ["e0001"]},
@@ -140,7 +140,7 @@ def test_prompt_seeds_l2_with_distrust_and_pairs():
     from app.services.model_layer import candidates_from_deterministic
 
     packet = build_evidence_packet(
-        [EvidenceItem("s1", "Budget review with finance team")],
+        [EvidenceItem("s1", "Budget review with finance team", subject_kind="self")],
         candidates=candidates_from_deterministic(
             [{"id": "c1", "kind": "project", "label": "Budget review",
               "evidence_refs": ["s1"]}]),
@@ -159,7 +159,7 @@ def test_prompt_seeds_l2_with_distrust_and_pairs():
 
 def test_merge_verdict_validation_gates():
     packet = build_evidence_packet(
-        [EvidenceItem("s1", "Choir practice Sunday morning")],
+        [EvidenceItem("s1", "Choir practice Sunday morning", subject_kind="self")],
         merge_pairs=[MergePair(
             pair_id="pair-1", pair_kind="routine",
             left={"label": "Choir Practice"}, right={"label": "Choir Practice"},
@@ -302,26 +302,36 @@ async def test_nightly_end_to_end_fake_model(session):
     assert "person_name_subset" in by_reason
     assert "same_title_two_records" in by_reason
 
+    # Integration-12: evidence refs are assigned in deterministic
+    # (date, source_ref) order, not insertion order; a real model reads
+    # refs from the prompt, so the fake must too.
+    from app.services.nightly_adjudication import collect_evidence_items
+    _items = await collect_evidence_items(session, user.id, now=NOW)
+    _packet = build_evidence_packet(_items)
+    _ref = {i["text"]: i["ref"] for i in _packet.items}
+    harbour = _ref["Harbour Robotics meets Tuesdays"]
+    choir_sun = _ref["Choir Practice Sunday 09:00 hall"]
+    choir_wed = _ref["Choir Practice Wednesday 19:00 hall"]
     raw = json.dumps({
         "structures": [
             {"kind": "project", "label": "Harbour Robotics",
              "status": "current", "confidence": "likely",
-             "evidence": ["e0001"]},
+             "evidence": [harbour]},
             {"kind": "other", "label": "Choir", "confidence": "possible",
-             "evidence": ["e0002"]},
+             "evidence": [choir_sun]},
         ],
         "merge_verdicts": [
             {"pair_id": by_reason["same_routine_phrase"].pair_id,
              "verdict": "different", "confidence": "certain",
-             "evidence": ["e0002", "e0003"],
+             "evidence": [choir_sun, choir_wed],
              "note": "Sunday morning vs Wednesday evening groups"},
             {"pair_id": by_reason["same_title_two_records"].pair_id,
              "verdict": "conflict", "confidence": "likely",
-             "status": "conflict", "evidence": ["e0001"],
+             "status": "conflict", "evidence": [harbour],
              "note": "two due dates, no resolution"},
             {"pair_id": by_reason["person_name_subset"].pair_id,
              "verdict": "same", "confidence": "possible",
-             "evidence": ["e0001"], "note": "maybe cousins"},
+             "evidence": [harbour], "note": "maybe cousins"},
         ],
         "abstentions": []})
     client = FakeModelClient(raw)

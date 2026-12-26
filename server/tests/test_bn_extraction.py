@@ -188,7 +188,7 @@ async def test_extract_via_fake_model_and_uncertain_cards(session, mock_user):
     client = FakeModelClient(json.dumps(payload))
     result = await extract_obligations(
         client, source_text=BOARD, observed_at=JAN4,
-        timezone_name="America/Vancouver")
+        timezone_name="America/Vancouver", subject_kind="self")
     assert result["status"] == "complete"
     assert "bn-extraction" not in (client.prompts[0] or "")
     assert "obligation-extraction" in (client.prompts[0] or "")
@@ -214,6 +214,6 @@ async def test_extract_via_fake_model_and_uncertain_cards(session, mock_user):
 async def test_extract_model_down_queues_never_guesses() -> None:
     client = FakeModelClient(ModelUnavailable("down"))
     result = await extract_obligations(
-        client, source_text=BOARD, observed_at=JAN4)
+        client, source_text=BOARD, observed_at=JAN4, subject_kind="self")
     assert result["status"] == "queued"
     assert result["proposals"] == []

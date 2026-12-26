@@ -397,6 +397,14 @@ async def partition_visible(
     # while subject_kind may still read "self"; unknown attribution is
     # never recall evidence, and other-actor rows need an open
     # partition to be spoken.
+    # BS x BN: a paraphrase that clears the gate must not quote an
+    # uncertain extraction's candidate date as fact. Uncertain rows are
+    # cards for the user to resolve, not recall evidence.
+    row_data = getattr(row, "data", None) or {}
+    if isinstance(row_data, dict) and (
+            row_data.get("extraction_uncertain")
+            or row_data.get("reader_status") == "uncertain"):
+        return False
     actor = getattr(row, "actor_kind", "owner")
     if actor == "unknown":
         return False

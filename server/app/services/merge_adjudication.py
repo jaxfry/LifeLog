@@ -236,6 +236,12 @@ def _commitment_side(c: Commitment) -> dict:
         "due_date": data.get("due_date") or data.get("due_local_date"),
         "context": str(data.get("action_context")
                        or c.description or "")[:160],
+        # BN x BO: extraction uncertainty rides the pair, so neither the
+        # adjudicator nor the user merge card can silently commit a
+        # candidate date by merging it into a dated twin.
+        "extraction_uncertain": bool(data.get("extraction_uncertain")),
+        "date_needs_review": bool(data.get("date_needs_review")),
+        "date_candidates": list(data.get("date_candidates") or []),
     }
 
 
@@ -497,12 +503,26 @@ async def apply_merge_verdicts(
                         session.add(record)
             counts["different"] += 1
             continue
+        uncertain_sides = [
+            side for side in (pair.left, pair.right)
+            if side.get("extraction_uncertain")
+            or side.get("date_needs_review")]
         payload = {
             "pair_kind": verdict.pair_kind,
             "left_id": str(left.id), "right_id": str(right.id),
             "left_label": left_label, "right_label": right_label,
             "reason": pair.reason, "similarity": pair.similarity,
+            "extraction_uncertain": bool(uncertain_sides),
+            "date_candidates": sorted({
+                str(c) for side in uncertain_sides
+                for c in side.get("date_candidates") or []}),
         }
+        uncertain_note = (
+            " One side's date is uncertain"
+            + (f" (candidates: {', '.join(payload['date_candidates'])})"
+               if payload["date_candidates"] else "")
+            + "; merging keeps it uncertain and picks no date."
+            if uncertain_sides else "")
         if verdict.verdict == "conflict":
             for record, other in ((left, right), (right, left)):
                 if isinstance(record, (Commitment, InferredStructure)):
@@ -514,6 +534,7 @@ async def apply_merge_verdicts(
                 summary=(
                     f"These look like one thing whose records disagree"
                     f"{f' ({verdict.note})' if verdict.note else ''}. "
+                    f"{uncertain_note.strip()} "
                     "Nothing was merged or overwritten; keep both, "
                     "merge them, or decide later."),
                 payload=payload,
@@ -536,7 +557,8 @@ async def apply_merge_verdicts(
             title=f'Are "{left_label}" and "{right_label}" the same?',
             summary=(
                 f"Nightly adjudication says these are one thing"
-                f"{f' ({verdict.note})' if verdict.note else ''}. "
+                f"{f' ({verdict.note})' if verdict.note else ''}."
+                f"{uncertain_note} "
                 "Merging is your call; rejecting keeps both and "
                 "stops this pair being flagged."),
             payload=payload,
@@ -596,6 +618,23 @@ async def _merge_commitments(session, item, left, right) -> None:
             (survivor.data or {}).get("capture_ids") or [])
             | set((weaker.data or {}).get("capture_ids") or [])),
     }
+    # BN x BO: uncertain never committed, including by merge. If either
+    # side's extraction/date was uncertain, the survivor stays dateless
+    # with the union of candidates until the user picks one explicitly.
+    sides = [left, right]
+    if any((c.data or {}).get("extraction_uncertain")
+           or (c.data or {}).get("date_needs_review") for c in sides):
+        candidates = sorted({
+            str(d) for c in sides
+            for d in (c.data or {}).get("date_candidates") or []})
+        survivor.data = {
+            **survivor.data,
+            "extraction_uncertain": any(
+                (c.data or {}).get("extraction_uncertain") for c in sides),
+            "date_needs_review": True,
+            "date_candidates": candidates,
+            "due_date": None, "due_local_date": None, "due_at": None,
+        }
     if adjudication.get("status") == "cancelled":
         # Last event wins, as adjudicated and user-confirmed: the
         # merged obligation is cancelled, not resurrected.

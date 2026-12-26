@@ -933,8 +933,10 @@ def spotify_poll(
                         "external_id": external_id,
                         "occurred_at": _iso(observed),
                         "observed_at": _iso(observed),
-                        "owner_is_self": bool(self_id)
-                        and str(owner.get("id")) == str(self_id),
+                        # Unknown identity stays unknown (integration-12).
+                        "owner_is_self": (
+                            str(owner.get("id")) == str(self_id)
+                            if self_id and owner.get("id") else None),
                         "owner_id": owner.get("id"),
                         "owner_name": owner.get("display_name"),
                         "name": playlist.get("name"),

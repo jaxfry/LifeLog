@@ -270,7 +270,8 @@ def gate_proposals(
 async def extract_obligations(
     client: ModelClient, *, source_text: str, observed_at: datetime,
     timezone_name: str = "UTC", source_ref: str = "capture",
-    source_kind: str = "capture",
+    source_kind: str = "capture", subject_kind: str = "unknown",
+    subject_id: str | None = None, partition_state: str = "open",
 ) -> dict:
     """One scoped extraction call through the BF model layer.
 
@@ -280,7 +281,9 @@ async def extract_obligations(
     """
     packet = build_evidence_packet(
         [EvidenceItem(source_ref=source_ref, text=source_text,
-                      source_kind=source_kind)],
+                      source_kind=source_kind, subject_kind=subject_kind,
+                      subject_id=subject_id,
+                      partition_state=partition_state)],
         remote=client.remote, max_snippet_chars=8000)
     if not packet.items:
         return {"status": "withheld", "proposals": [],

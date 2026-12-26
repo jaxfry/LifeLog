@@ -22,6 +22,24 @@ from app.services.retrieval import upsert_search_document
 logger = get_logger(__name__)
 
 
+def _claim_lemons_state(claim: MemoryClaim) -> str:
+    """BQ lemons state for a claim entering DayStory context.
+
+    Accepted/corroborating claims are current; pending/conflicting and
+    possible-modality claims are tentative (hedged, never asserted);
+    rejected/superseded are ended. Anything unrecognized fails closed
+    as unknown in lemons_gate.
+    """
+    status = str(claim.reconciliation_status or "").casefold()
+    if status in {"rejected", "superseded"}:
+        return "ended"
+    if status in {"pending", "conflicting", "review"} or claim.modality == "possible":
+        return "tentative"
+    if status in {"accepted", "corroborating"}:
+        return "current"
+    return status or "unknown"
+
+
 async def generate_daily_summary(
     db_session: AsyncSession,
     logical_date: str,
@@ -88,13 +106,34 @@ async def generate_daily_summary(
         )
 
         patterns = await load_suppression_patterns(db_session, owner_user_id)
-        if patterns:
-            entries = [entry for entry in entries if not (
-                matches_suppression(entry.activity, patterns)
-                or matches_suppression(entry.notes, patterns))]
-            day_claims = [claim for claim in day_claims if not (
-                matches_suppression((claim.data or {}).get("statement"), patterns)
-                or matches_suppression((claim.data or {}).get("quote"), patterns))]
+        # Gate-first (BQ x BR), unconditionally: brief-muted captures
+        # and lemons-gated claims must not enter the prompt just
+        # because no suppression pattern happens to be configured.
+        from datetime import date as _date
+
+        from app.services.stakes_gate import (
+            GateCandidate,
+            Moment,
+            lemons_gate,
+        )
+
+        try:
+            story_day = _date.fromisoformat(logical_date)
+        except ValueError:
+            story_day = _date.today()
+        entries = [entry for entry in entries if not (
+            matches_suppression(entry.activity, patterns)
+            or matches_suppression(entry.notes, patterns))]
+        day_claims = [
+            claim for claim in day_claims
+            if lemons_gate(
+                GateCandidate(
+                    id=str(claim.id),
+                    text=" ".join(str((claim.data or {}).get(k) or "")
+                                  for k in ("statement", "quote")),
+                    state=_claim_lemons_state(claim)),
+                Moment(surface="daystory", day=story_day),
+                suppression_patterns=patterns).admit]
         day_captures = [capture for capture in day_captures
                         if not (capture.privacy or {}).get("suppress_from_brief")
                         and not matches_suppression(capture.text_content, patterns)
@@ -344,6 +383,7 @@ def _day_events(entries: list[TimelineEntry], claims: list[MemoryClaim]) -> list
             text=str((claim.data or {}).get("statement") or "")[:400],
             salience=2.0,
             kind="commitment",
+            state=_claim_lemons_state(claim),
         )
         for claim in claims if claim.kind == "commitment"
     )

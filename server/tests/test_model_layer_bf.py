@@ -33,16 +33,17 @@ NOW = datetime(2027, 1, 10, 3, 0)
 def _items():
     return [
         EvidenceItem("src-1", "Alpha Robotics meeting Tuesdays with Priya",
-                     source_kind="calendar"),
+                     source_kind="calendar", subject_kind="self"),
         EvidenceItem("src-2", "Alpha Robotics build log, Priya reviewed",
-                     source_kind="email"),
+                     source_kind="email", subject_kind="self"),
         EvidenceItem("src-sealed", "SEALEDCANARY private partition note",
-                     partition_state="sealed"),
+                     partition_state="sealed", subject_kind="other"),
         EvidenceItem("src-other", "OTHERCANARY other subject note",
-                     subject_id="subject-b"),
+                     subject_id="subject-b", subject_kind="other"),
         EvidenceItem("src-health", "clinic appointment and diagnosis review",
-                     sensitive_category="health"),
-        EvidenceItem("src-pii", "mail priya@example.com or 604-555-1234 re Alpha"),
+                     sensitive_category="health", subject_kind="self"),
+        EvidenceItem("src-pii", "mail priya@example.com or 604-555-1234 re Alpha",
+                     subject_kind="self"),
     ]
 
 

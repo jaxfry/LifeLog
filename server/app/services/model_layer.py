@@ -105,7 +105,9 @@ class EvidenceItem:
     subject_id: str | None = None   # None = owner-self partition
     # AY derived tagging: unknown-lineage rows are quarantined and
     # must never egress as owner-self just because subject_id is None.
-    subject_kind: str = "self"      # self|other|unknown
+    # Integration-12: fail closed. A caller that forgets lineage must
+    # quarantine, never egress as owner-self (integration-11 caveat).
+    subject_kind: str = "unknown"   # self|other|unknown
     partition_state: str = "open"   # open|sealed|revoked|ended|pending
     sensitive_category: str | None = None
     occurred_at: str | None = None
