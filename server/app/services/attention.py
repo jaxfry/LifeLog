@@ -261,6 +261,27 @@ async def surface_discovery(
     """
     from app.services.audit import record_audit
 
+    # AMENDMENTS-1 §2/§4.3: a proposal is never its own push, and
+    # unratified or sensitive-tier structure never enters a push/digest
+    # payload at any confidence. Neutral counts only, elsewhere.
+    payload = finding.payload or {}
+    if (
+        finding.source_type in {"inferred_structure", "structure_proposal"}
+        or payload.get("structure_id")
+        or payload.get("sensitive_category")
+        or payload.get("structure_state") in {
+            "candidate", "tentative", "proposed", "withdrawn",
+        }
+    ):
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            evidence_type=finding.source_type or None,
+            evidence_id=finding.source_id,
+            detail={"reason": "unratified_or_sensitive_structure",
+                    "topic_key": finding.resolved_topic_key},
+        )
+        return None
     settings = await get_attention_settings(session, owner_user_id)
     if settings.level == AttentionLevel.OFF.value:
         return None
@@ -720,6 +741,11 @@ async def surface_claim_consequence(
         "rejected",
     }:
         return None
+    if claim.extractor == "inference" and (
+        claim.reconciliation_status != "accepted"
+        or (claim.data or {}).get("sensitive_category")
+    ):
+        return None
     verified = claim.authority_class == "direct_user" and not claim.data.get("attribution")
     consequential = (
         str(claim.data.get("consequence") or "none") in {"medium", "high"}
@@ -763,6 +789,11 @@ async def surface_claim_conflict(
     review_item_id: uuid.UUID | None = None,
 ) -> Notification | None:
     """Put an unresolved conflict in the digest if the owner requested one."""
+    if claim.extractor == "inference" and (
+        claim.reconciliation_status != "accepted"
+        or (claim.data or {}).get("sensitive_category")
+    ):
+        return None
     return await surface_discovery(
         session,
         owner_user_id=claim.owner_user_id,

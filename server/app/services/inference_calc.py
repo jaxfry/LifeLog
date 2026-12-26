@@ -141,6 +141,13 @@ async def structure_time(
         "kind": structure.kind,
         "label": structure.label,
         "state": structure.state,
+        "ratified": structure.state == "ratified",
+        # Owner recall-on-ask may show tentative totals, hedged (§2);
+        # they are never brief/grant facts before ratification.
+        "hedge": (
+            None if structure.state == "ratified"
+            else "forming/inferred — not confirmed"
+        ),
         "from": window_start.isoformat(),
         "to": window_end.isoformat(),
         "certain_seconds": certain_seconds,

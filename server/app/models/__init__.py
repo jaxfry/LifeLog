@@ -1,4 +1,5 @@
 from app.models.accounting import AIUsage
+from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.attention import AttentionPolicy, QuestionEvidence, QuestionLinkDecision
 from app.models.auth import Device, User
@@ -57,6 +58,7 @@ from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord,
 __all__ = [
     "AIUsage",
     "AgentAuditEvent",
+    "AskLedgerEntry",
     "AttentionPolicy",
     "AvailabilityWindow",
     "BriefGrant",

@@ -158,7 +158,21 @@ def render_wake_script(data: dict, proposal: dict | None = None) -> str | None:
     if counts:
         sections.append((3, counts))
 
-    question = _clean((proposal or {}).get("spoken_question"))
+    # AMENDMENTS-1 §5.2: wake never asks or announces consequential /
+    # identity / sensitive structure. Neutral pending counts above are
+    # the only trace; the question itself is dropped, not rephrased.
+    _proposal = proposal or {}
+    _identity = (
+        _proposal.get("kind") in {"inferred_structure", "entity_merge",
+                                  "classification"}
+        or _proposal.get("review_kind") in {"inferred_structure",
+                                            "entity_merge", "classification"}
+        or _proposal.get("structure_id")
+        or _proposal.get("sensitive_category")
+        or (_proposal.get("consequential") and _proposal.get("kind")
+            not in {"obligation", "commitment"})
+    )
+    question = "" if _identity else _clean(_proposal.get("spoken_question"))
 
     def assemble(active: list[tuple[int, list[str]]], dropped: int) -> str:
         lines = [line for _, group in active for line in group]

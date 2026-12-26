@@ -1,15 +1,22 @@
-"""Deterministic life-structure inference.
+"""Deterministic life-structure inference (AMENDMENTS-1 binding).
 
 Pipeline: Events -> facets/units (inference_signals) -> deterministic
 detectors (place, routine, project, people/circles, org-role) -> candidate
-structures scored by log-odds over capped independent evidence groups ->
-proposals in the existing ReviewItem Inbox (cap 3) -> ratification projects
-into Entity/Relation/LifeArea/ContextLink + accepted MemoryClaim ->
-corrections persist as UserConstraints checked before every future run.
+structures scored by log-odds over capped independent evidence groups,
+then §2/§7 ceilings -> proposals in the ReviewItem Inbox only when the
+§1 ask ledger budget allows and the §6 card is complete -> explicit
+ratification projects into Entity/Relation/LifeArea/ContextLink +
+accepted MemoryClaim -> corrections persist as UserConstraints checked
+before every future run.
 
-No LLM anywhere in detection, scoring, membership, or gating. A labeler may
-rename a candidate later; if it is down, the mechanical label ships.
-Silence never ratifies: defer/ignore leaves a structure proposed.
+No LLM anywhere in detection, scoring, membership, or gating.
+Silence never ratifies, engagement never ratifies, dwelling never
+ratifies: only an explicit user verdict moves a structure to ratified.
+Home/places are never auto-ratified and keep mechanical labels until
+the user names them. Unratified structure never enters brief, voice,
+push, or grant payloads, and never projects into a MemoryClaim.
+Sensitive categories (§4) are off by default and screened in code.
+Reject is permanent (§9): stronger evidence never re-proposes.
 """
 
 import hashlib
@@ -35,13 +42,34 @@ from app.models.inference import (
 from app.models.ingest import Event
 from app.models.kernel import Entity, EntityAlias, Relation
 from app.models.processing import Session as LifeSession
+from app.services.amendments import (
+    CONSEQUENTIAL_KINDS as _AMENDMENT_CONSEQUENTIAL_KINDS,
+)
+from app.services.amendments import (
+    LABEL_GATE_MIN,
+    PROPOSE_THRESHOLD,
+    SINGLE_SOURCE_CEILING,
+    TENTATIVE_THRESHOLD,
+    apply_evidence_ceilings,
+    check_and_record_ask,
+    is_consequential_kind,
+    label_gate_passes,
+    propose_threshold_for,
+    provenance_from_units,
+    record_ask_verdict,
+    record_existing_ask,
+    sensitive_category_for,
+    sensitive_consent,
+    validate_proposal_card,
+)
 from app.services.inference_signals import GENERIC_TOKENS, UnitFeatures, build_units
 
-DETECTOR_VERSION = 1
-PROPOSE_THRESHOLD = 0.65
-WITHDRAW_THRESHOLD = 0.45
+DETECTOR_VERSION = 2
+# AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
+# The old 0.65 band and "candidate usable in brief" rule are deleted.
+WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
+# Outstanding-depth cap only (§1.3); the rolling ask budget governs refills.
 INBOX_PROPOSAL_CAP = 3
-SINGLE_SOURCE_CEILING = 0.84
 STALE_DAYS = 45
 
 GROUP_CAPS = {
@@ -67,7 +95,7 @@ KIND_PRIORS = {
     "household": -1.0,
     "recurring_context": -1.0,
 }
-CONSEQUENTIAL_KINDS = {"employment", "education"}
+CONSEQUENTIAL_KINDS = set(_AMENDMENT_CONSEQUENTIAL_KINDS)
 LIFE_AREA_KINDS = {"employment", "education", "client", "project", "course"}
 KIND_PREDICATES = {
     "employment": "works_at",
@@ -174,7 +202,6 @@ class Candidate:
     seed_features: set[str]
     group_strengths: dict[str, float] = field(default_factory=dict)
     pattern_extra: dict = field(default_factory=dict)
-    auto_ratify: bool = False
     contradiction: float = 0.0
 
     @property
@@ -265,10 +292,11 @@ def _descriptive(pattern: dict) -> str:
     when = ""
     if start is not None and end is not None:
         when = f" {int(start)}:{int((start % 1) * 60):02d}-{int(end)}:{int((end % 1) * 60):02d}"
-    place = pattern.get("place_key") or ""
+    # Unratified places keep mechanical labels on every surface (§3.2):
+    # the descriptive pattern never carries a semantic place name.
     place_text = ""
-    if place.startswith("place:"):
-        place_text = f" · {place[6:].title()}"
+    if pattern.get("place_key"):
+        place_text = f" · {mechanical_place_label(str(pattern['place_key']))}"
     apps = [a for a in (pattern.get("top_apps") or [])[:2]]
     app_text = f" · {'/'.join(apps)}" if apps else ""
     return f"{days}{when}{place_text}{app_text}"
@@ -332,6 +360,17 @@ def _place_label(place_key: str) -> str:
     return f"Place {place_key[4:]}"
 
 
+def mechanical_place_label(place_key: str) -> str:
+    """Opaque label for an unratified place/home cluster (§3.2).
+
+    Deterministic per place key so the same cluster keeps the same
+    mechanical label across runs; carries no semantic name ("home",
+    "the clinic") until the user explicitly names it.
+    """
+    digest = hashlib.sha256(place_key.encode()).hexdigest()[:4].upper()
+    return f"Place {digest}"
+
+
 def _org_label(domain: str) -> str:
     parts = [p for p in domain.split(".") if p not in {"www", "mail", "email"}]
     stem = parts[0] if parts else domain
@@ -374,8 +413,10 @@ def detect_places(units: list[UnitFeatures]) -> list[Candidate]:
     for key in merged_into:
         del groups[key]
 
-    # Home = highest overnight dwell. Inferred, used as a feature, never
-    # proposed as a discovery ("you live somewhere" is not insight).
+    # Highest overnight dwell is a household *candidate* only. It is
+    # never auto-ratified, never silently used as "home", and appears in
+    # the inspectable record with a mechanical label (§3.2) until the
+    # user explicitly ratifies/names it.
     overnight: Counter = Counter()
     for key, group in groups.items():
         for unit in group:
@@ -394,15 +435,14 @@ def detect_places(units: list[UnitFeatures]) -> list[Candidate]:
         candidates.append(Candidate(
             detector="place",
             kind="household" if is_home else "place",
-            label="Home" if is_home else _place_label(key),
-            label_confidence=0.9 if key.startswith("place:") or is_home else 0.4,
+            # Mechanical label only, home included: no auto-ratify at any
+            # visit count, no semantic naming pre-ratification (§3.2/§3.4).
+            label=mechanical_place_label(key),
+            label_confidence=0.4,
             units=group,
             seed_features={f"place:{key}", "detector:place"},
             group_strengths=_group_strengths(group),
             pattern_extra={"is_home": is_home, "place_key": key, "visits": len(group)},
-            # Narrow auto-ratify: places with >=10 visits, and home. Never
-            # employment/education/relationship labels.
-            auto_ratify=is_home or len(group) >= 10,
         ))
     return candidates
 
@@ -908,29 +948,64 @@ async def _active_constraints(
     ).scalars().all())
 
 
+def _candidate_sensitive_category(candidate: Candidate) -> str | None:
+    texts = [title for unit in candidate.units for title in unit.titles[:2]]
+    texts += [token for unit in candidate.units for token in unit.tokens]
+    return sensitive_category_for(candidate.kind, candidate.label, texts[:80])
+
+
 def _suppression_for(
     candidate: Candidate, constraints: list[UserConstraint]
 ) -> UserConstraint | None:
+    """Reject is permanent (§9): overlap matching, no evidence override.
+
+    A candidate whose seed set overlaps a suppressed cluster (weighted
+    Jaccard >= 0.5), or shares its anchor/place/person + detector, is
+    suppressed. Perturbing hours, splitting place cells, or renaming
+    tokens does not evade it. "Don't infer this kind" suppresses the
+    whole kind/category. Materially stronger evidence never re-proposes;
+    resurrection is user-initiated only (revoke the constraint).
+    """
+    candidate_category = _candidate_sensitive_category(candidate)
+    anchors = {
+        f for f in candidate.seed_features
+        if f.startswith(("anchor:", "place:", "person:", "project-token:"))
+    }
     for constraint in constraints:
         if constraint.constraint_type not in {
             "not_a_structure", "never_propose_pattern", "merge", "split",
         }:
             continue
-        seed = set((constraint.payload or {}).get("seed_features") or [])
-        if seed and seed_similarity(candidate.seed_features, seed) >= 0.8:
+        payload = constraint.payload or {}
+        if payload.get("dont_infer_kind"):
+            if payload.get("kind") and payload["kind"] == candidate.kind:
+                return constraint
+            if (
+                payload.get("sensitive_category")
+                and payload["sensitive_category"] == candidate_category
+            ):
+                return constraint
+            continue
+        seed = set(payload.get("seed_features") or [])
+        if not seed:
+            continue
+        if seed_similarity(candidate.seed_features, seed) >= 0.5:
+            return constraint
+        shared_anchor = anchors & seed
+        shared_detector = {
+            f for f in candidate.seed_features if f.startswith("detector:")
+        } & seed
+        if shared_anchor and shared_detector:
+            return constraint
+        # Sensitive rejects suppress the pattern class (place + cadence)
+        # permanently: same place anchor, any detector, same category.
+        if (
+            payload.get("sensitive_category")
+            and payload["sensitive_category"] == candidate_category
+            and any(f.startswith("place:") for f in shared_anchor)
+        ):
             return constraint
     return None
-
-
-def _material_new_evidence(
-    candidate: Candidate, constraint: UserConstraint, source_kinds: set[str]
-) -> bool:
-    payload = constraint.payload or {}
-    prior_sources = set(payload.get("source_kinds") or [])
-    if source_kinds - prior_sources:
-        return True
-    prior_days = int(payload.get("evidence_day_count") or 0)
-    return _distinct_days(candidate.units) >= max(prior_days + 1, prior_days * 1.5)
 
 
 async def _write_constraint(
@@ -1040,11 +1115,18 @@ async def _upsert_structure_claim(
             extraction_version=DETECTOR_VERSION,
             ontology_version="2",
             derivation_key=derivation_key,
-            data={"structure_id": str(structure.id)},
+            data={
+                "structure_id": str(structure.id),
+                "kind": structure.kind,
+                "sensitive_category": (
+                    (structure.pattern or {}).get("sensitive_category")
+                ),
+            },
         )
         session.add(claim)
         await session.flush()
     else:
+        claim.invalidated_at = None
         claim.predicate = KIND_PREDICATES.get(structure.kind, "participates_in")
         claim.object_entity_id = structure.entity_id or claim.object_entity_id
         claim.value = {"label": structure.label, "kind": structure.kind,
@@ -1071,45 +1153,286 @@ async def _upsert_structure_claim(
     return claim
 
 
+async def _invalidate_unratified_claim(
+    session: AsyncSession, structure: InferredStructure,
+) -> None:
+    """Unratified structure must not live in the claim layer (§2).
+
+    Pre-amendment runs projected proposed structures into MemoryClaim
+    (status "review"); those claims are invalidated so brief, grant,
+    recall and export readers cannot surface the label. Ratification
+    re-creates the claim as accepted via _upsert_structure_claim.
+    """
+    if structure.state == "ratified" or not structure.claim_id:
+        return
+    claim = await session.get(MemoryClaim, structure.claim_id)
+    if claim is not None and claim.invalidated_at is None:
+        claim.invalidated_at = _now()
+        if claim.reconciliation_status != "accepted":
+            claim.reconciliation_status = "rejected"
+        session.add(claim)
+        await session.flush()
+
+
 # --------------------------------------------------------------------------
-# Proposal surfacing: Inbox cap 3, ranked, silence is not ratification
+# Proposal surfacing: ask-ledger budget, complete cards, choice verdicts
 # --------------------------------------------------------------------------
+
+_KIND_TEXT = {
+    "employment": "a job", "education": "school", "client": "a client",
+    "project": "a project", "routine": "a routine", "place": "a place",
+    "person": "a person", "person_circle": "a circle of people",
+    "course": "a course", "household": "a household",
+    "recurring_context": "a recurring context",
+}
+# Deterministic runner-ups when the detector emitted no kind distribution.
+_GENERIC_RUNNER_UP = {
+    "place": "just a recurring place, with no name or role attached",
+    "household": "a place you stay often, not necessarily home",
+    "person": "someone you interact with, with no closer label",
+    "person_circle": "people who happen to co-occur, not a circle",
+    "routine": "a coincidence of timing, not a routine",
+    "project": "a recurring topic, not a project",
+    "employment": "volunteering, contracting, or a client site",
+    "education": "a program or course you attend, not enrolment",
+    "client": "employment or volunteering at that org",
+    "course": "a recurring meeting, not a course",
+}
+
+
+def _runner_up(structure: InferredStructure) -> tuple[str, str, float | None]:
+    """(runner_up_kind_or_text, label, confidence) for the card (§6.1)."""
+    pattern = structure.pattern or {}
+    distribution = pattern.get("kind_distribution") or {}
+    runner_kind = pattern.get("runner_up_kind")
+    if runner_kind and runner_kind != structure.kind:
+        return (
+            str(runner_kind),
+            _KIND_TEXT.get(str(runner_kind), str(runner_kind).replace("_", " ")),
+            distribution.get(runner_kind),
+        )
+    if len(distribution) > 1:
+        kind = list(distribution)[1]
+        return kind, _KIND_TEXT.get(kind, kind.replace("_", " ")), distribution[kind]
+    generic = _GENERIC_RUNNER_UP.get(
+        structure.kind, "a recurring thing with no specific kind"
+    )
+    return "recurring_context", generic, None
+
+
+def _label_gate_ok(structure: InferredStructure) -> bool:
+    distribution = (structure.pattern or {}).get("kind_distribution") or {}
+    runner_conf = None
+    if len(distribution) > 1:
+        runner_conf = list(distribution.values())[1]
+    return label_gate_passes(structure.label_confidence, runner_conf)
 
 
 def _proposal_title(structure: InferredStructure) -> str:
     descriptive = _descriptive(structure.pattern or {})
-    kind_text = {
-        "employment": "a job", "education": "school", "client": "a client",
-        "project": "a project", "routine": "a routine", "place": "a place",
-        "person": "a person", "person_circle": "a circle of people",
-        "course": "a course", "household": "home",
-    }.get(structure.kind, "a recurring part of your life")
+    if is_consequential_kind(structure.kind) and not _label_gate_ok(structure):
+        # Existence confidence must not bleed into label phrasing (§2):
+        # propose the cluster, kind left open, alternatives as choices.
+        return f"{descriptive} — something recurring; count it as one thing?"
+    kind_text = _KIND_TEXT.get(structure.kind, "a recurring part of your life")
+    if structure.kind in {"place", "household"}:
+        return f"{descriptive} — a recurring place: {structure.label}"
     return f"{descriptive} — looks like {kind_text}: {structure.label}"
 
 
-def _evidence_summary(structure: InferredStructure) -> str:
+def _contradicting(structure: InferredStructure) -> list[dict]:
+    """Top contradicting observations, deterministic from the pattern."""
     pattern = structure.pattern or {}
-    sources = ", ".join(structure.source_kinds) or "one source"
-    band = confidence_band(structure.existence_confidence)
-    summary = (
-        f"{band}: based on {structure.evidence_day_count} days · "
-        f"{pattern.get('session_count', 0)} sessions · sources: {sources}"
-    )
+    out: list[dict] = []
+    dow = pattern.get("dow_histogram") or {}
+    active = {int(k) for k, v in dow.items() if v}
+    if pattern.get("weekday_fraction", 0) >= 0.7 and active:
+        missing = [DOW_NAMES[d] for d in range(5) if d not in active]
+        if missing:
+            out.append({
+                "summary": f"no sessions on {'/'.join(missing)}",
+                "refs": [str(structure.id)],
+            })
+    provenance = pattern.get("provenance") or {}
+    if provenance.get("one_sided"):
+        out.append({
+            "summary": (
+                "based mostly on messages/invites from others; no "
+                "user-side signal seen"
+            ),
+            "refs": [str(structure.id)],
+        })
+    elif int(provenance.get("inbound_only_days") or 0) > int(
+        provenance.get("user_side_days") or 0
+    ):
+        out.append({
+            "summary": "more inbound-only days than user-side days",
+            "refs": [str(structure.id)],
+        })
+    if len(structure.source_kinds or []) <= 1:
+        out.append({
+            "summary": "only one source kind supports this",
+            "refs": [str(structure.id)],
+        })
+    if structure.label_confidence < LABEL_GATE_MIN:
+        out.append({
+            "summary": "the label is a weak guess even if the cluster is real",
+            "refs": [str(structure.id)],
+        })
     distribution = pattern.get("kind_distribution") or {}
-    if len(distribution) > 1:
+    if len(distribution) > 1 and list(distribution.values())[1] >= 0.25:
         runner = list(distribution)[1]
-        summary += f" · could also be {runner.replace('_', ' ')}"
-    if pattern.get("previously_rejected"):
-        summary += " · you said no before; new evidence since"
-    return summary
+        out.append({
+            "summary": f"evidence also fits {_KIND_TEXT.get(runner, runner)}",
+            "refs": [str(structure.id)],
+        })
+    return out[:3]
+
+
+def proposal_card(structure: InferredStructure) -> dict:
+    """Complete §6.1 card payload; incomplete cards must not render."""
+    pattern = structure.pattern or {}
+    consequential = is_consequential_kind(structure.kind)
+    runner_kind, runner_label, runner_conf = _runner_up(structure)
+    contradicting = _contradicting(structure)
+    provenance = pattern.get("provenance") or {
+        "user_side_days": 0, "inbound_only_days": 0,
+        "source_kinds": structure.source_kinds or [], "one_sided": False,
+    }
+    sources = ", ".join(structure.source_kinds or []) or "one source"
+    supporting = [{
+        "summary": (
+            f"{structure.evidence_day_count} days · "
+            f"{pattern.get('session_count', 0)} sessions · sources: {sources}"
+        ),
+        "refs": [str(structure.id)],
+    }]
+    if int(provenance.get("user_side_days") or 0):
+        supporting.append({
+            "summary": (
+                f"user-side signal on {provenance['user_side_days']} days"
+            ),
+            "refs": [str(structure.id)],
+        })
+    kind_text = _KIND_TEXT.get(structure.kind, structure.kind.replace("_", " "))
+    if consequential:
+        # Choice among alternatives, never Yes/No (§6.3). The top label is
+        # one choice among equals; reject/defer/don't-infer always visible.
+        choices = [
+            {"id": f"choose:{structure.kind}",
+             "label": f"{kind_text}: {structure.label}"},
+            {"id": f"choose:{runner_kind}",
+             "label": f"It's {runner_label}"},
+            {"id": "cluster_only", "label": "Just a recurring thing"},
+            {"id": "rename", "label": "Rename"},
+            {"id": "not_real", "label": "Not a thing"},
+            {"id": "defer", "label": "Not now"},
+            {"id": "dont_infer_kind",
+             "label": "Don't infer this kind of thing"},
+        ]
+    else:
+        choices = [
+            {"id": "ratify", "label": "Right"},
+            {"id": "wrong_kind", "label": f"It's {runner_label}"},
+            {"id": "rename", "label": "Rename"},
+            {"id": "not_real", "label": "Not a thing"},
+            {"id": "defer", "label": "Not now"},
+            {"id": "dont_infer_kind",
+             "label": "Don't infer this kind of thing"},
+        ]
+    card = {
+        "proposal_id": str(structure.id),
+        "structure_id": str(structure.id),
+        "kind": structure.kind,
+        "label": structure.label,
+        "consequential": consequential,
+        "claim_sentence": _proposal_title(structure),
+        "existence_band": confidence_band(structure.existence_confidence),
+        "label_band": (
+            "likely" if _label_gate_ok(structure) else "unsure"
+        ),
+        "band": confidence_band(structure.existence_confidence),
+        "supporting": supporting,
+        "contradicting": contradicting,
+        "contradiction_status": "found" if contradicting else "none_found",
+        "runner_up": {
+            "kind": runner_kind,
+            "label": runner_label,
+            "label_band": (
+                "possible" if (runner_conf or 0) >= 0.15 else "unsure"
+            ),
+            "distinguishing_evidence_missing": (
+                "can't see payroll/HR or enrolment records"
+                if structure.kind in {"employment", "education", "client"}
+                else "no disambiguating source is connected"
+            ),
+        },
+        "runner_up_kind": runner_kind,
+        "provenance": provenance,
+        "coverage": {
+            "distinct_days": structure.evidence_day_count,
+            "sources_seen": structure.source_kinds or [],
+            "sources_missing": [],
+        },
+        "consequence_of_yes": (
+            "briefs, reminders and grants may reference it, and hours "
+            "are counted this way; you can correct or end it later"
+        ),
+        "choices": choices,
+        "kind_distribution": pattern.get("kind_distribution"),
+        "sensitive_category": pattern.get("sensitive_category"),
+    }
+    card["evidence_summary"] = _evidence_summary(structure, card)
+    return card
+
+
+def _evidence_summary(
+    structure: InferredStructure, card: dict | None = None,
+) -> str:
+    card = card or proposal_card(structure)
+    band = card["existence_band"]
+    support = "; ".join(s["summary"] for s in card["supporting"])
+    if card["contradicting"]:
+        against = "; ".join(c["summary"] for c in card["contradicting"])
+        counter = f"Against: {against}"
+    else:
+        counter = "No contradicting evidence found"
+    provenance = card["provenance"]
+    provenance_line = (
+        f"user-side {provenance.get('user_side_days', 0)} days, "
+        f"inbound-only {provenance.get('inbound_only_days', 0)} days"
+    )
+    return (
+        f"{band}: {support} · {counter} · "
+        f"could also be {card['runner_up']['label']} · {provenance_line}"
+    )
+
+
+def _value_score(structure: InferredStructure) -> float:
+    """§1.4 ranking value: P_exist x P_label x unlocks (deterministic)."""
+    unlocks = 3 if structure.kind in LIFE_AREA_KINDS else 2
+    if is_consequential_kind(structure.kind):
+        unlocks = max(unlocks, 2)
+    return round(
+        structure.existence_confidence * structure.label_confidence * unlocks,
+        4,
+    )
 
 
 async def surface_proposals(
     session: AsyncSession, owner_user_id: uuid.UUID
 ) -> int:
-    """Create Inbox cards for the top proposed structures, cap 3 pending."""
+    """Surface Inbox cards under the single ask-ledger budget (§1).
+
+    Outstanding depth <=3 is only a sub-cap: the rolling decaying budget
+    governs refills, so answering a card does not free a slot inside the
+    window. A proposal with no ledger row, an incomplete card, a
+    sensitive category without consent, or existence below its §2
+    threshold never becomes visible.
+    """
     from app.services.inbox import upsert_review_item
 
+    now = _now()
     pending = list((
         await session.execute(
             select(ReviewItem).where(
@@ -1127,73 +1450,100 @@ async def surface_proposals(
             )
         )
     ).scalars().all())
-    proposed_ids = {s.id for s in proposed}
+    proposed_by_id = {s.id: s for s in proposed}
+    consent = await sensitive_consent(session, owner_user_id)
     live_pending = []
     for item in pending:
-        if item.source_id in proposed_ids:
-            live_pending.append(item)
-        else:
+        structure = proposed_by_id.get(item.source_id)
+        if structure is None:
             item.status = "dismissed"
-            item.decided_at = _now()
-            item.updated_at = _now()
+            item.decided_at = now
+            item.updated_at = now
             session.add(item)
+            continue
+        category = (structure.pattern or {}).get("sensitive_category")
+        if category and not consent.get(category):
+            item.status = "dismissed"
+            item.decided_at = now
+            item.updated_at = now
+            session.add(item)
+            continue
+        live_pending.append(item)
+        # Legacy cards surfaced before the ledger: backfill the row so
+        # every visible ask is auditable (no retroactive budget denial).
+        await record_existing_ask(
+            session, owner_user_id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=structure.id,
+            surface="inbox", surfaced_at=item.created_at or now,
+            value_score=_value_score(structure),
+        )
     await session.flush()
     slots = INBOX_PROPOSAL_CAP - len(live_pending)
     if slots <= 0:
         return len(live_pending)
     already = {item.source_id for item in live_pending}
-    now = _now()
-
-    def rank(structure: InferredStructure) -> float:
-        consequence = 2.0 if structure.kind in CONSEQUENTIAL_KINDS else 1.0
-        return consequence * structure.existence_confidence
 
     waiting = [
         s for s in proposed
         if s.id not in already
-        and int((s.pattern or {}).get("defer_count") or 0) < 2
+        and s.existence_confidence >= propose_threshold_for(s.kind)
+        and not (s.pattern or {}).get("quiet_list_only")
         and not (
             (s.pattern or {}).get("snooze_until")
             and str(s.pattern["snooze_until"]) > now.isoformat()
         )
+        and not (
+            (s.pattern or {}).get("sensitive_category")
+            and not consent.get(str(s.pattern["sensitive_category"]))
+        )
     ]
-    waiting.sort(key=rank, reverse=True)
-    for structure in waiting[:slots]:
-        runner_up = (structure.pattern or {}).get("runner_up_kind")
-        choices = [
-            {"id": "ratify", "label": "Right"},
-            {"id": "wrong_kind",
-             "label": f"It's {runner_up.replace('_', ' ')}" if runner_up else "Wrong kind"},
-            {"id": "rename", "label": "Rename"},
-            {"id": "not_real", "label": "Not a thing"},
-            {"id": "defer", "label": "Not now"},
-        ]
-        await upsert_review_item(
+    # Value desc, then oldest candidate first (§1.4 ranking).
+    waiting.sort(key=lambda s: (-_value_score(s), s.created_at))
+    surfaced = 0
+    for structure in waiting:
+        if surfaced >= slots:
+            break
+        card = proposal_card(structure)
+        if validate_proposal_card(
+            card, consequential=is_consequential_kind(structure.kind)
+        ):
+            continue  # incomplete card: refused, not rendered degraded
+        # Ledger row BEFORE the card becomes visible, same transaction.
+        entry, _reason = await check_and_record_ask(
+            session, owner_user_id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=structure.id,
+            surface="inbox", value_score=_value_score(structure),
+            surface_privacy_tier=1, now=now,
+        )
+        if entry is None:
+            # Over budget: stays proposed silently, no queued nagging.
+            # Budget denial for one class denies the rest of this class.
+            break
+        item = await upsert_review_item(
             session,
             user_id=owner_user_id,
             kind="inferred_structure",
             source_type="inferred_structure",
             source_id=structure.id,
-            title=_proposal_title(structure),
-            summary=_evidence_summary(structure),
-            payload={
-                "structure_id": str(structure.id),
-                "kind": structure.kind,
-                "label": structure.label,
-                "band": confidence_band(structure.existence_confidence),
-                "evidence_summary": _evidence_summary(structure),
-                "kind_distribution": (structure.pattern or {}).get("kind_distribution"),
-                "runner_up_kind": runner_up,
-                "previously_rejected": bool(
-                    (structure.pattern or {}).get("previously_rejected")),
-            },
-            consequential=structure.kind in CONSEQUENTIAL_KINDS,
+            title=card["claim_sentence"],
+            summary=card["evidence_summary"],
+            payload=card,
+            consequential=is_consequential_kind(structure.kind),
             confidence=structure.existence_confidence,
             priority="normal",
-            choices=choices,
+            choices=card["choices"],
+            expires_at=now + timedelta(days=14),
         )
+        # Re-ask after defer/ignore expiry: the upsert keeps a dismissed
+        # status, so explicitly re-open the card the ledger just charged.
+        item.status = "pending"
+        item.decided_at = None
+        item.updated_at = now
+        session.add(item)
+        await session.flush()
+        surfaced += 1
     await session.flush()
-    return len(live_pending) + min(slots, len(waiting))
+    return len(live_pending) + surfaced
 
 
 # --------------------------------------------------------------------------
@@ -1262,31 +1612,61 @@ async def run_inference(
         if c.constraint_type == "started_on" and c.structure_id
     }
 
+    consent = await sensitive_consent(session, owner_user_id)
     suppressed = 0
+    suppressed_sensitive = 0
     touched: list[tuple[InferredStructure, Candidate]] = []
     for candidate in candidates:
         source_kinds = {kind for u in candidate.units for kind in u.source_kinds}
         structure = existing.get(candidate.derivation_key)
+        # §9: reject/don't-infer is permanent. No material-new-evidence
+        # re-proposal, at any confidence, from any source mix.
         suppression = _suppression_for(candidate, constraints)
-        previously_rejected = False
         if suppression is not None:
-            if suppression.constraint_type in {"merge", "split"}:
-                suppressed += 1
-                continue
-            if not _material_new_evidence(candidate, suppression, source_kinds):
-                suppressed += 1
-                if structure is not None and structure.state == "rejected":
-                    touched.append((structure, candidate))
-                continue
-            previously_rejected = True
+            suppressed += 1
+            if structure is not None and structure.state == "rejected":
+                touched.append((structure, candidate))
+            continue
+        # §4: sensitive categories off by default. The deterministic
+        # screen runs before persistence: no structure, claim, or label
+        # in a non-consented category is created or kept unratified.
+        sensitive_category = _candidate_sensitive_category(candidate)
+        if sensitive_category and not consent.get(sensitive_category):
+            suppressed_sensitive += 1
+            if structure is not None and structure.state not in {
+                "ratified", "ended", "merged", "split",
+            }:
+                structure.state = "withdrawn"
+                if structure.label_source != "user":
+                    structure.label = mechanical_place_label(
+                        candidate.pattern_extra.get("place_key")
+                        or candidate.derivation_key
+                    )
+                structure.pattern = {
+                    **(structure.pattern or {}),
+                    "sensitive_category": sensitive_category,
+                    "sensitive_suppressed": True,
+                }
+                structure.updated_at = _now()
+                session.add(structure)
+                await _invalidate_unratified_claim(session, structure)
+            elif structure is not None:
+                structure.pattern = {
+                    **(structure.pattern or {}),
+                    "sensitive_category": sensitive_category,
+                }
+                session.add(structure)
+            continue
 
+        provenance = provenance_from_units(candidate.units)
         pattern = pattern_for(candidate.units, {
             **candidate.pattern_extra,
             "seed_features": sorted(candidate.seed_features),
             "descriptive": _descriptive(pattern_for(candidate.units)),
+            "provenance": provenance,
+            "sensitive_category": sensitive_category,
+            "consequential": is_consequential_kind(candidate.kind),
         })
-        if previously_rejected:
-            pattern["previously_rejected"] = True
         last_evidence = max(u.end for u in candidate.units)
         stale_days = (reference - last_evidence).days
         staleness = min(1.5, max(0, stale_days - STALE_DAYS) / 60.0)
@@ -1297,6 +1677,16 @@ async def run_inference(
             contradiction=candidate.contradiction,
             staleness_penalty=staleness,
         )
+        # §2/§7 ceilings applied last: inbound-only, no-user-side,
+        # shared-attribution and automated-only evidence cap at 0.69
+        # (tentative at most) whatever the log-odds sum says.
+        existence, ceiling_components = apply_evidence_ceilings(
+            existence, kind=candidate.kind, provenance=provenance,
+            source_kind_count=len(source_kinds),
+        )
+        components.update(ceiling_components)
+        components["band"] = confidence_band(existence)
+        pattern["propose_threshold"] = propose_threshold_for(candidate.kind)
         if structure is None:
             structure = InferredStructure(
                 owner_user_id=owner_user_id,
@@ -1312,7 +1702,8 @@ async def run_inference(
 
         # Preserve user-owned fields forever: label, kind, terminal states.
         prior_pattern = structure.pattern or {}
-        for key in ("defer_count", "snooze_until"):
+        for key in ("defer_count", "snooze_until", "ignore_count",
+                    "quiet_list_only", "was_ratified", "ratified_at"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         structure.pattern = pattern
@@ -1344,21 +1735,28 @@ async def run_inference(
         elif structure.state not in {"ended"}:
             structure.valid_until = None
 
+        # §3.3 state machine. The only transitions into "ratified" are
+        # explicit user verdicts in decide_structure/_ratify, plus
+        # dormant revival of a structure the user already ratified
+        # (ratification survives dormancy; no re-ask). Engagement,
+        # dwelling, surviving briefs, and visit counts never ratify.
+        threshold = propose_threshold_for(structure.kind)
         if structure.state in {"ratified", "ended", "merged", "split"}:
             if structure.state == "ratified" and stale_days > STALE_DAYS:
                 structure.state = "dormant"
+                pattern["was_ratified"] = True
                 pattern["dormant_since"] = last_evidence.isoformat()
                 structure.pattern = pattern
         elif structure.state == "rejected":
-            if previously_rejected and existence >= PROPOSE_THRESHOLD:
-                structure.state = "proposed"
+            pass  # permanent; suppression above already handled re-runs
         elif structure.state == "dormant" and stale_days <= STALE_DAYS:
-            structure.state = "proposed" if existence >= PROPOSE_THRESHOLD else "candidate"
+            if pattern.get("was_ratified"):
+                structure.state = "ratified"
+            else:
+                structure.state = (
+                    "proposed" if existence >= threshold else "candidate"
+                )
             structure.valid_until = None
-        elif candidate.auto_ratify:
-            structure.state = "ratified"
-            pattern["auto_ratified"] = True
-            structure.pattern = pattern
         elif stale_days > STALE_DAYS and structure.state in {
             "candidate", "proposed", "withdrawn",
         }:
@@ -1367,27 +1765,62 @@ async def run_inference(
             structure.state = "dormant"
             pattern["ended_likely"] = True
             structure.pattern = pattern
-        elif existence >= PROPOSE_THRESHOLD:
+        elif existence >= threshold:
             structure.state = "proposed"
         elif existence < WITHDRAW_THRESHOLD:
             structure.state = "withdrawn"
-        elif structure.state != "proposed":
+        else:
+            # Tentative (DB name "candidate"): recall-on-ask hedged only,
+            # never brief/voice/push/grant (§2).
             structure.state = "candidate"
-        # Hysteresis: proposed stays proposed in [0.45, 0.65).
         structure.updated_at = _now()
         session.add(structure)
         await session.flush()
         touched.append((structure, candidate))
 
-        if structure.state in {"proposed", "ratified", "dormant"}:
+        if structure.state == "ratified":
+            # Only ratified structure projects into the claim layer that
+            # briefs/grants/recall read (§2). Proposed/tentative structure
+            # creates no MemoryClaim at all.
             support_event_ids = [
                 event_id for u in candidate.units for event_id in u.event_ids
             ]
-            await _upsert_structure_claim(session, structure, support_event_ids)
+            claim = await _upsert_structure_claim(
+                session, structure, support_event_ids
+            )
+            claim.reconciliation_status = "accepted"
+            session.add(claim)
             session.add(structure)
             await session.flush()
+        else:
+            await _invalidate_unratified_claim(session, structure)
         await _write_evidence(session, structure, candidate)
 
+    # Sweep pre-amendment rows the detectors no longer touch: unratified
+    # claims are invalidated, non-consented sensitive unratified
+    # structures are withdrawn with mechanical labels.
+    for structure in existing.values():
+        if structure.state in {"ratified", "ended", "merged", "split"}:
+            continue
+        await _invalidate_unratified_claim(session, structure)
+        pattern = structure.pattern or {}
+        category = pattern.get("sensitive_category") or sensitive_category_for(
+            structure.kind, structure.label,
+            list(pattern.get("top_tokens") or []),
+        )
+        if category and not consent.get(category):
+            structure.state = "withdrawn"
+            if structure.label_source != "user":
+                structure.label = mechanical_place_label(
+                    str(pattern.get("place_key") or structure.derivation_key)
+                )
+            structure.pattern = {
+                **pattern, "sensitive_category": category,
+                "sensitive_suppressed": True,
+            }
+            structure.updated_at = _now()
+            session.add(structure)
+    await session.flush()
     await _assign_memberships(session, owner_user_id, units, constraints)
     pending_cards = await surface_proposals(session, owner_user_id)
     await session.flush()
@@ -1404,6 +1837,7 @@ async def run_inference(
         "units": len(units),
         "candidates": len(candidates),
         "suppressed_by_correction": suppressed,
+        "suppressed_sensitive": suppressed_sensitive,
         "structures": len(all_structures),
         "by_state": dict(by_state),
         "by_kind": dict(by_kind),
@@ -1605,6 +2039,12 @@ DECISION_ALIASES = {
     "defer": "defer", "not_now": "defer", "dismiss": "defer",
     "rename": "rename", "wrong_kind": "wrong_kind",
     "merge": "merge", "split": "split", "end": "end", "ended": "end",
+    # §6.3 choice verdicts: choose:<kind> taps the label, cluster_only
+    # ratifies the cluster with kind open, dont_infer_kind teaches a
+    # category boundary (§4.3).
+    "cluster_only": "cluster_only",
+    "dont_infer_kind": "dont_infer_kind",
+    "don't_infer_kind": "dont_infer_kind",
 }
 
 
@@ -1620,8 +2060,9 @@ async def get_structure(
 async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     """Project a ratified structure into Entity/Relation/LifeArea/ContextLink."""
     structure.state = "ratified"
-    pattern = structure.pattern or {}
-    pattern.pop("previously_rejected", None)
+    pattern = dict(structure.pattern or {})
+    pattern["was_ratified"] = True
+    pattern["ratified_at"] = _now().isoformat()
     structure.pattern = pattern
     if structure.entity_id is None:
         entity = Entity(
@@ -1744,17 +2185,57 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
             target_type="relation", target_id=relation.id, claim_id=claim.id,
             role="support",
         ))
-    # Ratifying after a prior rejection retires the suppression.
+    # Explicit user ratification after a prior rejection is the
+    # user-initiated resurrection path (§9); it retires this structure's
+    # suppression, never a category-level don't-infer boundary.
     for constraint in await _active_constraints(session, structure.owner_user_id):
-        if constraint.structure_id == structure.id and constraint.constraint_type in {
-            "not_a_structure", "never_propose_pattern",
-        }:
+        if (
+            constraint.structure_id == structure.id
+            and constraint.constraint_type in {
+                "not_a_structure", "never_propose_pattern",
+            }
+            and not (constraint.payload or {}).get("dont_infer_kind")
+        ):
             constraint.active = False
             session.add(constraint)
     structure.updated_at = _now()
     session.add(structure)
     await session.flush()
     await _mark_dirty(session, structure.owner_user_id, "structure_ratified", structure)
+
+
+async def _apply_wrong_kind(
+    session: AsyncSession,
+    structure: InferredStructure,
+    *,
+    value: dict,
+    pattern: dict,
+    seed_features: list,
+    fingerprint: str,
+    review_item_id: uuid.UUID | None,
+) -> None:
+    new_kind = str(
+        value.get("kind") or pattern.get("runner_up_kind") or ""
+    ).strip()
+    if not new_kind:
+        raise ValueError("wrong_kind requires value.kind")
+    await _write_constraint(
+        session, owner_user_id=structure.owner_user_id,
+        constraint_type="not_this_kind", structure=structure,
+        payload={"from_kind": structure.kind, "to_kind": new_kind,
+                 "seed_features": seed_features},
+        fingerprint=fingerprint, review_item_id=review_item_id,
+    )
+    structure.kind = new_kind
+    distribution = pattern.get("kind_distribution") or {}
+    if distribution:
+        pattern["kind_distribution"] = {new_kind: 1.0}
+        structure.pattern = pattern
+    if value.get("label"):
+        structure.label = str(value["label"]).strip()
+        structure.label_source = "user"
+    structure.label_confidence = 1.0
+    await _ratify(session, structure)
 
 
 async def decide_structure(
@@ -1768,11 +2249,19 @@ async def decide_structure(
 ) -> InferredStructure:
     """Apply one ratification/correction. Writes the durable constraint first.
 
-    Does not resolve the ReviewItem itself: the Inbox wrapper / API endpoint
-    owns item status so the cap can refill after the slot frees.
+    Does not resolve the ReviewItem itself: the Inbox wrapper / API
+    endpoint owns item status. Answering does not refill the ask budget
+    (§1.3); the verdict closes the ask-ledger row for this structure.
     """
-    value = value or {}
-    normalized = DECISION_ALIASES.get(decision)
+    value = dict(value or {})
+    if decision.startswith("choose:"):
+        chosen_kind = decision.split(":", 1)[1].strip()
+        if not chosen_kind:
+            raise ValueError("choose decision requires a kind")
+        value.setdefault("kind", chosen_kind)
+        normalized = "choose"
+    else:
+        normalized = DECISION_ALIASES.get(decision)
     if normalized is None:
         raise ValueError(f"Unknown structure decision: {decision!r}")
     structure = await get_structure(session, owner_user_id, structure_id)
@@ -1783,7 +2272,49 @@ async def decide_structure(
     fingerprint = hashlib.sha256(
         "|".join(sorted(seed_features)).encode()).hexdigest()
 
-    if normalized == "ratify":
+    if normalized == "choose":
+        chosen = str(value.get("kind") or "").strip()
+        if chosen == structure.kind:
+            await _ratify(session, structure)
+        elif chosen == "recurring_context":
+            pattern["kind_open"] = True
+            structure.pattern = pattern
+            structure.kind = "recurring_context"
+            await _ratify(session, structure)
+        else:
+            # Tapping the runner-up label is an explicit correction.
+            value["kind"] = chosen
+            normalized = "wrong_kind"
+            await _apply_wrong_kind(
+                session, structure, value=value, pattern=pattern,
+                seed_features=seed_features, fingerprint=fingerprint,
+                review_item_id=review_item_id,
+            )
+    elif normalized == "cluster_only":
+        pattern["kind_open"] = True
+        structure.pattern = pattern
+        structure.kind = "recurring_context"
+        await _ratify(session, structure)
+    elif normalized == "dont_infer_kind":
+        category = (
+            value.get("sensitive_category")
+            or pattern.get("sensitive_category")
+            or sensitive_category_for(structure.kind, structure.label)
+        )
+        await _write_constraint(
+            session, owner_user_id=owner_user_id,
+            constraint_type="never_propose_pattern", structure=structure,
+            payload={
+                "dont_infer_kind": True,
+                "kind": value.get("kind") or structure.kind,
+                "sensitive_category": category,
+                "seed_features": seed_features,
+            },
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        structure.state = "rejected"
+        await _invalidate_unratified_claim(session, structure)
+    elif normalized == "ratify":
         await _ratify(session, structure)
     elif normalized == "not_real":
         await _write_constraint(
@@ -1794,6 +2325,11 @@ async def decide_structure(
                 "source_kinds": structure.source_kinds,
                 "evidence_day_count": structure.evidence_day_count,
                 "kind": structure.kind, "label": structure.label,
+                "sensitive_category": (
+                    pattern.get("sensitive_category")
+                    or sensitive_category_for(structure.kind, structure.label)
+                ),
+                "permanent": True,
             },
             fingerprint=fingerprint, review_item_id=review_item_id,
         )
@@ -1846,16 +2382,28 @@ async def decide_structure(
                 area.is_active = False
                 session.add(area)
     elif normalized == "defer":
-        # Silence/deferral is not ratification. One defer snoozes 7 days;
-        # a second suppresses to list-only. State stays proposed.
+        # Silence/deferral is not ratification (§1.6): defer snoozes
+        # 7 days once; a second defer is an ignore (30d cooldown);
+        # further ignores cool down 90d, then quiet-list only.
         defer_count = int(pattern.get("defer_count") or 0) + 1
         pattern["defer_count"] = defer_count
-        pattern["snooze_until"] = (_now() + timedelta(days=7)).isoformat()
+        if defer_count == 1:
+            snooze_days = 7
+        else:
+            ignore_count = int(pattern.get("ignore_count") or 0) + 1
+            pattern["ignore_count"] = ignore_count
+            snooze_days = 30 if ignore_count == 1 else 90
+            if ignore_count >= 3:
+                pattern["quiet_list_only"] = True
+        pattern["snooze_until"] = (
+            _now() + timedelta(days=snooze_days)
+        ).isoformat()
         structure.pattern = pattern
         await _write_constraint(
             session, owner_user_id=owner_user_id, constraint_type="defer",
             structure=structure,
             payload={"defer_count": defer_count,
+                     "ignore_count": int(pattern.get("ignore_count") or 0),
                      "snooze_until": pattern["snooze_until"]},
             fingerprint=fingerprint, review_item_id=review_item_id,
         )
@@ -1891,26 +2439,11 @@ async def decide_structure(
         if value.get("ratify", True):
             await _ratify(session, structure)
     elif normalized == "wrong_kind":
-        new_kind = str(value.get("kind") or pattern.get("runner_up_kind") or "").strip()
-        if not new_kind:
-            raise ValueError("wrong_kind requires value.kind")
-        await _write_constraint(
-            session, owner_user_id=owner_user_id,
-            constraint_type="not_this_kind", structure=structure,
-            payload={"from_kind": structure.kind, "to_kind": new_kind,
-                     "seed_features": seed_features},
-            fingerprint=fingerprint, review_item_id=review_item_id,
+        await _apply_wrong_kind(
+            session, structure, value=value, pattern=pattern,
+            seed_features=seed_features, fingerprint=fingerprint,
+            review_item_id=review_item_id,
         )
-        structure.kind = new_kind
-        distribution = pattern.get("kind_distribution") or {}
-        if distribution:
-            pattern["kind_distribution"] = {new_kind: 1.0}
-            structure.pattern = pattern
-        if value.get("label"):
-            structure.label = str(value["label"]).strip()
-            structure.label_source = "user"
-        structure.label_confidence = 1.0
-        await _ratify(session, structure)
     elif normalized == "merge":
         into_id = value.get("into_structure_id") or value.get("structure_id")
         if not into_id:
@@ -2072,6 +2605,19 @@ async def decide_structure(
     structure.updated_at = _now()
     session.add(structure)
     await session.flush()
+    verdict = {
+        "ratify": "ratified", "choose": "ratified",
+        "cluster_only": "ratified", "rename": "corrected",
+        "wrong_kind": "corrected", "not_real": "rejected",
+        "dont_infer_kind": "suppressed", "defer": "deferred",
+        "merge": "corrected", "split": "corrected", "end": "corrected",
+    }.get(normalized)
+    if verdict is not None:
+        await record_ask_verdict(
+            session, owner_user_id,
+            subject_type="inferred_structure", subject_id=structure.id,
+            verdict=verdict, surface="inbox", ask_class="structure",
+        )
     await _mark_dirty(session, owner_user_id, "structure_corrected", structure)
     return structure
 
@@ -2080,8 +2626,11 @@ async def resolve_structure_review_item(
     session: AsyncSession, structure: InferredStructure, decision: str,
     value: dict | None = None,
 ) -> None:
-    """Resolve the pending Inbox card for a structure, then refill the cap."""
-    normalized = DECISION_ALIASES.get(decision, decision)
+    """Resolve the pending Inbox card; surfacing stays ledger-budgeted."""
+    normalized = (
+        "choose" if decision.startswith("choose:")
+        else DECISION_ALIASES.get(decision, decision)
+    )
     item = (
         await session.execute(
             select(ReviewItem).where(
@@ -2095,7 +2644,7 @@ async def resolve_structure_review_item(
     ).scalars().first()
     if item is not None:
         item.status = (
-            "rejected" if normalized == "not_real"
+            "rejected" if normalized in {"not_real", "dont_infer_kind"}
             else "dismissed" if normalized == "defer"
             else "accepted"
         )
@@ -2199,6 +2748,22 @@ def serialize_structure(structure: InferredStructure) -> dict:
         "label": structure.label,
         "label_source": structure.label_source,
         "state": structure.state,
+        # §2 state names: DB "candidate" is tentative (recall-hedged
+        # only); owner list labels it forming/inferred, never as fact.
+        "state_alias": (
+            "tentative" if structure.state == "candidate" else structure.state
+        ),
+        "display_state": (
+            "forming/inferred" if structure.state in {"candidate", "proposed"}
+            else structure.state
+        ),
+        "consequential": is_consequential_kind(structure.kind),
+        "propose_threshold": propose_threshold_for(structure.kind),
+        "sensitive_category": pattern.get("sensitive_category"),
+        "provenance": pattern.get("provenance"),
+        "proposal_card": (
+            proposal_card(structure) if structure.state == "proposed" else None
+        ),
         "existence_confidence": structure.existence_confidence,
         "existence_band": confidence_band(structure.existence_confidence),
         "label_confidence": structure.label_confidence,

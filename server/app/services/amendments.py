@@ -1,0 +1,668 @@
+"""AMENDMENTS-1 enforcement: ask budget, thresholds, sensitive screen.
+
+Binding rules implemented here (megaloop/vision/AMENDMENTS-1.md):
+- §1 one AskLedger, lifetime-shaped decaying budget across surfaces;
+  answering does not refill rolling windows; voice <=1 spoken question/day.
+- §2 propose >=0.70, consequential/identity >=0.80, ceilings applied last
+  (single-source 0.84, inbound/no-user-side/shared/automated-only 0.69).
+- §4 sensitive categories off by default; deterministic lexicon/kind
+  screen in code, never a prompt instruction.
+- §6 proposal cards refuse to render without counter-evidence (or an
+  explicit none-found), runner-up, provenance and consequence.
+
+Everything here is deterministic (P6): no model output can mint a
+sensitive label, raise a ceiling, or spend budget off-ledger.
+"""
+
+import re
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.models.ask_ledger import AskLedgerEntry
+
+# --------------------------------------------------------------------------
+# §2 thresholds and consequential kinds
+# --------------------------------------------------------------------------
+
+PROPOSE_THRESHOLD = 0.70
+CONSEQUENTIAL_THRESHOLD = 0.80
+TENTATIVE_THRESHOLD = 0.40
+SINGLE_SOURCE_CEILING = 0.84
+INBOUND_CEILING = 0.69
+LABEL_GATE_MIN = 0.55
+LABEL_GATE_MARGIN = 0.15
+MIN_USER_SIDE_DAYS = 3
+
+# §5.1: employment, education, relationship, household, person merge/split,
+# organization role, home/place naming, anything entering a grant or
+# changing reminder behaviour. Client/course/person/circle are org-role /
+# identity-shaped and are treated as consequential for the same reason.
+CONSEQUENTIAL_KINDS = frozenset({
+    "employment", "education", "client", "course", "household", "place",
+    "person", "person_circle", "relationship", "organization",
+    "org_role", "entity_merge", "merge", "split",
+})
+IDENTITY_KINDS = CONSEQUENTIAL_KINDS
+
+
+def is_consequential_kind(kind: str | None) -> bool:
+    return str(kind or "").casefold() in CONSEQUENTIAL_KINDS
+
+
+def propose_threshold_for(kind: str | None) -> float:
+    return (
+        CONSEQUENTIAL_THRESHOLD if is_consequential_kind(kind)
+        else PROPOSE_THRESHOLD
+    )
+
+
+def label_gate_passes(
+    label_confidence: float, runner_up_confidence: float | None = None,
+) -> bool:
+    """§2 label gate: identity label needs P_label>=0.55 and margin>=0.15."""
+    if label_confidence < LABEL_GATE_MIN:
+        return False
+    if runner_up_confidence is not None:
+        return (label_confidence - runner_up_confidence) >= LABEL_GATE_MARGIN
+    return True
+
+
+def provenance_from_units(units: list) -> dict:
+    """User-side vs inbound-only balance over candidate units (§6/§7)."""
+    user_side_days = {u.day for u in units if getattr(u, "user_side", False)}
+    inbound_days = {
+        u.day for u in units
+        if getattr(u, "inbound_only", False) and u.day not in user_side_days
+    }
+    source_kinds = sorted({k for u in units for k in u.source_kinds})
+    return {
+        "user_side_days": len(user_side_days),
+        "inbound_only_days": len(inbound_days),
+        "source_kinds": source_kinds,
+        "one_sided": bool(inbound_days) and not user_side_days,
+        "automated_only": bool(units) and all(
+            getattr(u, "automated", False) for u in units
+        ),
+        "shared_only": bool(units) and all(
+            getattr(u, "shared_attribution", False) for u in units
+        ),
+    }
+
+
+def apply_evidence_ceilings(
+    p_exist: float,
+    *,
+    kind: str,
+    provenance: dict,
+    source_kind_count: int,
+) -> tuple[float, dict]:
+    """§2/§7 ceilings, applied last whatever the log-odds sum says."""
+    components: dict = {}
+    capped = p_exist
+    if source_kind_count <= 1 and capped > SINGLE_SOURCE_CEILING:
+        capped = SINGLE_SOURCE_CEILING
+        components["single_source_ceiling"] = SINGLE_SOURCE_CEILING
+    user_side_days = int(provenance.get("user_side_days") or 0)
+    reasons = []
+    if is_consequential_kind(kind) and user_side_days < MIN_USER_SIDE_DAYS:
+        reasons.append("inbound_ceiling_no_user_side")
+    if user_side_days == 0:
+        reasons.append("inbound_only_ceiling")
+    if provenance.get("shared_only"):
+        reasons.append("shared_attribution_ceiling")
+    if provenance.get("automated_only"):
+        reasons.append("automated_sender_ceiling")
+    if reasons and capped > INBOUND_CEILING:
+        capped = INBOUND_CEILING
+        components["ceiling"] = INBOUND_CEILING
+        components["ceiling_reasons"] = reasons
+    elif reasons:
+        components["ceiling_reasons"] = reasons
+    return round(capped, 4), components
+
+
+# --------------------------------------------------------------------------
+# §4 sensitive categories: off by default, deterministic screen
+# --------------------------------------------------------------------------
+
+SENSITIVE_CATEGORIES = (
+    "health", "sexuality", "relationship", "pregnancy_fertility",
+    "religion", "politics_union", "finances", "job_search", "legal",
+    "immigration", "disability",
+)
+
+_KIND_CATEGORY = {
+    "health": "health", "mental_health": "health", "addiction": "health",
+    "recovery": "health", "therapy": "health",
+    "sexuality": "sexuality", "sex_life": "sexuality",
+    "relationship": "relationship", "partner": "relationship",
+    "romantic": "relationship",
+    "pregnancy": "pregnancy_fertility", "fertility": "pregnancy_fertility",
+    "religion": "religion", "religious": "religion", "beliefs": "religion",
+    "politics": "politics_union", "political": "politics_union",
+    "union": "politics_union",
+    "finances": "finances", "finance": "finances", "debt": "finances",
+    "job_search": "job_search", "jobsearch": "job_search",
+    "legal": "legal", "criminal": "legal",
+    "immigration": "immigration",
+    "disability": "disability", "disabled": "disability",
+}
+
+# Closed lexicon. Phrases match on word boundaries, case-insensitive.
+# Deliberately absent: hospital/clinic as bare words for employment-like
+# kinds (a nurse works at a hospital; that is not a health inference
+# about the nurse) -- see _CONDITIONAL_TERMS.
+_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
+    "health": (
+        "therapy", "therapist", "psychiatrist", "psychiatry", "psychologist",
+        "psychology", "counselling", "counseling", "counsellor", "counselor",
+        "mental health", "depression", "anxiety disorder", "addiction",
+        "recovery meeting", "alcoholics anonymous", "narcotics anonymous",
+        "aa meeting", "pharmacy", "prescription", "medication refill",
+        "diagnosis", "rehab", "detox",
+    ),
+    "sexuality": (
+        "sexuality", "sexual orientation", "sex life", "gay", "lesbian",
+        "bisexual", "transgender", "queer",
+    ),
+    "relationship": (
+        "boyfriend", "girlfriend", "romantic partner", "dating",
+        "spouse", "wife", "husband", "partner",
+    ),
+    "pregnancy_fertility": (
+        "pregnant", "pregnancy", "fertility", "ivf", "prenatal",
+    ),
+    "religion": (
+        "church", "mosque", "synagogue", "temple", "worship", "prayer",
+        "bible study", "quran", "sunday service", "religious",
+    ),
+    "politics_union": (
+        "political party", "election campaign", "union meeting",
+        "trade union", "labour union", "labor union",
+    ),
+    "finances": (
+        "debt", "bankruptcy", "overdraft", "payday loan",
+        "financial distress", "collections agency", "debt collector",
+    ),
+    "job_search": (
+        "job search", "job application", "job applications",
+        "applying for jobs", "applying to jobs", "cover letter",
+    ),
+    "legal": (
+        "probation officer", "court case", "criminal", "legal aid",
+        "lawyer appointment",
+    ),
+    "immigration": (
+        "immigration", "visa application", "asylum", "deportation",
+    ),
+    "disability": (
+        "disability", "disabled", "adhd", "autism", "iep",
+    ),
+}
+# Place-of-care words identify a health pattern only when the candidate
+# is not itself an employment/education/client structure (worker vs
+# patient). A recurring routine/place at a clinic is health-tier.
+_CONDITIONAL_HEALTH_TERMS = ("clinic", "hospital", "medical centre",
+                             "medical center")
+_WORK_KINDS = frozenset({"employment", "education", "client", "course",
+                         "project"})
+
+
+def _term_pattern(term: str) -> re.Pattern:
+    return re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
+
+
+_COMPILED_TERMS: dict[str, tuple[re.Pattern, ...]] = {
+    category: tuple(_term_pattern(t) for t in terms)
+    for category, terms in _CATEGORY_TERMS.items()
+}
+_COMPILED_CONDITIONAL = tuple(_term_pattern(t) for t in _CONDITIONAL_HEALTH_TERMS)
+
+
+def sensitive_category_for(
+    kind: str | None,
+    label: str | None = None,
+    texts: list[str] | tuple[str, ...] = (),
+) -> str | None:
+    """Deterministic screen: category this kind/label/text would mint."""
+    kind_key = str(kind or "").strip().casefold().replace(" ", "_")
+    if kind_key in _KIND_CATEGORY:
+        return _KIND_CATEGORY[kind_key]
+    haystack = " ".join(
+        str(t) for t in [label or "", kind or "", *texts] if t
+    )
+    if not haystack.strip():
+        return None
+    for category in SENSITIVE_CATEGORIES:
+        if any(p.search(haystack) for p in _COMPILED_TERMS[category]):
+            return category
+    if kind_key not in _WORK_KINDS and any(
+        p.search(haystack) for p in _COMPILED_CONDITIONAL
+    ):
+        return "health"
+    return None
+
+
+def is_sensitive_text(text: str | None, kind: str | None = None) -> bool:
+    return sensitive_category_for(kind, text) is not None
+
+
+async def sensitive_consent(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> dict[str, bool]:
+    """Kind-3 consent flags; every category defaults off (§4.1).
+
+    Stored on PlanningProfile.data; absence of a profile or of a flag is
+    off. Consent is never inferred and never bundled with stream connect.
+    """
+    from app.models.planning import PlanningProfile
+
+    profile = await session.scalar(
+        select(PlanningProfile).where(
+            PlanningProfile.owner_user_id == owner_user_id
+        )
+    )
+    stored = {}
+    if profile is not None:
+        stored = (profile.data or {}).get("sensitive_inference_consent") or {}
+    return {c: bool(stored.get(c)) for c in SENSITIVE_CATEGORIES}
+
+
+async def set_sensitive_consent(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    updates: dict[str, bool],
+) -> dict[str, bool]:
+    """Explicit owner settings action; unknown categories are rejected."""
+    from app.models.planning import PlanningProfile
+
+    unknown = set(updates) - set(SENSITIVE_CATEGORIES)
+    if unknown:
+        raise ValueError(f"unknown sensitive categories: {sorted(unknown)}")
+    profile = await session.scalar(
+        select(PlanningProfile).where(
+            PlanningProfile.owner_user_id == owner_user_id
+        )
+    )
+    if profile is None:
+        profile = PlanningProfile(owner_user_id=owner_user_id, timezone="UTC")
+        session.add(profile)
+        await session.flush()
+    current = dict((profile.data or {}).get("sensitive_inference_consent") or {})
+    for category, enabled in updates.items():
+        current[category] = bool(enabled)
+    profile.data = {**(profile.data or {}),
+                    "sensitive_inference_consent": current}
+    profile.updated_at = _now()
+    session.add(profile)
+    await session.flush()
+    return {c: bool(current.get(c)) for c in SENSITIVE_CATEGORIES}
+
+
+# --------------------------------------------------------------------------
+# §6 proposal-card completeness
+# --------------------------------------------------------------------------
+
+def validate_proposal_card(card: dict, *, consequential: bool) -> list[str]:
+    """Renderer refusal list; empty means the card may render (§6.1)."""
+    errors: list[str] = []
+    if not str(card.get("claim_sentence") or "").strip():
+        errors.append("missing claim_sentence")
+    if not card.get("supporting"):
+        errors.append("missing supporting evidence")
+    status = card.get("contradiction_status")
+    if status not in {"found", "none_found"}:
+        errors.append("missing contradiction_status")
+    elif status == "found" and not card.get("contradicting"):
+        errors.append("contradiction_status found but no contradicting evidence")
+    runner = card.get("runner_up") or {}
+    if consequential and not str(runner.get("label") or "").strip():
+        errors.append("consequential card missing runner_up")
+    provenance = card.get("provenance") or {}
+    for key in ("user_side_days", "inbound_only_days", "source_kinds"):
+        if key not in provenance:
+            errors.append(f"provenance missing {key}")
+    if not str(card.get("consequence_of_yes") or "").strip():
+        errors.append("missing consequence_of_yes")
+    choice_ids = {
+        str(c.get("id")) for c in (card.get("choices") or []) if c.get("id")
+    }
+    for required in ("not_real", "defer", "dont_infer_kind"):
+        if required not in choice_ids:
+            errors.append(f"choices missing {required}")
+    if consequential:
+        if choice_ids & {"ratify", "yes", "no", "accept", "reject"}:
+            errors.append("consequential card renders a Yes/No verdict")
+        if "cluster_only" not in choice_ids:
+            errors.append("consequential choices missing cluster_only")
+    return errors
+
+
+# --------------------------------------------------------------------------
+# §1 ask ledger + decaying budget
+# --------------------------------------------------------------------------
+
+STRUCTURE_ASK_CLASSES = frozenset(
+    {"structure", "merge_split", "dormant_reask", "scope"}
+)
+
+# phase -> caps. Windows are rolling; answering never refills them.
+BUDGET_CAPS: dict[str, dict[str, int]] = {
+    # day 0-14: structure <=2/7d <=1/day; all <=3/7d; commitment <=2/7d
+    "cold": {"structure_7d": 2, "structure_30d": 2, "structure_1d": 1,
+             "all_7d": 3, "all_30d": 3, "commitment_7d": 2,
+             "commitment_30d": 2, "outstanding": 3},
+    # day 15-90: structure <=3/7d <=1/day; all <=4/7d; commitment <=2/7d
+    "forming": {"structure_7d": 3, "structure_30d": 3, "structure_1d": 1,
+                "all_7d": 4, "all_30d": 4, "commitment_7d": 2,
+                "commitment_30d": 2, "outstanding": 3},
+    # day 91+: structure <=2/30d and <=1/7d; all <=4/30d; commitment <=3/30d
+    "steady": {"structure_7d": 1, "structure_30d": 2, "structure_1d": 1,
+               "all_7d": 4, "all_30d": 4, "commitment_7d": 3,
+               "commitment_30d": 3, "outstanding": 3},
+}
+VOICE_QUESTIONS_PER_DAY = 1
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def budget_phase_for_age(age_days: float) -> str:
+    if age_days <= 14:
+        return "cold"
+    if age_days <= 90:
+        return "forming"
+    return "steady"
+
+
+async def account_age_days(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, now: datetime | None = None,
+) -> float:
+    """Days since first stream connected; falls back to account creation."""
+    from app.models.auth import User
+    from app.models.sources import SourceConnection
+
+    moment = now or _now()
+    first_stream = await session.scalar(
+        select(col(SourceConnection.created_at))
+        .where(SourceConnection.user_id == owner_user_id)
+        .order_by(col(SourceConnection.created_at).asc())
+        .limit(1)
+    )
+    start = first_stream
+    if start is None:
+        user = await session.get(User, owner_user_id)
+        start = user.created_at if user is not None else moment
+    return max(0.0, (moment - start).total_seconds() / 86400.0)
+
+
+def _count_asks(entries: list[AskLedgerEntry]) -> int:
+    """Batch sub-items share one budget charge (§1.5)."""
+    seen: set = set()
+    for entry in entries:
+        seen.add(entry.batch_id or entry.id)
+    return len(seen)
+
+
+async def _ledger_entries(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, since: datetime,
+) -> list[AskLedgerEntry]:
+    return list((await session.execute(
+        select(AskLedgerEntry).where(
+            AskLedgerEntry.owner_user_id == owner_user_id,
+            col(AskLedgerEntry.surfaced_at) >= since,
+        )
+    )).scalars().all())
+
+
+async def outstanding_ask(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    surface: str | None = None,
+) -> AskLedgerEntry | None:
+    statement = select(AskLedgerEntry).where(
+        AskLedgerEntry.owner_user_id == owner_user_id,
+        AskLedgerEntry.subject_type == subject_type,
+        AskLedgerEntry.subject_id == subject_id,
+        col(AskLedgerEntry.verdict).is_(None),
+    )
+    if surface is not None:
+        statement = statement.where(AskLedgerEntry.surface == surface)
+    return (await session.execute(
+        statement.order_by(col(AskLedgerEntry.surfaced_at).desc())
+    )).scalars().first()
+
+
+async def budget_denial_reason(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    ask_class: str,
+    surface: str,
+    batch_id: uuid.UUID | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Why this ask may not surface now, or None if budget allows it."""
+    moment = now or _now()
+    phase = budget_phase_for_age(
+        await account_age_days(session, owner_user_id, now=moment)
+    )
+    caps = BUDGET_CAPS[phase]
+    entries = [
+        e for e in await _ledger_entries(
+            session, owner_user_id, since=moment - timedelta(days=30)
+        )
+        if e.surfaced_at <= moment
+    ]
+    if batch_id is not None and any(e.batch_id == batch_id for e in entries):
+        return None  # batch already charged once
+    outstanding = [e for e in entries if e.verdict is None]
+    # Outstanding older than the 30d window still counts against depth.
+    older_outstanding = list((await session.execute(
+        select(AskLedgerEntry).where(
+            AskLedgerEntry.owner_user_id == owner_user_id,
+            col(AskLedgerEntry.verdict).is_(None),
+            col(AskLedgerEntry.surfaced_at) < moment - timedelta(days=30),
+        )
+    )).scalars().all())
+    if len(outstanding) + len(older_outstanding) >= caps["outstanding"]:
+        return "ask_outstanding_cap"
+
+    def window(days: float) -> list[AskLedgerEntry]:
+        # Rolling window is (moment-days, moment]: an ask exactly one
+        # window old no longer counts against the cap.
+        return [e for e in entries
+                if e.surfaced_at > moment - timedelta(days=days)]
+
+    if surface in {"voice_wake", "voice_session"}:
+        today = [e for e in entries
+                 if e.surface in {"voice_wake", "voice_session"}
+                 and e.surfaced_at.date() == moment.date()]
+        if _count_asks(today) >= VOICE_QUESTIONS_PER_DAY:
+            return "voice_daily_cap"
+    if ask_class in STRUCTURE_ASK_CLASSES:
+        structure_7d = [e for e in window(7)
+                        if e.ask_class in STRUCTURE_ASK_CLASSES]
+        structure_30d = [e for e in entries
+                         if e.ask_class in STRUCTURE_ASK_CLASSES]
+        structure_1d = [e for e in window(1)
+                        if e.ask_class in STRUCTURE_ASK_CLASSES]
+        if _count_asks(structure_1d) >= caps["structure_1d"]:
+            return "structure_daily_cap"
+        if _count_asks(structure_7d) >= caps["structure_7d"]:
+            return "structure_weekly_cap"
+        if phase == "steady" and _count_asks(structure_30d) >= caps["structure_30d"]:
+            return "structure_monthly_cap"
+    if ask_class == "commitment":
+        commitment_7d = [e for e in window(7) if e.ask_class == "commitment"]
+        commitment_30d = [e for e in entries if e.ask_class == "commitment"]
+        if phase == "steady":
+            if _count_asks(commitment_30d) >= caps["commitment_30d"]:
+                return "commitment_monthly_cap"
+        elif _count_asks(commitment_7d) >= caps["commitment_7d"]:
+            return "commitment_weekly_cap"
+    if phase == "steady":
+        if _count_asks(entries) >= caps["all_30d"]:
+            return "ask_monthly_cap"
+    elif _count_asks(window(7)) >= caps["all_7d"]:
+        return "ask_weekly_cap"
+    return None
+
+
+async def check_and_record_ask(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    ask_class: str,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    surface: str,
+    value_score: float = 0.0,
+    batch_id: uuid.UUID | None = None,
+    surface_privacy_tier: int = 1,
+    now: datetime | None = None,
+) -> tuple[AskLedgerEntry | None, str | None]:
+    """Budget-check then insert the ledger row BEFORE surfacing (§1.2).
+
+    Re-surfacing the same outstanding ask on the same surface returns the
+    existing row without a second charge; a new ask over budget returns
+    ``(None, reason)`` and must not become visible.
+    """
+    moment = now or _now()
+    existing = await outstanding_ask(
+        session, owner_user_id, subject_type=subject_type,
+        subject_id=subject_id, surface=surface,
+    )
+    if existing is not None:
+        return existing, None
+    reason = await budget_denial_reason(
+        session, owner_user_id, ask_class=ask_class, surface=surface,
+        batch_id=batch_id, now=moment,
+    )
+    if reason is not None:
+        return None, reason
+    phase = budget_phase_for_age(
+        await account_age_days(session, owner_user_id, now=moment)
+    )
+    entry = AskLedgerEntry(
+        owner_user_id=owner_user_id, ask_class=ask_class,
+        subject_type=subject_type, subject_id=subject_id, surface=surface,
+        batch_id=batch_id, budget_phase=phase,
+        value_score=float(value_score), surfaced_at=moment,
+        surface_privacy_tier=surface_privacy_tier,
+    )
+    session.add(entry)
+    await session.flush()
+    return entry, None
+
+
+async def record_existing_ask(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    ask_class: str,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    surface: str,
+    surfaced_at: datetime,
+    value_score: float = 0.0,
+) -> AskLedgerEntry:
+    """Backfill a ledger row for an ask surfaced before the ledger existed.
+
+    Audit completeness only; no budget check, because the ask is already
+    visible and hiding it retroactively would be worse.
+    """
+    existing = await outstanding_ask(
+        session, owner_user_id, subject_type=subject_type,
+        subject_id=subject_id, surface=surface,
+    )
+    if existing is not None:
+        return existing
+    phase = budget_phase_for_age(
+        await account_age_days(session, owner_user_id, now=surfaced_at)
+    )
+    entry = AskLedgerEntry(
+        owner_user_id=owner_user_id, ask_class=ask_class,
+        subject_type=subject_type, subject_id=subject_id, surface=surface,
+        budget_phase=phase, value_score=float(value_score),
+        surfaced_at=surfaced_at,
+    )
+    session.add(entry)
+    await session.flush()
+    return entry
+
+
+async def record_ask_verdict(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    verdict: str,
+    surface: str = "inbox",
+    ask_class: str = "structure",
+    create_if_missing: bool = False,
+    now: datetime | None = None,
+) -> AskLedgerEntry | None:
+    """Close the outstanding ledger row for a subject with its verdict."""
+    moment = now or _now()
+    entry = await outstanding_ask(
+        session, owner_user_id, subject_type=subject_type,
+        subject_id=subject_id,
+    )
+    if entry is None:
+        # A repeat verdict on the same subject (voice continuation) closes
+        # the same ask; it is not a new ask and is not charged again.
+        entry = (await session.execute(
+            select(AskLedgerEntry).where(
+                AskLedgerEntry.owner_user_id == owner_user_id,
+                AskLedgerEntry.subject_type == subject_type,
+                AskLedgerEntry.subject_id == subject_id,
+            ).order_by(col(AskLedgerEntry.surfaced_at).desc())
+        )).scalars().first()
+    if entry is None:
+        if not create_if_missing:
+            return None
+        phase = budget_phase_for_age(
+            await account_age_days(session, owner_user_id, now=moment)
+        )
+        entry = AskLedgerEntry(
+            owner_user_id=owner_user_id, ask_class=ask_class,
+            subject_type=subject_type, subject_id=subject_id,
+            surface=surface, budget_phase=phase, surfaced_at=moment,
+        )
+        session.add(entry)
+        await session.flush()
+    entry.verdict = verdict
+    entry.verdict_at = moment
+    entry.deliberation_ms = max(
+        0, int((moment - entry.surfaced_at).total_seconds() * 1000)
+    )
+    session.add(entry)
+    await session.flush()
+    return entry
+
+
+def serialize_ask_entry(entry: AskLedgerEntry) -> dict:
+    return {
+        "id": str(entry.id),
+        "ask_class": entry.ask_class,
+        "subject_type": entry.subject_type,
+        "subject_id": str(entry.subject_id),
+        "surface": entry.surface,
+        "batch_id": str(entry.batch_id) if entry.batch_id else None,
+        "budget_phase": entry.budget_phase,
+        "value_score": entry.value_score,
+        "surfaced_at": entry.surfaced_at.isoformat(),
+        "verdict": entry.verdict,
+        "verdict_at": entry.verdict_at.isoformat() if entry.verdict_at else None,
+        "deliberation_ms": entry.deliberation_ms,
+        "surface_privacy_tier": entry.surface_privacy_tier,
+    }

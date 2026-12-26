@@ -1,16 +1,19 @@
-"""Spoken proposal / ratification (§6 of megaloop ux/voice-proactive.md).
+"""Spoken proposal / ratification (AMENDMENTS-1 §1/§5.2/§8).
 
 A proposal is a view over a pending ``ReviewItem``, not a new truth store.
 Answers delegate to the same ``decide_review_item`` service the Inbox uses
 — one decision path, no voice-only fork. Voice ratification is limited to
-reversible, low-stakes kinds (anyone in earshot can say "yes"); anything
-irreversible or outward-facing stays in the app.
+reversible, low-stakes, non-identity items (e.g. accept a commitment);
+consequential/identity structure is never asked at wake, never ratified
+by voice, and a voice "no" on it is defer + flag-for-screen, not
+permanent rejection. Sensitive-tier items never enter a voice payload.
 
 Discipline enforced server-side:
-- at most one spoken question per wake window, max three per owner-local day;
+- one ask ledger across surfaces; at most one spoken question per wake
+  brief and one per day total, charged to the same ledger as Inbox asks;
 - timeout/skip is never consent; two skips suppress the question to pull;
 - defer once, then suppress; "never" creates a SuppressedTopic;
-- every answer is audited with a feedback label (§9) and why-now snapshot.
+- every answer is audited with a feedback label and why-now snapshot.
 """
 
 import uuid
@@ -57,7 +60,7 @@ _KIND_VIEW = {
     "progress_inference": "inference",
 }
 WAKE_WINDOW = timedelta(hours=3)
-MAX_QUESTIONS_PER_DAY = 3
+MAX_QUESTIONS_PER_DAY = 1  # AMENDMENTS-1 §1.3, supersedes three/day
 
 
 def _now() -> datetime:
@@ -151,6 +154,41 @@ def _item_suppressed_for_voice(item: ReviewItem, *, now: datetime) -> bool:
     return False
 
 
+# Kinds whose verdict is identity/consequential structure: voice may
+# defer, hand off, or suppress-topic, but never ratify or permanently
+# reject them (§5.2). Commitment acceptance stays voice-ratifiable.
+_IDENTITY_REVIEW_KINDS = frozenset({
+    "inferred_structure", "entity_merge", "classification",
+})
+_CONSEQUENTIAL_CLAIM_KINDS = frozenset({
+    "claim_confirmation", "claim_conflict", "progress_inference",
+})
+
+
+def _is_identity_item(item: ReviewItem) -> bool:
+    from app.services.amendments import is_consequential_kind
+
+    payload = item.payload or {}
+    if item.kind in _IDENTITY_REVIEW_KINDS:
+        return True
+    if payload.get("sensitive_category"):
+        return True
+    if payload.get("structure_id") or payload.get("proposal_id"):
+        return True
+    if is_consequential_kind(str(payload.get("kind") or "")):
+        return True
+    return bool(item.consequential and item.kind in _CONSEQUENTIAL_CLAIM_KINDS)
+
+
+def _ask_class_for(item: ReviewItem) -> str:
+    if item.kind in {
+        "source_obligation", "commitment_acceptance", "commitment_update",
+        "claim_conflict",
+    }:
+        return "commitment"
+    return "scope"
+
+
 async def _candidates(
     session: AsyncSession,
     grant: ClientAccessGrant,
@@ -169,6 +207,11 @@ async def _candidates(
     now = _now()
     kept: list[ReviewItem] = []
     for item in items:
+        if _is_identity_item(item):
+            # Wake/voice never asks, announces, or seeks a verdict on
+            # consequential/identity or sensitive proposals (§5.2/§4.3).
+            # A neutral count in the brief is the only voice trace.
+            continue
         if area_ids is not None and item.life_area_id not in set(area_ids):
             continue  # scoped grant: unscoped items fail closed
         if not moment_in_grant_window(grant, item.created_at):
@@ -309,6 +352,22 @@ async def next_proposal(
     views.sort(key=rank)
     view = views[0]
     view.pop("_rank_due", None)
+    chosen = by_id[uuid.UUID(view["review_item_id"])]
+    # One ledger (§1): the spoken question is charged before it is
+    # surfaced, exactly like an Inbox card. Over budget = not asked.
+    from app.services.amendments import check_and_record_ask
+
+    entry, reason = await check_and_record_ask(
+        session, grant.owner_user_id,
+        ask_class=_ask_class_for(chosen),
+        subject_type="review_item", subject_id=chosen.id,
+        surface="voice_wake" if moment == "wake" else "voice_session",
+        value_score=float(chosen.confidence or 0.0),
+        surface_privacy_tier=0,
+    )
+    if entry is None:
+        return None, reason or "ask_budget"
+    await session.flush()
     return view, None
 
 
@@ -397,13 +456,59 @@ async def answer_proposal(
     if (
         item is None
         or item.user_id != grant.owner_user_id
-        or item.kind not in RATIFIABLE_KINDS
         or (area_ids is not None and item.life_area_id not in set(area_ids))
         or not moment_in_grant_window(grant, item.created_at)
     ):
         raise LookupError("Proposal not found")
     if item.status != "pending":
         raise ValueError("Proposal has already been decided")
+    if _is_identity_item(item):
+        # §5.2: voice MUST NOT ratify consequential/identity structure,
+        # and a voice "no" is defer + flag-for-screen, never permanent
+        # rejection (bystander/mishearing protection). Defer, handoff
+        # and suppress-topic remain available.
+        if answer in {"yes", "correct", "no"}:
+            from app.services.amendments import record_ask_verdict
+            from app.services.audit import record_audit
+
+            payload = dict(item.payload or {})
+            payload["voice_flag_for_screen"] = True
+            payload["voice_handoff_at"] = _now().replace(
+                tzinfo=UTC).isoformat()
+            payload["ratify_suppressed"] = True
+            item.payload = payload
+            session.add(item)
+            await session.flush()
+            await record_ask_verdict(
+                session, grant.owner_user_id,
+                subject_type="review_item", subject_id=item.id,
+                verdict="deferred", surface="voice_session",
+                ask_class="structure", create_if_missing=True,
+            )
+            await record_audit(
+                session, owner_user_id=grant.owner_user_id,
+                actor_type="owner", actor_id=grant.id,
+                action="voice_identity_handoff",
+                target_type="review_item", target_id=item.id,
+                evidence_type=item.source_type, evidence_id=item.source_id,
+                detail={"grant_id": str(grant.id), "answer": answer,
+                        "applied": False},
+            )
+            return {
+                "applied": False,
+                "answer": answer,
+                "label": "deferred",
+                "echo_spoken": (
+                    "I'll put that in your Inbox to confirm."
+                ),
+                "proposal_id": str(item.id),
+                "next_proposal": None,
+                "handoff": "inbox",
+            }
+        if item.kind not in RATIFIABLE_KINDS and answer != "later":
+            raise LookupError("Proposal not found")
+    elif item.kind not in RATIFIABLE_KINDS:
+        raise LookupError("Proposal not found")
     # One question per wake, enforced on the write path too — a client
     # cannot answer its way through the queue by guessing ids.
     budget_reason = await question_budget_reason(session, grant, moment="wake")
@@ -413,7 +518,7 @@ async def answer_proposal(
     zone = await _owner_zone(session, grant.owner_user_id)
     today = _now().replace(tzinfo=UTC).astimezone(zone).date()
     view = await _proposal_view(session, item, today=today)
-    title = view["title"]
+    title = "that" if _is_identity_item(item) else view["title"]
     why_now = view["why_now"]
     label = _LABEL_BY_ANSWER[answer]
     payload = dict(item.payload or {})
@@ -455,6 +560,36 @@ async def answer_proposal(
             raise ValueError("correct requires correction_text or a structured correction")
     elif answer == "later":
         from app.services.attention import proactive_defer_time
+
+        if item.kind == "inferred_structure":
+            # Voice deferral of a structure ask snoozes the structure
+            # itself (§1.6) and dismisses the card; it never ratifies.
+            from app.services.inference import decide_structure
+
+            await decide_structure(
+                session, owner_user_id=grant.owner_user_id,
+                structure_id=item.source_id, decision="defer",
+                review_item_id=item.id,
+            )
+            item.status = "dismissed"
+            item.decided_at = _now()
+            payload = dict(item.payload or {})
+            echo = "Okay — I'll put that in your Inbox for later."
+            item.payload = {**payload, "feedback_label": "deferred",
+                            "feedback_at": _now().replace(
+                                tzinfo=UTC).isoformat()}
+            session.add(item)
+            await session.flush()
+            await _audit_answer(
+                session, grant, item, answer=answer, label="deferred",
+                why_now=why_now, idempotency_key=idempotency_key,
+                echo_spoken=echo, applied=False,
+            )
+            return {
+                "applied": False, "answer": answer, "label": "deferred",
+                "echo_spoken": echo, "proposal_id": str(item.id),
+                "next_proposal": None, "handoff": "inbox",
+            }
 
         defer_count = int(payload.get("ratify_defer_count") or 0)
         if defer_count >= 1:
@@ -520,6 +655,20 @@ async def answer_proposal(
     await _audit_answer(
         session, grant, item, answer=answer, label=label, why_now=why_now,
         idempotency_key=idempotency_key, echo_spoken=echo, applied=applied,
+    )
+    from app.services.amendments import record_ask_verdict
+
+    await record_ask_verdict(
+        session, grant.owner_user_id,
+        subject_type="review_item", subject_id=item.id,
+        verdict={
+            "yes": "ratified", "no": "rejected", "correct": "corrected",
+            "later": "deferred", "never": "suppressed",
+            "skip": "ignored",
+            "should_have_stayed_silent": "suppressed",
+        }[answer],
+        surface="voice_session", ask_class=_ask_class_for(item),
+        create_if_missing=True,
     )
     return {
         "applied": applied,
