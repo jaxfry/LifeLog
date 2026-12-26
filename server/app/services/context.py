@@ -631,11 +631,14 @@ async def blocked_targets(
     if not roots:
         return set()
     blockers = await _lineage_blockers(session, user_id=user_id, roots=roots)
-    return _blocked_from_blockers(blockers, area_ids=area_ids)
+    return _blocked_from_blockers(
+        blockers, area_ids=area_ids,
+        include_selected_areas=include_selected_areas)
 
 
 def _blocked_from_blockers(
     blockers: tuple, *, area_ids: list[uuid.UUID] | None,
+    include_selected_areas: bool = False,
 ) -> set[tuple[str, uuid.UUID]]:
     blocked_all, selected_allowed, _policies, _nodes = blockers
     blocked = set(blocked_all)
@@ -653,6 +656,7 @@ async def visible_and_blocked_targets(
     user_id: uuid.UUID,
     targets: list[tuple[str, uuid.UUID]],
     area_ids: list[uuid.UUID] | None,
+    include_selected_areas: bool = False,
 ) -> tuple[set[tuple[str, uuid.UUID]], set[tuple[str, uuid.UUID]]]:
     """``visible_targets`` + ``blocked_targets`` over one lineage walk.
 
@@ -665,8 +669,11 @@ async def visible_and_blocked_targets(
     blockers = await _lineage_blockers(session, user_id=user_id, roots=roots)
     visible = await _visible_from_blockers(
         session, user_id=user_id, roots=roots, blockers=blockers, area_ids=area_ids,
+        include_selected_areas=include_selected_areas,
     )
-    return visible, _blocked_from_blockers(blockers, area_ids=area_ids)
+    return visible, _blocked_from_blockers(
+        blockers, area_ids=area_ids,
+        include_selected_areas=include_selected_areas)
 
 
 async def lineage_permits(

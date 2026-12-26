@@ -668,6 +668,8 @@ async def obligation_previews(
             conclusion_confidence=row.conclusion_confidence,
             canonical_target_type=row.canonical_target_type,
             canonical_target_id=row.canonical_target_id,
+            modality=row.modality, polarity=row.polarity,
+            interpretation_confidence=row.interpretation_confidence,
         )
         for row in (await session.execute(
             select(
@@ -675,6 +677,8 @@ async def obligation_previews(
                 MemoryClaim.invalidated_at, MemoryClaim.reconciliation_status,
                 MemoryClaim.conclusion_confidence,
                 MemoryClaim.canonical_target_type, MemoryClaim.canonical_target_id,
+                MemoryClaim.modality, MemoryClaim.polarity,
+                MemoryClaim.interpretation_confidence,
             ).where(col(MemoryClaim.id).in_([item.source_id for item in targets]))
         )).all()
     }
