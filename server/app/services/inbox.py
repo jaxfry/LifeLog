@@ -78,6 +78,31 @@ async def upsert_review_item(
     from app.services.amendments import charge_review_item_ask
 
     await charge_review_item_ask(session, item)
+    _payload = item.payload or {}
+    _due_raw = _payload.get("due_date") or _payload.get("due_local_date")
+    _due_soon = False
+    if _due_raw:
+        try:
+            _due_soon = (
+                date.fromisoformat(str(_due_raw)[:10])
+                <= _now().date() + timedelta(days=14))
+        except ValueError:
+            _due_soon = False
+    elif _payload.get("due_at"):
+        _due_soon = True
+    if kind in {
+        "source_obligation", "claim_confirmation", "commitment_acceptance",
+    } and item.status == "pending" and _due_soon:
+        # AT ladder at creation: schedule the named unconfirmed lead
+        # alert (fires due-3d; digest rung if already inside 48h) so
+        # protection does not depend
+        # on the owner opening the Inbox or a worker sweep landing in
+        # time. Decision cancels it before it fires for anyone who
+        # triages; the ignorer is the one who ever sees it. Scheduling
+        # charges no ask and ratifies nothing.
+        from app.services.escalation import sweep_inbox_escalations
+
+        await sweep_inbox_escalations(session, user_id)
     return item
 
 
@@ -2511,9 +2536,11 @@ async def decide_review_item(
         from app.services.abstention import resolve_abstention
 
         await resolve_abstention(session, item.capture_id)
-    if item.kind == "source_obligation":
-        # Decided items leave the escalation digest immediately — it must
-        # never nag "not yet accepted" about work just accepted/rejected.
+    if item.kind in {
+        "source_obligation", "claim_confirmation", "commitment_acceptance",
+    }:
+        # Decided items leave the escalation digest/lead immediately — it
+        # must never nag "not yet accepted" about work just decided (AT).
         from app.services.escalation import prune_escalation_digests
 
         await prune_escalation_digests(
