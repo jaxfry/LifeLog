@@ -1,6 +1,12 @@
+from collections import Counter
 from dataclasses import dataclass, field
 
-CORE_ONTOLOGY_VERSION = "1"
+# Silent flattening is how structure died in ontology v1: unknown types /
+# predicates degrade to concept/relates_to but are now counted, observably.
+UNKNOWN_TYPE_COUNTS: Counter = Counter()
+UNKNOWN_PREDICATE_COUNTS: Counter = Counter()
+
+CORE_ONTOLOGY_VERSION = "2"
 
 
 @dataclass(frozen=True)
@@ -30,7 +36,9 @@ class OntologyRegistry:
             "organization",
             "person",
             "place",
+            "household",
             "project",
+            "routine",
             "topic",
         }
         definitions = [
@@ -54,6 +62,18 @@ class OntologyRegistry:
             PredicateDefinition("relates_to", aliases=frozenset({"related_to"})),
             PredicateDefinition("scheduled_for"),
             PredicateDefinition("used_app", subject_types=frozenset({"event"})),
+            # Ontology v2 (additive): structure predicates. Without these,
+            # inferred job/school/routine structure flattened to relates_to.
+            PredicateDefinition("works_at"),
+            PredicateDefinition("attends"),
+            PredicateDefinition("enrolled_in"),
+            PredicateDefinition("member_of"),
+            PredicateDefinition("has_routine"),
+            PredicateDefinition("participates_in"),
+            PredicateDefinition("lives_at"),
+            PredicateDefinition("client_of"),
+            PredicateDefinition("teaches"),
+            PredicateDefinition("cares_for"),
         ]
         self.predicates = {definition.name: definition for definition in definitions}
         self.predicate_aliases = {
@@ -91,6 +111,7 @@ class OntologyRegistry:
         normalized = _snake_case(value)
         if normalized in self.entity_types:
             return normalized, True
+        UNKNOWN_TYPE_COUNTS[normalized] += 1
         return "concept", False
 
     def normalize_predicate(self, value: str) -> tuple[str, bool]:
@@ -98,6 +119,7 @@ class OntologyRegistry:
         canonical = self.predicate_aliases.get(normalized, normalized)
         if canonical in self.predicates:
             return canonical, True
+        UNKNOWN_PREDICATE_COUNTS[normalized] += 1
         return "relates_to", False
 
     def validate_relation(

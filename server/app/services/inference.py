@@ -1,0 +1,2225 @@
+"""Deterministic life-structure inference.
+
+Pipeline: Events -> facets/units (inference_signals) -> deterministic
+detectors (place, routine, project, people/circles, org-role) -> candidate
+structures scored by log-odds over capped independent evidence groups ->
+proposals in the existing ReviewItem Inbox (cap 3) -> ratification projects
+into Entity/Relation/LifeArea/ContextLink + accepted MemoryClaim ->
+corrections persist as UserConstraints checked before every future run.
+
+No LLM anywhere in detection, scoring, membership, or gating. A labeler may
+rename a candidate later; if it is down, the mechanical label ships.
+Silence never ratifies: defer/ignore leaves a structure proposed.
+"""
+
+import hashlib
+import math
+import re
+import uuid
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from statistics import median
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.models.claims import ClaimEvidence, FactEvidence, MemoryClaim
+from app.models.context import ContextLink, LifeArea, ReviewDecision, ReviewItem
+from app.models.inference import (
+    InferredStructure,
+    MembershipAssignment,
+    StructureEvidence,
+    UserConstraint,
+)
+from app.models.ingest import Event
+from app.models.kernel import Entity, EntityAlias, Relation
+from app.models.processing import Session as LifeSession
+from app.services.inference_signals import GENERIC_TOKENS, UnitFeatures, build_units
+
+DETECTOR_VERSION = 1
+PROPOSE_THRESHOLD = 0.65
+WITHDRAW_THRESHOLD = 0.45
+INBOX_PROPOSAL_CAP = 3
+SINGLE_SOURCE_CEILING = 0.84
+STALE_DAYS = 45
+
+GROUP_CAPS = {
+    "schedule": 2.2,
+    "place_dwell": 1.8,
+    "calendar": 1.6,
+    "email_domain": 1.4,
+    "people": 1.2,
+    "app_domain": 0.8,
+    "lexical": 0.8,
+    "claims": 2.5,
+}
+KIND_PRIORS = {
+    "employment": -1.5,
+    "education": -1.5,
+    "client": -1.2,
+    "course": -1.2,
+    "project": -1.0,
+    "routine": -1.0,
+    "place": -0.5,
+    "person": -1.0,
+    "person_circle": -1.2,
+    "household": -1.0,
+    "recurring_context": -1.0,
+}
+CONSEQUENTIAL_KINDS = {"employment", "education"}
+LIFE_AREA_KINDS = {"employment", "education", "client", "project", "course"}
+KIND_PREDICATES = {
+    "employment": "works_at",
+    "education": "attends",
+    "client": "client_of",
+    "course": "enrolled_in",
+    "project": "participates_in",
+    "routine": "has_routine",
+    "place": "located_at",
+    "household": "lives_at",
+    "person": "relates_to",
+    "person_circle": "member_of",
+    "recurring_context": "participates_in",
+}
+KIND_ENTITY_TYPES = {
+    "employment": "organization",
+    "education": "organization",
+    "client": "organization",
+    "course": "course",
+    "project": "project",
+    "routine": "routine",
+    "place": "place",
+    "household": "household",
+    "person": "person",
+    "person_circle": "concept",
+    "recurring_context": "concept",
+}
+# Weak label priors only (capped in scoring); never membership rules.
+LMS_DOMAIN_HINTS = ("canvas", "classroom", "moodle", "blackboard", "schoology",
+                    "instructure", "brightspace")
+EDUCATION_DOMAIN_HINTS = ("school", "university", "college", "academy", ".edu")
+WORK_APP_HINTS = ("slack", "jira", "teams", "outlook", "epic", "linear",
+                  "asana", "confluence", "salesforce")
+COURSE_CODE_RE = re.compile(r"\b[A-Z]{2,5}\s?\d{2,3}\b")
+DOW_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _sigmoid(logit: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
+
+
+def confidence_band(p: float) -> str:
+    """Plain-language band; a bare % is fake precision (STUPIDITY #26)."""
+    if p >= 0.85:
+        return "confident"
+    if p >= PROPOSE_THRESHOLD:
+        return "likely"
+    return "forming"
+
+
+def score_confidence(
+    kind: str,
+    group_strengths: dict[str, float],
+    *,
+    source_kind_count: int,
+    contradiction: float = 0.0,
+    staleness_penalty: float = 0.0,
+) -> tuple[float, dict]:
+    """Log-odds over independent evidence groups, each capped.
+
+    Per-source-per-day capping happens upstream: strengths are functions of
+    distinct days, never raw event volume. Single-source structures cap at
+    0.84 by construction — cross-source corroboration is what earns more.
+    """
+    components: dict = {"prior": KIND_PRIORS.get(kind, -1.0)}
+    logit = components["prior"]
+    for group, cap in GROUP_CAPS.items():
+        strength = max(0.0, min(1.0, group_strengths.get(group, 0.0)))
+        contribution = round(min(cap, strength * cap), 4)
+        if contribution:
+            components[group] = contribution
+            logit += contribution
+    if contradiction:
+        components["contradiction"] = -round(contradiction, 4)
+        logit -= contradiction
+    if staleness_penalty:
+        components["staleness"] = -round(staleness_penalty, 4)
+        logit -= staleness_penalty
+    p = _sigmoid(logit)
+    if source_kind_count <= 1 and p > SINGLE_SOURCE_CEILING:
+        p = SINGLE_SOURCE_CEILING
+        components["single_source_ceiling"] = SINGLE_SOURCE_CEILING
+    components["logit"] = round(logit, 4)
+    components["band"] = confidence_band(p)
+    return round(p, 4), components
+
+
+# --------------------------------------------------------------------------
+# Candidate + pattern helpers (pure, unit-testable on synthetic personas)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Candidate:
+    detector: str
+    kind: str
+    label: str
+    label_confidence: float
+    units: list[UnitFeatures]
+    seed_features: set[str]
+    group_strengths: dict[str, float] = field(default_factory=dict)
+    pattern_extra: dict = field(default_factory=dict)
+    auto_ratify: bool = False
+    contradiction: float = 0.0
+
+    @property
+    def derivation_key(self) -> str:
+        seed = "|".join(sorted(self.seed_features))
+        digest = hashlib.sha256(f"{self.detector}|{seed}".encode()).hexdigest()[:24]
+        return f"inference:{self.detector}:{digest}"
+
+    @property
+    def fingerprint(self) -> str:
+        seed = "|".join(sorted(self.seed_features))
+        return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def _distinct_days(units: list[UnitFeatures]) -> int:
+    return len({u.day for u in units})
+
+
+def _weeks_spanned(units: list[UnitFeatures]) -> float:
+    if not units:
+        return 1.0
+    span_days = (max(u.end for u in units) - min(u.start for u in units)).days + 1
+    return max(1.0, span_days / 7.0)
+
+
+def _counter_top(units: list[UnitFeatures], attr: str, n: int = 8) -> list[str]:
+    total: Counter = Counter()
+    for unit in units:
+        total.update(getattr(unit, attr))
+    return [key for key, _ in total.most_common(n)]
+
+
+def pattern_for(units: list[UnitFeatures], extra: dict | None = None) -> dict:
+    units = sorted(units, key=lambda u: u.start)
+    dow = Counter(u.start.weekday() for u in units)
+    hours: Counter = Counter()
+    for unit in units:
+        hour = unit.start.hour
+        end_hour = unit.end.hour + (24 if unit.end.date() > unit.start.date() else 0)
+        for h in range(hour, min(end_hour + 1, hour + 16)):
+            hours[h % 24] += 1
+    places = Counter(u.place_key for u in units if u.place_key)
+    people = Counter(p for u in units for p in u.people)
+    org_domains = Counter(d for u in units for d in u.org_domains)
+    durations_h = [u.duration_seconds / 3600 for u in units]
+    pattern = {
+        "dow_histogram": {str(k): dow.get(k, 0) for k in range(7)},
+        "hour_histogram": {str(k): hours.get(k, 0) for k in range(24)},
+        "median_start_hour": median([u.start.hour + u.start.minute / 60 for u in units]),
+        "median_end_hour": median([u.end.hour + u.end.minute / 60 for u in units]),
+        "median_duration_hours": round(median(durations_h), 3),
+        "place_key": places.most_common(1)[0][0] if places else None,
+        "top_apps": _counter_top(units, "apps"),
+        "top_domains": _counter_top(units, "domains"),
+        "top_tokens": _counter_top(units, "tokens"),
+        "top_people": [p for p, _ in people.most_common(8)],
+        "org_domains": [d for d, _ in org_domains.most_common(4)],
+        "session_count": len(units),
+        "distinct_days": _distinct_days(units),
+        "days_per_week": round(_distinct_days(units) / _weeks_spanned(units), 3),
+        "weekday_fraction": round(
+            sum(1 for u in units if u.start.weekday() < 5) / max(1, len(units)), 3
+        ),
+        "first_seen": units[0].start.isoformat() if units else None,
+        "last_seen": units[-1].end.isoformat() if units else None,
+        "cadence_days": round(
+            _weeks_spanned(units) * 7 / max(1, _distinct_days(units)), 3
+        ),
+    }
+    pattern.update(extra or {})
+    return pattern
+
+
+def _descriptive(pattern: dict) -> str:
+    """Descriptive-before-semantic: the provable pattern, before the label."""
+    dow = pattern.get("dow_histogram") or {}
+    active = [int(k) for k, v in dow.items() if v]
+    if active and set(active) <= {0, 1, 2, 3, 4} and len(active) >= 4:
+        days = "Weekdays"
+    elif len(active) == 1:
+        days = f"{DOW_NAMES[active[0]]}s"
+    elif active:
+        days = "/".join(DOW_NAMES[d] for d in sorted(active)[:4])
+    else:
+        days = "Recurring"
+    start = pattern.get("median_start_hour")
+    end = pattern.get("median_end_hour")
+    when = ""
+    if start is not None and end is not None:
+        when = f" {int(start)}:{int((start % 1) * 60):02d}–{int(end)}:{int((end % 1) * 60):02d}"
+    place = pattern.get("place_key") or ""
+    place_text = ""
+    if place.startswith("place:"):
+        place_text = f" · {place[6:].title()}"
+    apps = [a for a in (pattern.get("top_apps") or [])[:2]]
+    app_text = f" · {'/'.join(apps)}" if apps else ""
+    return f"{days}{when}{place_text}{app_text}"
+
+
+def _group_strengths(units: list[UnitFeatures], *, anchor_domain: str | None = None) -> dict:
+    days = _distinct_days(units)
+    day_factor = 1.0 - math.exp(-days / 6.0)
+    dow = Counter(u.start.weekday() for u in units)
+    dow_concentration = max(dow.values()) / max(1, len(units)) if dow else 0
+    start_hours = [u.start.hour for u in units]
+    hour_concentration = (
+        Counter(start_hours).most_common(2)[0][1] / max(1, len(units))
+        if start_hours else 0
+    )
+    regularity = max(dow_concentration, hour_concentration)
+    calendar_units = [u for u in units if u.is_calendar]
+    email_units = [u for u in units if "email" in u.source_kinds or u.org_domains]
+    people_days = len({u.day for u in units if u.people})
+    dwell_hours = sum(u.duration_seconds for u in units if u.place_key) / 3600
+    apps = _counter_top(units, "apps", 1)
+    app_share = 0.0
+    if apps:
+        app_share = sum(1 for u in units if apps[0] in u.apps) / max(1, len(units))
+    tokens = _counter_top(units, "tokens", 1)
+    token_share = (
+        sum(1 for u in units if tokens and tokens[0] in u.tokens) / max(1, len(units))
+    )
+    return {
+        "schedule": day_factor * (0.45 + 0.55 * regularity),
+        "place_dwell": min(1.0, dwell_hours / 60 + days / 25) if dwell_hours else 0.0,
+        "calendar": (1 - math.exp(-_distinct_days(calendar_units) / 5))
+        if calendar_units else 0.0,
+        "email_domain": (1 - math.exp(-_distinct_days(email_units) / 5))
+        if (email_units and (anchor_domain or any(u.org_domains for u in units)))
+        else 0.0,
+        "people": (1 - math.exp(-people_days / 6)) if people_days >= 2 else 0.0,
+        "app_domain": app_share * day_factor,
+        "lexical": token_share * day_factor,
+        "claims": 0.0,
+    }
+
+
+def _seed(units: list[UnitFeatures], *anchors: str) -> set[str]:
+    seed = set(anchors)
+    pattern = pattern_for(units)
+    if pattern["place_key"]:
+        seed.add(f"place:{pattern['place_key']}")
+    for domain in pattern["org_domains"][:2]:
+        seed.add(f"domain:{domain}")
+    for token in pattern["top_tokens"][:3]:
+        seed.add(f"token:{token}")
+    for person in pattern["top_people"][:2]:
+        seed.add(f"person:{person}")
+    return seed
+
+
+def _place_label(place_key: str) -> str:
+    if place_key.startswith("place:"):
+        return place_key[6:].title()
+    return f"Place {place_key[4:]}"
+
+
+def _org_label(domain: str) -> str:
+    parts = [p for p in domain.split(".") if p not in {"www", "mail", "email"}]
+    stem = parts[0] if parts else domain
+    return stem.replace("-", " ").replace("_", " ").title()
+
+
+# --------------------------------------------------------------------------
+# Detectors (pure functions over units; noise belongs nowhere)
+# --------------------------------------------------------------------------
+
+
+def detect_places(units: list[UnitFeatures]) -> list[Candidate]:
+    groups: dict[str, list[UnitFeatures]] = defaultdict(list)
+    for unit in units:
+        if unit.place_key:
+            groups[unit.place_key].append(unit)
+    # Merge adjacent geo cells whose centroids are <200 m apart.
+    geo_keys = [k for k in groups if k.startswith("geo:")]
+    merged_into: dict[str, str] = {}
+    for i, key_a in enumerate(geo_keys):
+        if key_a in merged_into:
+            continue
+        points_a = [p for u in groups[key_a] for p in u.geo_points]
+        if not points_a:
+            continue
+        lat_a = sum(p[0] for p in points_a) / len(points_a)
+        lon_a = sum(p[1] for p in points_a) / len(points_a)
+        for key_b in geo_keys[i + 1:]:
+            if key_b in merged_into:
+                continue
+            points_b = [p for u in groups[key_b] for p in u.geo_points]
+            if not points_b:
+                continue
+            lat_b = sum(p[0] for p in points_b) / len(points_b)
+            lon_b = sum(p[1] for p in points_b) / len(points_b)
+            dist_m = math.hypot((lat_a - lat_b) * 111_000, (lon_a - lon_b) * 85_000)
+            if dist_m < 200:
+                groups[key_a].extend(groups[key_b])
+                merged_into[key_b] = key_a
+    for key in merged_into:
+        del groups[key]
+
+    # Home = highest overnight dwell. Inferred, used as a feature, never
+    # proposed as a discovery ("you live somewhere" is not insight).
+    overnight: Counter = Counter()
+    for key, group in groups.items():
+        for unit in group:
+            if unit.start.hour >= 22 or unit.start.hour < 5:
+                overnight[key] += unit.duration_seconds
+    home_key = overnight.most_common(1)[0][0] if overnight else None
+    if home_key and _distinct_days(groups[home_key]) < 3:
+        home_key = None
+
+    candidates = []
+    for key, group in groups.items():
+        dwell_h = sum(u.duration_seconds for u in group) / 3600
+        if _distinct_days(group) < 3 and not (len(group) >= 3 and dwell_h >= 2):
+            continue
+        is_home = key == home_key
+        candidates.append(Candidate(
+            detector="place",
+            kind="household" if is_home else "place",
+            label="Home" if is_home else _place_label(key),
+            label_confidence=0.9 if key.startswith("place:") or is_home else 0.4,
+            units=group,
+            seed_features={f"place:{key}", "detector:place"},
+            group_strengths=_group_strengths(group),
+            pattern_extra={"is_home": is_home, "place_key": key, "visits": len(group)},
+            # Narrow auto-ratify: places with >=10 visits, and home. Never
+            # employment/education/relationship labels.
+            auto_ratify=is_home or len(group) >= 10,
+        ))
+    return candidates
+
+
+def _unit_similarity(a: UnitFeatures, b: UnitFeatures) -> float:
+    hour_diff = abs(a.start.hour - b.start.hour)
+    hour_diff = min(hour_diff, 24 - hour_diff)
+    if a.start.weekday() == b.start.weekday() and hour_diff <= 2:
+        time_sim = 1.0
+    elif a.start.weekday() == b.start.weekday() and hour_diff <= 4:
+        time_sim = 0.5
+    elif hour_diff <= 1:
+        # Rotating shifts: same start hour, different weekday still matches;
+        # place+token carry the rest. Dow must not kill a nurse.
+        time_sim = 0.6
+    elif a.place_key and a.place_key == b.place_key and hour_diff <= 13:
+        time_sim = 0.35
+    else:
+        time_sim = 0.0
+    if a.place_key and b.place_key:
+        place_sim = 1.0 if a.place_key == b.place_key else 0.0
+    else:
+        place_sim = 0.5
+    feats_a = set(a.tokens) | {x.casefold() for x in a.apps} | set(a.domains) | a.people
+    feats_b = set(b.tokens) | {x.casefold() for x in b.apps} | set(b.domains) | b.people
+    token_sim = (
+        len(feats_a & feats_b) / math.sqrt(len(feats_a) * len(feats_b))
+        if feats_a and feats_b else 0.0
+    )
+    return 0.35 * time_sim + 0.30 * place_sim + 0.35 * token_sim
+
+
+def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
+    pool = [u for u in units if u.duration_seconds >= 900]
+    clusters: list[list[UnitFeatures]] = []
+    for unit in pool:
+        best, best_sim = None, 0.0
+        for cluster in clusters:
+            sim = sum(_unit_similarity(unit, member) for member in cluster[:6]) / min(
+                len(cluster), 6
+            )
+            if sim > best_sim:
+                best, best_sim = cluster, sim
+        if best is not None and best_sim >= 0.55:
+            best.append(unit)
+        else:
+            clusters.append([unit])
+    candidates = []
+    for cluster in clusters:
+        if len(cluster) < 4 or _distinct_days(cluster) < 3:
+            continue
+        pattern = pattern_for(cluster)
+        top_token = next(
+            (t for t in pattern["top_tokens"] if t not in GENERIC_TOKENS), None
+        )
+        label = _descriptive(pattern)
+        if top_token:
+            label = f"{label} · {top_token}"
+        candidates.append(Candidate(
+            detector="routine",
+            kind="routine",
+            label=label,
+            label_confidence=0.55,
+            units=cluster,
+            seed_features=_seed(cluster, "detector:routine"),
+            group_strengths=_group_strengths(cluster),
+        ))
+    return candidates
+
+
+def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
+    token_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+    path_token_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+    for unit in units:
+        for token in unit.tokens:
+            if token not in GENERIC_TOKENS and len(token) >= 4:
+                token_units[token].append(unit)
+        for token in unit.path_tokens:
+            if token not in GENERIC_TOKENS and len(token) >= 4:
+                path_token_units[token].append(unit)
+    scored = []
+    for token, group in token_units.items():
+        days = _distinct_days(group)
+        if len(group) < 4 or days < 3:
+            continue
+        if len(group) > 0.6 * max(1, len(units)):
+            continue  # glue token, not a project
+        scored.append((days, len(group), token, group))
+    scored.sort(reverse=True)
+    candidates = []
+    used: list[set[uuid.UUID]] = []
+    for _days, _count, token, group in scored[:24]:
+        ids = {u.target_id for u in group}
+        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.85 for prior in used):
+            continue
+        used.append(ids)
+        candidates.append(Candidate(
+            detector="project",
+            kind="project",
+            label=token.replace("-", " ").replace("_", " ").title(),
+            label_confidence=0.8 if token in path_token_units else 0.6,
+            units=group,
+            seed_features=_seed(group, "detector:project", f"project-token:{token}"),
+            group_strengths=_group_strengths(group),
+            pattern_extra={"anchor_token": token},
+        ))
+        if len(candidates) >= 8:
+            break
+    return candidates
+
+
+def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
+    person_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+    for unit in units:
+        for person in unit.people:
+            person_units[person].append(unit)
+    scored = []
+    for person, group in person_units.items():
+        days = _distinct_days(group)
+        source_kinds = {kind for u in group for kind in u.source_kinds}
+        # Attendee-list noise (every classmate, every day) is not a person
+        # structure: require cross-source presence or real volume.
+        if days < 4 or len(group) < 4:
+            continue
+        if len(source_kinds) < 2 and len(group) < 10:
+            continue
+        scored.append((days, len(group), person, group))
+    scored.sort(reverse=True)
+    candidates = []
+    for _days, _count, person, group in scored[:8]:
+        label = person.split("@")[0].replace(".", " ").replace("_", " ").title()
+        candidates.append(Candidate(
+            detector="person",
+            kind="person",
+            label=label,
+            label_confidence=0.7,
+            units=group,
+            seed_features=_seed(group, "detector:person", f"person:{person}"),
+            group_strengths=_group_strengths(group),
+            pattern_extra={"person": person},
+        ))
+    # Circles: >=3 people co-occurring >=4 times on >=3 days.
+    set_units: dict[frozenset, list[UnitFeatures]] = defaultdict(list)
+    for unit in units:
+        if 3 <= len(unit.people) <= 8:
+            set_units[frozenset(unit.people)].append(unit)
+    circles = [
+        (len(group), people, group)
+        for people, group in set_units.items()
+        if len(group) >= 4 and _distinct_days(group) >= 3
+    ]
+    circles.sort(key=lambda item: -item[0])
+    for _count, people, group in circles[:4]:
+        names = sorted(p.split("@")[0] for p in people)
+        candidates.append(Candidate(
+            detector="person_circle",
+            kind="person_circle",
+            label="Circle: " + ", ".join(names[:4]),
+            label_confidence=0.5,
+            units=group,
+            seed_features=_seed(group, "detector:person_circle",
+                                *[f"person:{p}" for p in sorted(people)]),
+            group_strengths=_group_strengths(group),
+            pattern_extra={"people": sorted(people)},
+        ))
+    return candidates
+
+
+def _kind_distribution(
+    units: list[UnitFeatures],
+    *,
+    anchor_domain: str | None,
+    place_key: str | None,
+    is_home_place: bool,
+    org_anchor_count: int,
+) -> dict[str, float]:
+    """Job / school / client / recurring-context distribution for one anchor.
+
+    The system does not need to know what a job is in general; it notices a
+    recurring anchored context and asks the one question data cannot settle.
+    Runner-up kinds ship as one-tap corrections.
+    """
+    pattern = pattern_for(units)
+    titles = " ".join(t for u in units for t in u.titles)
+    domains = set(pattern["top_domains"]) | set(pattern["org_domains"])
+    apps = {a.casefold() for a in pattern["top_apps"]}
+    tokens = set(pattern["top_tokens"])
+    people = {p for u in units for p in u.people}
+    logits = {"employment": 0.0, "education": -0.5, "client": -0.8,
+              "recurring_context": -1.5}
+
+    education = 0.0
+    if any(hint in domain for domain in domains for hint in LMS_DOMAIN_HINTS):
+        education += 2.2
+    if anchor_domain and any(hint in anchor_domain for hint in EDUCATION_DOMAIN_HINTS):
+        education += 2.0
+    if COURSE_CODE_RE.search(titles):
+        education += 1.5
+    if re.search(r"\b(class|lecture|seminar|tutorial|lab|homeroom)\b", titles, re.I):
+        education += 1.2
+    if len(people) >= 8:
+        education += 0.8
+    if pattern["weekday_fraction"] >= 0.8 and 6 <= pattern["median_start_hour"] <= 10:
+        education += 0.5
+    logits["education"] += education
+
+    employment = 0.0
+    if pattern["weekday_fraction"] >= 0.7 and pattern["days_per_week"] >= 3:
+        employment += 1.2
+    if pattern["median_duration_hours"] >= 6:
+        employment += 1.2
+    elif pattern["median_duration_hours"] >= 4:
+        employment += 0.6
+    if anchor_domain:
+        employment += 0.8
+    if any(hint in app for app in apps for hint in WORK_APP_HINTS):
+        employment += 0.6  # weak prior, capped by construction
+    if re.search(r"\b(standup|stand-up|sprint|shift|handover|huddle|retro)\b",
+                 titles, re.I):
+        employment += 1.0
+    if place_key and not is_home_place and pattern["days_per_week"] >= 3:
+        employment += 0.7
+    logits["employment"] += employment
+
+    client = 0.0
+    if pattern["days_per_week"] < 3:
+        client += 1.2
+    if is_home_place or place_key is None:
+        client += 1.0
+    if org_anchor_count >= 2:
+        client += 0.8
+    if pattern["median_duration_hours"] < 5:
+        client += 0.5
+    if tokens & {"invoice", "invoices", "billing", "contract", "proposal", "quote"}:
+        client += 1.0
+    if anchor_domain and len(people) <= 6:
+        client += 0.4
+    logits["client"] += client
+
+    # Strong education/client evidence is evidence *against* employment:
+    # this is what stops the engine inventing a job for a student/freelancer.
+    if education >= 2.0:
+        logits["employment"] -= 1.8
+    if client >= 2.5 and org_anchor_count >= 2:
+        logits["employment"] -= 1.2
+    if anchor_domain is None and pattern["days_per_week"] < 2:
+        logits["recurring_context"] += 1.5
+        logits["employment"] -= 1.0
+
+    peak = max(logits.values())
+    weights = {k: math.exp(v - peak) for k, v in logits.items()}
+    total = sum(weights.values())
+    return {k: round(v / total, 4) for k, v in sorted(
+        weights.items(), key=lambda item: -item[1])}
+
+
+def detect_org_roles(
+    units: list[UnitFeatures], places: list[Candidate]
+) -> list[Candidate]:
+    home_key = next(
+        (c.pattern_extra.get("place_key") for c in places
+         if c.pattern_extra.get("is_home")),
+        None,
+    )
+    domain_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+    for unit in units:
+        for domain in unit.org_domains:
+            domain_units[domain].append(unit)
+    domain_anchors = {
+        domain: group for domain, group in domain_units.items()
+        if _distinct_days(group) >= 3
+    }
+    # Place anchors only with a real schedule: a Tuesday bridge club
+    # (1 day/week, 2 h, no org domain) must not become a job.
+    place_anchors: dict[str, list[UnitFeatures]] = {}
+    for place in places:
+        if place.pattern_extra.get("is_home"):
+            continue
+        pattern = pattern_for(place.units)
+        if (
+            pattern["distinct_days"] >= 6
+            and pattern["days_per_week"] >= 2.5
+            and pattern["median_duration_hours"] >= 3
+        ):
+            place_anchors[place.pattern_extra["place_key"]] = place.units
+
+    anchors: list[tuple[str | None, str | None, list[UnitFeatures]]] = []
+    claimed_places: set[str] = set()
+    for domain, group in sorted(domain_anchors.items()):
+        pattern = pattern_for(group)
+        place_key = pattern["place_key"]
+        if place_key and place_key == home_key:
+            place_key = None  # home dwell must not glue every client together
+        support = list(group)
+        if place_key:
+            claimed_places.add(place_key)
+            support_ids = {u.target_id for u in support}
+            # App-use dwell at the anchored place belongs to the structure
+            # even when that unit carries no org domain of its own.
+            support += [
+                u for u in units
+                if u.place_key == place_key and u.target_id not in support_ids
+            ]
+        else:
+            domain_people = {p for u in group for p in u.people if domain in p}
+            support_ids = {u.target_id for u in support}
+            support += [
+                u for u in units
+                if u.target_id not in support_ids and u.people & domain_people
+            ]
+        anchors.append((domain, place_key, support))
+    for place_key, group in sorted(place_anchors.items()):
+        if place_key in claimed_places:
+            continue
+        anchors.append((None, place_key, list(group)))
+
+    candidates = []
+    for domain, place_key, support in anchors:
+        if _distinct_days(support) < 3:
+            continue
+        distribution = _kind_distribution(
+            support,
+            anchor_domain=domain,
+            place_key=place_key,
+            is_home_place=bool(place_key and place_key == home_key),
+            org_anchor_count=len(domain_anchors),
+        )
+        kind = next(iter(distribution))
+        if place_key and place_key.startswith("place:"):
+            label = _place_label(place_key)
+        elif domain:
+            label = _org_label(domain)
+        else:
+            label = _place_label(place_key or "place:unknown")
+        runner_up = list(distribution)[1] if len(distribution) > 1 else None
+        candidates.append(Candidate(
+            detector="org_role",
+            kind=kind,
+            label=label,
+            label_confidence=distribution[kind],
+            units=support,
+            seed_features=_seed(
+                support, "detector:org_role",
+                f"anchor:{domain or place_key}",
+            ),
+            group_strengths=_group_strengths(support, anchor_domain=domain),
+            pattern_extra={
+                "anchor_domain": domain,
+                "place_key": place_key,
+                "kind_distribution": distribution,
+                "runner_up_kind": runner_up,
+            },
+        ))
+    return candidates
+
+
+def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
+    places = detect_places(units)
+    org_roles = detect_org_roles(units, places)
+    projects = detect_projects(units)
+    routines = detect_routines(units)
+    people = detect_people(units)
+    # A routine that is >=85% the same units as a project/org-role is that
+    # structure wearing a second hat: proposing both wastes the Inbox cap
+    # and margin-caps its own memberships into ambiguity. The org-role
+    # pattern still carries the shift/schedule descriptively.
+    project_id_sets = [
+        {u.target_id for u in c.units} for c in projects + org_roles
+    ]
+    kept_routines = []
+    for routine in routines:
+        ids = {u.target_id for u in routine.units}
+        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.85
+               for prior in project_id_sets):
+            continue
+        kept_routines.append(routine)
+    return places + org_roles + projects + kept_routines + people
+
+
+# --------------------------------------------------------------------------
+# Membership scoring
+# --------------------------------------------------------------------------
+
+COMPETING_KINDS = {"employment", "education", "client", "routine",
+                   "recurring_context", "course"}
+
+
+def score_membership(
+    unit: UnitFeatures,
+    pattern: dict,
+    kind: str,
+    *,
+    excluded_features: set[str] | None = None,
+) -> tuple[float, dict]:
+    """Soft membership p(unit in structure) with per-signal components.
+
+    Signals renormalize over those present, so a WFH freelancer (no place
+    signal) and an office worker (no people signal) both score honestly.
+    """
+    excluded = {f.casefold() for f in (excluded_features or set())}
+    if kind in {"place", "household"}:
+        match = bool(pattern.get("place_key")) and unit.place_key == pattern["place_key"]
+        return (0.95 if match else 0.0), {"place": 1.0 if match else 0.0}
+    if kind == "person":
+        match = pattern.get("person") in unit.people
+        return (0.9 if match else 0.0), {"people": 1.0 if match else 0.0}
+    if kind == "person_circle":
+        people = set(pattern.get("people") or [])
+        match = len(people & unit.people) / max(1, len(people))
+        return round(0.9 * match, 4), {"people": round(match, 4)}
+
+    signals: dict[str, tuple[float, float]] = {}  # name -> (weight, match)
+    place_key = pattern.get("place_key")
+    if place_key and unit.place_key:
+        signals["place"] = (0.40, 1.0 if unit.place_key == place_key else 0.0)
+    org_domains = set(pattern.get("org_domains") or [])
+    if pattern.get("anchor_domain"):
+        org_domains.add(pattern["anchor_domain"])
+    if org_domains and unit.org_domains:
+        signals["anchor"] = (
+            0.40, 1.0 if org_domains & unit.org_domains else 0.0)
+    # Time pattern: overlap with the hours/days the structure usually occupies.
+    dow = pattern.get("dow_histogram") or {}
+    hours = pattern.get("hour_histogram") or {}
+    session_count = max(1, int(pattern.get("session_count") or 1))
+    dow_floor = max(2, 0.2 * session_count)
+    hour_floor = max(2, 0.2 * session_count)
+    active_dows = {int(k) for k, v in dow.items() if v >= dow_floor} or {
+        int(k) for k, v in dow.items() if v}
+    active_hours = {int(k) for k, v in hours.items() if v >= hour_floor} or {
+        int(k) for k, v in hours.items() if v}
+    if active_dows and active_hours:
+        unit_hours = {
+            h % 24 for h in range(unit.start.hour, unit.start.hour + 16)
+            if unit.start + timedelta(hours=h - unit.start.hour) < unit.end
+        } or {unit.start.hour}
+        hour_match = len(unit_hours & active_hours) / max(1, len(unit_hours))
+        dow_match = 1.0 if unit.start.weekday() in active_dows else 0.0
+        signals["time"] = (0.25, round(0.5 * dow_match + 0.5 * hour_match, 4))
+    pattern_feats = {
+        *(t.casefold() for t in pattern.get("top_tokens") or []),
+        *(a.casefold() for a in pattern.get("top_apps") or []),
+        *(d.casefold() for d in pattern.get("top_domains") or []),
+    } - excluded
+    if pattern.get("anchor_token"):
+        pattern_feats.add(pattern["anchor_token"].casefold())
+    unit_feats = (
+        set(unit.tokens) | {a.casefold() for a in unit.apps} | set(unit.domains)
+    ) - excluded
+    if pattern_feats and unit_feats:
+        signals["lexical"] = (
+            0.25, len(pattern_feats & unit_feats) / max(1, min(len(pattern_feats), 8)))
+    top_people = set(pattern.get("top_people") or [])
+    if top_people and unit.people:
+        signals["people"] = (
+            0.10, len(top_people & unit.people) / max(1, min(len(top_people), 4)))
+    if not signals:
+        return 0.0, {}
+    total_weight = sum(w for w, _ in signals.values())
+    p = sum(w * m for w, m in signals.values()) / total_weight
+    if kind == "project" and pattern.get("anchor_token") in unit.tokens:
+        p = max(p, 0.78)
+    components = {name: round(match, 4) for name, (_w, match) in signals.items()}
+    return round(max(0.0, min(1.0, p)), 4), components
+
+
+def band_for(p: float) -> str:
+    if p >= 0.80:
+        return "certain"
+    if p >= 0.35:
+        return "ambiguous"
+    return "excluded"
+
+
+# --------------------------------------------------------------------------
+# Constraints: corrections stick
+# --------------------------------------------------------------------------
+
+
+def _feature_weight(feature: str) -> float:
+    return 3.0 if feature.startswith(("anchor:", "place:", "person:", "project-token:")) else 1.0
+
+
+def seed_similarity(a: set[str], b: set[str]) -> float:
+    """Weighted Jaccard over seed features; anchors/places dominate."""
+    if not a or not b:
+        return 0.0
+    union = sum(_feature_weight(f) for f in a | b)
+    inter = sum(_feature_weight(f) for f in a & b)
+    return inter / union if union else 0.0
+
+
+async def _active_constraints(
+    session: AsyncSession, owner_user_id: uuid.UUID
+) -> list[UserConstraint]:
+    return list((
+        await session.execute(
+            select(UserConstraint).where(
+                UserConstraint.owner_user_id == owner_user_id,
+                col(UserConstraint.active).is_(True),
+            )
+        )
+    ).scalars().all())
+
+
+def _suppression_for(
+    candidate: Candidate, constraints: list[UserConstraint]
+) -> UserConstraint | None:
+    for constraint in constraints:
+        if constraint.constraint_type not in {
+            "not_a_structure", "never_propose_pattern", "merge", "split",
+        }:
+            continue
+        seed = set((constraint.payload or {}).get("seed_features") or [])
+        if seed and seed_similarity(candidate.seed_features, seed) >= 0.8:
+            return constraint
+    return None
+
+
+def _material_new_evidence(
+    candidate: Candidate, constraint: UserConstraint, source_kinds: set[str]
+) -> bool:
+    payload = constraint.payload or {}
+    prior_sources = set(payload.get("source_kinds") or [])
+    if source_kinds - prior_sources:
+        return True
+    prior_days = int(payload.get("evidence_day_count") or 0)
+    return _distinct_days(candidate.units) >= max(prior_days + 1, prior_days * 1.5)
+
+
+async def _write_constraint(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    constraint_type: str,
+    structure: InferredStructure | None = None,
+    target_type: str | None = None,
+    target_id: uuid.UUID | None = None,
+    payload: dict | None = None,
+    fingerprint: str = "",
+    review_item_id: uuid.UUID | None = None,
+) -> UserConstraint:
+    constraint = UserConstraint(
+        owner_user_id=owner_user_id,
+        constraint_type=constraint_type,
+        structure_id=structure.id if structure else None,
+        target_type=target_type,
+        target_id=target_id,
+        payload=payload or {},
+        fingerprint=fingerprint,
+        source_review_item_id=review_item_id,
+        active=True,
+    )
+    session.add(constraint)
+    await session.flush()
+    return constraint
+
+
+async def _mark_dirty(
+    session: AsyncSession, owner_user_id: uuid.UUID, reason: str,
+    structure: InferredStructure,
+) -> None:
+    from app.services.dirty_scopes import mark_dirty_scope
+
+    await mark_dirty_scope(
+        session,
+        owner_user_id=owner_user_id,
+        reason=reason,
+        source_refs=[{"type": "inferred_structure", "id": str(structure.id)}],
+        materiality=1.0,
+    )
+
+
+# --------------------------------------------------------------------------
+# Claims integration: one truth layer, brief reads claims not a side profile
+# --------------------------------------------------------------------------
+
+
+async def _ensure_self_entity(
+    session: AsyncSession, owner_user_id: uuid.UUID
+) -> Entity:
+    entity = (
+        await session.execute(
+            select(Entity).where(
+                Entity.owner_user_id == owner_user_id,
+                Entity.entity_type == "person",
+                Entity.canonical_key == "self",
+                col(Entity.is_superseded).is_(False),
+            )
+        )
+    ).scalars().first()
+    if entity is None:
+        entity = Entity(
+            owner_user_id=owner_user_id, entity_type="person", name="self",
+            canonical_key="self", data={"source": "inference"},
+        )
+        session.add(entity)
+        await session.flush()
+    return entity
+
+
+async def _upsert_structure_claim(
+    session: AsyncSession, structure: InferredStructure,
+    support_event_ids: list[uuid.UUID],
+) -> MemoryClaim:
+    derivation_key = f"inference:structure:{structure.derivation_key}"
+    claim = (
+        await session.execute(
+            select(MemoryClaim).where(
+                MemoryClaim.owner_user_id == structure.owner_user_id,
+                MemoryClaim.derivation_key == derivation_key,
+            )
+        )
+    ).scalars().first()
+    self_entity = await _ensure_self_entity(session, structure.owner_user_id)
+    if claim is None:
+        claim = MemoryClaim(
+            owner_user_id=structure.owner_user_id,
+            kind="relation",
+            subject_entity_id=self_entity.id,
+            predicate=KIND_PREDICATES.get(structure.kind, "participates_in"),
+            object_entity_id=structure.entity_id,
+            value={"label": structure.label, "kind": structure.kind,
+                   "structure_id": str(structure.id)},
+            polarity="positive",
+            modality="inferred",
+            valid_from=structure.valid_from,
+            valid_until=structure.valid_until,
+            interpretation_confidence=structure.label_confidence,
+            evidence_authority=structure.existence_confidence,
+            authority_class="model_inference",
+            conclusion_confidence=structure.existence_confidence,
+            reconciliation_status="review",
+            extractor="inference",
+            extraction_version=DETECTOR_VERSION,
+            ontology_version="2",
+            derivation_key=derivation_key,
+            data={"structure_id": str(structure.id)},
+        )
+        session.add(claim)
+        await session.flush()
+    else:
+        claim.predicate = KIND_PREDICATES.get(structure.kind, "participates_in")
+        claim.object_entity_id = structure.entity_id or claim.object_entity_id
+        claim.value = {"label": structure.label, "kind": structure.kind,
+                       "structure_id": str(structure.id)}
+        claim.valid_from = structure.valid_from
+        claim.valid_until = structure.valid_until
+        claim.conclusion_confidence = structure.existence_confidence
+        session.add(claim)
+        await session.flush()
+    existing = {
+        row.event_id
+        for row in (
+            await session.execute(
+                select(ClaimEvidence).where(ClaimEvidence.claim_id == claim.id)
+            )
+        ).scalars().all()
+    }
+    for event_id in support_event_ids[:20]:
+        if event_id not in existing:
+            session.add(ClaimEvidence(
+                claim_id=claim.id, event_id=event_id, role="direct"))
+    await session.flush()
+    structure.claim_id = claim.id
+    return claim
+
+
+# --------------------------------------------------------------------------
+# Proposal surfacing: Inbox cap 3, ranked, silence is not ratification
+# --------------------------------------------------------------------------
+
+
+def _proposal_title(structure: InferredStructure) -> str:
+    descriptive = _descriptive(structure.pattern or {})
+    kind_text = {
+        "employment": "a job", "education": "school", "client": "a client",
+        "project": "a project", "routine": "a routine", "place": "a place",
+        "person": "a person", "person_circle": "a circle of people",
+        "course": "a course", "household": "home",
+    }.get(structure.kind, "a recurring part of your life")
+    return f"{descriptive} — looks like {kind_text}: {structure.label}"
+
+
+def _evidence_summary(structure: InferredStructure) -> str:
+    pattern = structure.pattern or {}
+    sources = ", ".join(structure.source_kinds) or "one source"
+    band = confidence_band(structure.existence_confidence)
+    summary = (
+        f"{band}: based on {structure.evidence_day_count} days · "
+        f"{pattern.get('session_count', 0)} sessions · sources: {sources}"
+    )
+    distribution = pattern.get("kind_distribution") or {}
+    if len(distribution) > 1:
+        runner = list(distribution)[1]
+        summary += f" · could also be {runner.replace('_', ' ')}"
+    if pattern.get("previously_rejected"):
+        summary += " · you said no before; new evidence since"
+    return summary
+
+
+async def surface_proposals(
+    session: AsyncSession, owner_user_id: uuid.UUID
+) -> int:
+    """Create Inbox cards for the top proposed structures, cap 3 pending."""
+    from app.services.inbox import upsert_review_item
+
+    pending = list((
+        await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "inferred_structure",
+                ReviewItem.status == "pending",
+            )
+        )
+    ).scalars().all())
+    proposed = list((
+        await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == owner_user_id,
+                InferredStructure.state == "proposed",
+            )
+        )
+    ).scalars().all())
+    proposed_ids = {s.id for s in proposed}
+    live_pending = []
+    for item in pending:
+        if item.source_id in proposed_ids:
+            live_pending.append(item)
+        else:
+            item.status = "dismissed"
+            item.decided_at = _now()
+            item.updated_at = _now()
+            session.add(item)
+    await session.flush()
+    slots = INBOX_PROPOSAL_CAP - len(live_pending)
+    if slots <= 0:
+        return len(live_pending)
+    already = {item.source_id for item in live_pending}
+    now = _now()
+
+    def rank(structure: InferredStructure) -> float:
+        consequence = 2.0 if structure.kind in CONSEQUENTIAL_KINDS else 1.0
+        return consequence * structure.existence_confidence
+
+    waiting = [
+        s for s in proposed
+        if s.id not in already
+        and int((s.pattern or {}).get("defer_count") or 0) < 2
+        and not (
+            (s.pattern or {}).get("snooze_until")
+            and str(s.pattern["snooze_until"]) > now.isoformat()
+        )
+    ]
+    waiting.sort(key=rank, reverse=True)
+    for structure in waiting[:slots]:
+        runner_up = (structure.pattern or {}).get("runner_up_kind")
+        choices = [
+            {"id": "ratify", "label": "Right"},
+            {"id": "wrong_kind",
+             "label": f"It's {runner_up.replace('_', ' ')}" if runner_up else "Wrong kind"},
+            {"id": "rename", "label": "Rename"},
+            {"id": "not_real", "label": "Not a thing"},
+            {"id": "defer", "label": "Not now"},
+        ]
+        await upsert_review_item(
+            session,
+            user_id=owner_user_id,
+            kind="inferred_structure",
+            source_type="inferred_structure",
+            source_id=structure.id,
+            title=_proposal_title(structure),
+            summary=_evidence_summary(structure),
+            payload={
+                "structure_id": str(structure.id),
+                "kind": structure.kind,
+                "label": structure.label,
+                "band": confidence_band(structure.existence_confidence),
+                "evidence_summary": _evidence_summary(structure),
+                "kind_distribution": (structure.pattern or {}).get("kind_distribution"),
+                "runner_up_kind": runner_up,
+                "previously_rejected": bool(
+                    (structure.pattern or {}).get("previously_rejected")),
+            },
+            consequential=structure.kind in CONSEQUENTIAL_KINDS,
+            confidence=structure.existence_confidence,
+            priority="normal",
+            choices=choices,
+        )
+    await session.flush()
+    return len(live_pending) + min(slots, len(waiting))
+
+
+# --------------------------------------------------------------------------
+# Inference run
+# --------------------------------------------------------------------------
+
+
+async def run_inference(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    reference_time: datetime | None = None,
+) -> dict:
+    """One deterministic detector pass over the owner's events.
+
+    Idempotent by derivation_key. Corrections (constraints) are read before
+    scoring and obeyed during membership assignment. Reference time defaults
+    to the latest evidence time so backfill imports are deterministic and a
+    historical import does not instantly stale everything.
+    """
+    events = list((
+        await session.execute(
+            select(Event)
+            .where(
+                Event.owner_user_id == owner_user_id,
+                col(Event.is_superseded).is_(False),
+            )
+            .order_by(col(Event.start_time).asc())
+        )
+    ).scalars().all())
+    units = build_units(events)
+    reference = reference_time or (
+        max((u.end for u in units), default=None) or _now()
+    )
+    constraints = await _active_constraints(session, owner_user_id)
+    candidates = detect_all(units) if units else []
+
+    existing = {
+        s.derivation_key: s
+        for s in (
+            await session.execute(
+                select(InferredStructure).where(
+                    InferredStructure.owner_user_id == owner_user_id
+                )
+            )
+        ).scalars().all()
+    }
+    kind_overrides = {
+        c.structure_id: (c.payload or {}).get("to_kind")
+        for c in constraints
+        if c.constraint_type == "not_this_kind" and c.structure_id
+    }
+    rename_overrides = {
+        c.structure_id: (c.payload or {}).get("label")
+        for c in constraints
+        if c.constraint_type == "rename" and c.structure_id
+    }
+    ended_overrides = {
+        c.structure_id: (c.payload or {}).get("ended_on")
+        for c in constraints
+        if c.constraint_type == "ended_on" and c.structure_id
+    }
+    started_overrides = {
+        c.structure_id: (c.payload or {}).get("started_on")
+        for c in constraints
+        if c.constraint_type == "started_on" and c.structure_id
+    }
+
+    suppressed = 0
+    touched: list[tuple[InferredStructure, Candidate]] = []
+    for candidate in candidates:
+        source_kinds = {kind for u in candidate.units for kind in u.source_kinds}
+        structure = existing.get(candidate.derivation_key)
+        suppression = _suppression_for(candidate, constraints)
+        previously_rejected = False
+        if suppression is not None:
+            if suppression.constraint_type in {"merge", "split"}:
+                suppressed += 1
+                continue
+            if not _material_new_evidence(candidate, suppression, source_kinds):
+                suppressed += 1
+                if structure is not None and structure.state == "rejected":
+                    touched.append((structure, candidate))
+                continue
+            previously_rejected = True
+
+        pattern = pattern_for(candidate.units, {
+            **candidate.pattern_extra,
+            "seed_features": sorted(candidate.seed_features),
+            "descriptive": _descriptive(pattern_for(candidate.units)),
+        })
+        if previously_rejected:
+            pattern["previously_rejected"] = True
+        last_evidence = max(u.end for u in candidate.units)
+        stale_days = (reference - last_evidence).days
+        staleness = min(1.5, max(0, stale_days - STALE_DAYS) / 60.0)
+        existence, components = score_confidence(
+            candidate.kind,
+            candidate.group_strengths,
+            source_kind_count=len(source_kinds),
+            contradiction=candidate.contradiction,
+            staleness_penalty=staleness,
+        )
+        if structure is None:
+            structure = InferredStructure(
+                owner_user_id=owner_user_id,
+                kind=candidate.kind,
+                label=candidate.label,
+                derivation_key=candidate.derivation_key,
+                detector=candidate.detector,
+                detector_version=DETECTOR_VERSION,
+            )
+            session.add(structure)
+            await session.flush()
+            existing[candidate.derivation_key] = structure
+
+        # Preserve user-owned fields forever: label, kind, terminal states.
+        prior_pattern = structure.pattern or {}
+        for key in ("defer_count", "snooze_until"):
+            if key in prior_pattern:
+                pattern[key] = prior_pattern[key]
+        structure.pattern = pattern
+        structure.existence_confidence = existence
+        structure.confidence_components = components
+        structure.evidence_day_count = _distinct_days(candidate.units)
+        structure.source_kinds = sorted(source_kinds)
+        structure.last_evidence_at = last_evidence
+        structure.detector_version = DETECTOR_VERSION
+        if structure.label_source != "user" and structure.state not in {
+            "ratified", "ended",
+        }:
+            structure.label = rename_overrides.get(structure.id) or candidate.label
+            structure.label_confidence = candidate.label_confidence
+        if kind_overrides.get(structure.id):
+            structure.kind = kind_overrides[structure.id]
+        elif structure.state not in {"ratified", "ended", "rejected"}:
+            structure.kind = candidate.kind
+        started = started_overrides.get(structure.id)
+        structure.valid_from = (
+            datetime.fromisoformat(started) if started
+            else min(u.start for u in candidate.units)
+        )
+        ended = ended_overrides.get(structure.id)
+        if ended:
+            structure.valid_until = datetime.fromisoformat(ended)
+        elif structure.state in {"candidate", "proposed", "dormant"} and stale_days > STALE_DAYS:
+            structure.valid_until = last_evidence
+        elif structure.state not in {"ended"}:
+            structure.valid_until = None
+
+        if structure.state in {"ratified", "ended", "merged", "split"}:
+            if structure.state == "ratified" and stale_days > STALE_DAYS:
+                structure.state = "dormant"
+                pattern["dormant_since"] = last_evidence.isoformat()
+                structure.pattern = pattern
+        elif structure.state == "rejected":
+            if previously_rejected and existence >= PROPOSE_THRESHOLD:
+                structure.state = "proposed"
+        elif structure.state == "dormant" and stale_days <= STALE_DAYS:
+            structure.state = "proposed" if existence >= PROPOSE_THRESHOLD else "candidate"
+            structure.valid_until = None
+        elif candidate.auto_ratify:
+            structure.state = "ratified"
+            pattern["auto_ratified"] = True
+            structure.pattern = pattern
+        elif stale_days > STALE_DAYS and structure.state in {
+            "candidate", "proposed", "withdrawn",
+        }:
+            # Ended-likely history: kept, valid_until set, not proposed as
+            # present-tense. A new anchor forms its own candidate.
+            structure.state = "dormant"
+            pattern["ended_likely"] = True
+            structure.pattern = pattern
+        elif existence >= PROPOSE_THRESHOLD:
+            structure.state = "proposed"
+        elif existence < WITHDRAW_THRESHOLD:
+            structure.state = "withdrawn"
+        elif structure.state != "proposed":
+            structure.state = "candidate"
+        # Hysteresis: proposed stays proposed in [0.45, 0.65).
+        structure.updated_at = _now()
+        session.add(structure)
+        await session.flush()
+        touched.append((structure, candidate))
+
+        if structure.state in {"proposed", "ratified", "dormant"}:
+            support_event_ids = [
+                event_id for u in candidate.units for event_id in u.event_ids
+            ]
+            await _upsert_structure_claim(session, structure, support_event_ids)
+            session.add(structure)
+            await session.flush()
+        await _write_evidence(session, structure, candidate)
+
+    await _assign_memberships(session, owner_user_id, units, constraints)
+    pending_cards = await surface_proposals(session, owner_user_id)
+    await session.flush()
+    all_structures = list((
+        await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == owner_user_id
+            )
+        )
+    ).scalars().all())
+    by_state = Counter(s.state for s in all_structures)
+    by_kind = Counter(s.kind for s in all_structures)
+    return {
+        "units": len(units),
+        "candidates": len(candidates),
+        "suppressed_by_correction": suppressed,
+        "structures": len(all_structures),
+        "by_state": dict(by_state),
+        "by_kind": dict(by_kind),
+        "inbox_pending": pending_cards,
+        "reference_time": reference.isoformat(),
+        "detector_version": DETECTOR_VERSION,
+    }
+
+
+async def _write_evidence(
+    session: AsyncSession, structure: InferredStructure, candidate: Candidate
+) -> None:
+    existing = {
+        (row.target_type, row.target_id, row.role, row.signal_group): row
+        for row in (
+            await session.execute(
+                select(StructureEvidence).where(
+                    StructureEvidence.structure_id == structure.id
+                )
+            )
+        ).scalars().all()
+    }
+    # Per-source-per-day cap at scoring time: one counted row per day per
+    # signal group carries weight; the rest are kept for audit at weight 0.
+    counted_days: set[tuple[str, str]] = set()
+    group = {
+        "place": "place_dwell", "routine": "schedule", "project": "lexical",
+        "person": "people", "person_circle": "people", "org_role": "schedule",
+    }.get(candidate.detector, "schedule")
+    if candidate.pattern_extra.get("anchor_domain"):
+        group = "email_domain"
+    per_day_weight = round(
+        (structure.confidence_components.get(group, 0.0))
+        / max(1, structure.evidence_day_count),
+        4,
+    )
+    for unit in candidate.units:
+        day_key = (group, unit.day)
+        weight = 0.0 if day_key in counted_days else per_day_weight
+        counted_days.add(day_key)
+        key = (unit.target_type, unit.target_id, "support", group)
+        row = existing.get(key)
+        detail = {
+            "place_key": unit.place_key,
+            "apps": unit.top(unit.apps, 3),
+            "domains": unit.top(unit.domains, 3),
+            "titles": unit.titles[:2],
+            "source_kinds": sorted(unit.source_kinds),
+        }
+        if row is None:
+            row = StructureEvidence(
+                structure_id=structure.id,
+                target_type=unit.target_type,
+                target_id=unit.target_id,
+                role="support",
+                signal_group=group,
+                weight=weight,
+                detail=detail,
+                occurred_at=unit.start,
+            )
+        else:
+            row.weight = weight
+            row.detail = detail
+            row.occurred_at = unit.start
+        session.add(row)
+    await session.flush()
+
+
+async def _assign_memberships(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    units: list[UnitFeatures],
+    constraints: list[UserConstraint],
+) -> None:
+    structures = list((
+        await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == owner_user_id,
+                col(InferredStructure.state).in_(
+                    ("candidate", "proposed", "ratified", "dormant", "ended")
+                ),
+            )
+        )
+    ).scalars().all())
+    if not structures or not units:
+        return
+    pins: dict[tuple[uuid.UUID, uuid.UUID], float] = {}
+    feature_overrides: dict[uuid.UUID, set[str]] = defaultdict(set)
+    for constraint in constraints:
+        if constraint.constraint_type in {"pin_membership", "exclude_membership"} \
+                and constraint.structure_id and constraint.target_id:
+            pins[(constraint.structure_id, constraint.target_id)] = float(
+                (constraint.payload or {}).get(
+                    "p", 1.0 if constraint.constraint_type == "pin_membership" else 0.0
+                )
+            )
+        if constraint.constraint_type == "feature_override" and constraint.structure_id:
+            feature = str((constraint.payload or {}).get("feature") or "")
+            # "app=Slack" / "token=slack" / bare feature name.
+            feature_overrides[constraint.structure_id].add(
+                feature.split("=", 1)[-1].casefold()
+            )
+
+    # Score every unit against every structure pattern, then apply the
+    # margin rule among competing kinds: if the top two are within 0.15,
+    # both cap at ambiguous — never force a winner. Place/person/project
+    # legitimately co-occur with a job, so they do not compete.
+    scored: dict[tuple[uuid.UUID, uuid.UUID], tuple[float, dict, UnitFeatures]] = {}
+    per_unit: dict[uuid.UUID, list[tuple[float, InferredStructure]]] = defaultdict(list)
+    for structure in structures:
+        for unit in units:
+            p, components = score_membership(
+                unit, structure.pattern or {}, structure.kind,
+                excluded_features=feature_overrides.get(structure.id),
+            )
+            if structure.valid_until and unit.start > structure.valid_until \
+                    and structure.state == "ended":
+                p = 0.0
+            scored[(structure.id, unit.target_id)] = (p, components, unit)
+            if structure.kind in COMPETING_KINDS and p >= 0.35:
+                per_unit[unit.target_id].append((p, structure))
+    for target_id, entries in per_unit.items():
+        if len(entries) < 2:
+            continue
+        entries.sort(key=lambda item: -item[0])
+        if entries[0][0] - entries[1][0] < 0.15:
+            for _p, structure in entries[:2]:
+                key = (structure.id, target_id)
+                p, components, unit = scored[key]
+                scored[key] = (
+                    min(p, 0.79), {**components, "margin_capped": True}, unit)
+
+    existing = {
+        (row.structure_id, row.target_type, row.target_id): row
+        for row in (
+            await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.owner_user_id == owner_user_id
+                )
+            )
+        ).scalars().all()
+    }
+    for structure in structures:
+        for unit in units:
+            p, components, _unit = scored[(structure.id, unit.target_id)]
+            pin = pins.get((structure.id, unit.target_id))
+            origin = "inferred"
+            if pin is not None:
+                p = pin
+                origin = "user_pin" if pin >= 0.5 else "user_exclude"
+                components = {**components, "pinned": True}
+            key = (structure.id, unit.target_type, unit.target_id)
+            row = existing.get(key)
+            if p < 0.35 and pin is None:
+                if row is not None and row.origin == "inferred":
+                    await session.delete(row)
+                continue
+            derivation_key = (
+                f"inference:membership:{structure.derivation_key}:{unit.target_id}"
+            )
+            if row is None:
+                row = MembershipAssignment(
+                    owner_user_id=owner_user_id,
+                    structure_id=structure.id,
+                    target_type=unit.target_type,
+                    target_id=unit.target_id,
+                    start_time=unit.start,
+                    end_time=unit.end,
+                    p=p,
+                    band=band_for(p),
+                    origin=origin,
+                    method="inference",
+                    method_version=DETECTOR_VERSION,
+                    components=components,
+                    derivation_key=derivation_key,
+                )
+            else:
+                row.start_time = unit.start
+                row.end_time = unit.end
+                row.p = p
+                row.band = band_for(p)
+                row.origin = origin
+                row.components = {**components, "is_calendar": unit.is_calendar}
+                row.updated_at = _now()
+            if row.components.get("is_calendar") is None:
+                row.components = {**row.components, "is_calendar": unit.is_calendar}
+            session.add(row)
+    await session.flush()
+
+
+
+# --------------------------------------------------------------------------
+# Decisions: ratify / correct / reject / defer — corrections are constraints
+# --------------------------------------------------------------------------
+
+DECISION_ALIASES = {
+    "accept": "ratify", "ratify": "ratify", "confirm": "ratify",
+    "reject": "not_real", "not_real": "not_real",
+    "defer": "defer", "not_now": "defer", "dismiss": "defer",
+    "rename": "rename", "wrong_kind": "wrong_kind",
+    "merge": "merge", "split": "split", "end": "end", "ended": "end",
+}
+
+
+async def get_structure(
+    session: AsyncSession, owner_user_id: uuid.UUID, structure_id: uuid.UUID
+) -> InferredStructure | None:
+    structure = await session.get(InferredStructure, structure_id)
+    if structure is None or structure.owner_user_id != owner_user_id:
+        return None
+    return structure
+
+
+async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
+    """Project a ratified structure into Entity/Relation/LifeArea/ContextLink."""
+    structure.state = "ratified"
+    pattern = structure.pattern or {}
+    pattern.pop("previously_rejected", None)
+    structure.pattern = pattern
+    if structure.entity_id is None:
+        entity = Entity(
+            owner_user_id=structure.owner_user_id,
+            entity_type=KIND_ENTITY_TYPES.get(structure.kind, "concept"),
+            name=structure.label,
+            canonical_key=re.sub(r"[^a-z0-9]+", "-", structure.label.casefold()).strip("-"),
+            data={"source": "inferred_ratified", "structure_id": str(structure.id),
+                  "kind": structure.kind},
+            confidence=structure.existence_confidence,
+        )
+        session.add(entity)
+        await session.flush()
+        structure.entity_id = entity.id
+    else:
+        entity = await session.get(Entity, structure.entity_id)
+        if entity is not None and structure.label_source == "user":
+            entity.name = structure.label
+            session.add(entity)
+    if structure.life_area_id is None and structure.kind in LIFE_AREA_KINDS:
+        slug_base = re.sub(r"[^a-z0-9]+", "-", structure.label.casefold()).strip("-")
+        slug = f"{slug_base or 'structure'}-{str(structure.id)[:8]}"
+        area = LifeArea(
+            user_id=structure.owner_user_id,
+            slug=slug,
+            name=structure.label,
+            description=f"Inferred {structure.kind}, ratified by you.",
+            definition={"source": "inferred_ratified",
+                        "structure_id": str(structure.id), "kind": structure.kind},
+            is_active=True,
+        )
+        session.add(area)
+        await session.flush()
+        structure.life_area_id = area.id
+    session.add(structure)
+    await session.flush()
+
+    memberships = list((
+        await session.execute(
+            select(MembershipAssignment).where(
+                MembershipAssignment.structure_id == structure.id,
+                col(MembershipAssignment.band) != "excluded",
+            )
+        )
+    ).scalars().all())
+    if structure.life_area_id:
+        for membership in memberships:
+            existing_link = (
+                await session.execute(
+                    select(ContextLink).where(
+                        ContextLink.life_area_id == structure.life_area_id,
+                        ContextLink.target_type == membership.target_type,
+                        ContextLink.target_id == membership.target_id,
+                    )
+                )
+            ).scalars().first()
+            if existing_link is None:
+                session.add(ContextLink(
+                    life_area_id=structure.life_area_id,
+                    target_type=membership.target_type,
+                    target_id=membership.target_id,
+                    role="member",
+                    source="inferred_ratified",
+                    confidence=membership.p,
+                    data={"structure_id": str(structure.id)},
+                ))
+    claim = await _upsert_structure_claim(
+        session, structure,
+        [m.target_id for m in memberships if m.target_type == "event"],
+    )
+    claim.reconciliation_status = "accepted"
+    claim.object_entity_id = structure.entity_id
+    session.add(claim)
+    self_entity = await _ensure_self_entity(session, structure.owner_user_id)
+    predicate = KIND_PREDICATES.get(structure.kind, "participates_in")
+    relation = (
+        await session.execute(
+            select(Relation).where(
+                Relation.owner_user_id == structure.owner_user_id,
+                Relation.subject_id == self_entity.id,
+                Relation.predicate == predicate,
+                Relation.object_id == structure.entity_id,
+                col(Relation.is_superseded).is_(False),
+            )
+        )
+    ).scalars().first()
+    if relation is None:
+        relation = Relation(
+            owner_user_id=structure.owner_user_id,
+            subject_id=self_entity.id,
+            subject_type="entity",
+            predicate=predicate,
+            object_id=structure.entity_id,
+            object_type="entity",
+            occurred_from=structure.valid_from,
+            occurred_until=structure.valid_until,
+            confidence=structure.existence_confidence,
+            extractor="inference",
+            extraction_version=DETECTOR_VERSION,
+            data={"structure_id": str(structure.id)},
+        )
+        session.add(relation)
+        await session.flush()
+    else:
+        relation.occurred_from = structure.valid_from
+        relation.occurred_until = structure.valid_until
+        session.add(relation)
+        await session.flush()
+    existing_fact = (
+        await session.execute(
+            select(FactEvidence).where(
+                FactEvidence.target_type == "relation",
+                FactEvidence.target_id == relation.id,
+                FactEvidence.claim_id == claim.id,
+            )
+        )
+    ).scalars().first()
+    if existing_fact is None:
+        session.add(FactEvidence(
+            target_type="relation", target_id=relation.id, claim_id=claim.id,
+            role="support",
+        ))
+    # Ratifying after a prior rejection retires the suppression.
+    for constraint in await _active_constraints(session, structure.owner_user_id):
+        if constraint.structure_id == structure.id and constraint.constraint_type in {
+            "not_a_structure", "never_propose_pattern",
+        }:
+            constraint.active = False
+            session.add(constraint)
+    structure.updated_at = _now()
+    session.add(structure)
+    await session.flush()
+    await _mark_dirty(session, structure.owner_user_id, "structure_ratified", structure)
+
+
+async def decide_structure(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    structure_id: uuid.UUID,
+    decision: str,
+    value: dict | None = None,
+    review_item_id: uuid.UUID | None = None,
+) -> InferredStructure:
+    """Apply one ratification/correction. Writes the durable constraint first.
+
+    Does not resolve the ReviewItem itself: the Inbox wrapper / API endpoint
+    owns item status so the cap can refill after the slot frees.
+    """
+    value = value or {}
+    normalized = DECISION_ALIASES.get(decision)
+    if normalized is None:
+        raise ValueError(f"Unknown structure decision: {decision!r}")
+    structure = await get_structure(session, owner_user_id, structure_id)
+    if structure is None:
+        raise ValueError("Inferred structure not found")
+    pattern = dict(structure.pattern or {})
+    seed_features = pattern.get("seed_features") or []
+    fingerprint = hashlib.sha256(
+        "|".join(sorted(seed_features)).encode()).hexdigest()
+
+    if normalized == "ratify":
+        await _ratify(session, structure)
+    elif normalized == "not_real":
+        await _write_constraint(
+            session, owner_user_id=owner_user_id,
+            constraint_type="not_a_structure", structure=structure,
+            payload={
+                "seed_features": seed_features,
+                "source_kinds": structure.source_kinds,
+                "evidence_day_count": structure.evidence_day_count,
+                "kind": structure.kind, "label": structure.label,
+            },
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        structure.state = "rejected"
+        if structure.claim_id:
+            claim = await session.get(MemoryClaim, structure.claim_id)
+            if claim is not None:
+                claim.reconciliation_status = "rejected"
+                session.add(claim)
+                negative_key = f"{claim.derivation_key}:negative"
+                existing_negative = (
+                    await session.execute(
+                        select(MemoryClaim).where(
+                            MemoryClaim.owner_user_id == owner_user_id,
+                            MemoryClaim.derivation_key == negative_key,
+                        )
+                    )
+                ).scalars().first()
+                if existing_negative is None:
+                    session.add(MemoryClaim(
+                        owner_user_id=owner_user_id, kind="relation",
+                        subject_entity_id=claim.subject_entity_id,
+                        predicate=claim.predicate,
+                        object_entity_id=claim.object_entity_id,
+                        value=claim.value, polarity="negative",
+                        modality="asserted",
+                        authority_class="direct_user",
+                        conclusion_confidence=1.0,
+                        reconciliation_status="accepted",
+                        extractor="inference_correction",
+                        extraction_version=DETECTOR_VERSION,
+                        ontology_version="2",
+                        derivation_key=negative_key,
+                        data={"structure_id": str(structure.id)},
+                    ))
+        for membership in (
+            await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.structure_id == structure.id
+                )
+            )
+        ).scalars().all():
+            membership.band = "excluded"
+            membership.origin = "rule_from_correction"
+            membership.updated_at = _now()
+            session.add(membership)
+        if structure.life_area_id:
+            area = await session.get(LifeArea, structure.life_area_id)
+            if area is not None:
+                area.is_active = False
+                session.add(area)
+    elif normalized == "defer":
+        # Silence/deferral is not ratification. One defer snoozes 7 days;
+        # a second suppresses to list-only. State stays proposed.
+        defer_count = int(pattern.get("defer_count") or 0) + 1
+        pattern["defer_count"] = defer_count
+        pattern["snooze_until"] = (_now() + timedelta(days=7)).isoformat()
+        structure.pattern = pattern
+        await _write_constraint(
+            session, owner_user_id=owner_user_id, constraint_type="defer",
+            structure=structure,
+            payload={"defer_count": defer_count,
+                     "snooze_until": pattern["snooze_until"]},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+    elif normalized == "rename":
+        label = str(value.get("label") or "").strip()
+        if not label:
+            raise ValueError("rename requires value.label")
+        old_label = structure.label
+        await _write_constraint(
+            session, owner_user_id=owner_user_id, constraint_type="rename",
+            structure=structure,
+            payload={"label": label, "previous_label": old_label},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        structure.label = label
+        structure.label_source = "user"  # never overwritten by re-inference
+        structure.label_confidence = 1.0
+        if structure.entity_id:
+            alias_key = re.sub(r"[^a-z0-9]+", "-", old_label.casefold()).strip("-")
+            existing_alias = (
+                await session.execute(
+                    select(EntityAlias).where(
+                        EntityAlias.entity_id == structure.entity_id,
+                        EntityAlias.canonical_key == alias_key,
+                    )
+                )
+            ).scalars().first()
+            if existing_alias is None and alias_key:
+                session.add(EntityAlias(
+                    entity_id=structure.entity_id, alias=old_label,
+                    canonical_key=alias_key,
+                ))
+        if value.get("ratify", True):
+            await _ratify(session, structure)
+    elif normalized == "wrong_kind":
+        new_kind = str(value.get("kind") or pattern.get("runner_up_kind") or "").strip()
+        if not new_kind:
+            raise ValueError("wrong_kind requires value.kind")
+        await _write_constraint(
+            session, owner_user_id=owner_user_id,
+            constraint_type="not_this_kind", structure=structure,
+            payload={"from_kind": structure.kind, "to_kind": new_kind,
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        structure.kind = new_kind
+        distribution = pattern.get("kind_distribution") or {}
+        if distribution:
+            pattern["kind_distribution"] = {new_kind: 1.0}
+            structure.pattern = pattern
+        if value.get("label"):
+            structure.label = str(value["label"]).strip()
+            structure.label_source = "user"
+        structure.label_confidence = 1.0
+        await _ratify(session, structure)
+    elif normalized == "merge":
+        into_id = value.get("into_structure_id") or value.get("structure_id")
+        if not into_id:
+            raise ValueError("merge requires value.into_structure_id")
+        survivor = await get_structure(session, owner_user_id, uuid.UUID(str(into_id)))
+        if survivor is None or survivor.id == structure.id:
+            raise ValueError("Merge target not found")
+        await _write_constraint(
+            session, owner_user_id=owner_user_id, constraint_type="merge",
+            structure=structure,
+            payload={"into_structure_id": str(survivor.id),
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        survivor_memberships = {
+            (m.target_type, m.target_id): m
+            for m in (
+                await session.execute(
+                    select(MembershipAssignment).where(
+                        MembershipAssignment.structure_id == survivor.id
+                    )
+                )
+            ).scalars().all()
+        }
+        for membership in (
+            await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.structure_id == structure.id
+                )
+            )
+        ).scalars().all():
+            key = (membership.target_type, membership.target_id)
+            existing_membership = survivor_memberships.get(key)
+            if existing_membership is None:
+                session.add(MembershipAssignment(
+                    owner_user_id=owner_user_id, structure_id=survivor.id,
+                    target_type=membership.target_type,
+                    target_id=membership.target_id,
+                    start_time=membership.start_time, end_time=membership.end_time,
+                    p=membership.p, band=membership.band, origin=membership.origin,
+                    method="merge", method_version=DETECTOR_VERSION,
+                    components=membership.components,
+                    derivation_key=f"inference:merge:{survivor.id}:{membership.target_id}",
+                ))
+            elif membership.p > existing_membership.p:
+                existing_membership.p = membership.p
+                existing_membership.band = band_for(membership.p)
+                session.add(existing_membership)
+            membership.band = "excluded"
+            session.add(membership)
+        if structure.entity_id and survivor.entity_id \
+                and structure.entity_id != survivor.entity_id:
+            from app.services.kernel import merge_entities
+
+            await merge_entities(
+                session, survivor_id=survivor.entity_id,
+                merged_id=structure.entity_id,
+                decided_by_user_id=owner_user_id,
+                review_item_id=review_item_id,
+            )
+        structure.state = "merged"
+        structure.superseded_by = survivor.id
+    elif normalized == "split":
+        split_at_raw = value.get("split_at") or value.get("date")
+        if not split_at_raw:
+            raise ValueError("split requires value.split_at")
+        split_at = datetime.fromisoformat(str(split_at_raw).replace("Z", "+00:00"))
+        if split_at.tzinfo is not None:
+            split_at = split_at.astimezone(UTC).replace(tzinfo=None)
+        await _write_constraint(
+            session, owner_user_id=owner_user_id, constraint_type="split",
+            structure=structure,
+            payload={"split_at": split_at.isoformat(),
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        memberships = list((
+            await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.structure_id == structure.id,
+                    col(MembershipAssignment.band) != "excluded",
+                )
+            )
+        ).scalars().all())
+        halves = []
+        for suffix, label_key, group in (
+            ("a", "label_a", [m for m in memberships if m.start_time < split_at]),
+            ("b", "label_b", [m for m in memberships if m.start_time >= split_at]),
+        ):
+            half = InferredStructure(
+                owner_user_id=owner_user_id, kind=structure.kind,
+                label=str(value.get(label_key) or f"{structure.label} ({suffix.upper()})"),
+                label_source="user" if value.get(label_key) else structure.label_source,
+                state="proposed",
+                existence_confidence=structure.existence_confidence,
+                label_confidence=structure.label_confidence,
+                confidence_components=structure.confidence_components,
+                pattern={**pattern, "split_from": str(structure.id)},
+                valid_from=min((m.start_time for m in group), default=None),
+                valid_until=max((m.end_time for m in group), default=None),
+                last_evidence_at=max((m.end_time for m in group), default=None),
+                evidence_day_count=len({m.start_time.date() for m in group}),
+                source_kinds=structure.source_kinds,
+                derivation_key=f"{structure.derivation_key}:split:{suffix}",
+                detector=structure.detector,
+                detector_version=DETECTOR_VERSION,
+            )
+            session.add(half)
+            await session.flush()
+            halves.append(half)
+            for membership in group:
+                session.add(MembershipAssignment(
+                    owner_user_id=owner_user_id, structure_id=half.id,
+                    target_type=membership.target_type,
+                    target_id=membership.target_id,
+                    start_time=membership.start_time, end_time=membership.end_time,
+                    p=membership.p, band=membership.band, origin=membership.origin,
+                    method="split", method_version=DETECTOR_VERSION,
+                    components=membership.components,
+                    derivation_key=f"inference:split:{half.id}:{membership.target_id}",
+                ))
+                membership.band = "excluded"
+                session.add(membership)
+        structure.state = "split"
+        structure.superseded_by = halves[0].id if halves else None
+    elif normalized == "end":
+        ended_raw = value.get("ended_on") or value.get("date")
+        ended_on = (
+            datetime.fromisoformat(str(ended_raw).replace("Z", "+00:00"))
+            if ended_raw else (structure.last_evidence_at or _now())
+        )
+        if ended_on.tzinfo is not None:
+            ended_on = ended_on.astimezone(UTC).replace(tzinfo=None)
+        await _write_constraint(
+            session, owner_user_id=owner_user_id, constraint_type="ended_on",
+            structure=structure,
+            payload={"ended_on": ended_on.isoformat(),
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        structure.valid_until = ended_on
+        structure.state = "ended"
+        for membership in (
+            await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.structure_id == structure.id
+                )
+            )
+        ).scalars().all():
+            if membership.start_time > ended_on and membership.origin == "inferred":
+                membership.band = "excluded"
+                membership.origin = "rule_from_correction"
+                session.add(membership)
+        if structure.claim_id:
+            claim = await session.get(MemoryClaim, structure.claim_id)
+            if claim is not None:
+                claim.valid_until = ended_on
+                session.add(claim)
+    structure.updated_at = _now()
+    session.add(structure)
+    await session.flush()
+    await _mark_dirty(session, owner_user_id, "structure_corrected", structure)
+    return structure
+
+
+async def resolve_structure_review_item(
+    session: AsyncSession, structure: InferredStructure, decision: str,
+    value: dict | None = None,
+) -> None:
+    """Resolve the pending Inbox card for a structure, then refill the cap."""
+    normalized = DECISION_ALIASES.get(decision, decision)
+    item = (
+        await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == structure.owner_user_id,
+                ReviewItem.kind == "inferred_structure",
+                ReviewItem.source_type == "inferred_structure",
+                ReviewItem.source_id == structure.id,
+                ReviewItem.status == "pending",
+            )
+        )
+    ).scalars().first()
+    if item is not None:
+        item.status = (
+            "rejected" if normalized == "not_real"
+            else "dismissed" if normalized == "defer"
+            else "accepted"
+        )
+        item.decided_at = _now()
+        item.updated_at = _now()
+        session.add(item)
+        session.add(ReviewDecision(
+            review_item_id=item.id, decision=decision, value=value or {}))
+        await session.flush()
+    await surface_proposals(session, structure.owner_user_id)
+
+
+async def pin_membership(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    structure_id: uuid.UUID,
+    target_id: uuid.UUID,
+    p: float,
+    target_type: str | None = None,
+) -> MembershipAssignment:
+    """'That session was / wasn't work' — pinned forever, totals move exactly."""
+    if p not in (0.0, 1.0):
+        raise ValueError("pin p must be 0 or 1")
+    structure = await get_structure(session, owner_user_id, structure_id)
+    if structure is None:
+        raise ValueError("Inferred structure not found")
+    membership = (
+        await session.execute(
+            select(MembershipAssignment).where(
+                MembershipAssignment.owner_user_id == owner_user_id,
+                MembershipAssignment.structure_id == structure_id,
+                MembershipAssignment.target_id == target_id,
+            )
+        )
+    ).scalars().first()
+    if membership is None:
+        resolved_type = target_type
+        start = end = None
+        life_session = await session.get(LifeSession, target_id)
+        if life_session is not None and life_session.owner_user_id == owner_user_id:
+            resolved_type = resolved_type or "session"
+            start, end = life_session.start_time, life_session.end_time
+        else:
+            event = await session.get(Event, target_id)
+            if event is not None and event.owner_user_id == owner_user_id:
+                resolved_type = resolved_type or "event"
+                start, end = event.start_time, event.end_time or event.start_time
+        if start is None or end is None or resolved_type is None:
+            raise ValueError("Membership target not found")
+        membership = MembershipAssignment(
+            owner_user_id=owner_user_id, structure_id=structure_id,
+            target_type=resolved_type, target_id=target_id,
+            start_time=start, end_time=end, p=p, band=band_for(p),
+            origin="user_pin" if p == 1.0 else "user_exclude",
+            method="pin", method_version=DETECTOR_VERSION,
+            components={"pinned": True},
+            derivation_key=f"inference:pin:{structure_id}:{target_id}",
+        )
+    membership.p = p
+    membership.band = band_for(p)
+    membership.origin = "user_pin" if p == 1.0 else "user_exclude"
+    membership.components = {**(membership.components or {}), "pinned": True}
+    membership.updated_at = _now()
+    session.add(membership)
+    await _write_constraint(
+        session, owner_user_id=owner_user_id,
+        constraint_type="pin_membership" if p == 1.0 else "exclude_membership",
+        structure=structure, target_type=membership.target_type,
+        target_id=target_id, payload={"p": p},
+    )
+    await session.flush()
+    await _mark_dirty(session, owner_user_id, "structure_corrected", structure)
+    return membership
+
+
+async def revoke_constraint(
+    session: AsyncSession, owner_user_id: uuid.UUID, constraint_id: uuid.UUID
+) -> UserConstraint | None:
+    constraint = await session.get(UserConstraint, constraint_id)
+    if constraint is None or constraint.owner_user_id != owner_user_id:
+        return None
+    constraint.active = False
+    session.add(constraint)
+    if constraint.constraint_type in {"not_a_structure", "never_propose_pattern"} \
+            and constraint.structure_id:
+        structure = await session.get(InferredStructure, constraint.structure_id)
+        if structure is not None and structure.state == "rejected":
+            structure.state = "candidate"
+            structure.updated_at = _now()
+            session.add(structure)
+    await session.flush()
+    return constraint
+
+
+def serialize_structure(structure: InferredStructure) -> dict:
+    pattern = structure.pattern or {}
+    return {
+        "id": str(structure.id),
+        "kind": structure.kind,
+        "label": structure.label,
+        "label_source": structure.label_source,
+        "state": structure.state,
+        "existence_confidence": structure.existence_confidence,
+        "existence_band": confidence_band(structure.existence_confidence),
+        "label_confidence": structure.label_confidence,
+        "confidence_components": structure.confidence_components,
+        "pattern": pattern,
+        "descriptive": pattern.get("descriptive") or _descriptive(pattern),
+        "evidence_summary": _evidence_summary(structure),
+        "kind_distribution": pattern.get("kind_distribution"),
+        "runner_up_kind": pattern.get("runner_up_kind"),
+        "entity_id": str(structure.entity_id) if structure.entity_id else None,
+        "life_area_id": str(structure.life_area_id) if structure.life_area_id else None,
+        "claim_id": str(structure.claim_id) if structure.claim_id else None,
+        "valid_from": structure.valid_from.isoformat() if structure.valid_from else None,
+        "valid_until": structure.valid_until.isoformat() if structure.valid_until else None,
+        "last_evidence_at": (
+            structure.last_evidence_at.isoformat() if structure.last_evidence_at else None
+        ),
+        "evidence_day_count": structure.evidence_day_count,
+        "source_kinds": structure.source_kinds,
+        "detector": structure.detector,
+        "detector_version": structure.detector_version,
+        "created_at": structure.created_at.isoformat(),
+        "updated_at": structure.updated_at.isoformat(),
+    }

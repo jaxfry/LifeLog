@@ -24,6 +24,12 @@ from app.models.files import (
     Notification,
     PlanBlock,
 )
+from app.models.inference import (
+    InferredStructure,
+    MembershipAssignment,
+    StructureEvidence,
+    UserConstraint,
+)
 from app.models.ingest import Event, RawLog
 from app.models.intelligence import (
     DerivationAttempt,
@@ -78,6 +84,7 @@ __all__ = [
     "EvidenceDocument",
     "EvidenceSpan",
     "Extension",
+    "InferredStructure",
     "FactEvidence",
     "FileAttachment",
     "LifeArea",

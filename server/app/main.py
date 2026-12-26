@@ -27,6 +27,7 @@ from app.api import (
     health,
     history,
     inbox,
+    inference,
     ingest,
     kernel,
     life_areas,
@@ -363,6 +364,7 @@ app.add_middleware(
 
 app.include_router(health.router, prefix="/api/v1", tags=["health"])
 app.include_router(inbox.router, prefix="/api/v1", tags=["inbox"])
+app.include_router(inference.router, prefix="/api/v1", tags=["inference"])
 app.include_router(attention.router, prefix="/api/v1", tags=["attention"])
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(brief.router, prefix="/api/v1", tags=["brief"])

@@ -1583,6 +1583,26 @@ async def decide_review_item(
                 notice.dismissed_at = _now()
                 record_event(notice, "dismissed", reason="missed_catchup_dismissed")
                 session.add(notice)
+    elif item.kind == "inferred_structure":
+        # One code path, two surfaces: Inbox card and /inference decision
+        # both land in decide_structure, which writes the durable
+        # constraint. Defer/dismiss is not ratification.
+        from app.services.inference import decide_structure, surface_proposals
+
+        await decide_structure(
+            session, owner_user_id=item.user_id, structure_id=item.source_id,
+            decision=decision, value=value, review_item_id=item.id,
+        )
+        item.status = (
+            "rejected" if decision in {"not_real", "reject"}
+            else "dismissed" if decision in {"defer", "not_now", "dismiss"}
+            else "accepted"
+        )
+        item.decided_at = _now()
+        item.updated_at = _now()
+        session.add(item)
+        await session.flush()
+        await surface_proposals(session, item.user_id)
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")

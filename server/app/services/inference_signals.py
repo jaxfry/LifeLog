@@ -1,0 +1,330 @@
+"""Generic signal facets over existing Events — no semantic categories.
+
+``app="Slack"`` is a facet value, not "work". Dictionaries of known apps /
+domains exist only as weak, capped priors in the org-role scorer, never as
+rules here. Sessions (or 30-minute-gap groups of events when the sessionizer
+has not run yet) are the unit of inference: a 6-hour workday is ~1-3 units,
+not 4,000 ActivityWatch events. That is also the volume-domination fix.
+"""
+
+import re
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from urllib.parse import urlparse
+
+from app.models.ingest import Event
+
+PERSONAL_EMAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com",
+    "aol.com", "gmx.com", "mail.com",
+})
+
+STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "this", "that", "your", "you",
+    "are", "was", "were", "will", "have", "has", "had", "not", "but",
+    "all", "can", "our", "out", "new", "get", "one", "two", "day",
+    "http", "https", "www", "com", "org", "net", "html", "index",
+    "home", "page", "login", "sign", "inbox", "mail", "calendar",
+    "meeting", "meet", "call", "event", "reminder", "untitled",
+})
+
+# Tokens so generic they glue unrelated clusters together if used as seeds.
+GENERIC_TOKENS = frozenset({
+    "chrome", "google", "firefox", "safari", "edge", "windows", "macos",
+    "explorer", "finder", "settings", "search", "docs", "drive", "gmail",
+    "youtube", "github", "gitlab", "stackoverflow", "wikipedia", "reddit",
+    "file", "files", "document", "documents", "desktop", "downloads",
+    "users", "home", "src", "main", "index", "readme", "code", "visual",
+    "studio", "microsoft", "apple", "zoom", "teams", "slack", "outlook",
+})
+
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{2,}")
+_EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+\.[\w.-]+)")
+
+
+def tokenize(text: object) -> frozenset[str]:
+    if not text:
+        return frozenset()
+    tokens = set()
+    for raw in _TOKEN_RE.findall(str(text).casefold()):
+        for part in re.split(r"[-_]", raw):
+            if len(part) >= 3 and part not in STOPWORDS and not part.isdigit():
+                tokens.add(part)
+    return frozenset(tokens)
+
+
+def domain_of(value: object) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip().casefold()
+    if "@" in text:
+        match = _EMAIL_RE.search(text)
+        return match.group(1).strip(".") if match else None
+    if "://" in text or "/" in text or "." in text:
+        host = urlparse(text if "://" in text else f"https://{text}").hostname
+        if host:
+            return host.removeprefix("www.")
+    return None
+
+
+def _people_from(data: dict) -> frozenset[str]:
+    people: set[str] = set()
+    for key in ("attendees", "participants", "people", "recipients", "to", "cc"):
+        value = data.get(key)
+        if isinstance(value, (list, tuple)):
+            for entry in value:
+                if isinstance(entry, dict):
+                    entry = entry.get("email") or entry.get("name") or ""
+                if entry:
+                    people.add(str(entry).strip().casefold())
+        elif value:
+            people.add(str(value).strip().casefold())
+    for key in ("sender", "from", "organizer", "author", "counterparty"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            value = value.get("email") or value.get("name")
+        if value:
+            people.add(str(value).strip().casefold())
+    return frozenset(p for p in people if p)
+
+
+def _org_domains(people: frozenset[str], data: dict) -> frozenset[str]:
+    domains = set()
+    for person in people:
+        domain = domain_of(person)
+        if domain and domain not in PERSONAL_EMAIL_DOMAINS:
+            domains.add(domain)
+    for key in ("org_domain", "organization_domain", "domain"):
+        domain = domain_of(data.get(key))
+        if domain and domain not in PERSONAL_EMAIL_DOMAINS:
+            domains.add(domain)
+    return frozenset(domains)
+
+
+def _place_key(data: dict) -> tuple[str | None, tuple[float, float] | None]:
+    geo = None
+    lat = data.get("lat", data.get("latitude"))
+    lon = data.get("lon", data.get("lng", data.get("longitude")))
+    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        geo = (float(lat), float(lon))
+    for key in ("location", "place", "place_name", "venue", "address"):
+        value = data.get(key)
+        if value and str(value).strip():
+            return "place:" + re.sub(r"\s+", " ", str(value).strip().casefold()), geo
+    if geo is not None:
+        # ~110 m grid cell; adjacent-cell merging happens in the detector.
+        return f"geo:{round(geo[0], 3)},{round(geo[1], 3)}", geo
+    return None, geo
+
+
+def source_kind_for(event: Event) -> str:
+    data = event.data or {}
+    source = str(data.get("source") or "").casefold()
+    if source:
+        return source
+    event_type = (event.event_type or "").casefold()
+    if event_type in {"app_usage", "browsing", "device_status", "document_edit"}:
+        return "activitywatch"
+    if event_type in {"calendar", "calendar_event"}:
+        return "calendar"
+    if event_type in {"email", "message", "sms", "chat"}:
+        return "email" if event_type == "email" else "message"
+    if event_type in {"gps", "location", "place_visit", "staypoint"}:
+        return "gps"
+    if event_type in {"photo", "image"}:
+        return "photo"
+    return event_type or "unknown"
+
+
+@dataclass(frozen=True)
+class Facets:
+    event_id: uuid.UUID
+    start: datetime
+    end: datetime
+    source_kind: str
+    app: str | None = None
+    domain: str | None = None
+    path_tokens: frozenset[str] = frozenset()
+    title_tokens: frozenset[str] = frozenset()
+    title: str | None = None
+    people: frozenset[str] = frozenset()
+    org_domains: frozenset[str] = frozenset()
+    place_key: str | None = None
+    geo: tuple[float, float] | None = None
+    is_afk: bool = False
+    is_all_day: bool = False
+    cancelled: bool = False
+    is_calendar: bool = False
+
+
+def facets_for_event(event: Event) -> Facets:
+    data = dict(event.data or {})
+    start = event.start_time
+    end = event.end_time or start
+    if end < start:
+        end = start
+    app = data.get("app") or data.get("application") or data.get("app_name")
+    url = data.get("url") or data.get("domain")
+    domain = domain_of(url) if url else None
+    title = data.get("title") or data.get("subject") or data.get("name")
+    path_tokens = tokenize(data.get("path")) | tokenize(data.get("document"))
+    if url:
+        path_tokens |= tokenize(urlparse(str(url)).path)
+    people = _people_from(data)
+    place_key, geo = _place_key(data)
+    status = str(data.get("status") or data.get("state") or "").casefold()
+    is_afk = bool(data.get("afk") or data.get("is_afk") or status in {"afk", "idle", "away"})
+    return Facets(
+        event_id=event.id,
+        start=start,
+        end=end,
+        source_kind=source_kind_for(event),
+        app=str(app).strip() if app else None,
+        domain=domain,
+        path_tokens=path_tokens,
+        title_tokens=tokenize(title),
+        title=str(title).strip() if title else None,
+        people=people,
+        org_domains=_org_domains(people, data),
+        place_key=place_key,
+        geo=geo,
+        is_afk=is_afk,
+        is_all_day=bool(data.get("all_day") or data.get("is_all_day")),
+        cancelled=bool(data.get("cancelled") or data.get("canceled")),
+        is_calendar=source_kind_for(event) == "calendar",
+    )
+
+
+@dataclass
+class UnitFeatures:
+    """One clustering unit: a Session, or a 30-min-gap group of events."""
+
+    target_type: str  # session|event
+    target_id: uuid.UUID
+    start: datetime
+    end: datetime
+    event_ids: list[uuid.UUID] = field(default_factory=list)
+    source_kinds: set[str] = field(default_factory=set)
+    apps: Counter = field(default_factory=Counter)
+    domains: Counter = field(default_factory=Counter)
+    tokens: Counter = field(default_factory=Counter)
+    path_tokens: Counter = field(default_factory=Counter)
+    titles: list[str] = field(default_factory=list)
+    people: set[str] = field(default_factory=set)
+    org_domains: set[str] = field(default_factory=set)
+    place_keys: Counter = field(default_factory=Counter)
+    geo_points: list[tuple[float, float]] = field(default_factory=list)
+    afk_seconds: float = 0.0
+    active_seconds: float = 0.0
+    is_calendar: bool = False
+
+    @property
+    def day(self) -> str:
+        return self.start.date().isoformat()
+
+    @property
+    def place_key(self) -> str | None:
+        return self.place_keys.most_common(1)[0][0] if self.place_keys else None
+
+    @property
+    def duration_seconds(self) -> float:
+        return max(0.0, (self.end - self.start).total_seconds())
+
+    def top(self, counter: Counter, n: int = 5) -> list[str]:
+        return [key for key, _ in counter.most_common(n)]
+
+
+def _unit_from_facets(
+    target_type: str, target_id: uuid.UUID, facets: list[Facets]
+) -> UnitFeatures:
+    unit = UnitFeatures(
+        target_type=target_type,
+        target_id=target_id,
+        start=min(f.start for f in facets),
+        end=max(f.end for f in facets),
+    )
+    for facet in facets:
+        if facet.cancelled:
+            continue
+        seconds = max(60.0, (facet.end - facet.start).total_seconds())
+        unit.event_ids.append(facet.event_id)
+        unit.source_kinds.add(facet.source_kind)
+        if facet.is_afk:
+            unit.afk_seconds += (facet.end - facet.start).total_seconds()
+            continue
+        unit.active_seconds += (facet.end - facet.start).total_seconds()
+        if facet.app:
+            unit.apps[facet.app] += seconds
+        if facet.domain:
+            unit.domains[facet.domain] += seconds
+        for token in facet.title_tokens:
+            unit.tokens[token] += seconds
+        for token in facet.path_tokens:
+            unit.tokens[token] += seconds
+            unit.path_tokens[token] += seconds
+        if facet.title:
+            unit.titles.append(facet.title)
+        unit.people |= set(facet.people)
+        unit.org_domains |= set(facet.org_domains)
+        if facet.place_key:
+            unit.place_keys[facet.place_key] += seconds
+        if facet.geo:
+            unit.geo_points.append(facet.geo)
+        unit.is_calendar = unit.is_calendar or facet.is_calendar
+    if unit.end <= unit.start:
+        unit.end = unit.start + timedelta(minutes=1)
+    return unit
+
+
+def build_units(events: list[Event], *, gap_minutes: int = 30) -> list[UnitFeatures]:
+    """Group events into inference units.
+
+    Sessionized events keep their Session as the unit. Un-sessionized events
+    are grouped by the same 30-minute gap rule the sessionizer uses, split
+    across logical-date boundaries, so inference works before/without the
+    sessionizer and never counts raw event volume.
+    """
+    usable = [e for e in events if not e.is_superseded]
+    usable.sort(key=lambda e: (e.start_time, str(e.id)))
+    by_session: dict[uuid.UUID, list[Facets]] = {}
+    loose: list[Event] = []
+    for event in usable:
+        if event.session_id is not None:
+            by_session.setdefault(event.session_id, []).append(facets_for_event(event))
+        else:
+            loose.append(event)
+    units = [
+        _unit_from_facets("session", session_id, facets)
+        for session_id, facets in by_session.items()
+    ]
+    gap = timedelta(minutes=gap_minutes)
+    group: list[Facets] = []
+    group_first: Event | None = None
+    group_end: datetime | None = None
+
+    def flush() -> None:
+        nonlocal group, group_first, group_end
+        if group and group_first is not None:
+            units.append(_unit_from_facets("event", group_first.id, group))
+        group, group_first, group_end = [], None, None
+
+    for event in loose:
+        facet = facets_for_event(event)
+        same_day = (
+            group_first is not None
+            and (event.logical_date or event.start_time.date().isoformat())
+            == (group_first.logical_date or group_first.start_time.date().isoformat())
+        )
+        if group and (not same_day or (group_end and facet.start - group_end > gap)):
+            flush()
+        if not group:
+            group_first = event
+        group.append(facet)
+        group_end = max(group_end or facet.end, facet.end)
+    flush()
+    units = [u for u in units if u.event_ids]
+    units.sort(key=lambda u: (u.start, str(u.target_id)))
+    return units
