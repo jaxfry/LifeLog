@@ -1244,7 +1244,7 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
 async def _review_local_text(
     session: AsyncSession, scope: DirtyScope, job: ProcessingJob, deps: InterpretationDeps,
 ) -> None:
-    from app.services.local_ocr import dated_lines
+    from app.services.local_ocr import char_class_normalized, dated_lines
 
     proposals = []
     seen: set[str] = set()
@@ -1271,7 +1271,9 @@ async def _review_local_text(
             proposals.append(GroundedProposal(span_id=span.id, observation=ProposedObservation(
                 kind="commitment", statement=quote, quote=quote, modality="reported", attribution="local_ocr",
                 confidence=0.5, requires_review=True, action=ReadingAction(
-                    title=title, intent="obligation", due_expression=due, deadline_quote=quote,
+                    title=title, intent="obligation", due_expression=due,
+                    due_expression_normalized=char_class_normalized(due),
+                    deadline_quote=quote,
                 ),
             )))
     await _apply_proposals(

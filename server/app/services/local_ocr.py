@@ -106,7 +106,10 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
                     evidence_quote=quote,
                 )
                 if retry.status in {"resolved", "past", "ambiguous"}:
-                    expression, resolution = mapped, retry
+                    # Keep the verbatim expression (grounding requires it
+                    # inside the quote); callers derive the normalized
+                    # form via char_class_normalized().
+                    resolution = retry
         if resolution.status in {"resolved", "past", "ambiguous"} and (
             not suffix or resolution.precision == "exact"
         ):
@@ -114,3 +117,15 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
         if len(candidates) >= 12:
             break
     return candidates
+
+
+def char_class_normalized(expression: str) -> str | None:
+    """Digit-mapped form of a char-class misread, or None if unchanged."""
+    mapped = re.sub(
+        r"\b[0-9lIOS]+\b",
+        lambda m: m.group().translate(
+            str.maketrans({"l": "1", "I": "1", "S": "5", "O": "0"}))
+        if any(c.isdigit() for c in m.group()) else m.group(),
+        expression,
+    )
+    return mapped if mapped != expression else None
