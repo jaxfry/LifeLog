@@ -94,6 +94,12 @@ class Settings(BaseSettings):
     WHISPERX_DEVICE: str = "cpu"
     WHISPERX_DIARIZATION_TOKEN: str | None = None
     HACK_CLUB_AI_BASE_URL: str = "https://ai.hackclub.com/proxy/v1"
+    # DeepSeek-class T1 nightly inference (megaloop BF/BE). No key = stub/
+    # queue; retention terms unverified, so remote egress is non-sensitive
+    # scopes only (enforced in app.services.model_layer).
+    DEEPSEEK_API_KEY: str | None = None
+    DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
+    DEEPSEEK_MODEL: str = "deepseek-flash"
     ASSISTANT_MAX_REQUESTS: int = 12
     ASSISTANT_MAX_TOOL_CALLS: int = 8
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048
