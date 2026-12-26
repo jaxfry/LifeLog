@@ -9,7 +9,9 @@ ratification projects into Entity/Relation/LifeArea/ContextLink +
 accepted MemoryClaim -> corrections persist as UserConstraints checked
 before every future run.
 
-No LLM anywhere in detection, scoring, membership, or gating.
+No LLM in detection, scoring, membership, or gating; an injected
+model labeller may refine the label of a value-gate passer only
+(structure_labelling), with deterministic fallback when absent.
 Silence never ratifies, engagement never ratifies, dwelling never
 ratifies: only an explicit user verdict moves a structure to ratified.
 Home/places are never auto-ratified and keep mechanical labels until
@@ -63,12 +65,18 @@ from app.services.amendments import (
     sensitive_consent,
     validate_proposal_card,
 )
+from app.services.inference_calibration import (
+    CalibrationFit,
+    apply_calibration,
+    fit_calibration,
+)
 from app.services.inference_signals import (
     GENERIC_TOKENS,
     UnitFeatures,
     build_units,
     is_people_bearing_source,
 )
+from app.services.structure_labelling import Labeller, run_labelling
 from app.services.textnorm import canonical_key as _canonical_key
 from app.services.textnorm import slugify as _slugify
 from app.services.textnorm import tokens as _unicode_tokens
@@ -77,7 +85,11 @@ from app.services.textnorm import tokens as _unicode_tokens
 # longer mints duplicate structures), label-quality gate, calibrated
 # existence caps. Derivation keys changed shape; run_inference
 # reconciles legacy rows by identity/label and merges duplicates.
-DETECTOR_VERSION = 3
+# v4 (lane AQ, sim c5): clip-title/texture phrase projects suppressed
+# or capped tentative, near-duplicate structures merged (routine
+# semantic phrase, project containment, circle permutations, person
+# name forms). Derivation keys unchanged; identity keys widened.
+DETECTOR_VERSION = 4
 # Deterministic pattern recurrence is never 0.99-certain identity:
 # unratified existence caps here whatever the log-odds sum says.
 EXISTENCE_CAP = 0.95
@@ -89,6 +101,25 @@ TEXTURE_GROUP_CAP = 0.8
 # Between floor and LABEL_GATE_MIN it may exist as tentative only.
 LABEL_QUALITY_FLOOR = 0.35
 LABEL_QUALITY_CEILING = 0.69
+# Lane AQ: a project anchor carried by one corroborating source kind
+# only (clip titles, one chat server, one calendar) is tentative at
+# most — it persists and promotes when a second source corroborates,
+# but is never proposed/asked on clip-title echo alone (c5: "Bring",
+# "Ella", "Designers Den" ratified). Below LABEL_GATE_MIN by design.
+SINGLE_SOURCE_LABEL_CAP = 0.5
+# Source kinds that are consumption/transaction texture, never project
+# identity evidence on their own (playlist titles, payees, trips).
+TEXTURE_SOURCE_MARKERS = (
+    "transit", "banking", "bank", "health", "spotify", "gps",
+    "location", "fitness", "weather", "media", "music", "podcast",
+    "video", "streaming",
+)
+# Generic organisational suffixes: "Community Garden Association" is
+# the Community Garden with a suffix, not a second project.
+GENERIC_SUFFIX_WORDS = frozenset({
+    "association", "committee", "team", "group", "club", "society",
+    "crew", "centre", "center", "unit", "chapter", "branch",
+})
 # AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
 # The old 0.65 band and "candidate usable in brief" rule are deleted.
 WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
@@ -538,6 +569,32 @@ def _concentration(units: list[UnitFeatures], attr: str) -> float:
     return max(totals.values()) / len(units) if totals else 0.0
 
 
+def _is_texture_kind(source_kind: str) -> bool:
+    kind = str(source_kind or "").casefold()
+    return any(marker in kind for marker in TEXTURE_SOURCE_MARKERS)
+
+
+def _single_source_cap(
+    anchor_kinds: set[str], *, path_backed: bool,
+) -> float | None:
+    """Cap for a project anchor with <=1 corroborating source kind.
+
+    Clip titles (capture), one chat server, or one calendar naming a
+    phrase is an echo of obligations/channels, not yet a project the
+    user should be asked to ratify (c5 clip-title projects). The
+    candidate persists tentative and promotes when a second source
+    kind corroborates. File-path backing is user-side work signal and
+    exempts. Unknown provenance (no anchor kinds) is not capped:
+    absence of provenance data is not evidence of single-source.
+    """
+    if not anchor_kinds or path_backed:
+        return None
+    corroborating = {k for k in anchor_kinds if not _is_texture_kind(k)}
+    if len(corroborating) <= 1:
+        return SINGLE_SOURCE_LABEL_CAP
+    return None
+
+
 def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
     """(score, reasons) for a candidate's label naming a real facet."""
     kind, label, units = candidate.kind, candidate.label, candidate.units
@@ -576,6 +633,12 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
                 for unit in phrase_units:
                     for word in phrase.split():
                         kinds |= unit.token_source_kinds.get(word, set())
+                # Phrase form of the token texture rule: a phrase
+                # carried only by media/transit/banking/health titles
+                # ("Bus Ride", "Tim Hortons", "Translink Pass") is
+                # consumption/payee texture, not a project (c5).
+                if kinds and all(_is_texture_kind(k) for k in kinds):
+                    return 0.1, ["phrase_only_from_texture_sources"]
                 declared = float(
                     candidate.pattern_extra.get("label_quality") or 0.0)
                 computed = (
@@ -587,6 +650,17 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
                 reasons.append("anchor_phrase_recurs_in_titles")
                 if len(kinds) >= 2:
                     reasons.append("anchor_phrase_across_sources")
+                cap = _single_source_cap(
+                    kinds,
+                    path_backed=any(
+                        word in unit.path_tokens
+                        for unit in phrase_units
+                        for word in phrase.split()
+                    ),
+                )
+                if cap is not None and score > cap:
+                    score = cap
+                    reasons.append("single_source_anchor_tentative")
                 return round(score, 4), reasons
         token = str(
             candidate.pattern_extra.get("anchor_token")
@@ -640,13 +714,8 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
         }
         if token_apps and token_apps <= media_apps:
             return 0.1, ["token_only_in_media_apps"]
-        texture_markers = (
-            "transit", "banking", "bank", "health", "spotify", "gps",
-            "location", "fitness", "weather",
-        )
         if anchor_kinds and all(
-            any(marker in kind for marker in texture_markers)
-            for kind in anchor_kinds
+            _is_texture_kind(kind) for kind in anchor_kinds
         ):
             return 0.1, ["token_only_from_texture_sources"]
         # A project token lives in files/paths, one app context, one
@@ -677,6 +746,11 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
             if declared > score:
                 reasons.append("distinctive_token_anchor")
             score = max(score, min(declared, 0.8))
+        cap = _single_source_cap(
+            anchor_kinds, path_backed=path_share > 0)
+        if cap is not None and score > cap:
+            score = cap
+            reasons.append("single_source_anchor_tentative")
         return round(max(0.0, min(0.9, score)), 4), reasons
     if candidate.detector == "person":
         forms = candidate.pattern_extra.get("person_forms") or [
@@ -796,6 +870,35 @@ def _unit_ids(candidate: Candidate) -> set[uuid.UUID]:
     return {u.target_id for u in candidate.units}
 
 
+def _anchor_words(candidate: Candidate) -> set[str]:
+    return set(str(
+        candidate.pattern_extra.get("anchor_phrase")
+        or candidate.pattern_extra.get("anchor_token") or ""
+    ).split())
+
+
+def _is_org_echo(anchor_words: set[str], org_tokens: set[str]) -> bool:
+    """Project anchor that is the org's name plus numeric/generic tail.
+
+    "Westbrook 2027" beside Westbrook Secondary, "Willow" inside
+    Willow Creek Elementary: cohort/name echoes of an institution
+    already proposed, not a second project (c5).
+    """
+    if not anchor_words or not (anchor_words & org_tokens):
+        return False
+    tail = anchor_words - org_tokens
+    return all(
+        word.isdigit() or word in GENERIC_SUFFIX_WORDS for word in tail)
+
+
+def _project_containment_dup(a: set[str], b: set[str]) -> bool:
+    """One project anchor contains the other plus a generic suffix."""
+    if not a or not b or a == b:
+        return False
+    smaller, larger = (a, b) if len(a) < len(b) else (b, a)
+    return smaller < larger and (larger - smaller) <= GENERIC_SUFFIX_WORDS
+
+
 def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
     """Merge/drop duplicate proposals within one detector pass.
 
@@ -849,21 +952,48 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                     if jaccard >= threshold:
                         drop = True
                         break
+                    # Same semantic phrase, different time bucket:
+                    # one routine whose signature drifted, not two
+                    # (c5: Choir Practice x4, Bus Ride x4).
+                    if candidate.detector == "routine" and (
+                        candidate.pattern_extra.get("semantic_phrase")
+                        and candidate.pattern_extra.get("semantic_phrase")
+                        == other.pattern_extra.get("semantic_phrase")
+                    ):
+                        drop = True
+                        break
+                    if candidate.detector == "project" and (
+                        _project_containment_dup(
+                            _anchor_words(candidate), _anchor_words(other))
+                    ):
+                        drop = True
+                        break
             if candidate.detector == "routine" and other.detector in {
                 "org_role", "project",
             } and containment >= 0.8:
                 drop = True
                 break
-            if candidate.detector == "project" and other.detector == "org_role":
-                anchor_words = set(str(
-                    candidate.pattern_extra.get("anchor_phrase")
-                    or candidate.pattern_extra.get("anchor_token") or ""
-                ).split())
-                if containment >= 0.85 and anchor_words and (
-                    anchor_words <= org_label_tokens
-                ):
-                    drop = True
-                    break
+            # Routine named by the project's own phrase is that
+            # project's schedule even at lower unit containment.
+            if (
+                candidate.detector == "routine"
+                and other.detector == "project"
+                and containment >= 0.6
+                and candidate.pattern_extra.get("semantic_phrase")
+                and candidate.pattern_extra.get("semantic_phrase")
+                == other.pattern_extra.get("anchor_phrase")
+            ):
+                drop = True
+                break
+            if (
+                candidate.detector == "project"
+                and other.detector == "org_role"
+                and containment >= 0.85
+                and _is_org_echo(
+                    _anchor_words(candidate), org_label_tokens)
+            ):
+                drop = True
+                break
         if not drop:
             kept.append(candidate)
     # Routines/projects sorted after orgs by support may have been
@@ -878,22 +1008,29 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                 if other is candidate:
                     continue
                 other_ids = _unit_ids(other)
-                if other_ids and len(ids & other_ids) / len(ids) >= 0.8:
+                if not other_ids:
+                    continue
+                containment = len(ids & other_ids) / len(ids)
+                phrase_echo = (
+                    other.detector == "project"
+                    and candidate.pattern_extra.get("semantic_phrase")
+                    and candidate.pattern_extra.get("semantic_phrase")
+                    == other.pattern_extra.get("anchor_phrase")
+                )
+                if containment >= 0.8 or (phrase_echo and containment >= 0.6):
                     drop = True
                     break
-        if candidate.detector == "project" and ids:
-            anchor_words = set(str(
-                candidate.pattern_extra.get("anchor_phrase")
-                or candidate.pattern_extra.get("anchor_token") or ""
-            ).split())
-            if anchor_words and anchor_words <= org_label_tokens:
-                for other in containers:
-                    if other.detector != "org_role":
-                        continue
-                    other_ids = _unit_ids(other)
-                    if other_ids and len(ids & other_ids) / len(ids) >= 0.85:
-                        drop = True
-                        break
+        if (
+            candidate.detector == "project" and ids
+            and _is_org_echo(_anchor_words(candidate), org_label_tokens)
+        ):
+            for other in containers:
+                if other.detector != "org_role":
+                    continue
+                other_ids = _unit_ids(other)
+                if other_ids and len(ids & other_ids) / len(ids) >= 0.85:
+                    drop = True
+                    break
         if not drop:
             final.append(candidate)
     return final
@@ -942,6 +1079,8 @@ PHRASE_JUNK_WORDS = frozenset({
     "afternoon", "night", "daily", "monthly", "annual", "new", "old",
     "bring", "finish", "return", "book", "pay", "send", "deliver",
     "prepare", "sign", "renew", "check", "get", "make",
+    # RSVP/calendar-response texture ("Social Not Attending").
+    "attending", "declined", "accepted", "rsvp",
     # Role descriptors, not project names ("grade 12 student",
     # "retired teacher", "teachers pension"): the org-role detector
     # owns roles; a phrase project echoing one is a false proposal.
@@ -965,6 +1104,14 @@ _PHRASE_WORD_RE = re.compile(r"[^\W\d_][\w'-]*|\d+", re.UNICODE)
 _PHRASE_STOP = frozenset({
     "the", "a", "an", "at", "in", "on", "of", "for", "to", "and", "with",
     "from", "by", "is", "are", "was", "my", "our", "your", "this", "that",
+    "before", "after", "not", "no",
+})
+# A phrase carrying a file extension is a filename ("arm main py"),
+# not a structure name; the file's project is named elsewhere.
+FILE_EXTENSION_TOKENS = frozenset({
+    "py", "js", "ts", "tsx", "jsx", "md", "txt", "csv", "json", "docx",
+    "pdf", "xlsx", "pptx", "html", "css", "rs", "go", "java", "cpp",
+    "ipynb", "png", "jpg", "mp3", "mp4", "zip",
 })
 
 
@@ -1007,11 +1154,21 @@ def _title_phrases(
                     phrase = " ".join(lowered)
                     entry = table.setdefault(phrase, {
                         "units": {}, "proper_words": set(),
+                        "capitalized_words": set(),
                         "title_days": set(),
                     })
                     entry["units"][unit.target_id] = unit
                     entry["title_days"].add(unit.day)
+                    # Title-initial capitalization is grammar, not a
+                    # proper noun ("Bring ...", "Night ..."): only
+                    # mid-title capitals count as name evidence.
+                    # capitalized_words keeps every capital for the
+                    # deliverable-texture rule ("Acme rebrand" is the
+                    # token project "Acme", wherever it sits).
                     entry["proper_words"].update(
+                        w for pos, (w, cap) in enumerate(window, start=i)
+                        if cap and pos > 0 and len(w) >= 3)
+                    entry["capitalized_words"].update(
                         w for w, cap in window if cap and len(w) >= 3)
                     seen_in_unit.add(phrase)
     return table
@@ -1273,6 +1430,8 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
         words = set(phrase.split())
         if words & SCHOOL_WORDS:
             continue  # org-role detector owns school institutions
+        if words & FILE_EXTENSION_TOKENS:
+            continue  # filename phrase, not a project name
         source_kinds = {k for u in group for k in u.source_kinds}
         proper = len(entry["proper_words"])
         if len(source_kinds) < 2 and not proper and days < 5:
@@ -1289,8 +1448,9 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
             "landing", "deck", "rollout", "migration", "guidelines",
         }
         if len(texture) >= 2 or (
-            texture and proper
-            and (words - texture) <= set(entry["proper_words"])
+            texture
+            and (words - texture)
+            and (words - texture) <= set(entry["capitalized_words"])
         ):
             continue
         quality = min(0.9, 0.55 + 0.08 * min(3, len(source_kinds))
@@ -1309,8 +1469,11 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
                 token_units[token].append(unit)
         path_tokens.update(unit.path_tokens)
         for title in unit.titles:
+            # Mid-title capitals only: title-initial "Bring/Submit/
+            # Night" is sentence grammar, not a proper noun (c5).
             proper_tokens.update(
-                w for w, cap in _phrase_words(title) if cap and len(w) >= 4)
+                w for pos, (w, cap) in enumerate(_phrase_words(title))
+                if cap and pos > 0 and len(w) >= 4)
     # A word of a named place is that place's name, not a project
     # identity (c4 nurse: "Mary"/"Hospital"/"Daycare" ratified as
     # projects while the employment anchor was missing). Institution
@@ -1324,6 +1487,11 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
     }
     for token, group in token_units.items():
         if token in INSTITUTION_WORDS:
+            continue
+        # Administrative/imperative texture words are never a project
+        # identity alone, however proper they look title-initially in
+        # clip subjects ("Bring", "Submit", "Night", "Monthly").
+        if token in PHRASE_JUNK_WORDS:
             continue
         if token in place_name_words and token not in path_tokens:
             continue
@@ -1467,6 +1635,59 @@ def _person_identities(qualifying: set[str]) -> dict[str, str]:
                 next(iter(matches)) if len(matches) == 1
                 else f"name:{_canonical_person(person)}"
             )
+    # Name-form variants of one person (c5: "F. Hassan" + "Fatima
+    # Hassan" + "fatima_h" as three people; "C. Delaney" beside
+    # "Chris Delaney"; "Leo Nova" beside "Leo Park (Nova)"). An
+    # abbreviated or token-subset form joins a full form only when
+    # exactly one full form matches — ambiguous initials stay
+    # separate, so namesakes (Chris Delaney / Chris Novak, two
+    # Mayas) never merge. Wrong merges must stay 0.
+    honorifics = {"ms", "mr", "mrs", "miss", "dr"}
+
+    def _tokens(person: str) -> list[str]:
+        return [
+            t for t in _canonical_person(person).split()
+            if t not in honorifics
+        ]
+
+    full_forms: dict[str, list[str]] = {}
+    for person in qualifying:
+        if "@" in person:
+            continue
+        tokens = _tokens(person)
+        if len(tokens) >= 2 and len(tokens[0]) >= 2 and len(tokens[-1]) >= 2:
+            full_forms[person] = tokens
+    for person in qualifying:
+        if "@" in person or person in full_forms:
+            continue
+        tokens = _tokens(person)
+        if len(tokens) != 2:
+            continue
+        first, last = tokens
+        if len(first) == 1 and len(last) >= 2:
+            matches = [
+                p for p, t in full_forms.items()
+                if t[-1] == last and t[0].startswith(first)
+            ]
+        elif len(last) == 1 and len(first) >= 2:
+            matches = [
+                p for p, t in full_forms.items()
+                if t[0] == first and t[-1].startswith(last)
+            ]
+        else:
+            continue
+        if len(matches) == 1:
+            identities[person] = identities[matches[0]]
+    # Token-subset full forms ("leo nova" inside "leo park nova"):
+    # join the unique superset sharing the first token.
+    for person, tokens in full_forms.items():
+        supersets = [
+            p for p, t in full_forms.items()
+            if p != person and len(t) > len(tokens)
+            and t[0] == tokens[0] and set(tokens) < set(t)
+        ]
+        if len(supersets) == 1:
+            identities[person] = identities[supersets[0]]
     return identities
 
 
@@ -1542,8 +1763,21 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
         for people, group in set_units.items()
         if len(group) >= 4 and _distinct_days(group) >= 3
     ]
-    circles.sort(key=lambda item: -item[0])
-    for _count, people, group in circles[:4]:
+    circles.sort(key=lambda item: (-_distinct_days(item[2]), -item[0]))
+    # Permutations of one circle (members differing by one ambient
+    # handle) are one circle, not four proposals (c5: 4/persona).
+    kept_circles: list[tuple] = []
+    for circle in circles:
+        members = circle[1]
+        if any(
+            len(members & kept[1]) / len(members | kept[1]) >= 0.5
+            for kept in kept_circles
+        ):
+            continue
+        kept_circles.append(circle)
+        if len(kept_circles) >= 3:
+            break
+    for _count, people, group in kept_circles:
         names = sorted(
             _canonical_person(p.removeprefix("name:")) for p in people)
         candidates.append(Candidate(
@@ -2904,6 +3138,48 @@ def _value_score(structure: InferredStructure) -> float:
     )
 
 
+def _calibrated_value_score(
+    structure: InferredStructure, fit: CalibrationFit | None,
+) -> float:
+    """Value ranking with snapshot-fitted calibration (lane AQ).
+
+    Ranking only: which proposal is asked first. Thresholds, state
+    transitions, and ratification never read calibrated numbers.
+    Without enough verdicts the fit is identity and this equals
+    ``_value_score``.
+    """
+    if fit is None:
+        return _value_score(structure)
+    return round(
+        apply_calibration(
+            structure.existence_confidence, fit,
+            kind=structure.kind, target="existence")
+        * apply_calibration(
+            structure.label_confidence, fit,
+            kind=structure.kind, target="label")
+        * _unlocks(structure),
+        4,
+    )
+
+
+async def _owner_calibration_fit(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> CalibrationFit:
+    """Fit calibration from this owner's ask-ledger verdicts only."""
+    from app.models.ask_ledger import AskLedgerEntry
+
+    entries = list((
+        await session.execute(
+            select(AskLedgerEntry).where(
+                AskLedgerEntry.owner_user_id == owner_user_id,
+                AskLedgerEntry.ask_class == "structure",
+                col(AskLedgerEntry.verdict).is_not(None),
+            )
+        )
+    ).scalars().all())
+    return fit_calibration(entries)
+
+
 def calibration_snapshot(
     structure: InferredStructure, *, card: dict | None = None,
     backfilled: bool = False,
@@ -2963,7 +3239,8 @@ def calibration_snapshot(
 
 
 async def surface_proposals(
-    session: AsyncSession, owner_user_id: uuid.UUID
+    session: AsyncSession, owner_user_id: uuid.UUID,
+    *, labeller: Labeller | None = None,
 ) -> int:
     """Surface Inbox cards under the single ask-ledger budget (§1).
 
@@ -3074,12 +3351,23 @@ async def surface_proposals(
                 or sensitive_category_for(s.kind, s.label)))
         )
     ]
-    # Value desc, then oldest candidate first (§1.4 ranking).
-    waiting.sort(key=lambda s: (-_value_score(s), s.created_at))
+    # Value desc, then oldest candidate first (§1.4 ranking), with
+    # snapshot-fitted calibration correcting the ranking once the
+    # owner has answered enough asks to fit it.
+    fit = await _owner_calibration_fit(session, owner_user_id)
+    waiting.sort(
+        key=lambda s: (-_calibrated_value_score(s, fit), s.created_at))
     surfaced = 0
     for structure in waiting:
         if surfaced >= slots:
             break
+        # Model labelling for value-gate passers about to surface
+        # only (bounded spend); absent/failing labeller leaves the
+        # deterministic label untouched.
+        if labeller is not None and await run_labelling(
+                structure, labeller):
+            session.add(structure)
+            await session.flush()
         card = proposal_card(structure)
         if validate_proposal_card(
             card, consequential=is_consequential_kind(structure.kind)
@@ -3087,6 +3375,19 @@ async def surface_proposals(
             continue  # incomplete card: refused, not rendered degraded
         # Ledger row BEFORE the card becomes visible, same transaction.
         snapshot = calibration_snapshot(structure, card=card)
+        snapshot["calibration"] = {
+            "fit_n": fit.n,
+            "brier": fit.brier,
+            "ece": fit.ece,
+            "calibrated_existence": apply_calibration(
+                structure.existence_confidence, fit,
+                kind=structure.kind, target="existence"),
+            "calibrated_label": apply_calibration(
+                structure.label_confidence, fit,
+                kind=structure.kind, target="label"),
+            "model_labelled": bool(
+                (structure.pattern or {}).get("model_labelling")),
+        }
         entry, _reason = await check_and_record_ask(
             session, owner_user_id, ask_class="structure",
             subject_type="inferred_structure", subject_id=structure.id,
@@ -3352,6 +3653,10 @@ def _structure_identity_keys(structure: InferredStructure) -> set[str]:
         identity = raw if "@" in raw or raw.startswith("name:") else (
             f"name:{_canonical_person(raw)}")
         keys.add(f"person:person:{identity}")
+        # Every known name form is an identity key, so a row minted
+        # as "F. Hassan" reconciles with the "Fatima Hassan" row.
+        for form in pattern.get("person_forms") or []:
+            keys.add(f"person:form:{_canonical_person(str(form))}")
     elif detector == "person_circle" and pattern.get("people"):
         keys.add(
             "person_circle:circle:"
@@ -3375,6 +3680,10 @@ def _structure_identity_keys(structure: InferredStructure) -> set[str]:
         keys.add(f"routine:routine:{signature}")
     if detector == "routine":
         keys.add(f"routine:label:{_normalized_label(structure.label)}")
+        # Semantic phrase is the routine's stable name across time-
+        # bucket signature drift (c5 routine variants x4).
+        if pattern.get("semantic_phrase"):
+            keys.add(f"routine:phrase:{pattern['semantic_phrase']}")
     if detector not in {"routine", "place"}:
         # Label fallback catches anchor switches (domain <-> place)
         # and legacy rows whose pattern lacks anchor fields.
@@ -3389,6 +3698,11 @@ def _candidate_identity_keys(candidate: Candidate) -> set[str]:
         for anchor in (extra.get("anchor_domain"), extra.get("place_key")):
             if anchor:
                 keys.add(f"org_role:org:{anchor}")
+    if candidate.detector == "routine" and extra.get("semantic_phrase"):
+        keys.add(f"routine:phrase:{extra['semantic_phrase']}")
+    if candidate.detector == "person":
+        for form in extra.get("person_forms") or []:
+            keys.add(f"person:form:{_canonical_person(str(form))}")
     if candidate.detector != "place":
         keys.add(
             f"{candidate.detector}:label:{_normalized_label(candidate.label)}"
@@ -3465,6 +3779,65 @@ async def _reconcile_duplicate_structures(
             session.add(structure)
             await _invalidate_unratified_claim(session, structure)
             merged += 1
+    # Near-duplicates minted in different nightly runs share no exact
+    # identity key: project anchor containment with a generic suffix
+    # ("Community Garden" / "... Association") and circle member
+    # permutations. Merge the weaker non-terminal row into the
+    # stronger; ratified/ended/rejected/dormant rows are the user's
+    # verdict or history and are never merged away.
+    def _strength(s: InferredStructure) -> tuple:
+        return (state_rank.get(s.state, 0), s.evidence_day_count)
+
+    def _near_duplicate(
+        a: InferredStructure, b: InferredStructure,
+    ) -> bool:
+        if a.detector != b.detector:
+            return False
+        pa, pb = a.pattern or {}, b.pattern or {}
+        if a.detector == "project":
+            words_a = set(str(
+                pa.get("anchor_phrase") or pa.get("anchor_token")
+                or "").split())
+            words_b = set(str(
+                pb.get("anchor_phrase") or pb.get("anchor_token")
+                or "").split())
+            return _project_containment_dup(words_a, words_b)
+        if a.detector == "person_circle":
+            members_a = {str(p) for p in pa.get("people") or []}
+            members_b = {str(p) for p in pb.get("people") or []}
+            return bool(members_a and members_b) and (
+                len(members_a & members_b) / len(members_a | members_b)
+                >= 0.5
+            )
+        return False
+
+    live = [
+        s for s in structures
+        if s.state in {"candidate", "proposed", "withdrawn"}
+    ]
+    for i, a in enumerate(live):
+        if a.state == "merged":
+            continue
+        for b in live[i + 1:]:
+            if b.state == "merged" or not _near_duplicate(a, b):
+                continue
+            keeper, weaker = (
+                (a, b) if _strength(a) >= _strength(b) else (b, a))
+            weaker.state = "merged"
+            weaker.superseded_by = keeper.id
+            weaker.pattern = {
+                **(weaker.pattern or {}),
+                "merged_into": str(keeper.id),
+                "duplicate_merged": True,
+            }
+            weaker.updated_at = _now()
+            session.add(weaker)
+            await _invalidate_unratified_claim(session, weaker)
+            for key in keys_by_id.get(weaker.id, set()):
+                index[key] = keeper
+            merged += 1
+            if weaker is a:
+                break
     if merged:
         await session.flush()
     return index, merged
@@ -3475,6 +3848,7 @@ async def run_inference(
     *,
     owner_user_id: uuid.UUID,
     reference_time: datetime | None = None,
+    labeller: Labeller | None = None,
 ) -> dict:
     """One deterministic detector pass over the owner's events.
 
@@ -3921,12 +4295,24 @@ async def run_inference(
                     or pattern.get("anchor_token") or ""
                 ).split())
                 if anchor_words and len(anchor_words) <= 3 and any(
-                    anchor_words <= org_tokens
+                    _is_org_echo(anchor_words, org_tokens)
                     for org_tokens in org_label_token_sets
                 ):
                     structure.state = "withdrawn"
                     structure.pattern = {
                         **pattern, "superseded_by_org": True}
+                    structure.updated_at = _now()
+                    session.add(structure)
+                    continue
+                # Clip-title junk minted before lane AQ ("Bring",
+                # "Submit", "Night" as projects): a single
+                # administrative/imperative token is never a project.
+                if len(anchor_words) == 1 and (
+                    next(iter(anchor_words)) in PHRASE_JUNK_WORDS
+                ):
+                    structure.state = "withdrawn"
+                    structure.pattern = {
+                        **pattern, "junk_token_swept": True}
                     structure.updated_at = _now()
                     session.add(structure)
                     continue
@@ -3999,7 +4385,8 @@ async def run_inference(
         session.add(structure)
     await session.flush()
     await _assign_memberships(session, owner_user_id, units, constraints)
-    pending_cards = await surface_proposals(session, owner_user_id)
+    pending_cards = await surface_proposals(
+        session, owner_user_id, labeller=labeller)
     dormant_asks = await surface_dormant_asks(
         session, owner_user_id, reference_time=reference)
     await session.flush()
