@@ -22,20 +22,53 @@ const LOOP_KINDS = {
   inferred_gap: 'Something may be missing',
 };
 
-function shapeLine(item) {
+const STATE_FR = {
+  unknown: 'inconnu', upcoming: 'à venir', due_soon: 'bientôt',
+  due: 'à faire', overdue: 'en retard',
+};
+
+function shapeLine(item, language = 'en') {
   const state = item.shape_state || {};
   const shape = item.shape || {};
+  const fr = language === 'fr';
   if (shape.type === 'interval') {
-    const every = shape.every_minutes >= 1440
-      ? `every ${Math.round(shape.every_minutes / 1440)} day(s)`
-      : shape.every_minutes >= 60
-        ? `every ${Math.round(shape.every_minutes / 60)} hour(s)`
-        : `every ${shape.every_minutes} minutes`;
-    return state.state === 'unknown'
-      ? `${every} · last done unknown, so no schedule is invented`
-      : `${every} · ${state.state.replaceAll('_', ' ')}`
-        + (state.minutes_since_last != null
-          ? ` · ${state.minutes_since_last} min since last done` : '');
+    const days = shape.every_minutes / 1440;
+    // Slow cadences read as rhythms, not minute counts: an annual
+    // thing is "chaque année", never "every 525600 minutes".
+    const every = days >= 2555 ? (fr ? 'tous les dix ans' : 'every ten years')
+      : days >= 550 ? (fr ? 'tous les quelques années' : 'every few years')
+        : days >= 300 ? (fr ? 'chaque année' : 'every year')
+          : days >= 90 ? (fr ? 'chaque saison' : 'every season')
+            : shape.every_minutes >= 1440
+              ? (fr ? `tous les ${Math.round(days)} jours`
+                : `every ${Math.round(days)} day(s)`)
+              : shape.every_minutes >= 60
+                ? (fr ? `toutes les ${Math.round(shape.every_minutes / 60)} heures`
+                  : `every ${Math.round(shape.every_minutes / 60)} hour(s)`)
+                : (fr ? `toutes les ${shape.every_minutes} minutes`
+                  : `every ${shape.every_minutes} minutes`);
+    const stateText = fr
+      ? (STATE_FR[state.state] || state.state)
+      : state.state.replaceAll('_', ' ');
+    if (state.state === 'unknown') {
+      return fr
+        ? `${every} · dernière fois inconnue, aucun horaire inventé`
+        : `${every} · last done unknown, so no schedule is invented`;
+    }
+    const since = state.minutes_since_last == null ? ''
+      : days >= 90
+        ? (fr
+          ? ` · il y a ${Math.round(state.minutes_since_last / 1440)} jours`
+          : ` · ${Math.round(state.minutes_since_last / 1440)} days since last done`)
+        : (fr
+          ? ` · il y a ${state.minutes_since_last} min`
+          : ` · ${state.minutes_since_last} min since last done`);
+    const cadence = state.cadence
+      ? (fr
+        ? ` · prochaine fois dans ${Math.max(0, Math.round(state.cadence.days_until_next))} jours`
+        : ` · next in ${Math.max(0, Math.round(state.cadence.days_until_next))} days`)
+      : '';
+    return `${every} · ${stateText}${since}${cadence}`;
   }
   if (shape.type === 'threshold') {
     return `${shape.metric} ${shape.comparator === 'lte' ? '≤' : '≥'} `
@@ -60,11 +93,11 @@ function shapeLine(item) {
   return state.state || shape.type || '';
 }
 
-function proposalLine(proposal) {
-  return shapeLine({ shape: proposal.shape, shape_state: { state: 'proposed' } });
+function proposalLine(proposal, language) {
+  return shapeLine({ shape: proposal.shape, shape_state: { state: 'proposed' } }, language);
 }
 
-function PersonalDaySection({ data, invalidate }) {
+function PersonalDaySection({ data, invalidate, labels }) {
   const [correction, setCorrection] = useState('');
   const [note, setNote] = useState('');
   const propose = useMutation({
@@ -86,7 +119,7 @@ function PersonalDaySection({ data, invalidate }) {
   });
   const { current, anchor, proposal } = data;
   return <section className="memory-card space-y-3" aria-label="Your personal day">
-    <h2 className="section-title">Your day</h2>
+    <h2 className="section-title">{labels?.your_day || 'Your day'}</h2>
     <p className="text-sm text-stone-700">
       {anchor
         ? <>Your day starts at <strong>{current.boundary_time}</strong> ({data.timezone}),
@@ -144,7 +177,7 @@ function PersonalDaySection({ data, invalidate }) {
   </section>;
 }
 
-function ShapesSection({ data, invalidate }) {
+function ShapesSection({ data, invalidate, labels, language }) {
   const [proposals, setProposals] = useState(null);
   const scan = useMutation({
     mutationFn: () => anylifeAPI.scanShapeProposals(),
@@ -160,7 +193,7 @@ function ShapesSection({ data, invalidate }) {
     },
   });
   return <section className="memory-card space-y-3" aria-label="Commitment shapes">
-    <h2 className="section-title">Commitments that aren’t just due dates</h2>
+    <h2 className="section-title">{labels?.shapes || 'Commitments that are not just due dates'}</h2>
     {data.shaped.length === 0
       ? <p className="text-sm text-stone-600">
           None yet. Recurring rhythms, thresholds, windows and money owed
@@ -173,7 +206,7 @@ function ShapesSection({ data, invalidate }) {
           {data.shaped.map((item) => <li key={item.id}
             className="rounded-xl border border-stone-200 p-3">
             <p className="text-sm font-medium text-stone-900">{item.title}</p>
-            <p className="text-sm text-stone-600">{shapeLine(item)}</p>
+            <p className="text-sm text-stone-600">{shapeLine(item, language)}</p>
             {item.subject?.kind === 'other' && (
               <p className="text-xs text-stone-500">
                 About {item.subject.label || 'someone else'}, not you.
@@ -198,7 +231,7 @@ function ShapesSection({ data, invalidate }) {
           {proposals.map((proposal) => <li key={proposal.proposal_key}
             className="rounded-xl bg-amber-50 border border-amber-200 p-3 space-y-1">
             <p className="text-sm font-medium text-stone-900">{proposal.title}</p>
-            <p className="text-sm text-stone-700">{proposalLine(proposal)}</p>
+            <p className="text-sm text-stone-700">{proposalLine(proposal, language)}</p>
             <p className="text-xs text-stone-600">
               From your capture: “{proposal.evidence}”
               {' '}· confidence {Math.round(proposal.confidence * 100)}%
@@ -215,7 +248,7 @@ function ShapesSection({ data, invalidate }) {
   </section>;
 }
 
-function OpenLoopsSection({ loops, invalidate }) {
+function OpenLoopsSection({ loops, invalidate, labels }) {
   const [draftNote, setDraftNote] = useState('');
   const act = useMutation({
     mutationFn: ({ id, action }) => {
@@ -239,7 +272,7 @@ function OpenLoopsSection({ loops, invalidate }) {
     },
   });
   return <section className="memory-card space-y-3" aria-label="Open loops">
-    <h2 className="section-title">Open loops</h2>
+    <h2 className="section-title">{labels?.open_loops || 'Open loops'}</h2>
     {loops.length === 0
       ? <p className="text-sm text-stone-600">
           Nothing is hanging open. When a thread goes quiet past its usual
@@ -298,13 +331,13 @@ function OpenLoopsSection({ loops, invalidate }) {
   </section>;
 }
 
-function AttributionSection({ queue, invalidate }) {
+function AttributionSection({ queue, invalidate, labels }) {
   const correct = useMutation({
     mutationFn: ({ id, value }) => capturesAPI.correctAttribution(id, value),
     onSuccess: invalidate,
   });
   return <section className="memory-card space-y-3" aria-label="Who is this about">
-    <h2 className="section-title">Who is this from, and about?</h2>
+    <h2 className="section-title">{labels?.attribution || 'Who is this from, and about?'}</h2>
     {queue.length === 0
       ? <p className="text-sm text-stone-600">
           Nothing ambiguous. When a capture might be someone else’s — a
@@ -347,10 +380,10 @@ function AttributionSection({ queue, invalidate }) {
   </section>;
 }
 
-function VoiceAndWallsSection({ voice, walls }) {
+function VoiceAndWallsSection({ voice, walls, labels }) {
   return <>
     <section className="memory-card space-y-3" aria-label="Voice ratification">
-      <h2 className="section-title">Voice ratification</h2>
+      <h2 className="section-title">{labels?.voice || 'Voice ratification'}</h2>
       {voice.any_active_ratify_grant
         ? <p className="text-sm text-stone-700">
             A voice client may ask you at most {voice.max_questions_per_day}{' '}
@@ -374,7 +407,7 @@ function VoiceAndWallsSection({ voice, walls }) {
       <p className="text-xs text-stone-500">{voice.never_by_voice}</p>
     </section>
     <section className="memory-card space-y-3" aria-label="Subjects and walls">
-      <h2 className="section-title">People this is about</h2>
+      <h2 className="section-title">{labels?.people || 'People this is about'}</h2>
       {walls.subjects.length === 0
         ? <p className="text-sm text-stone-600">Only you so far.</p>
         : <ul className="text-sm text-stone-700 space-y-1">
@@ -402,6 +435,39 @@ function VoiceAndWallsSection({ voice, walls }) {
   </>;
 }
 
+function ReminderTimingSection({ data, labels, language }) {
+  if (!data) return null;
+  const fr = language === 'fr';
+  const learned = data.learned;
+  return <section className="memory-card space-y-3" aria-label="Reminder timing">
+    <h2 className="section-title">
+      {labels?.reminder_timing || 'When reminders land'}</h2>
+    {learned && data.learned_applies
+      ? <p className="text-sm text-stone-700">
+          {fr
+            ? <>D’après vos habitudes ({learned.sample_count} signaux), les
+              rappels arrivent {learned.lead_days > 0
+                ? `${learned.lead_days} jour(s) avant, ` : 'le jour même, '}
+              vers {learned.local_time}. Choisissez un préréglage pour
+              remplacer cet apprentissage.</>
+            : <>From your habits ({learned.sample_count} signals), reminders
+              land {learned.lead_days > 0
+                ? `${learned.lead_days} day(s) before, ` : 'the same day, '}
+              around {learned.local_time}. Choosing a preset overrides
+              this learning.</>}
+        </p>
+      : <p className="text-sm text-stone-700">
+          {data.preset_chosen
+            ? (fr
+              ? `Préréglage choisi : ${data.preset}. L’apprentissage ne le remplace jamais.`
+              : `Chosen preset: ${data.preset}. Learning never overrides it.`)
+            : (fr
+              ? 'Pas encore assez d’habitudes observées; les rappels suivent le matin même, vers 09:00.'
+              : 'Not enough observed habit yet; reminders use the standard morning-of, around 09:00.')}
+        </p>}
+  </section>;
+}
+
 export default function AnyLife() {
   const client = useQueryClient();
   const surface = useQuery({
@@ -422,17 +488,24 @@ export default function AnyLife() {
   return <div className="max-w-4xl mx-auto space-y-6">
     <header className="space-y-2">
       <p className="eyebrow">Any life, not just school-shaped</p>
-      <h1 className="page-title">Your day, your loops</h1>
+      <h1 className="page-title">{data.labels?.page_title || 'Your day, your loops'}</h1>
       <p className="text-sm text-stone-600">
         LifeLog infers the shape of your life and proposes; you ratify or
         correct in one tap. Silence is fine — unconfirmed things stay
         tentative and change nothing.
       </p>
     </header>
-    <PersonalDaySection data={data.personal_day} invalidate={invalidate} />
-    <ShapesSection data={data.commitments} invalidate={invalidate} />
-    <OpenLoopsSection loops={data.open_loops} invalidate={invalidate} />
-    <AttributionSection queue={data.attribution_queue} invalidate={invalidate} />
-    <VoiceAndWallsSection voice={data.voice_ratify} walls={data.subject_walls} />
+    <PersonalDaySection data={data.personal_day} invalidate={invalidate}
+      labels={data.labels} />
+    <ReminderTimingSection data={data.reminder_timing} labels={data.labels}
+      language={data.language} />
+    <ShapesSection data={data.commitments} invalidate={invalidate}
+      labels={data.labels} language={data.language} />
+    <OpenLoopsSection loops={data.open_loops} invalidate={invalidate}
+      labels={data.labels} />
+    <AttributionSection queue={data.attribution_queue} invalidate={invalidate}
+      labels={data.labels} />
+    <VoiceAndWallsSection voice={data.voice_ratify} walls={data.subject_walls}
+      labels={data.labels} />
   </div>;
 }
