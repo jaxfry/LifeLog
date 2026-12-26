@@ -436,6 +436,12 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                 .where(
                     MemoryClaim.owner_user_id == user.id,
                     MemoryClaim.invalidated_at.is_(None),
+                    # Unratified structure is not exported as fact (§2);
+                    # ratified structure claims export with the record.
+                    ~(
+                        (MemoryClaim.extractor == "inference")
+                        & (MemoryClaim.reconciliation_status != "accepted")
+                    ),
                 )
                 .order_by(col(MemoryClaim.learned_at).desc())
                 .limit(_CLAIMS_LIMIT + 1)

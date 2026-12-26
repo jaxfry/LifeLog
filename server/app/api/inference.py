@@ -15,12 +15,21 @@ from sqlmodel import col, select
 
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
+from app.models.ask_ledger import AskLedgerEntry
 from app.models.auth import User
 from app.models.inference import (
     InferredStructure,
     MembershipAssignment,
     StructureEvidence,
     UserConstraint,
+)
+from app.services.amendments import (
+    SENSITIVE_CATEGORIES,
+    account_age_days,
+    budget_phase_for_age,
+    sensitive_consent,
+    serialize_ask_entry,
+    set_sensitive_consent,
 )
 from app.services.inference import (
     decide_structure,
@@ -289,6 +298,63 @@ def _serialize_constraint(constraint: UserConstraint) -> dict:
         "active": constraint.active,
         "created_at": constraint.created_at.isoformat(),
     }
+
+
+class SensitiveConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    consent: dict[str, bool] = Field(default_factory=dict)
+
+
+@router.get("/inference/ask-ledger")
+async def list_ask_ledger(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Owner-inspectable ask ledger: why it asked, and the budget phase."""
+    entries = list((
+        await session.execute(
+            select(AskLedgerEntry)
+            .where(AskLedgerEntry.owner_user_id == user.id)
+            .order_by(col(AskLedgerEntry.surfaced_at).desc())
+            .limit(200)
+        )
+    ).scalars().all())
+    age = await account_age_days(session, user.id)
+    return {
+        "budget_phase": budget_phase_for_age(age),
+        "account_age_days": round(age, 2),
+        "entries": [serialize_ask_entry(e) for e in entries],
+    }
+
+
+@router.get("/inference/sensitive-consent")
+async def get_sensitive_consent(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Sensitive inference categories, off by default (AMENDMENTS-1 §4)."""
+    return {
+        "categories": list(SENSITIVE_CATEGORIES),
+        "consent": await sensitive_consent(session, user.id),
+    }
+
+
+@router.put("/inference/sensitive-consent")
+async def put_sensitive_consent(
+    body: SensitiveConsentRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Explicit owner settings action; never inferred or bundled."""
+    try:
+        consent = await set_sensitive_consent(session, user.id, body.consent)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+    await session.commit()
+    return {"categories": list(SENSITIVE_CATEGORIES), "consent": consent}
 
 
 @router.get("/inference/constraints")

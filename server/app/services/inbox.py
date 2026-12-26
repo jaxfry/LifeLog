@@ -1581,7 +1581,7 @@ async def decide_review_item(
             decision=decision, value=value, review_item_id=item.id,
         )
         item.status = (
-            "rejected" if decision in {"not_real", "reject"}
+            "rejected" if decision in {"not_real", "reject", "dont_infer_kind"}
             else "dismissed" if decision in {"defer", "not_now", "dismiss"}
             else "accepted"
         )

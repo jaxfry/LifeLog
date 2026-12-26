@@ -158,6 +158,78 @@ class Facets:
     is_all_day: bool = False
     cancelled: bool = False
     is_calendar: bool = False
+    # AMENDMENTS-1 §7 provenance: inbound content is evidence about what
+    # senders want the user to believe until the user acts on it.
+    user_side: bool = False
+    inbound_only: bool = False
+    automated: bool = False
+    shared_attribution: bool = False
+
+
+_USER_SIDE_SOURCES = frozenset({
+    "activitywatch", "gps", "location", "photo", "capture", "note",
+    "voice", "document", "device_status",
+})
+_AUTOMATED_MARKERS = ("no-reply", "noreply", "no_reply", "donotreply",
+                      "do-not-reply", "notifications@", "mailer-daemon")
+
+
+def _provenance_for_event(event: Event, data: dict) -> tuple[bool, bool, bool, bool]:
+    """(user_side, inbound_only, automated, shared_attribution), §7.1/§7.2.
+
+    User-side: device presence/dwell, authored content, reply/acceptance
+    with provenance, user capture. Mere receipt, CC, invite-without-
+    response, hold/tentative status, or attendee-list membership is not.
+    A calendar entry with no organizer/sender is the user's own calendar
+    (authored); an invite organized by someone else is inbound until an
+    acceptance/device signal attaches.
+    """
+    source_kind = source_kind_for(event)
+    direction = str(data.get("direction") or "").casefold()
+    sender = str(
+        data.get("sender") or data.get("from") or data.get("organizer")
+        or data.get("author") or ""
+    ).casefold()
+    automated = bool(
+        data.get("automated") or data.get("bulk") or data.get("list_unsubscribe")
+        or data.get("list_id")
+        or any(marker in sender for marker in _AUTOMATED_MARKERS)
+    )
+    shared = bool(
+        data.get("shared_account") or data.get("family_calendar")
+        or data.get("shared_calendar")
+        or str(data.get("attribution") or "").casefold() == "shared"
+        or data.get("is_attendee") is False
+        or data.get("user_is_attendee") is False
+    )
+    authored = (
+        direction in {"outbound", "sent", "outgoing"}
+        or str(data.get("authored_by") or "").casefold() in {"self", "me", "user", "owner"}
+        or data.get("is_organizer") is True
+        or str(data.get("organizer") or "").casefold() in {"self", "me", "user", "owner"}
+    )
+    accepted = str(
+        data.get("response_status") or data.get("rsvp") or ""
+    ).casefold() in {"accepted", "accept", "yes"}
+    acted = bool(
+        data.get("replied") or data.get("reply") or data.get("device_present")
+        or data.get("attended") or data.get("checked_in")
+    )
+    user_side = bool(
+        source_kind in _USER_SIDE_SOURCES or authored or acted
+        or (accepted and not automated)
+        or (source_kind == "calendar" and not sender)
+    )
+    inbound_only = bool(
+        not user_side
+        and (sender or source_kind in {"email", "message", "calendar"})
+    )
+    if automated:
+        # Automated/bulk senders contribute zero identity evidence (§7.2);
+        # they are never a user-side signal even if "accepted" by a filter.
+        user_side = source_kind in _USER_SIDE_SOURCES
+        inbound_only = not user_side
+    return user_side, inbound_only, automated, shared
 
 
 def facets_for_event(event: Event) -> Facets:
@@ -175,6 +247,7 @@ def facets_for_event(event: Event) -> Facets:
         path_tokens |= tokenize(urlparse(str(url)).path)
     people = _people_from(data)
     place_key, geo = _place_key(data)
+    user_side, inbound_only, automated, shared = _provenance_for_event(event, data)
     status = str(data.get("status") or data.get("state") or "").casefold()
     is_afk = bool(data.get("afk") or data.get("is_afk") or status in {"afk", "idle", "away"})
     return Facets(
@@ -195,6 +268,10 @@ def facets_for_event(event: Event) -> Facets:
         is_all_day=bool(data.get("all_day") or data.get("is_all_day")),
         cancelled=bool(data.get("cancelled") or data.get("canceled")),
         is_calendar=source_kind_for(event) == "calendar",
+        user_side=user_side,
+        inbound_only=inbound_only,
+        automated=automated,
+        shared_attribution=shared,
     )
 
 
@@ -220,6 +297,10 @@ class UnitFeatures:
     afk_seconds: float = 0.0
     active_seconds: float = 0.0
     is_calendar: bool = False
+    user_side: bool = False
+    inbound_only: bool = False
+    automated: bool = False
+    shared_attribution: bool = False
 
     @property
     def day(self) -> str:
@@ -274,6 +355,22 @@ def _unit_from_facets(
         if facet.geo:
             unit.geo_points.append(facet.geo)
         unit.is_calendar = unit.is_calendar or facet.is_calendar
+        unit.user_side = unit.user_side or facet.user_side
+        unit.automated = unit.automated or facet.automated
+        unit.shared_attribution = (
+            unit.shared_attribution or facet.shared_attribution
+        )
+    # A unit with any user-side facet is not inbound-only; a unit whose
+    # facets are all shared-attribution stays shared for ceiling purposes.
+    unit.inbound_only = bool(facets) and not unit.user_side and any(
+        f.inbound_only for f in facets if not f.cancelled
+    )
+    if unit.user_side and any(
+        f.user_side and not f.shared_attribution for f in facets
+    ):
+        unit.shared_attribution = False
+    if any(f.user_side and not f.automated for f in facets):
+        unit.automated = False
     if unit.end <= unit.start:
         unit.end = unit.start + timedelta(minutes=1)
     return unit

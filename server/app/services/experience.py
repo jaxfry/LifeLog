@@ -113,12 +113,29 @@ def claim_preview(claim: MemoryClaim) -> dict:
     }
 
 
-async def _claims(session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None) -> Select:
+async def _claims(
+    session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None,
+    *, brief: bool = False,
+) -> Select:
     statement = select(MemoryClaim).where(
         MemoryClaim.owner_user_id == owner, MemoryClaim.invalidated_at.is_(None),
         MemoryClaim.reconciliation_status.notin_(["rejected", "superseded"]),
         MemoryClaim.data["statement"].as_string().is_not(None),
+        # AMENDMENTS-1 §2/§4.3: unratified structure claims and
+        # sensitive-tier structure claims never enter brief/grant recall.
+        # (Structure claims normally carry no statement at all; this is
+        # defence in depth for pre-amendment rows.)
+        ~(
+            (MemoryClaim.extractor == "inference")
+            & (MemoryClaim.reconciliation_status != "accepted")
+        ),
     )
+    if brief:
+        # Sensitive-tier structure is never briefed/granted (§4.3);
+        # owner recall-on-ask (brief=False) may still answer it.
+        statement = statement.where(
+            MemoryClaim.data["sensitive_category"].as_string().is_(None)
+        )
     # The disclosure CTE is a tautology when the owner has no restricted
     # policy in this scope; skip materializing it on every recall query.
     if await has_restrictions(session, owner, area):
@@ -147,7 +164,7 @@ async def list_threads(
     session: AsyncSession, *, owner: uuid.UUID, area: uuid.UUID | None = None,
     query: str = "", offset: int = 0, highlights: bool = False,
 ) -> dict:
-    statement = await _claims(session, owner, area)
+    statement = await _claims(session, owner, area, brief=highlights)
     if query.strip():
         # Literal search, including old subjects. Opening this screen doesn't
         # spend inference/embedding budget or depend on provider availability.

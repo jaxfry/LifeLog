@@ -477,8 +477,17 @@ async def test_inbox_decision_ratifies_structure(async_client, session, mock_use
     card = next(c for c in cards if c["payload"]["kind"] == "employment")
     assert card["consequential"] is True
     assert "days" in card["summary"]
+    # Consequential cards are choice-format (AMENDMENTS-1 §6.3): tap the
+    # label, never Yes. The card carries counter-evidence + runner-up.
+    assert card["payload"]["contradiction_status"] in {"found", "none_found"}
+    assert card["payload"]["runner_up"]["label"]
+    assert card["payload"]["provenance"]["user_side_days"] >= 3
+    choice_ids = [c["id"] for c in card["choices"]]
+    assert "ratify" not in choice_ids and "cluster_only" in choice_ids
+    assert "dont_infer_kind" in choice_ids
     decided = await async_client.post(
-        f"/api/v1/inbox/{card['id']}/decision", json={"decision": "ratify"})
+        f"/api/v1/inbox/{card['id']}/decision",
+        json={"decision": "choose:employment"})
     assert decided.status_code == 200, decided.text
     job = _by_kind(await _structures(session, mock_user.id), "employment")[0]
     assert job.state == "ratified"
