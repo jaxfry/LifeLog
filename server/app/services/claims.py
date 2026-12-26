@@ -289,6 +289,23 @@ async def link_claim_projection(
 async def index_claim(session: AsyncSession, claim: MemoryClaim) -> None:
     from app.services.retrieval import upsert_search_document
 
+    # Derived subject tag (AY): resolve once from evidence lineage at
+    # indexing time (evidence rows exist by now on every creation
+    # path that indexes); mixed/absent lineage stays quarantined.
+    if claim.subject_kind == "unknown":
+        from app.services.subjects import (
+            _claim_lineage_refs,
+            resolve_partition_for_refs,
+        )
+
+        partition = await resolve_partition_for_refs(
+            session, claim.owner_user_id,
+            await _claim_lineage_refs(session, claim))
+        if partition[1] != "unknown":
+            claim.subject_id, claim.subject_kind = partition
+            session.add(claim)
+            await session.flush()
+
     value = json.dumps(claim.value, sort_keys=True, default=str) if claim.value else ""
     document = await upsert_search_document(
         session,
@@ -322,6 +339,8 @@ async def index_claim(session: AsyncSession, claim: MemoryClaim) -> None:
             "ontology_version": claim.ontology_version,
         },
     )
+    document.subject_id = claim.subject_id
+    document.subject_kind = claim.subject_kind
     historical = claim.reconciliation_status in {"superseded", "rejected"} or (
         claim.invalidated_at is not None
     )

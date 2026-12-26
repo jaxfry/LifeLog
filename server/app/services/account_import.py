@@ -582,6 +582,10 @@ async def import_account_export(
             extraction_version=int(row.get("extraction_version") or 1),
             ontology_version=row.get("ontology_version") or "1",
             derivation_key=derivation,
+            subject_id=_partition_id(row),
+            subject_kind=(row.get("subject_kind")
+                          if row.get("subject_kind") in {"self", "other", "unknown"}
+                          else "unknown"),
             canonical_target_type=row.get("canonical_target_type") if canonical_id else None,
             canonical_target_id=canonical_id,
             data=_scrub_foreign_refs(_remap(row.get("data") or {}, id_map), id_map),
@@ -749,6 +753,10 @@ async def import_account_export(
                          if row.get("draft_state") in {"none", "staged", "approved", "discarded"}
                          else "none"),
             data=row.get("data") or {},
+            subject_id=_partition_id(row),
+            subject_kind=(row.get("subject_kind")
+                          if row.get("subject_kind") in {"self", "other", "unknown"}
+                          else "unknown"),
             draft_staged_at=_dt(row.get("draft_staged_at")),
         )
         if _dt(row.get("created_at")):

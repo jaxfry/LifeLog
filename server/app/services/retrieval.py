@@ -129,15 +129,23 @@ async def upsert_search_document(
     # search cannot surface a proxy capture to a self-scoped grant.
     if subject_id is not None:
         document.subject_id = subject_id
-    elif source_type in ("capture", "event", "commitment"):
+        document.subject_kind = "other"
+    elif source_type in ("capture", "event", "commitment",
+                         "memory_claim", "memory_reading", "open_loop"):
         from app.models.captures import Capture as _Capture
+        from app.models.claims import MemoryClaim as _Claim
         from app.models.files import Commitment as _Commitment
         from app.models.ingest import Event as _Event
+        from app.models.intelligence import MemoryReading as _Reading
+        from app.models.open_loops import OpenLoop as _Loop
         _model = {"capture": _Capture, "event": _Event,
-                  "commitment": _Commitment}[source_type]
+                  "commitment": _Commitment, "memory_claim": _Claim,
+                  "memory_reading": _Reading, "open_loop": _Loop}[source_type]
         _source = await session.get(_model, source_id)
         if _source is not None:
             document.subject_id = _source.subject_id
+            document.subject_kind = getattr(_source, "subject_kind", None) or (
+                "other" if _source.subject_id else "self")
             if document.owner_user_id is None:
                 document.owner_user_id = getattr(
                     _source, 'user_id', None) or getattr(

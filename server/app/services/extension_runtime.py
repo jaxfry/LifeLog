@@ -122,6 +122,13 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                 key: value for key, value in secrets.items()
                 if key not in RESERVED_SECRET_KEYS
             }
+            if manifest.secret_keys:
+                # Capability scope: only declared keys cross into the
+                # sandbox, even though the connection holds more.
+                secrets = {
+                    key: value for key, value in secrets.items()
+                    if key in manifest.secret_keys
+                }
             checkpoints = (
                 await session.execute(
                     select(SourceCheckpoint).where(

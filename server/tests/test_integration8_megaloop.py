@@ -215,6 +215,7 @@ def test_migration_058_is_single_head_on_057():
     config = Config(str(server / "alembic.ini"))
     config.set_main_option("script_location", str(server / "alembic"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["058"]
+    assert script.get_heads() == ["059"]  # AY derived tags on 058
+    assert script.get_revision("059").down_revision == "058"
     revision = script.get_revision("058")
     assert revision.down_revision == "057"

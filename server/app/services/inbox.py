@@ -1772,6 +1772,16 @@ async def decide_review_item(
 ) -> None:
     if item.status != "pending":
         raise ValueError("Review item has already been decided")
+    # Sealed since surfacing: retire+scrub instead of deciding, so no
+    # accept path can act on (or echo) a withdrawn subject's content.
+    from app.services.subjects import _scrub_retired_card, review_item_sealed_subject
+
+    if await review_item_sealed_subject(session, item) is not None:
+        _scrub_retired_card(item)
+        session.add(item)
+        await session.flush()
+        raise ValueError(
+            "This item belongs to a sealed subject partition and was retired")
     value = value or {}
     # Calibration (audit G3): record what the gates said at decision
     # time vs what the owner did — accepting despite a blocker is the
@@ -1823,6 +1833,16 @@ async def decide_review_item(
                 notice.dismissed_at = _now()
                 record_event(notice, "dismissed", reason="missed_catchup_dismissed")
                 session.add(notice)
+    elif item.kind == "device_binding":
+        # Loud TOFU / binding-mismatch surfacing (AY): informational.
+        # Accept acknowledges; the binding itself is changed only via
+        # PATCH /devices, never from a card a device caused to exist.
+        if decision in {"accept", "acknowledge"}:
+            item.status = "accepted"
+        elif decision == "dismiss":
+            item.status = "dismissed"
+        else:
+            raise ValueError("Device binding cards are acknowledged or dismissed")
     elif item.kind == "inferred_structure":
         # One code path, two surfaces: Inbox card and /inference decision
         # both land in decide_structure, which writes the durable

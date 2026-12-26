@@ -2,9 +2,10 @@
 
 Used whenever a grant is subject-scoped, or walls are active and the
 grant is not all-subjects (legacy self-only grants included). It reads
-only partition-tagged captures/commitments through
-``partition_condition`` -- never claims, threads, user context, or
-connector sections, none of which are subject-tagged yet. Reading less
+only partition-tagged rows through ``partition_condition`` --
+captures/commitments plus derived open-loops (subject-tagged, AY);
+never user context or connector sections, which are not tagged yet.
+Reading less
 is the wall; the shape mirrors the whole-life brief's core keys so
 clients do not need a second parser. Generated text renders in the
 owner's language and slow cadences carry their cadence block +
@@ -192,6 +193,26 @@ async def compile_subject_brief(
             due=entry["due_date"],
         ))
 
+    # Derived open-loops are subject-tagged (AY): this partition's
+    # threads ride the brief, other partitions' never borrow in.
+    from app.models.open_loops import OpenLoop
+
+    loop_rows = list((await session.execute(
+        select(OpenLoop).where(
+            OpenLoop.owner_user_id == owner,
+            partition_condition(OpenLoop, scope),
+            col(OpenLoop.state).in_(["proposed", "ratified"]),
+        ).order_by(col(OpenLoop.due_at).asc().nulls_last(),
+                   col(OpenLoop.created_at).desc()).limit(10))).scalars())
+    open_loops = [{
+        "id": str(row.id), "kind": row.kind, "state": row.state,
+        "title": row.title,
+        "due_at": row.due_at.replace(tzinfo=UTC).isoformat() if row.due_at else None,
+        "subject_id": str(row.subject_id) if row.subject_id else None,
+    } for row in loop_rows
+        if not (grant.window_start and row.created_at < grant.window_start)
+        and not (grant.window_end and row.created_at >= grant.window_end)]
+
     result: dict = {
         "moment": moment,
         "language": language,
@@ -217,10 +238,10 @@ async def compile_subject_brief(
         # Sections with no subject tagging yet are empty, never borrowed
         # from another partition.
         "calendar_today": [], "user_context": [], "needs_review": [],
-        "active_threads": [], "open_loops": [], "structures": [],
+        "active_threads": [], "open_loops": open_loops, "structures": [],
         "connector_headlines": [],
         "walled_sections": ["calendar", "user_context", "threads",
-                            "open_loops", "structures", "connectors"],
+                            "structures", "connectors"],
     }
     # Budget: shed capture text first, then capture rows; commitments last.
     while len(json.dumps(result, default=str)) > max_chars and result["recent_captures"]:

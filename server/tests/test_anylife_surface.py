@@ -195,7 +195,7 @@ async def test_surface_aggregates_honestly(
     # with only untagged derived types + subject UI still not built.
     assert walls["state"] == "enforced"
     assert any("consent" in item for item in walls["enforced_today"])
-    assert any("claims" in item for item in walls["not_built"])
+    assert not any("claims" in item for item in walls["not_built"])  # AY tagged
     assert walls["partitions"] == []
     baby = next(s for s in walls["subjects"] if s["label"] == "Baby")
     assert baby["wall"] == "label"

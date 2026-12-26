@@ -528,6 +528,9 @@ async def _upsert(
         if candidate.due_at is not None:
             existing.due_at = candidate.due_at
         existing.data = {**(existing.data or {}), **candidate.data}
+        from app.services.subjects import _loop_lineage_refs, tag_derived_row
+
+        await tag_derived_row(session, existing, _loop_lineage_refs(existing))
         existing.updated_at = _utcnow()
         session.add(existing)
         result.updated.append(existing)
@@ -550,6 +553,9 @@ async def _upsert(
         why_now=candidate.why_now,
         data=candidate.data,
     )
+    from app.services.subjects import _loop_lineage_refs, tag_derived_row
+
+    await tag_derived_row(session, loop, _loop_lineage_refs(loop))
     session.add(loop)
     result.created.append(loop)
     # Calibration gate record (REAUDIT-c3 §6): every loop creation with

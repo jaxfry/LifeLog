@@ -99,17 +99,25 @@ async def _partition_speakable(
 ) -> bool:
     """Sealed partitions and unknown rows stay unspoken (Y x AA).
 
-    Only partition-tagged source types can be checked row-wise; derived
-    types (claims/readings/summaries) carry no subject tag yet, so while
-    any wall holds content they fail closed like the walled brief does.
+    Derived types (claims/readings/open-loops) are subject-tagged
+    (AY), so a self claim stays speakable while a proxy partition
+    exists — walls no longer cost all derived recall. Untagged types
+    (summaries) still fail closed while any wall holds content, and
+    quarantined (unknown-lineage) derived rows speak only when no
+    wall exists to leak across.
     """
     from app.models.captures import Capture
+    from app.models.claims import MemoryClaim
     from app.models.files import Commitment
     from app.models.ingest import Event
+    from app.models.intelligence import MemoryReading
+    from app.models.open_loops import OpenLoop
     from app.services.subjects import get_subject, subject_is_open, walls_active
 
     model = {"capture": Capture, "event": Event,
-             "commitment": Commitment}.get(hit.source_type)
+             "commitment": Commitment, "memory_claim": MemoryClaim,
+             "memory_reading": MemoryReading,
+             "open_loop": OpenLoop}.get(hit.source_type)
     if model is None:
         return not await walls_active(session, owner_user_id)
     row = await session.get(model, hit.source_id)
@@ -118,7 +126,10 @@ async def _partition_speakable(
     if row.subject_id is not None:
         subject = await get_subject(session, owner_user_id, row.subject_id)
         return subject is not None and subject_is_open(subject)
-    return getattr(row, "subject_kind", "self") == "self"
+    kind = getattr(row, "subject_kind", "self")
+    if kind == "self":
+        return True
+    return not await walls_active(session, owner_user_id)
 
 
 async def voice_ask(

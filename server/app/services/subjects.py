@@ -35,10 +35,13 @@ from sqlmodel import col, select
 
 from app.models.brief import BriefGrant
 from app.models.captures import Capture
+from app.models.claims import ClaimEvidence, MemoryClaim
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink, MemoryPolicy
 from app.models.files import Commitment, CommitmentProgress, Notification
 from app.models.ingest import Event
+from app.models.intelligence import MemoryReading
+from app.models.open_loops import OpenLoop
 from app.models.retrieval import SearchDocument
 from app.models.subjects import Subject
 
@@ -51,7 +54,17 @@ PARTITIONED: tuple[tuple[type, str], ...] = (
     (Event, "owner_user_id"),
     (Commitment, "owner_user_id"),
     (SearchDocument, "owner_user_id"),
+    # Derived data (AY): tagged from lineage, so walls no longer cost
+    # all claim/reading/thread recall behind a partition.
+    (MemoryClaim, "owner_user_id"),
+    (MemoryReading, "owner_user_id"),
+    (OpenLoop, "owner_user_id"),
 )
+DERIVED_MODELS: dict[str, type] = {
+    "memory_claim": MemoryClaim, "claim": MemoryClaim,
+    "memory_reading": MemoryReading, "reading": MemoryReading,
+    "open_loop": OpenLoop, "thread": OpenLoop,
+}
 
 
 def _utcnow() -> datetime:
@@ -182,7 +195,10 @@ async def _seal_grants(session: AsyncSession, subject: Subject) -> dict[str, int
         BriefGrant.subject_id == subject.id))).scalars())
     for row in brief_rows:
         await session.delete(row)
-    return {"client_grants_revoked": revoked, "brief_grants_deleted": len(brief_rows)}
+    retired = await retire_review_items_for_subject(session, subject)
+    return {"client_grants_revoked": revoked,
+            "brief_grants_deleted": len(brief_rows),
+            "inbox_cards_retired": retired}
 
 
 async def record_consent(
@@ -468,7 +484,15 @@ async def assign_row(
     ))).scalars())
     for doc in docs:
         doc.subject_id = row.subject_id
+        doc.subject_kind = getattr(row, "subject_kind", None) or (
+            "other" if row.subject_id else "self")
         session.add(doc)
+    # Derived rows follow their source into the new partition, or a
+    # corrected misattribution would leave claims/readings walled in
+    # (or leaking out of) the old one.
+    derived_retagged = await retag_derived_for_source(
+        session, owner_user_id=owner_user_id,
+        source_type=target_type, source_id=target_id)
     from app.services.audit import record_audit
 
     await record_audit(
@@ -476,12 +500,14 @@ async def assign_row(
         action="subject_assigned", target_type=target_type, target_id=target_id,
         detail={"from_subject_id": str(previous) if previous else None,
                 "to_subject_id": str(row.subject_id) if row.subject_id else None,
-                "search_documents_updated": len(docs)},
+                "search_documents_updated": len(docs),
+                "derived_retagged": derived_retagged},
     )
     await session.commit()
     return {"target_type": target_type, "target_id": str(target_id),
             "subject_id": str(row.subject_id) if row.subject_id else None,
-            "search_documents_updated": len(docs)}
+            "search_documents_updated": len(docs),
+            "derived_retagged": derived_retagged}
 
 
 async def partition_counts(
@@ -535,6 +561,21 @@ async def build_subject_export_zip(
         select(Commitment).where(Commitment.owner_user_id == owner_user_id,
                                  partition_condition(Commitment, scope))
         .order_by(col(Commitment.created_at)))).scalars())
+    derived_claims = list((await session.execute(
+        select(MemoryClaim).where(
+            MemoryClaim.owner_user_id == owner_user_id,
+            partition_condition(MemoryClaim, scope))
+        .order_by(col(MemoryClaim.created_at)))).scalars())
+    derived_readings = list((await session.execute(
+        select(MemoryReading).where(
+            MemoryReading.owner_user_id == owner_user_id,
+            partition_condition(MemoryReading, scope))
+        .order_by(col(MemoryReading.created_at)))).scalars())
+    derived_loops = list((await session.execute(
+        select(OpenLoop).where(
+            OpenLoop.owner_user_id == owner_user_id,
+            partition_condition(OpenLoop, scope))
+        .order_by(col(OpenLoop.created_at)))).scalars())
     manifest = {
         "format": "lifelog-subject-export/1",
         "exported_at": _iso(_utcnow()),
@@ -547,11 +588,14 @@ async def build_subject_export_zip(
             "ended_at": _iso(subject.ended_at),
         },
         "counts": {"captures": len(captures), "events": len(events),
-                   "commitments": len(commitments)},
+                   "commitments": len(commitments),
+                   "claims": len(derived_claims),
+                   "readings": len(derived_readings),
+                   "open_loops": len(derived_loops)},
         "excluded": [
             "search_documents (rebuildable projection of the above)",
             "other subject partitions, including owner-self when exporting a proxy",
-            "derived claims/readings not yet subject-tagged (see Y-walls report)",
+            "derived rows with unknown/mixed lineage (quarantined)",
         ],
     }
     payload = {
@@ -567,6 +611,19 @@ async def build_subject_export_zip(
             "start_time": _iso(e.start_time), "end_time": _iso(e.end_time),
             "data": e.data, "subject_kind": e.subject_kind,
         } for e in events],
+        "claims": [{
+            "id": str(c.id), "kind": c.kind, "predicate": c.predicate,
+            "value": c.value, "modality": c.modality,
+            "reconciliation_status": c.reconciliation_status,
+        } for c in derived_claims],
+        "readings": [{
+            "id": str(r.id), "source_type": r.source_type,
+            "summary": r.summary, "observations": r.observations,
+        } for r in derived_readings],
+        "open_loops": [{
+            "id": str(loop.id), "kind": loop.kind, "state": loop.state,
+            "title": loop.title, "evidence": loop.evidence,
+        } for loop in derived_loops],
         "commitments": [{
             "id": str(c.id), "title": c.title, "description": c.description,
             "status": c.status, "due_at": _iso(c.due_at),
@@ -656,8 +713,10 @@ async def erase_subject_partition(
         subject.end_reason = subject.end_reason or "partition erased"
     subject.updated_at = _utcnow()
     session.add(subject)
+    derived_counts = await _erase_derived_for_subject(session, subject)
     counts = {"captures": len(captures), "commitments": len(commitments),
-              "events": len(events), "search_documents": len(docs), **sealed}
+              "events": len(events), "search_documents": len(docs),
+              **derived_counts, **sealed}
     from app.services.audit import record_audit
 
     await record_audit(
@@ -683,11 +742,14 @@ async def row_partition_allowed(
     source_id: uuid.UUID,
 ) -> bool | None:
     """Is this source row inside ``scope``? ``None`` = source type carries
-    no partition tag (claims, evidence docs, ...): callers fail closed
-    when walls are active and the grant is not all-subjects."""
+    no partition tag (evidence docs, ...): callers fail closed when
+    walls are active and the grant is not all-subjects. Derived rows
+    (claims/readings/open-loops) are tagged (AY) and answer exactly."""
     models = {"capture": (Capture, "user_id"), "event": (Event, "owner_user_id"),
               "commitment": (Commitment, "owner_user_id"),
-              "search_document": (SearchDocument, "owner_user_id")}
+              "search_document": (SearchDocument, "owner_user_id"),
+              **{kind: (model, "owner_user_id")
+                 for kind, model in DERIVED_MODELS.items()}}
     entry = models.get(source_type or "")
     if entry is None:
         return None
@@ -696,3 +758,338 @@ async def row_partition_allowed(
     if row is None or getattr(row, owner_col) != owner_user_id:
         return False
     return scope.allows_row(row.subject_id, getattr(row, "subject_kind", None))
+
+
+# --------------------------------------------------------------------------
+# Sealed-partition Inbox retirement (AY, R06 blocker 6)
+# --------------------------------------------------------------------------
+
+async def _subject_content_ids(session: AsyncSession, subject: Subject):
+    captures = set((await session.execute(select(Capture.id).where(
+        Capture.user_id == subject.owner_user_id,
+        Capture.subject_id == subject.id))).scalars())
+    commitments = set((await session.execute(select(Commitment.id).where(
+        Commitment.owner_user_id == subject.owner_user_id,
+        Commitment.subject_id == subject.id))).scalars())
+    return captures, commitments
+
+
+def _scrub_retired_card(item) -> None:
+    """Consent withdrawal must not leave the subject's titles/quotes
+    sitting in the owner's Inbox (R06: cards surfaced before sealing
+    still showed titles). The card remains as a content-free record
+    that something was retired, nothing more."""
+    item.title = "Sealed subject item retired"
+    item.summary = None
+    item.payload = {"sealed_retired": True}
+    item.choices = []
+    item.status = "dismissed"
+    item.decided_at = _utcnow()
+    item.updated_at = _utcnow()
+
+
+async def retire_review_items_for_subject(
+    session: AsyncSession, subject: Subject,
+) -> int:
+    """Dismiss+scrub every pending Inbox card linked to this subject
+    (by capture, by source row, or by payload subject/commitment id).
+    Caller commits. Returns cards retired."""
+    from app.models.context import ReviewItem
+
+    captures, commitments = await _subject_content_ids(session, subject)
+    linked = captures | commitments
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == subject.owner_user_id,
+        ReviewItem.status == "pending"))).scalars())
+    retired = 0
+    for item in pending:
+        payload = item.payload or {}
+        payload_subject = str(payload.get("subject_id") or "")
+        payload_commitment = str(payload.get("commitment_id") or "")
+        if (
+            (item.capture_id is not None and item.capture_id in captures)
+            or item.source_id in linked
+            or payload_subject == str(subject.id)
+            or payload_commitment in {str(c) for c in commitments}
+        ):
+            _scrub_retired_card(item)
+            session.add(item)
+            retired += 1
+    if retired:
+        await session.flush()
+    return retired
+
+
+async def retire_review_items_for_sealed_subjects(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> int:
+    """Defense in depth at Inbox read time: covers sealing paths that
+    bypassed revoke/end (direct DB edit, future code) so a sealed
+    title can never render. Caller commits."""
+    sealed = list((await session.execute(select(Subject).where(
+        Subject.owner_user_id == owner_user_id,
+        Subject.kind != "self",
+    ))).scalars())
+    total = 0
+    for subject in sealed:
+        if not subject_is_open(subject):
+            total += await retire_review_items_for_subject(session, subject)
+    return total
+
+
+async def review_item_sealed_subject(session: AsyncSession, item) -> Subject | None:
+    """The sealed subject this pending card belongs to, if any."""
+    subject_ids: set[uuid.UUID] = set()
+    if getattr(item, "capture_id", None) is not None:
+        capture = await session.get(Capture, item.capture_id)
+        if capture is not None and capture.subject_id is not None:
+            subject_ids.add(capture.subject_id)
+    payload = getattr(item, "payload", None) or {}
+    for raw in (payload.get("subject_id"),):
+        try:
+            if raw:
+                subject_ids.add(uuid.UUID(str(raw)))
+        except ValueError:
+            pass
+    commitment_raw = payload.get("commitment_id")
+    if commitment_raw:
+        try:
+            commitment = await session.get(
+                Commitment, uuid.UUID(str(commitment_raw)))
+        except ValueError:
+            commitment = None
+        if commitment is not None and commitment.subject_id is not None:
+            subject_ids.add(commitment.subject_id)
+    for subject_id in subject_ids:
+        subject = await get_subject(session, item.user_id, subject_id)
+        if subject is not None and subject.kind != "self" \
+                and not subject_is_open(subject):
+            return subject
+    return None
+
+
+# --------------------------------------------------------------------------
+# Derived-data subject tagging (AY)
+# --------------------------------------------------------------------------
+
+def _partition_of_row(row) -> tuple[uuid.UUID | None, str]:
+    if row is None:
+        return None, "unknown"
+    if getattr(row, "subject_id", None) is not None:
+        return row.subject_id, "other"
+    kind = getattr(row, "subject_kind", None)
+    return None, kind if kind in {"self", "unknown"} else "self"
+
+
+def combine_partitions(
+    parts: list[tuple[uuid.UUID | None, str]],
+) -> tuple[uuid.UUID | None, str]:
+    """One partition or quarantine. Mixed lineage (self+proxy, two
+    proxies, anything+unknown) is unknown: derived data must never
+    become a bridge that corroborates/leaks across a wall."""
+    if not parts:
+        return None, "unknown"
+    unique = set(parts)
+    if len(unique) == 1:
+        return parts[0]
+    return None, "unknown"
+
+
+async def resolve_partition_for_refs(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+    refs: list[tuple[str, uuid.UUID]],
+) -> tuple[uuid.UUID | None, str]:
+    models = {"capture": (Capture, "user_id"), "event": (Event, "owner_user_id"),
+              "commitment": (Commitment, "owner_user_id"),
+              **{k: (m, "owner_user_id") for k, m in DERIVED_MODELS.items()}}
+    parts = []
+    for kind, row_id in refs:
+        entry = models.get(kind)
+        if entry is None:
+            parts.append((None, "unknown"))
+            continue
+        model, owner_col = entry
+        row = await session.get(model, row_id)
+        if row is None or getattr(row, owner_col) != owner_user_id:
+            parts.append((None, "unknown"))
+        else:
+            parts.append(_partition_of_row(row))
+    return combine_partitions(parts)
+
+
+def apply_partition_tag(row, partition: tuple[uuid.UUID | None, str]) -> None:
+    row.subject_id, row.subject_kind = partition
+
+
+async def tag_derived_row(session: AsyncSession, row, refs) -> None:
+    """Tag a claim/reading/open-loop from its lineage refs."""
+    apply_partition_tag(
+        row, await resolve_partition_for_refs(session, row.owner_user_id, refs))
+
+
+async def _claim_lineage_refs(session: AsyncSession, claim: MemoryClaim):
+    from app.models.evidence import EvidenceDocument, EvidenceSpan
+
+    refs: list[tuple[str, uuid.UUID]] = []
+    evidence = list((await session.execute(select(ClaimEvidence).where(
+        ClaimEvidence.claim_id == claim.id))).scalars())
+    for row in evidence:
+        if row.event_id is not None:
+            refs.append(("event", row.event_id))
+        if row.span_id is not None:
+            span = await session.get(EvidenceSpan, row.span_id)
+            doc = await session.get(EvidenceDocument, span.document_id) if span else None
+            if doc is not None and doc.capture_id is not None:
+                refs.append(("capture", doc.capture_id))
+            elif doc is not None and doc.source_event_id is not None:
+                refs.append(("event", doc.source_event_id))
+    if claim.canonical_target_type in {"capture", "event", "commitment"} \
+            and claim.canonical_target_id is not None:
+        refs.append((claim.canonical_target_type, claim.canonical_target_id))
+    return refs
+
+
+async def _reading_lineage_refs(session: AsyncSession, reading: MemoryReading):
+    from app.models.evidence import EvidenceDocument
+
+    refs: list[tuple[str, uuid.UUID]] = []
+    if reading.capture_id is not None:
+        refs.append(("capture", reading.capture_id))
+    elif reading.source_type in {"capture", "event", "commitment"}:
+        refs.append((reading.source_type, reading.source_id))
+    if not refs and reading.evidence_document_id is not None:
+        doc = await session.get(EvidenceDocument, reading.evidence_document_id)
+        if doc is not None and doc.capture_id is not None:
+            refs.append(("capture", doc.capture_id))
+        elif doc is not None and doc.source_event_id is not None:
+            refs.append(("event", doc.source_event_id))
+    return refs
+
+
+def _loop_lineage_refs(loop: OpenLoop):
+    refs = []
+    for item in loop.evidence or []:
+        raw = item.get("source_ref") if isinstance(item, dict) else None
+        try:
+            if raw:
+                refs.append(("event", uuid.UUID(str(raw))))
+        except ValueError:
+            pass
+    return refs
+
+
+async def backfill_derived_subject_tags(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> dict[str, int]:
+    """Re-tag unknown derived rows from lineage (idempotent). Rows
+    whose lineage is mixed/absent stay quarantined. Caller commits."""
+    counts = {"claims": 0, "readings": 0, "open_loops": 0}
+    claims = list((await session.execute(select(MemoryClaim).where(
+        MemoryClaim.owner_user_id == owner_user_id,
+        MemoryClaim.subject_kind == "unknown"))).scalars())
+    for claim in claims:
+        partition = await resolve_partition_for_refs(
+            session, owner_user_id, await _claim_lineage_refs(session, claim))
+        if partition[1] != "unknown":
+            apply_partition_tag(claim, partition)
+            session.add(claim)
+            counts["claims"] += 1
+    readings = list((await session.execute(select(MemoryReading).where(
+        MemoryReading.owner_user_id == owner_user_id,
+        MemoryReading.subject_kind == "unknown"))).scalars())
+    for reading in readings:
+        partition = await resolve_partition_for_refs(
+            session, owner_user_id, await _reading_lineage_refs(session, reading))
+        if partition[1] != "unknown":
+            apply_partition_tag(reading, partition)
+            session.add(reading)
+            counts["readings"] += 1
+    loops = list((await session.execute(select(OpenLoop).where(
+        OpenLoop.owner_user_id == owner_user_id,
+        OpenLoop.subject_kind == "unknown"))).scalars())
+    for loop in loops:
+        partition = await resolve_partition_for_refs(
+            session, owner_user_id, _loop_lineage_refs(loop))
+        if partition[1] != "unknown":
+            apply_partition_tag(loop, partition)
+            session.add(loop)
+            counts["open_loops"] += 1
+    await session.flush()
+    return counts
+
+
+async def retag_derived_for_source(
+    session: AsyncSession, *, owner_user_id: uuid.UUID,
+    source_type: str, source_id: uuid.UUID,
+) -> int:
+    """After assign_row moves a capture/event/commitment, re-resolve
+    every derived row whose lineage touches it."""
+    retagged = 0
+    readings = list((await session.execute(select(MemoryReading).where(
+        MemoryReading.owner_user_id == owner_user_id))).scalars())
+    for reading in readings:
+        refs = await _reading_lineage_refs(session, reading)
+        if (source_type, source_id) in refs:
+            await tag_derived_row(session, reading, refs)
+            session.add(reading)
+            retagged += 1
+    claims = list((await session.execute(select(MemoryClaim).where(
+        MemoryClaim.owner_user_id == owner_user_id))).scalars())
+    for claim in claims:
+        refs = await _claim_lineage_refs(session, claim)
+        if (source_type, source_id) in refs:
+            await tag_derived_row(session, claim, refs)
+            session.add(claim)
+            retagged += 1
+            docs = list((await session.execute(select(SearchDocument).where(
+                SearchDocument.source_type == "memory_claim",
+                SearchDocument.source_id == claim.id))).scalars())
+            for doc in docs:
+                doc.subject_id, doc.subject_kind = claim.subject_id, claim.subject_kind
+                session.add(doc)
+    loops = list((await session.execute(select(OpenLoop).where(
+        OpenLoop.owner_user_id == owner_user_id))).scalars())
+    for loop in loops:
+        refs = _loop_lineage_refs(loop)
+        if (source_type, source_id) in refs:
+            await tag_derived_row(session, loop, refs)
+            session.add(loop)
+            retagged += 1
+    if retagged:
+        await session.flush()
+    return retagged
+
+
+async def _erase_derived_for_subject(
+    session: AsyncSession, subject: Subject,
+) -> dict[str, int]:
+    scope = SubjectScope(
+        allowed_ids=frozenset({subject.id}), include_self_null=False,
+        all_subjects=False, explicit=True)
+    counts: dict[str, int] = {}
+    claims = list((await session.execute(select(MemoryClaim).where(
+        MemoryClaim.owner_user_id == subject.owner_user_id,
+        partition_condition(MemoryClaim, scope)))).scalars())
+    for claim in claims:
+        await session.execute(delete(ClaimEvidence).where(
+            ClaimEvidence.claim_id == claim.id))
+        await session.delete(claim)
+    counts["claims"] = len(claims)
+    for model, key in ((MemoryReading, "readings"), (OpenLoop, "open_loops")):
+        rows = list((await session.execute(select(model).where(
+            model.owner_user_id == subject.owner_user_id,
+            partition_condition(model, scope)))).scalars())
+        for row in rows:
+            await session.delete(row)
+        counts[key] = len(rows)
+    return counts
+
+
+async def tag_reading(session: AsyncSession, reading: MemoryReading) -> None:
+    """Tag a freshly-created reading from its capture/document lineage."""
+    partition = await resolve_partition_for_refs(
+        session, reading.owner_user_id,
+        await _reading_lineage_refs(session, reading))
+    if partition[1] != "unknown":
+        apply_partition_tag(reading, partition)
+        session.add(reading)
