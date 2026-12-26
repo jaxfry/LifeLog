@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/useAuth';
 import { LogIn } from 'lucide-react';
 
@@ -97,6 +97,11 @@ const Login = () => {
             First time here? Your account was created when this LifeLog
             was set up — sign in with that username and password, and
             Today will walk you in. Nothing else to configure.
+          </p>
+          <p className="mt-4">
+            <Link to="/welcome" className="text-xl font-semibold text-teal-700 underline">
+              New here? Start in big letters, no account needed
+            </Link>
           </p>
         </div>
       </div>

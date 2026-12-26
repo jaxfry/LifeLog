@@ -126,3 +126,134 @@ async def dismiss_proposal(
         "proposal_key": body.proposal_key,
         "tombstone": True,
     }
+
+
+class RosterProposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str | None = Field(default=None, max_length=20000)
+    capture_id: uuid.UUID | None = None
+
+
+class RosterRatifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    proposal_id: str = Field(min_length=8, max_length=64)
+    row_label: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/anylife/roster/propose")
+@limiter.limit("30/minute")
+async def propose_roster_endpoint(
+    request: Request, response: Response, body: RosterProposeRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Read a roster photo (its OCR text) or pasted text into a proposal.
+
+    Creates no shifts: inferred shifts wait for ratification. A photo
+    whose text has not been read yet is refused honestly, never guessed.
+    """
+    from app.models.captures import Capture
+    from app.services.roster import propose_roster
+
+    response.headers.update(NO_STORE)
+    text = (body.text or "").strip()
+    if body.capture_id is not None:
+        capture = await session.get(Capture, body.capture_id)
+        if capture is None or capture.user_id != user.id:
+            raise HTTPException(status_code=404, detail="Capture not found")
+        text = (capture.text_content or "").strip()
+        if not text:
+            raise HTTPException(
+                status_code=409,
+                detail="That photo has not been read yet, so no shifts "
+                       "were guessed. Try again once it has been read.")
+    if not text:
+        raise HTTPException(status_code=422,
+                            detail="Send roster text or a roster photo capture.")
+    return await propose_roster(session, user.id, text,
+                                owner_labels=[user.username],
+                                source_capture_id=body.capture_id)
+
+
+@router.post("/anylife/roster/ratify")
+@limiter.limit("30/minute")
+async def ratify_roster_endpoint(
+    request: Request, response: Response, body: RosterRatifyRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.services.roster import ratify_roster
+
+    response.headers.update(NO_STORE)
+    try:
+        return await ratify_roster(session, user.id, body.proposal_id,
+                                   row_label=body.row_label)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+
+class AttributionProposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture_id: uuid.UUID
+    signals: dict[str, Any] = Field(default_factory=dict)
+
+
+class AttributionBatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capture_ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
+    actor_kind: str = Field(max_length=20)
+    actor_label: str | None = Field(default=None, max_length=200)
+    subject_kind: str | None = Field(default=None, max_length=20)
+    subject_label: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/anylife/attribution/propose")
+@limiter.limit("60/minute")
+async def propose_attribution_endpoint(
+    request: Request, response: Response, body: AttributionProposeRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Weak shared-device signals -> quarantined proposal + held obligation."""
+    from app.models.captures import Capture
+    from app.services.shared_device import (
+        propose_attribution,
+        track_owner_obligation,
+    )
+
+    response.headers.update(NO_STORE)
+    capture = await session.get(Capture, body.capture_id)
+    if capture is None or capture.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Capture not found")
+    if capture.attribution_source == "explicit":
+        raise HTTPException(
+            status_code=409,
+            detail="You already corrected this one; that correction sticks.")
+    signals = {**body.signals, "owner_label": user.username}
+    proposal = propose_attribution(capture, signals)
+    session.add(capture)
+    commitment = await track_owner_obligation(session, capture, user.username)
+    await session.commit()
+    return {"proposal": proposal,
+            "obligation_tracked": commitment is not None,
+            "obligation_status": commitment.status if commitment else None}
+
+
+@router.post("/anylife/attribution/batch-correct")
+@limiter.limit("30/minute")
+async def batch_correct_endpoint(
+    request: Request, response: Response, body: AttributionBatchRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """One owner decision fixes a pile of shared-device captures."""
+    from app.services.shared_device import batch_correct
+
+    response.headers.update(NO_STORE)
+    try:
+        return await batch_correct(
+            session, user.id, body.capture_ids, actor_kind=body.actor_kind,
+            actor_label=body.actor_label, subject_kind=body.subject_kind,
+            subject_label=body.subject_label)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
