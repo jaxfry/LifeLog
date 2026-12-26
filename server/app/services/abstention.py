@@ -74,6 +74,28 @@ def obligation_like(text: str | None) -> bool:
     """
     if not text or not text.strip():
         return False
+    stripped = text.strip()
+    # Questions ask about an obligation; they do not state one the owner
+    # owes ("Is the lab due tomorrow?"). Third-person possessive subjects
+    # are someone else's work ("Her report is due Monday", "Jordan's
+    # essay due Friday"). The per-line coverage hint (c1-ocr) runs this
+    # over every reader-classified line, so both must stay quiet or plain
+    # memories nag — while board lines ("Lab report due Monday") fire.
+    if stripped.endswith("?"):
+        return False
+    if re.match(
+        r"(?:her|his|their)\s+\w+"
+        r"|my\s+(?:brother|sister|mother|father|mom|dad|friend|partner|"
+        r"roommate|classmate|teacher|boss)(?:'s)?\b",
+        stripped, re.IGNORECASE,
+    ):
+        return False
+    if re.match(
+        r"(?!(?:Today|Tomorrow|Tonight|Monday|Tuesday|Wednesday|Thursday|"
+        r"Friday|Saturday|Sunday)'s\b)[A-Z][a-z]+'s\s+\w+",
+        stripped,
+    ):
+        return False
     if not _DATEISH.search(text):
         return False
     if _DUE_PHRASE.search(text):

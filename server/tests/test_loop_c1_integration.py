@@ -88,3 +88,29 @@ async def test_far_future_tiers_photo_stricter_than_bulk(
     assert "far_future" in preview["blockers"]
     assert "far_future_date" in preview["blockers"]
     assert preview["flags"].count("far_future") == 1
+
+
+@pytest.mark.unit
+def test_coverage_heuristic_quiet_on_questions_and_others_work() -> None:
+    """Integration breakage: coverage hint nagged plain memories.
+
+    Event-classified lines with a due phrase ("Her report is due
+    Monday", "Is the lab due tomorrow?") counted as uncovered
+    obligations. They are not the owner's owed work; a dropped board
+    line still is.
+    """
+    from app.services.abstention import obligation_like, uncovered_obligation_lines
+
+    assert not obligation_like("Is the lab due tomorrow?")
+    assert not obligation_like("Her report is due Monday.")
+    assert not obligation_like("Jordan's essay is due Friday.")
+    assert not obligation_like("My brother's homework is due tomorrow.")
+    assert obligation_like("Lab report due Monday.")
+    assert obligation_like("Tomorrow's homework is due Monday.")
+    plain = "Her report is due Monday.\nIs the lab due tomorrow?"
+    assert uncovered_obligation_lines(plain, []) == []
+    board = "Lab report due Monday.\nProblem set 7 due Friday."
+    assert uncovered_obligation_lines(board, [{
+        "title": "Lab report", "quote": "Lab report due Monday.",
+        "due_expression": "Monday",
+    }]) == ["Problem set 7 due Friday."]
