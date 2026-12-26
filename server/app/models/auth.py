@@ -1,7 +1,8 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import Index, text
+from sqlalchemy import Column, Index, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 
@@ -19,6 +20,10 @@ class User(SQLModel, table=True):
     hashed_password: str = Field(nullable=False)
     is_active: bool = Field(default=True)
     is_superuser: bool = Field(default=False)
+    # Session revocation epoch (c8): access tokens carry this as ``tv``;
+    # logout-all / password change / refresh-reuse bump it, killing every
+    # outstanding access token immediately instead of at JWT expiry.
+    token_version: int = Field(default=0, nullable=False)
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
@@ -49,6 +54,12 @@ class Device(SQLModel, table=True):
     # scheduling every alert was 52 duplicate fires in the c3 scale run.
     is_primary_alert_device: bool = Field(default=False, nullable=False)
     alerts_opt_in: bool = Field(default=False, nullable=False)
+    # Device->extension binding (c8, finding 11): extension ids this
+    # device key may claim on /ingest. Empty = unbound; the first ingest
+    # binds that one extension (TOFU) unless the owner pre-binds via
+    # register/PATCH. Migration 058 backfills from raw-log history.
+    allowed_extension_ids: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
@@ -61,4 +72,8 @@ class RefreshToken(SQLModel, table=True):
     token_hash: str = Field(index=True, nullable=False)
     expires_at: datetime = Field(nullable=False)
     revoked: bool = Field(default=False)
+    # Why: "rotated" (normal refresh) vs "revoked" (logout/password).
+    # Only reuse of a rotated token is treated as theft; presenting a
+    # logged-out token must not nuke the owner's other sessions.
+    revoked_reason: str | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)

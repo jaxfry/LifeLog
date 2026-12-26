@@ -72,6 +72,16 @@ async def get_current_user(
     user = await session.get(User, user_id)
     if not user or not user.is_active:
         raise credentials_exception
+    # Session revocation epoch: logout-all / password change / refresh
+    # reuse bump user.token_version; tokens minted before carry a stale
+    # ``tv`` (legacy tokens without the claim read as 0) and die here
+    # immediately, not at JWT expiry.
+    try:
+        token_version = int(payload.get("tv") or 0)
+    except (ValueError, TypeError):
+        raise credentials_exception
+    if token_version != (user.token_version or 0):
+        raise credentials_exception
     return user
 
 

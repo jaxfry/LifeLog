@@ -176,6 +176,117 @@ def scoped_targets_query(*, area_id: uuid.UUID, user_id: uuid.UUID, target_type:
     )
 
 
+# ---------------------------------------------------------------------------
+# Target ownership (finding 6): a ContextLink/MemoryPolicy target is a
+# (type, id) pair with no FK, so nothing stopped pointing one owner's
+# area/policy at another owner's record. Read paths owner-filter, but
+# the write itself is a loaded footgun (scope propagation, rescope).
+# ``resolve_target_owner`` maps every linkable kind to its row's owner;
+# kinds with no owner column resolve through their parent row.
+_TARGET_MODELS: dict[str, tuple[str, str]] | None = None
+
+
+def _target_models() -> dict[str, tuple[str, str]]:
+    global _TARGET_MODELS
+    if _TARGET_MODELS is None:
+        _TARGET_MODELS = {
+            "capture": ("app.models.captures", "Capture"),
+            "event": ("app.models.ingest", "Event"),
+            "raw_log": ("app.models.ingest", "RawLog"),
+            "file_attachment": ("app.models.files", "FileAttachment"),
+            "commitment": ("app.models.files", "Commitment"),
+            "notification": ("app.models.files", "Notification"),
+            "plan_block": ("app.models.files", "PlanBlock"),
+            "evidence_document": ("app.models.evidence", "EvidenceDocument"),
+            "memory_claim": ("app.models.claims", "MemoryClaim"),
+            "entity": ("app.models.kernel", "Entity"),
+            "relation": ("app.models.kernel", "Relation"),
+            "measurement": ("app.models.kernel", "Measurement"),
+            "source_connection": ("app.models.sources", "SourceConnection"),
+            "life_area": ("app.models.context", "LifeArea"),
+            "review_item": ("app.models.context", "ReviewItem"),
+            "memory_reading": ("app.models.intelligence", "MemoryReading"),
+            "memory_summary": ("app.models.intelligence", "MemorySummary"),
+            "dirty_scope": ("app.models.intelligence", "DirtyScope"),
+            "daily_summary": ("app.models.processing", "DailySummary"),
+            "timeline": ("app.models.processing", "TimelineEntry"),
+            "timeline_entry": ("app.models.processing", "TimelineEntry"),
+            "session": ("app.models.processing", "Session"),
+            "conversation": ("app.models.assistant_context", "Conversation"),
+            "user_context": ("app.models.assistant_context", "UserContext"),
+            "open_loop": ("app.models.open_loops", "OpenLoop"),
+            "inferred_structure": ("app.models.inference", "InferredStructure"),
+            "search_document": ("app.models.retrieval", "SearchDocument"),
+            "academic_term": ("app.models.school", "AcademicTerm"),
+            "course_section": ("app.models.school", "CourseSection"),
+            "class_meeting": ("app.models.school", "ClassMeeting"),
+            "course_meeting": ("app.models.school", "CourseMeetingPattern"),
+            "academic_work": ("app.models.school", "AcademicWork"),
+            "learning_objective": ("app.models.school", "LearningObjective"),
+        }
+    return _TARGET_MODELS
+
+
+# Kinds owned through a parent row: kind -> (module, class, parent kind, fk attr)
+_TARGET_PARENTS = {
+    "evidence_span": ("app.models.evidence", "EvidenceSpan", "evidence_document", "document_id"),
+    "content_chunk": ("app.models.files", "ContentChunk", "file_attachment", "file_id"),
+    "artifact_chunk": ("app.models.files", "ContentChunk", "file_attachment", "file_id"),
+    "conversation_turn": ("app.models.assistant_context", "ConversationTurn", "conversation", "conversation_id"),
+}
+
+
+async def resolve_target_owner(
+    session: AsyncSession, target_type: str, target_id: uuid.UUID,
+) -> tuple[bool, uuid.UUID | None]:
+    """(known_kind, owner) for a link/policy target.
+
+    ``known_kind`` is False for kinds with no ownership mapping;
+    ``owner`` is None when the row does not exist or is unowned
+    (legacy NULL owner). Callers at the API boundary must require
+    known + owner == caller; internal pipeline callers use
+    :func:`_assert_not_foreign` so synthetic/pre-created targets of
+    unmapped kinds keep working while proven cross-owner writes fail.
+    """
+    import importlib
+
+    parent = _TARGET_PARENTS.get(target_type)
+    if parent is not None:
+        module_name, class_name, parent_kind, fk_attr = parent
+        model = getattr(importlib.import_module(module_name), class_name)
+        row = await session.get(model, target_id)
+        if row is None:
+            return True, None
+        return await resolve_target_owner(session, parent_kind, getattr(row, fk_attr))
+    spec = _target_models().get(target_type)
+    if spec is None:
+        return False, None
+    model = getattr(importlib.import_module(spec[0]), spec[1])
+    row = await session.get(model, target_id)
+    if row is None:
+        return True, None
+    return True, getattr(row, "owner_user_id", None) or getattr(row, "user_id", None)
+
+
+async def target_owned_by(
+    session: AsyncSession, user_id: uuid.UUID, target_type: str, target_id: uuid.UUID,
+) -> bool:
+    """Strict API-boundary check: known kind, existing row, this owner."""
+    known, owner = await resolve_target_owner(session, target_type, target_id)
+    return known and owner == user_id
+
+
+async def _assert_not_foreign(
+    session: AsyncSession, user_id: uuid.UUID, target_type: str, target_id: uuid.UUID,
+) -> None:
+    known, owner = await resolve_target_owner(session, target_type, target_id)
+    if known and owner is not None and owner != user_id:
+        raise ValueError(
+            f"Refusing cross-owner {target_type} target: it belongs to another user"
+        )
+
+
+
 async def link_target(
     session: AsyncSession,
     area_id: uuid.UUID,
@@ -187,6 +298,9 @@ async def link_target(
     confidence: float = 1.0,
     data: dict | None = None,
 ) -> ContextLink:
+    area = await session.get(LifeArea, area_id)
+    if area is not None:
+        await _assert_not_foreign(session, area.user_id, target_type, target_id)
     existing = (
         await session.execute(
             select(ContextLink).where(
@@ -255,6 +369,7 @@ async def set_policy(
     sensitivity: str | None = None,
     reason: str | None = None,
 ) -> MemoryPolicy:
+    await _assert_not_foreign(session, user_id, target_type, target_id)
     await lock_memory(session, user_id)
     policy = (
         await session.execute(

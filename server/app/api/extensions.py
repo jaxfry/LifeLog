@@ -1,6 +1,8 @@
 import json
 import os
 import shutil
+import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -38,70 +40,131 @@ async def list_extensions(
     ]
 
 
+# Upload caps (finding 5): extensions run in-process, so the archive is
+# code; bound its size/shape before anything touches disk beyond a
+# private temp file, and never derive a filesystem path from the
+# client-supplied filename (the old temp_{filename} in the CWD).
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_MEMBER_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_BYTES = 100 * 1024 * 1024
+MAX_MEMBERS = 1000
+MAX_MANIFEST_BYTES = 1024 * 1024
+
+
+def _copy_capped(src, dst, cap: int) -> int:
+    total = 0
+    while chunk := src.read(1024 * 256):
+        total += len(chunk)
+        if total > cap:
+            raise HTTPException(status_code=413, detail="Extension archive is too large")
+        dst.write(chunk)
+    return total
+
+
 @router.post("/extensions/upload")
 async def upload_extension(
     file: UploadFile = File(...),
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_superuser),
 ):
-    if not file.filename or not file.filename.endswith(".zip"):
+    if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip files are allowed")
 
-    temp_path = f"temp_{file.filename}"
+    fd, temp_path = tempfile.mkstemp(prefix="lifelog-ext-", suffix=".zip")
+    staging_dir: str | None = None
     try:
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        with os.fdopen(fd, "wb") as buffer:
+            _copy_capped(file.file, buffer, MAX_UPLOAD_BYTES)
 
         with zipfile.ZipFile(temp_path, "r") as zf:
-            extract_subdir = None
-            if "manifest.json" in zf.namelist():
-                pass
-            else:
-                top_dirs = {n.split("/")[0] for n in zf.namelist() if "/" in n}
-                if len(top_dirs) == 1:
-                    sd = list(top_dirs)[0]
-                    if f"{sd}/manifest.json" in zf.namelist():
-                        extract_subdir = sd
+            members = zf.infolist()
+            if len(members) > MAX_MEMBERS:
+                raise HTTPException(status_code=400, detail="Extension archive has too many files")
+            if sum(m.file_size for m in members) > MAX_TOTAL_BYTES or any(
+                m.file_size > MAX_MEMBER_BYTES for m in members
+            ):
+                raise HTTPException(status_code=413, detail="Extension archive is too large")
 
-            manifest_data = None
-            if extract_subdir:
-                with zf.open(f"{extract_subdir}/manifest.json") as f:
-                    manifest_data = json.load(f)
-            else:
-                with zf.open("manifest.json") as f:
-                    manifest_data = json.load(f)
+            names = zf.namelist()
+            extract_subdir = None
+            if "manifest.json" not in names:
+                top_dirs = {n.split("/")[0] for n in names if "/" in n}
+                if len(top_dirs) == 1:
+                    sd = next(iter(top_dirs))
+                    if f"{sd}/manifest.json" in names:
+                        extract_subdir = sd
+            manifest_name = f"{extract_subdir}/manifest.json" if extract_subdir else "manifest.json"
+            if manifest_name not in names:
+                raise HTTPException(status_code=400, detail="Extension archive has no manifest.json")
+            with zf.open(manifest_name) as f:
+                raw_manifest = f.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > MAX_MANIFEST_BYTES:
+                raise HTTPException(status_code=400, detail="manifest.json is too large")
+            manifest_data = json.loads(raw_manifest)
 
             parsed_manifest = validate_extension_manifest(manifest_data)
-            ext_id = parsed_manifest.id
+            ext_id = parsed_manifest.id  # pattern-validated dotted id, no separators
 
-            target_dir = os.path.join(EXTENSIONS_DIR, ext_id)
-            if os.path.exists(target_dir):
-                shutil.rmtree(target_dir)
-            os.makedirs(target_dir, exist_ok=True)
+            extensions_root = Path(EXTENSIONS_DIR).resolve()
+            extensions_root.mkdir(parents=True, exist_ok=True)
+            target_dir = extensions_root / ext_id
+            if target_dir.parent != extensions_root:
+                raise HTTPException(status_code=400, detail="Invalid extension id")
 
-            for member in zf.infolist():
-                if extract_subdir and member.filename.startswith(f"{extract_subdir}/"):
+            # Extract into staging first: a malformed/hostile archive
+            # must not destroy the currently installed extension (the
+            # old code rmtree'd the target before validating members).
+            staging_dir = tempfile.mkdtemp(prefix=".upload-", dir=extensions_root)
+            staging_root = Path(staging_dir).resolve()
+            seen: set[str] = set()
+            for member in members:
+                if extract_subdir:
+                    if not member.filename.startswith(f"{extract_subdir}/"):
+                        continue
                     target_name = member.filename[len(extract_subdir) + 1:]
                     if not target_name:
                         continue
-                    target_path = os.path.join(target_dir, target_name)
-                elif not extract_subdir:
-                    target_path = os.path.join(target_dir, member.filename)
                 else:
-                    continue
-
-                resolved_target = Path(target_path).resolve()
-                if not resolved_target.is_relative_to(Path(target_dir).resolve()):
+                    target_name = member.filename
+                if (
+                    not target_name
+                    or target_name.startswith(("/", "\\"))
+                    or "\\" in target_name
+                    or ":" in target_name.split("/")[0]
+                    or ".." in Path(target_name).parts
+                ):
                     raise HTTPException(status_code=400, detail="Extension archive contains an unsafe path")
-                if member.is_dir() is False and (member.external_attr >> 16) & 0o170000 == 0o120000:
+                if target_name in seen:
+                    raise HTTPException(status_code=400, detail="Extension archive contains duplicate paths")
+                seen.add(target_name)
+                if not member.is_dir() and (member.external_attr >> 16) & 0o170000 == 0o120000:
                     raise HTTPException(status_code=400, detail="Extension archive may not contain symbolic links")
 
+                target_path = staging_root / target_name
+                if not target_path.resolve().is_relative_to(staging_root):
+                    raise HTTPException(status_code=400, detail="Extension archive contains an unsafe path")
                 if member.is_dir():
-                    os.makedirs(target_path, exist_ok=True)
+                    target_path.mkdir(parents=True, exist_ok=True)
                 else:
-                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member) as src, open(target_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                        _copy_capped(src, dst, MAX_MEMBER_BYTES)
+
+            # Atomic-ish swap: move old aside, staging into place, then
+            # drop the old copy; restore on failure.
+            backup_dir = extensions_root / f".backup-{uuid.uuid4().hex}"
+            had_existing = target_dir.exists()
+            if had_existing:
+                os.replace(target_dir, backup_dir)
+            try:
+                os.replace(staging_dir, target_dir)
+                staging_dir = None
+            except Exception:
+                if had_existing and backup_dir.exists() and not target_dir.exists():
+                    os.replace(backup_dir, target_dir)
+                raise
+            if had_existing:
+                shutil.rmtree(backup_dir, ignore_errors=True)
 
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Invalid zip file")
@@ -111,10 +174,12 @@ async def upload_extension(
         raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid extension manifest: {e}")
-    except Exception as e:
+    except Exception:
         logger.exception("Upload error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Extension upload failed")
     finally:
+        if staging_dir and os.path.exists(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
         if os.path.exists(temp_path):
             os.remove(temp_path)
 
