@@ -787,13 +787,31 @@ async def _ensure_lead_reminder(
         Notification.kind == "commitment_lead",
     ).order_by(Notification.created_at, Notification.id))).scalars())
     lead_at = scheduled - timedelta(days=1)
+    # Roster/shift-aware (AR): the main alert is shifted out of the
+    # owner's sleep window, but lead = main - 24h lands at the same
+    # clock time on a possibly different roster day -- post-night-shift
+    # sleep for a nurse whose due day is a day off. Shift the lead out
+    # of sleep too, bounded by the main alert so it stays a lead.
+    profile = await session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == commitment.owner_user_id))
+    if profile is not None:
+        from app.services.personal_day import anchor_config, shift_out_of_sleep
+
+        anchor = anchor_config(profile.data)
+        if anchor is not None:
+            shifted, _reason = shift_out_of_sleep(
+                lead_at, profile.timezone, anchor,
+                deadline_utc=scheduled)
+            if shifted < scheduled:
+                lead_at = shifted
     eligible = (
         kind == "commitment_due" and not catch_up
         # Source-announced obligations only: the owner never chose a
         # reminder time for these, so the system default is a pair.
         # User-entered work keeps the single alert its phrasing implied.
         and bool(data.get("auto_activated")
-                 or data.get("source") == "confirmed_source")
+                 or data.get("source") in {"confirmed_source",
+                                           "coverage_rescue"})
         and not data.get("reminder_at")
         and not data.get("explicit_reminder_requested")
         and data.get("reminder_lead_minutes") is None

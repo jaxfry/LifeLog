@@ -26,7 +26,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -131,9 +131,155 @@ def obligation_like(text: str | None) -> bool:
         return True
     return bool(_TASK_NOUN.search(text) and _ACTION_VERB.search(text))
 
+# --- Coverage rescue (megaloop AR) -------------------------------------------
+# Sim c5 brief misses student/retiree were reader misses, not admission:
+# the dated line was in the capture, the reader proposed nothing for it,
+# and the abstention/coverage hint that fired named no obligation -- its
+# accept choice meant "checked, nothing to track", so a typical owner
+# tapping accept silently dropped a real deadline. When an uncovered line
+# itself states title + explicit calendar date verbatim ("X is due
+# 2027-01-27"), that is format, not meaning inference: the hint becomes a
+# provisional obligation card (hedged in brief/digest, accept tracks it,
+# dismiss is respected). Weekday-only or undated lines keep the generic
+# hint; cancellation/completion language never rescues.
+
+_RESCUE_DATE = (
+    r"(?:\d{4}-\d{2}-\d{2}"
+    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+"
+    r"\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?"
+    r"|\d{1,2}(?:st|nd|rd|th)?\s+"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    r"(?:,?\s+\d{4})?)"
+)
+_RESCUE_PATTERNS = (
+    re.compile(
+        rf"^(?:reminder:\s*)?(.{{3,120}}?)\s+is due\s+({_RESCUE_DATE})\b",
+        re.IGNORECASE),
+    re.compile(
+        rf"^(.{{3,120}}?)\s*(?:—|--|-|:)\s*due\s+({_RESCUE_DATE})\b",
+        re.IGNORECASE),
+    re.compile(
+        rf"^(.{{3,120}}?)\s+due\s+({_RESCUE_DATE})\b", re.IGNORECASE),
+)
+_RESCUE_CLOSED = re.compile(
+    r"\b(?:cancelled|canceled|completed|done|finished|no longer)\b",
+    re.IGNORECASE)
+
+
+def _rescue_due(raw: str, anchor: date) -> date | None:
+    raw = raw.strip().rstrip(".")
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        pass
+    cleaned = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", raw, flags=re.I)
+    cleaned = cleaned.replace(".", "").replace(",", "")
+    for fmt in ("%b %d %Y", "%B %d %Y", "%d %b %Y", "%d %B %Y",
+                "%b %d", "%B %d", "%d %b", "%d %B"):
+        try:
+            parsed = datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+        if "%Y" not in fmt:
+            parsed = parsed.replace(year=anchor.year)
+            if (anchor - parsed).days > 30:
+                parsed = parsed.replace(year=anchor.year + 1)
+        return parsed
+    return None
+
+
+def rescue_obligations(
+    lines: list[str], *, anchor: date | None = None,
+) -> list[dict]:
+    """Verbatim title+explicit-date obligations from uncovered lines."""
+    anchor = anchor or _now().date()
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for line in lines:
+        text = line.strip(" \t\u2022*-\u2013\u2014")
+        if not text or text.endswith("?") or _RESCUE_CLOSED.search(text):
+            continue
+        for pattern in _RESCUE_PATTERNS:
+            match = pattern.match(text)
+            if not match:
+                continue
+            title = match.group(1).strip(" \t:;-\u2013\u2014")
+            # Strip a leading subject/from header remnant, never invent.
+            title = re.sub(r"^(?:subject|re|fwd?)\s*:\s*", "", title,
+                           flags=re.I).strip()
+            due = _rescue_due(match.group(2), anchor)
+            if due is None or len(title) < 3 or len(title.split()) > 14:
+                continue
+            if not obligation_like(text):
+                continue
+            key = (canonical_key(title), due.isoformat())
+            if key in seen:
+                break
+            seen.add(key)
+            out.append({"title": title, "due_date": due.isoformat(),
+                        "line": text[:400]})
+            break
+    return out
+
+
+def _apply_rescue(item: ReviewItem, rescues: list[dict]) -> None:
+    """Turn a hint carrying verbatim dated lines into a provisional card."""
+    if not rescues:
+        return
+    first = rescues[0]
+    item.title = (
+        f"Track this obligation? {first['title']}" if len(rescues) == 1
+        else f"Track {len(rescues)} possible deadlines?")
+    item.summary = (
+        "LifeLog read this but didn't track "
+        + ("this deadline" if len(rescues) == 1 else "these deadlines")
+        + "; the source line states "
+        + ("it" if len(rescues) == 1 else "them")
+        + " verbatim:\n"
+        + "\n".join(
+            f"\u2022 {r['title']} due {r['due_date']} "
+            f"(source: \u201c{r['line']}\u201d)" for r in rescues)
+        + "\nAccept tracks "
+        + ("it" if len(rescues) == 1 else "them")
+        + " with a reminder; dismiss keeps the source as memory only.")
+    item.choices = [
+        {"id": "accept",
+         "label": (f"Track: {first['title']}" if len(rescues) == 1
+                   else f"Track {len(rescues)} deadlines")},
+        {"id": "manual_entry", "label": "Type in what's owed"},
+        {"id": "dismiss", "label": "Nothing to track"},
+    ]
+    item.consequential = True
+    item.priority = "high"
+    # The card must outlive its due window, not the 7d hint TTL.
+    latest_due = max(date.fromisoformat(r["due_date"]) for r in rescues)
+    expiry = datetime.combine(latest_due + timedelta(days=2),
+                              datetime.min.time())
+    if item.expires_at is None or item.expires_at < expiry:
+        item.expires_at = expiry
+
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _maybe_rescue_corroboration(
+    session: AsyncSession, item: ReviewItem,
+) -> None:
+    """A rescue card may be the second independent source (AR).
+
+    Corroboration auto-track lives in inbox; failure here must never
+    lose the rescue card itself.
+    """
+    if not (item.payload or {}).get("rescue_obligations"):
+        return
+    try:
+        from app.services.inbox import _maybe_corroboration_track
+
+        async with session.begin_nested():
+            await _maybe_corroboration_track(session, item)
+    except Exception:
+        pass
 
 
 async def _already_tracked(session: AsyncSession, capture: Capture) -> bool:
@@ -342,9 +488,16 @@ async def maybe_surface_abstention(
         item.expires_at = base + timedelta(days=ABSTENTION_TTL_DAYS)
     if item.expires_at < _now():  # resurrected hint gets a fresh window
         item.expires_at = _now() + timedelta(days=ABSTENTION_TTL_DAYS)
+    rescues = rescue_obligations(
+        [line for line in (body or "").splitlines()
+         if len(line.strip()) >= 8 and obligation_like(line.strip())],
+        anchor=(capture.captured_at.date() if capture.captured_at
+                else _now().date()))
+    _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),
         "capture_id": str(capture.id),
+        "rescue_obligations": rescues,
         "hint_source": hint_source,
         "second_pass_quote": second_pass_quote,
         "text_signature": signature,
@@ -358,6 +511,7 @@ async def maybe_surface_abstention(
         subject_id=str(capture.id)))
     session.add(item)
     await session.flush()
+    await _maybe_rescue_corroboration(session, item)
     return item
 
 
@@ -414,7 +568,10 @@ async def bulk_dismiss_hints(
     dismissed: list[str] = []
     skipped: list[dict] = []
     for item in (await session.execute(statement)).scalars():
-        if item.kind not in BULK_DISMISSABLE_KINDS:
+        if item.kind not in BULK_DISMISSABLE_KINDS or (
+                (item.payload or {}).get("rescue_obligations")):
+            # A coverage-rescue card is a real dated obligation decision,
+            # never bulk-eaten with the hints.
             skipped.append({"item_id": str(item.id), "reasons": ["not_bulk_dismissable"]})
             continue
         item.status = "dismissed"
@@ -692,9 +849,15 @@ async def surface_coverage_hint(
     item.decided_at = None
     if item.expires_at is None or item.expires_at < _now():
         item.expires_at = _now() + timedelta(days=ABSTENTION_TTL_DAYS)
+    rescues = rescue_obligations(
+        uncovered,
+        anchor=(capture.captured_at.date() if capture.captured_at
+                else _now().date()))
+    _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),
         "capture_id": str(capture.id),
+        "rescue_obligations": rescues,
         "uncovered_lines": uncovered,
         "coverage_signature": signature,
         "manual_entry_endpoint": f"/api/v1/captures/{capture.id}/manual-obligations",
@@ -703,6 +866,7 @@ async def surface_coverage_hint(
     item.updated_at = _now()
     session.add(item)
     await session.flush()
+    await _maybe_rescue_corroboration(session, item)
     return item
 
 

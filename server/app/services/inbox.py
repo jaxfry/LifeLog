@@ -309,6 +309,49 @@ def _title_is_grounded(title: str, quote: str | None, deadline_quote: str | None
     return grounded * 2 >= len(title_tokens)
 
 
+def snap_title_to_quote(title: str, quote: str | None) -> str | None:
+    """Verbatim quote governs a one-token reader mutation of the title.
+
+    Sim c5 retiree: the reader proposed "Book Anne cardiology follow-up
+    3" on a quote naming follow-up 2 -- commitment, brief and push all
+    carried the wrong digit, so the S1 alert named work that does not
+    exist. When the proposed title is absent verbatim but the quote
+    holds a same-length phrase differing in exactly one token (the
+    digit-swap / near-typo shape), the quote's phrase is the title.
+    Anything further from the evidence is a paraphrase and stays the
+    reader's, flagged by the existing grounding checks.
+    """
+    if not title or not quote:
+        return None
+    word = re.compile(r"[A-Za-z0-9][A-Za-z0-9'\u2019-]*")
+    title_tokens = [m.group().casefold() for m in word.finditer(title)]
+    quote_words = list(word.finditer(quote))
+    quote_tokens = [m.group().casefold() for m in quote_words]
+    n = len(title_tokens)
+    if n < 3 or len(quote_tokens) < n:
+        return None
+    if any(quote_tokens[i:i + n] == title_tokens
+           for i in range(len(quote_tokens) - n + 1)):
+        return None  # already verbatim
+    best: str | None = None
+    for i in range(len(quote_tokens) - n + 1):
+        window = quote_tokens[i:i + n]
+        mismatches = [(a, b) for a, b in zip(title_tokens, window, strict=True)
+                      if a != b]
+        if len(mismatches) != 1:
+            continue
+        proposed, verbatim = mismatches[0]
+        if not (proposed.isdigit() or verbatim.isdigit()
+                or difflib.SequenceMatcher(
+                    None, proposed, verbatim).ratio() >= 0.8):
+            continue
+        candidate = quote[quote_words[i].start():quote_words[i + n - 1].end()]
+        if best is not None and candidate != best:
+            return None  # ambiguous: two different verbatim readings
+        best = candidate
+    return best
+
+
 def _deadline_is_bound(quote: str | None, deadline_quote: str | None) -> bool:
     """The deadline quote must belong to this obligation's line.
 
@@ -1213,6 +1256,16 @@ async def review_source_obligation_claim(
         normalized_phrase=action.get("due_expression_normalized"),
     )
     quote = claim.data.get("quote") or ""
+    snapped = snap_title_to_quote(str(action.get("title") or ""), quote)
+    if snapped and snapped != action.get("title"):
+        action = {**action, "title": snapped}
+        claim.data = {
+            **claim.data, "proposed_action": action,
+            "title_snapped_from": str(
+                (claim.data.get("proposed_action") or {}).get("title") or ""),
+        }
+        session.add(claim)
+        await session.flush()
     intent_ok = (
         action.get("intent") == "obligation"
         and action.get("operation", "track") == "track"
@@ -1378,8 +1431,155 @@ async def review_source_obligation_claim(
             session, item, action["title"],
             reason="superseded_by_dated_card", dateless_only=True,
             only_other_captures_from=resolved_capture_id)
+        # A second independent source asserting this same dated
+        # obligation corroborates it into tracking (AR); failure here
+        # must never lose the card itself.
+        try:
+            async with session.begin_nested():
+                await _maybe_corroboration_track(session, item)
+        except Exception:
+            pass
     return item
 
+
+async def _maybe_corroboration_track(
+    session: AsyncSession, item: ReviewItem,
+) -> bool:
+    """Two independent sources, same dated obligation: track it.
+
+    Sim c5 push-S1 misses nurse/parent were single-tap losses: one card,
+    one blind reject, deadline gone (brief + push). A dated obligation
+    asserted by two independent captures/sources with the same title and
+    due date is corroborated evidence, not a guess -- under the owner's
+    automatic action policy it tracks without waiting for a tap, the
+    sibling card resolves as corroborated, and the commitment is stamped
+    as corroboration-tracked (never as user-confirmed). Either side may
+    be a source card or a coverage-rescue card (verbatim dated line the
+    reader missed): parent's email-miss rescue + chat source card, and
+    student's two reader-miss rescues, are the same corroboration shape.
+    Guards: same area, no cancellation/conflict/sensitive/low-confidence
+    blockers beyond a sub-0.8 reader score (corroboration is the
+    confidence), distinct captures (a re-read of one capture is not a
+    second source), and a prior user rejection/dismissal of the same
+    obligation vetoes it -- fresh evidence may ask again, it may not
+    override a no.
+    """
+    from app.services.commitments import action_policy
+    from app.services.textnorm import canonical_key
+
+    def _row_title_due(row: ReviewItem) -> tuple[str, str] | None:
+        payload = row.payload or {}
+        if row.kind == "reader_abstention":
+            rescues = payload.get("rescue_obligations") or []
+            if len(rescues) != 1:
+                return None
+            return (str(rescues[0].get("title") or ""),
+                    str(rescues[0].get("due_date") or ""))
+        if row.kind != "source_obligation" or payload.get("cancellation"):
+            return None
+        title = re.sub(
+            r"^(?:Track this obligation\?|Check the photo before tracking:)\s*",
+            "", row.title or "")
+        return title, str(payload.get("due_date")
+                          or payload.get("due_local_date") or "")
+
+    payload = item.payload or {}
+    primary = _row_title_due(item)
+    if (item.status != "pending" or primary is None or not primary[1]
+            or payload.get("moved_deadline")
+            or payload.get("conflicting_claim_ids")
+            or await action_policy(session, item.user_id) != "automatic"):
+        return False
+    title, due = primary
+    key = canonical_key(title)
+    if not key:
+        return False
+    siblings = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == item.user_id,
+        col(ReviewItem.kind).in_(
+            ["source_obligation", "reader_abstention"]),
+        ReviewItem.id != item.id,
+    ))).scalars())
+
+    def _same(row: ReviewItem) -> bool:
+        facts = _row_title_due(row)
+        return bool(
+            facts and canonical_key(facts[0]) == key and facts[1] == due
+            and row.life_area_id == item.life_area_id)
+
+    if any(_same(row) and row.status in {"rejected", "dismissed"}
+           for row in siblings):
+        return False
+    candidates = [
+        row for row in siblings
+        if _same(row) and row.status == "pending"
+        and row.source_id != item.source_id
+        # Independent evidence: distinct captures, or one clip capture
+        # plus one capture-less ingest assertion. Two capture-less rows
+        # may be one redelivered event and do not corroborate.
+        and row.capture_id != item.capture_id
+        and not (row.capture_id is None and item.capture_id is None)
+    ]
+    if not candidates:
+        return False
+    from app.services.amendments import sensitive_category_for
+
+    if sensitive_category_for(None, title) is not None:
+        return False
+    source_rows = [row for row in [item, *candidates]
+                   if row.kind == "source_obligation"]
+    previews = await obligation_previews(
+        session, source_rows, include_moved=False) if source_rows else {}
+    for row in source_rows:
+        preview = previews.get(row.id) or {}
+        if set(preview.get("blockers") or []) - {"low_confidence"}:
+            return False
+        if preview.get("pending_conflict"):
+            return False
+    # Subject walls: a partitioned capture never corroborates across.
+    from app.models.captures import Capture
+
+    for row in [item, *candidates]:
+        if row.capture_id is not None:
+            capture = await session.get(Capture, row.capture_id)
+            if capture is not None and (
+                    capture.subject_id is not None
+                    or (capture.subject_kind or "self") != "self"):
+                return False
+    await decide_review_item(
+        session, item, "accept",
+        gate_context={"via": "corroboration", "blockers": [],
+                      "flags": ["corroborated"],
+                      "score": item.confidence})
+    commitment_id = (item.payload or {}).get("commitment_id")
+    if commitment_id:
+        from app.models.files import Commitment
+
+        record = await session.get(
+            Commitment, uuid.UUID(str(commitment_id)))
+        if record is not None and record.owner_user_id == item.user_id:
+            record.data = {
+                **(record.data or {}),
+                "user_confirmed": False,
+                "corroboration_tracked": True,
+                "corroborating_review_item_ids": [
+                    str(row.id) for row in candidates],
+            }
+            session.add(record)
+    for row in candidates:
+        row.status = "accepted"
+        row.decided_at = _now()
+        row.updated_at = _now()
+        row.payload = {
+            **(row.payload or {}),
+            "commitment_id": commitment_id,
+            "resolved_by": "corroboration",
+            "corroborated_by_review_item_id": str(item.id),
+        }
+        session.add(row)
+        await _mark_obligation_decision(session, row, "accepted")
+    await session.flush()
+    return True
 
 def _bulk_reasons(preview: dict) -> list[str]:
     """Why bulk accept must skip this item (empty = accept).
@@ -2237,7 +2437,38 @@ async def decide_review_item(
                 CaptureArtifact.file_id == uuid.UUID(str(item.payload["file_id"])),
             ))).scalars().first()
             capture = await session.get(Capture, link.capture_id) if link else None
-        if decision == "accept" and item.kind in {
+        rescues = (item.payload or {}).get("rescue_obligations") or []
+        if decision == "accept" and item.kind == "reader_abstention" and rescues:
+            # Coverage rescue (AR): accept tracks the verbatim dated
+            # line(s) the reader missed, through the same manual-entry
+            # path (dedupe, privacy policy, reminders) as typing them in.
+            if capture is None or capture.user_id != item.user_id:
+                raise ValueError("Source capture is no longer available")
+            results = await add_manual_obligations(session, capture, [
+                {"title": r["title"], "due_date": r["due_date"],
+                 "description": r.get("line") or r["title"]}
+                for r in rescues if r.get("title") and r.get("due_date")])
+            for result in results:
+                record = result["commitment"]
+                if (record.data or {}).get("source") == "manual_entry":
+                    record.data = {**(record.data or {}),
+                                   "source": "coverage_rescue"}
+                    session.add(record)
+            await session.flush()
+            for result in results:
+                from app.services.commitments import ensure_due_reminder
+
+                await ensure_due_reminder(session, result["commitment"])
+            item.payload = {
+                **(item.payload or {}),
+                "resolved_by": "coverage_rescue",
+                "commitment_id": (str(results[0]["commitment"].id)
+                                  if results else None),
+                "manual_commitment_ids": [
+                    str(r["commitment"].id) for r in results],
+            }
+            item.status = "accepted"
+        elif decision == "accept" and item.kind in {
                 "processing_quality", "reader_abstention"}:
             # Acknowledged: original stays saved, nothing tracked by hand.
             # (capture_processing_failure keeps retry/manual/dismiss only —

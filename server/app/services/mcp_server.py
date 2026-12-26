@@ -1264,17 +1264,19 @@ async def compile_context_brief(
             in_scope = tagged_in_scope
         if not in_scope:
             continue
-        if row.kind == "reader_abstention":
+        if row.kind == "reader_abstention" and not (
+                (row.payload or {}).get("rescue_obligations")):
             # Hints are not obligations waiting: separate count, so the
             # headline pending number means real decisions (sim-final:
-            # 14-28, mostly abstention noise).
+            # 14-28, mostly abstention noise). A coverage-rescue hint is
+            # a real dated obligation decision and counts as one.
             abstention_count += 1
             continue
         pending_inbox_count += 1
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
         if row.kind in {"source_obligation", "claim_confirmation",
-                        "commitment_acceptance"}:
+                        "commitment_acceptance", "reader_abstention"}:
             scoped_obligation_ids.append(row.id)
 
     # 7a. Ignored-Inbox escalation: an unaccepted obligation due within
