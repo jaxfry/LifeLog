@@ -8,6 +8,7 @@ final class LifeLogExperience: ObservableObject {
     @Published private(set) var captures: [SavedCapture] = []
     @Published private(set) var returningSubject: SubjectUpdate?
     @Published private(set) var work: [LifeCommitment] = []
+    @Published private(set) var calendarToday: [CalendarTodayItem] = []
     @Published private(set) var reviews: [SchoolReviewItem] = []
     @Published private(set) var areas: [LifeAreaLens] = []
     @Published private(set) var day: ProcessingDay?
@@ -46,7 +47,7 @@ final class LifeLogExperience: ObservableObject {
     func clearRemoteState() {
         generation = UUID()
         returningSubject = nil
-        captures = []; work = []; reviews = []; areas = []; day = nil; nextAction = nil
+        captures = []; work = []; calendarToday = []; reviews = []; areas = []; day = nil; nextAction = nil
         failures = [:]; lastRefreshed = nil
     }
     func signIn(server: String, username: String, password: String) async throws {
@@ -112,7 +113,7 @@ final class LifeLogExperience: ObservableObject {
         do {
             let value = try await client.workOverview()
             guard ticket == generation else { return }
-            work = value.items; nextAction = value.nextAction; failures["Commitments"] = nil
+            work = value.items; calendarToday = value.calendarToday ?? []; nextAction = value.nextAction; failures["Commitments"] = nil
         } catch { if ticket == generation { failures["Commitments"] = error.localizedDescription } }
         do {
             let values = try await client.pendingReviews()

@@ -306,7 +306,7 @@ async def question_links(
     kept: bool = False,
 ) -> dict:
     if not kept and not capture_id and (await get_attention_settings(session, owner)).level == AttentionLevel.OFF:
-        return {"items": []}
+        return {"items": [], "more_questions_count": 0}
     decision = QuestionLinkDecision
     saved = _query(owner, area).add_columns(decision.updated_at).join(
         decision, (decision.token == QuestionEvidence.token) & (decision.owner_user_id == owner),
@@ -338,6 +338,17 @@ async def question_links(
             answered.setdefault((item["question_id"], item["question"]), {**item, "choice": "keep", "kept_at": when})
     if kept:
         return {"items": list(answered.values())[:5]}
+    actionable_keys: set[tuple[str, str]] = set()
+    if capture_id is None:
+        for match in matches:
+            mkey = (match["question_id"], match["question"])
+            prev = answered.get(mkey)
+            if prev is None or (
+                match["received_at"] > prev["kept_at"]
+                and match["occurred_at"] > prev["occurred_at"]
+                and match["quote"] != prev["quote"]
+            ):
+                actionable_keys.add(mkey)
     items = []
     for item in sorted(matches, key=lambda m: m["received_at"], reverse=True):
         key = (item["question_id"], item["question"])
@@ -345,6 +356,12 @@ async def question_links(
             if (not items and item["received_at"] > previous["kept_at"]
                     and item["occurred_at"] > previous["occurred_at"]
                     and item["quote"] != previous["quote"]):
+                if capture_id is None:
+                    return {
+                        "items": [item],
+                        "previous": previous,
+                        "more_questions_count": len(actionable_keys - {key}),
+                    }
                 return {"items": [item], "previous": previous}
             continue
         if items and (key != (items[0]["question_id"], items[0]["question"])
@@ -363,6 +380,9 @@ async def question_links(
         for row in rows:
             if item := await _resolve(session, owner, area, row, cache):
                 return {"items": [], **item}
+    if capture_id is None:
+        shown_key = {(items[0]["question_id"], items[0]["question"])} if items else set()
+        return {"items": items, "more_questions_count": len(actionable_keys - shown_key)}
     return {"items": items}
 
 

@@ -66,5 +66,10 @@ export default function ReturnPoints({ query }) {
         <time className="text-xs text-stone-500 shrink-0">{formatDate(item.observed_at, 'MMM d')}</time>
       </Link>)}
     </div>}
+    {rest.length > 2 && (
+      <Link className="inline-block text-sm text-teal-800 hover:underline" to="/memory">
+        + {rest.length - 2} more active {rest.length - 2 === 1 ? 'memory' : 'memories'} →
+      </Link>
+    )}
   </section>;
 }

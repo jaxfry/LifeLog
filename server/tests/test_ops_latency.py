@@ -218,7 +218,14 @@ async def test_retrieve_reports_truncation_and_keeps_exact(session: AsyncSession
     hits = await retrieve(session, "homework zebraquark", limit=2, user_id=mock_user.id,
                           require_owner_metadata=True, allow_semantic=False, stats=stats)
     assert hits and hits[0].source_id == exact.id
-    assert stats["candidates_considered"] >= 2
+    # Truncation accounting, dialect-independent: Postgres websearch tsquery
+    # ANDs terms (only the exact doc matches above, nothing truncated),
+    # while SQLite any-term retrieval considers all 41. A single-term query
+    # matches all 41 on both, so the candidate cap must signal truncation.
+    stats = {}
+    await retrieve(session, "homework", limit=2, user_id=mock_user.id,
+                   require_owner_metadata=True, allow_semantic=False, stats=stats)
+    assert stats["candidates_considered"] >= stats["candidate_cap"]
     assert stats["candidates_truncated"] is True  # 41 docs, candidate cap hit: signal, not silence
 
 

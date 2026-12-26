@@ -203,10 +203,18 @@ final class SyncEngine: ObservableObject {
         scheduleProcessingTask()
     }
 
-    func handleBackgroundProcessing(_ task: BGProcessingTask) {
+    func handleBackgroundProcessing(
+        _ task: BGProcessingTask,
+        afterSync: (@MainActor () async -> Void)? = nil
+    ) {
         scheduleProcessingTask()
         let work = Task {
             await syncNow()
+            // Reconcile the reminder schedule while the system has granted
+            // background time: without this, a reminder created elsewhere
+            // cannot reach a phone that stays closed (no APNs), even when
+            // background processing runs. Expiration cancels both phases.
+            if !Task.isCancelled { await afterSync?() }
             if !Task.isCancelled { task.setTaskCompleted(success: true) }
         }
         task.expirationHandler = {

@@ -14,8 +14,9 @@ Design invariants:
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -23,9 +24,11 @@ from sqlmodel import col, select
 from app.models.captures import Capture
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ReviewItem
+from app.models.planning import PlanningProfile
 from app.services.attention import AttentionLevel, get_attention_settings
 from app.services.client_grants import record_grant_usage, resolve_grant_areas
 from app.services.tools import execute_tool
+from app.services.workload import calendar_events_for_day, resolve_zone
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 SERVER_INFO = {"name": "lifelog", "version": "1.0.0"}
@@ -113,6 +116,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "area_id": {
                         "type": "string",
                         "description": "Optional Life Area UUID to narrow the brief.",
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": (
+                            "Optional IANA timezone (e.g. America/Vancouver) for today's schedule and deadlines."
+                        ),
                     },
                     "max_chars": {
                         "type": "integer",
@@ -342,6 +351,58 @@ async def _run_across_areas(
     return [await fn(area_id) for area_id in areas]
 
 
+def _format_local_time(iso_utc: str, zone: ZoneInfo) -> str:
+    dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    local = dt.astimezone(zone)
+    hour = local.hour % 12 or 12
+    ampm = "AM" if local.hour < 12 else "PM"
+    return f"{hour}:{local.minute:02d} {ampm}"
+
+
+def _format_local_date(iso_utc: str, zone: ZoneInfo) -> str:
+    dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(zone).date().isoformat()
+
+
+def _classify_commitment_urgency(
+    item: dict[str, Any],
+    *,
+    now: datetime,
+    local_today: date,
+    fallback_tz: str,
+) -> tuple[str, bool, bool]:
+    """Return (urgency, is_overdue, is_due_today) without inventing clock times."""
+    item_zone = resolve_zone(item.get("deadline_timezone"), fallback_tz)
+    due_at_raw = item.get("due_at")
+    due_date_raw = item.get("due_date")
+    if due_at_raw:
+        due_dt = _parse_optional_datetime(due_at_raw)
+        if due_dt is None:
+            return "no_deadline", False, False
+        if due_dt < now:
+            return "overdue", True, False
+        due_day = due_dt.replace(tzinfo=UTC).astimezone(item_zone).date()
+    elif due_date_raw:
+        due_day = date.fromisoformat(str(due_date_raw)[:10])
+        boundary = datetime.combine(due_day + timedelta(days=1), time.min, tzinfo=item_zone).astimezone(
+            UTC
+        ).replace(tzinfo=None)
+        if boundary <= now:
+            return "overdue", True, False
+    else:
+        return "no_deadline", False, False
+
+    if due_day <= local_today:
+        return "today", False, True
+    if due_day == local_today + timedelta(days=1):
+        return "tomorrow", False, False
+    return "upcoming", False, False
+
+
 async def compile_context_brief(
     session: AsyncSession,
     grant: ClientAccessGrant,
@@ -351,6 +412,7 @@ async def compile_context_brief(
     max_chars: int = 6000,
     mode: str = "full",
     now: datetime | None = None,
+    timezone: str | None = None,
 ) -> dict[str, Any]:
     """Compile a fast, deterministic, token-budgeted context brief with zero LLM calls.
 
@@ -380,6 +442,33 @@ async def compile_context_brief(
     if err:
         return {"error": err}
 
+    owner = grant.owner_user_id
+    # Owner-local calendar: due buckets follow the owner's date, not UTC's
+    # (UTC is already tomorrow on a Vancouver evening). An explicit caller
+    # timezone wins, then the planning profile, then the latest capture's
+    # timezone, then UTC; invalid names fall through, never crash.
+    profile_tz = await session.scalar(
+        select(PlanningProfile.timezone).where(PlanningProfile.owner_user_id == owner)
+    )
+    capture_tz = None
+    if not timezone and not profile_tz:
+        capture_tz = await session.scalar(
+            select(Capture.timezone).where(
+                Capture.user_id == owner, col(Capture.timezone).is_not(None),
+            ).order_by(col(Capture.captured_at).desc()).limit(1)
+        )
+    resolved_tz_name = "UTC"
+    for candidate in (timezone, profile_tz, capture_tz, "UTC"):
+        if candidate:
+            try:
+                ZoneInfo(str(candidate))
+                resolved_tz_name = str(candidate)
+                break
+            except Exception:
+                continue
+    user_zone = ZoneInfo(resolved_tz_name)
+    owner_tz = user_zone
+
     attention = await get_attention_settings(session, grant.owner_user_id)
     scope_label = "whole_life" if areas is None else f"areas:{','.join(str(a) for a in areas)}"
     if attention.level == AttentionLevel.OFF:
@@ -387,10 +476,22 @@ async def compile_context_brief(
             "moment": moment,
             "mode": mode,
             "scope": scope_label,
+            "timezone": resolved_tz_name,
             "silent": True,
+            "truncated": False,
             "reason": "Owner attention policy is off.",
             "headline": None,
             "highlights": [],
+            "summary": {
+                "overdue_count": 0,
+                "due_today_count": 0,
+                "calendar_today_count": 0,
+                "upcoming_count": 0,
+                "total_open_commitments": 0,
+                "answered_questions_count": 0,
+                "pending_inbox_count": 0,
+            },
+            "calendar_today": [],
             "user_context": [],
             "open_commitments": [],
             "needs_review": [],
@@ -419,32 +520,10 @@ async def compile_context_brief(
     from app.services.question_recall import question_links
 
     now = now or _utcnow()
-    owner = grant.owner_user_id
     # Lemons guard inputs: owner-suppressed topics + obligation claims the
     # owner already decided on (rejected ones used to linger as threads).
     patterns = await load_suppression_patterns(session, owner)
     decided_claim_ids = await decided_obligation_claim_ids(session, owner)
-
-    # Owner-local calendar: due buckets follow the owner's date, not UTC's
-    # (UTC is already tomorrow on a Vancouver evening). Planning profile
-    # first, then the latest capture's timezone, then UTC.
-    from zoneinfo import ZoneInfo
-
-    from app.models.planning import PlanningProfile
-
-    owner_tz_name = await session.scalar(
-        select(PlanningProfile.timezone).where(PlanningProfile.owner_user_id == owner)
-    )
-    if not owner_tz_name:
-        owner_tz_name = await session.scalar(
-            select(Capture.timezone).where(
-                Capture.user_id == owner, col(Capture.timezone).is_not(None),
-            ).order_by(col(Capture.captured_at).desc()).limit(1)
-        )
-    try:
-        owner_tz = ZoneInfo(str(owner_tz_name or "UTC"))
-    except Exception:
-        owner_tz = ZoneInfo("UTC")
     today = now.replace(tzinfo=UTC).astimezone(owner_tz).date()
 
     # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
@@ -547,6 +626,14 @@ async def compile_context_brief(
             "protected": is_protected_due(due_date, now=now, today=today) and reason is None,
             "bucket": due_bucket(due_date, today),
         }
+        # Urgency tags (origin contract): exact-time deadlines already past
+        # today are overdue even though their calendar bucket is due_today.
+        _urgency, _overdue, _due_today = _classify_commitment_urgency(
+            entry, now=now, local_today=today, fallback_tz=resolved_tz_name,
+        )
+        entry["urgency"] = _urgency
+        entry["is_overdue"] = _overdue
+        entry["is_due_today"] = _due_today
         if reason is not None:
             # Honesty: flagged obligations are review items, never headlines.
             needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
@@ -582,10 +669,54 @@ async def compile_context_brief(
     overflow: dict[str, int] = {}
     for entry in open_commitments[shown_cap:]:
         overflow[entry["bucket"]] = overflow.get(entry["bucket"], 0) + 1
+    # Exact urgency totals over every open commitment, before the shown cap.
+    all_open_commitments = list(open_commitments)
     open_commitments = open_commitments[:shown_cap]
     needs_review = needs_review[:8]
     for entry in open_commitments + needs_review:
         entry.pop("bucket", None)
+
+    total_open_commitments = counts["open_commitments"]
+
+    # 2b. Today's scheduled non-cancelled calendar events within scope
+    # (origin calm-completeness), suppression-filtered like commitments.
+    seen_cal: set[str] = set()
+    calendar_today: list[dict[str, Any]] = []
+    for cal_rows in await _run_across_areas(
+        session,
+        owner_user_id=owner,
+        areas=areas,
+        fn=lambda aid: calendar_events_for_day(
+            session, owner_user_id=owner, area_id=aid, current=now, zone=user_zone,
+        ),
+    ):
+        for ev in cal_rows:
+            if ev["id"] in seen_cal or matches_suppression(ev["title"], patterns):
+                continue
+            seen_cal.add(ev["id"])
+            calendar_today.append(ev)
+    calendar_today.sort(key=lambda ev: (ev["start_at"], ev["id"]))
+    remaining_calendar: list[dict[str, Any]] = []
+    for ev in calendar_today:
+        if ev["all_day"]:
+            remaining_calendar.append(ev)
+            continue
+        end_dt = _parse_optional_datetime(ev.get("end_at"))
+        start_dt = _parse_optional_datetime(ev.get("start_at"))
+        if (end_dt is not None and end_dt > now) or (
+            end_dt is None and start_dt is not None and start_dt >= now
+        ):
+            remaining_calendar.append(ev)
+    # Speakable slim shape for the compact brief (full shape stays in
+    # calendar_today): local time preformatted in the resolved zone.
+    compact_calendar = [
+        {
+            "title": ev["title"],
+            "time": "All day" if ev["all_day"] else _format_local_time(ev["start_at"], user_zone),
+            **({"location": ev["location"]} if ev.get("location") else {}),
+        }
+        for ev in remaining_calendar
+    ]
 
     # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
     # in answered_questions, active_threads, or recent_captures (while remaining searchable).
@@ -624,6 +755,7 @@ async def compile_context_brief(
     # 3. Recently answered open questions (within scope)
     seen_q: set[str] = set()
     answered_questions: list[dict[str, Any]] = []
+    extra_answered_questions = 0
     for res in await _run_across_areas(
         session,
         owner_user_id=owner,
@@ -632,6 +764,7 @@ async def compile_context_brief(
             session, owner=owner, area=aid, capture_id=None, kept=False
         ),
     ):
+        extra_answered_questions = max(extra_answered_questions, int(res.get("more_questions_count") or 0))
         for item in res.get("items", []):
             q_id = str(item.get("question_id") or "")
             a_id = str(item.get("capture_id") or "")
@@ -855,6 +988,11 @@ async def compile_context_brief(
     for row in pending_rows:
         if matches_suppression(row.title, patterns):
             continue
+        if areas is None and row.life_area_id is not None:
+            # A life_area_id tag scopes the decision to that area; whole-life
+            # counts untagged items only (same rule as current_workload's
+            # pending_decisions, so brief and Today never disagree).
+            continue
         anchor = _resolved_anchor(row)
         tagged_in_scope = areas is not None and row.life_area_id in areas
         if anchor is not None and anchor[0] == "capture":
@@ -1001,13 +1139,53 @@ async def compile_context_brief(
             unaccepted_due_count=unaccepted_due_count,
             abstention_count=abstention_count,
             adaptive=str(moment).casefold() in {"wake", "morning"},
+            calendar_today=compact_calendar,
+            timezone=resolved_tz_name,
             max_chars=max_chars,
         )
 
     # 8. Deterministic, zero-LLM headline & highlights for ambient clients
     # (e.g. Solace). Missed reminders headline first; only confident
     # obligations headline as facts — flagged ones and unreadable captures
-    # are spoken as needing attention, not as facts.
+    # are spoken as needing attention, not as facts. Origin calm
+    # completeness grafted in: every overdue/due-today line plus today's
+    # remaining calendar, capped at 8 spoken lines with the rest counted.
+    overdue_items = [e for e in all_open_commitments if e["is_overdue"]]
+    due_today_items = [e for e in all_open_commitments if e["is_due_today"]]
+    upcoming_items = [
+        e for e in all_open_commitments if not e["is_overdue"] and not e["is_due_today"]
+    ]
+    overdue_count = len(overdue_items)
+    due_today_count = len(due_today_items)
+    upcoming_count = total_open_commitments - overdue_count - due_today_count
+    distinct_answered = len(
+        {ans.get("question_id") for ans in answered_questions if ans.get("question_id")}
+    )
+    answered_questions_count = distinct_answered + extra_answered_questions
+    today_lines: list[str] = []
+    for item in overdue_items:
+        item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
+        due_txt = item.get("due_date") or (
+            _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
+        )
+        today_lines.append(
+            f"Overdue: {item['title']} (due {due_txt})" if due_txt else f"Overdue: {item['title']}"
+        )
+    for item in due_today_items:
+        if item.get("due_at"):
+            today_lines.append(
+                f"Due today at {_format_local_time(item['due_at'], user_zone)}: {item['title']}"
+            )
+        else:
+            today_lines.append(f"Due today: {item['title']}")
+    for ev in remaining_calendar:
+        loc_suffix = f" ({ev['location']})" if ev.get("location") else ""
+        if ev["all_day"]:
+            today_lines.append(f"All day: {ev['title']}{loc_suffix}")
+        else:
+            today_lines.append(
+                f"{_format_local_time(ev['start_at'], user_zone)} — {ev['title']}{loc_suffix}"
+            )
     highlights: list[str] = []
     for missed in missed_reminders[:2]:
         highlights.append(missed["message"])
@@ -1017,9 +1195,11 @@ async def compile_context_brief(
             f"Not yet accepted: {entry['title']} {when} {entry['due_date']} "
             "— accept it in your Inbox or no reminder will fire"
         )
-    for item in open_commitments[:2]:
-        due_txt = item.get("due_date") or (item["due_at"][:10] if item.get("due_at") else None)
-        highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+    if len(today_lines) > 8:
+        highlights.extend(today_lines[:8])
+        highlights.append(f"+ {len(today_lines) - 8} more scheduled or due today")
+    else:
+        highlights.extend(today_lines)
     line = overflow_line(overflow)
     if line:
         highlights.append(line)
@@ -1029,23 +1209,62 @@ async def compile_context_brief(
     if unreadable_captures:
         noun = "photo" if unreadable_captures == 1 else "photos"
         highlights.append(f"{unreadable_captures} {noun} couldn't be read")
-    if pending_inbox_count:
-        noun = "item" if pending_inbox_count == 1 else "items"
-        highlights.append(f"{pending_inbox_count} inbox {noun} waiting for you")
-    for ans in answered_questions[:1]:
+    shown_answers = answered_questions[:2]
+    for ans in shown_answers:
         highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
-    if not highlights and active_threads:
-        highlights.append(f"Active thread: {active_threads[0]['title']}")
+    shown_q_ids = {ans.get("question_id") for ans in shown_answers if ans.get("question_id")}
+    more_q = max(0, distinct_answered - len(shown_q_ids)) + extra_answered_questions
+    if more_q > 0:
+        highlights.append(f"+ {more_q} more answered question{'s' if more_q != 1 else ''}")
+
+    if pending_inbox_count > 0:
+        noun = "item" if pending_inbox_count == 1 else "items"
+        highlights.append(f"{pending_inbox_count} {noun} waiting for confirmation in Inbox")
+
+    if not today_lines:
+        if upcoming_items:
+            for item in upcoming_items[:3]:
+                item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
+                due_txt = item.get("due_date") or (
+                    _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
+                )
+                highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+            extra_upcoming = upcoming_count - min(3, len(upcoming_items))
+            if extra_upcoming > 0:
+                highlights.append(f"+ {extra_upcoming} more upcoming")
+        elif not highlights and active_threads:
+            highlights.append(f"Active thread: {active_threads[0]['title']}")
+    elif upcoming_count > 0:
+        highlights.append(f"+ {upcoming_count} more upcoming")
+
     headline = highlights[0] if highlights else "All clear — nothing urgent right now."
+
+    summary = {
+        "overdue_count": overdue_count,
+        "due_today_count": due_today_count,
+        "calendar_today_count": len(calendar_today),
+        "upcoming_count": upcoming_count,
+        "total_open_commitments": total_open_commitments,
+        "answered_questions_count": answered_questions_count,
+        "pending_inbox_count": pending_inbox_count,
+    }
+
+    # Shown list is capped (protected-first, overflow counted exactly);
+    # truncated mirrors that signal for origin-shape clients.
+    truncated = bool(overflow)
 
     brief: dict[str, Any] = {
         "moment": moment,
         "mode": "full",
         "generated_at": now.isoformat() + "Z",
         "scope": scope_label,
+        "timezone": resolved_tz_name,
+        "truncated": truncated,
         "capabilities": list(grant.capabilities or []),
         "headline": headline,
-        "highlights": highlights[:5],
+        "highlights": highlights,
+        "summary": summary,
+        "calendar_today": calendar_today,
         "user_context": user_context[:10],
         "open_commitments": open_commitments,
         "needs_review": needs_review,
@@ -1088,6 +1307,8 @@ async def compile_context_brief(
                 today=today,
                 abstention_count=abstention_count,
                 adaptive=str(moment).casefold() in {"wake", "morning"},
+                calendar_today=compact_calendar, truncated=True,
+                timezone=resolved_tz_name,
                 max_chars=max_chars,
             )
             if (
@@ -1116,9 +1337,10 @@ async def compile_context_brief(
         today=today,
         abstention_count=abstention_count,
         adaptive=str(moment).casefold() in {"wake", "morning"},
+        calendar_today=compact_calendar, truncated=True,
+        timezone=resolved_tz_name,
         max_chars=max_chars,
     )
-
 
 async def _call_tool(
     session: AsyncSession,
@@ -1155,6 +1377,7 @@ async def _call_tool(
             return {"error": "max_chars must be an integer."}, True
         moment = str(arguments.get("moment") or "general")[:60]
         mode = default_brief_mode(moment, arguments.get("mode"), requested_chars)
+        tz_arg = str(arguments["timezone"]).strip()[:100] if arguments.get("timezone") else None
         result = await compile_context_brief(
             session,
             grant,
@@ -1166,7 +1389,7 @@ async def _call_tool(
                 900 if mode == "compact"
                 and moment.casefold() in {"wake", "morning"} else 6000
             ),
-            mode=mode,
+            mode=mode, timezone=tz_arg,
         )
         return result, bool(result.get("error"))
 
