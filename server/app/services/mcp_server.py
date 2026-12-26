@@ -1379,6 +1379,30 @@ async def compile_context_brief(
         delivery = (row.payload or {}).get("delivery") or {}
         return "presumed_expired" if delivery.get("synced_at") else "never_synced"
 
+    # Naming decays like ancient overdue (AD): a missed reminder the
+    # owner already acknowledged on its catch-up card, or one missed
+    # more than 7 days ago, is counted in missed_count, never named.
+    # Sim c3 freelancer lemons (18d): the Acme pack-1 missed reminder
+    # (scheduled Jan 8, catch-up accepted Jan 9) was named in every
+    # wake brief through Jan 29, asserting the dead client daily long
+    # after open commitments had correctly gone counted-not-named.
+    # Recent unacknowledged misses are named most-recent-first so a
+    # fresh miss is never buried behind the oldest pile.
+    decided_missed_ids: set[uuid.UUID] = set()
+    if missed_visible:
+        decided_missed_ids = set((await session.execute(
+            select(_ReviewItem.source_id).where(
+                _ReviewItem.user_id == owner,
+                _ReviewItem.source_type == "missed_reminder",
+                _ReviewItem.status != "pending",
+                col(_ReviewItem.source_id).in_(
+                    [row.id for row in missed_visible]),
+            ))).scalars())
+    named_missed = [
+        row for row in reversed(missed_visible)
+        if row.id not in decided_missed_ids
+        and row.scheduled_for >= now - timedelta(days=7)
+    ][:3]
     missed_reminders = [{
         "title": row.title[:140],
         "commitment_id": str(row.commitment_id) if row.commitment_id else None,
@@ -1393,7 +1417,7 @@ async def compile_context_brief(
             when=row.scheduled_for.replace(tzinfo=UTC).astimezone(
                 owner_tz).strftime("%Y-%m-%d %H:%M %Z"),
         ),
-    } for row in missed_visible[:3]]
+    } for row in named_missed]
     # Pending must include missed catch-ups the sweep has not created yet:
     # the brief does not sweep, so count the unswept directly (anti-join
     # in SQL). Already-surfaced items are in the pending count above;

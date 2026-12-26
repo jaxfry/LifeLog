@@ -516,6 +516,22 @@ async def cancel_superseded_reminders(
             record_event(item, "cancelled", reason="superseded")
             session.add(item)
             cancelled += 1
+    # Day-before companion alerts keyed to a superseded deadline retire
+    # with it; the current deadline's lead (if any) stays.
+    lead_key = f"lead:{key.removeprefix('due:')}"
+    for item in (await session.execute(select(Notification).where(
+        Notification.commitment_id == commitment.id,
+        Notification.kind == "commitment_lead",
+    ))).scalars():
+        if item.idempotency_key == lead_key:
+            continue
+        if item.status == "pending" or (
+            item.status == "delivered" and item.scheduled_for > now
+        ):
+            item.status = "cancelled"
+            record_event(item, "cancelled", reason="superseded")
+            session.add(item)
+            cancelled += 1
     if cancelled:
         await session.flush()
     return cancelled
@@ -738,7 +754,95 @@ async def ensure_due_reminder(
         notification.idempotency_key = key
     session.add(notification)
     await session.flush()
+    await _ensure_lead_reminder(
+        session, commitment, main=notification, scheduled=scheduled,
+        key=key, now=now, catch_up=catch_up, kind=kind)
     return notification
+
+
+async def _ensure_lead_reminder(
+    session: AsyncSession, commitment: Commitment, *,
+    main: Notification, scheduled: datetime, key: str,
+    now: datetime, catch_up: bool, kind: str,
+) -> Notification | None:
+    """Day-before companion alert for morning-of deadline reminders.
+
+    Sim c3 push-S1 diagnosis: every missed S1 (freelancer tax,
+    parent consent/Ella, retiree pension/consent) *had* a due-day
+    reminder; coverage vanished when the single alert's missed
+    catch-up card was dismissed, and a 09:00 due-day buzz is in any
+    case too late to act on a payroll/tax/consent deadline. A lead
+    alert the day before is the standard calendar shape and makes
+    push coverage survive one dismissal. It is fire-and-forget: not
+    in REMINDER_KINDS, so it mints no missed catch-up card and does
+    not inflate brief missed/awaiting counts — the main reminder
+    keeps the delivery ledger. Explicit user timing (reminder_at,
+    lead minutes, a chosen previous-day/learned preset) is respected
+    as the single alert the owner asked for.
+    """
+    data = commitment.data or {}
+    lead_key = f"lead:{key.removeprefix('due:')}"
+    leads = list((await session.execute(select(Notification).where(
+        Notification.commitment_id == commitment.id,
+        Notification.kind == "commitment_lead",
+    ).order_by(Notification.created_at, Notification.id))).scalars())
+    lead_at = scheduled - timedelta(days=1)
+    eligible = (
+        kind == "commitment_due" and not catch_up
+        # Source-announced obligations only: the owner never chose a
+        # reminder time for these, so the system default is a pair.
+        # User-entered work keeps the single alert its phrasing implied.
+        and bool(data.get("auto_activated")
+                 or data.get("source") == "confirmed_source")
+        and not data.get("reminder_at")
+        and not data.get("explicit_reminder_requested")
+        and data.get("reminder_lead_minutes") is None
+        and data.get("reminder_lead_days") in (None, 0)
+        and data.get("reminder_default") in (None, "standard", "same_morning")
+        and lead_at > now + timedelta(hours=2)
+        and (commitment.not_before is None or lead_at >= commitment.not_before)
+    )
+    keeper = next((item for item in leads
+                   if item.idempotency_key == lead_key), None) if eligible else None
+    from app.services.reminder_reliability import mark_scheduled, record_event
+
+    for item in leads:
+        if item is keeper:
+            continue
+        if item.status == "pending" or (
+            item.status == "delivered" and item.scheduled_for > now
+        ):
+            item.status = "cancelled"
+            record_event(item, "cancelled", reason="superseded")
+            session.add(item)
+    if not eligible:
+        await session.flush()
+        return None
+    if keeper is not None and keeper.status in {"dismissed", "delivered"}:
+        # The owner dismissed the lead, or the phone already has/fired
+        # it: never resurrect or reschedule it under them.
+        await session.flush()
+        return keeper
+    if keeper is None:
+        keeper = Notification(
+            owner_user_id=commitment.owner_user_id,
+            commitment_id=commitment.id, kind="commitment_lead",
+            idempotency_key=lead_key,
+            throttle_key=f"commitment:{commitment.id}",
+            scheduled_for=lead_at, title=commitment.title,
+            body=commitment.description, deep_link=main.deep_link,
+            payload={"lead_for": str(main.id)},
+        )
+        mark_scheduled(keeper, at=now)
+    else:
+        keeper.status = "pending"
+        keeper.delivered_at = None
+        keeper.scheduled_for = lead_at
+        keeper.title, keeper.body = commitment.title, commitment.description
+        keeper.deep_link = main.deep_link
+    session.add(keeper)
+    await session.flush()
+    return keeper
 
 
 async def action_policy(session: AsyncSession, owner_user_id: object) -> str:

@@ -90,7 +90,9 @@ async def test_email_clip_obligation_reaches_inbox_and_bulk_accepts(
     assert commitment.data["due_date"] == due.isoformat()
     notices = list((await session.execute(select(Notification).where(
         Notification.status == "pending"))).scalars())
-    assert len(notices) == 1
+    # AJ lead+main pair for source obligations.
+    assert sorted(n.kind for n in notices) == [
+        "commitment_due", "commitment_lead"]
 
 
 @pytest.mark.asyncio
@@ -144,7 +146,9 @@ async def test_calendar_deadline_with_explicit_time_reaches_inbox(
     assert commitment.due_at is not None
     notices = list((await session.execute(select(Notification).where(
         Notification.status == "pending"))).scalars())
-    assert len(notices) == 1
+    # AJ lead+main pair for source obligations.
+    assert sorted(n.kind for n in notices) == [
+        "commitment_due", "commitment_lead"]
 
 
 @pytest.mark.asyncio
@@ -247,8 +251,12 @@ async def test_moved_deadline_updates_existing_instead_of_duplicating(
         Notification.created_at))).scalars())
     pending = [n for n in notices if n.status == "pending"]
     cancelled = [n for n in notices if n.status == "cancelled"]
-    assert len(pending) == 1 and len(cancelled) == 1
-    assert pending[0].scheduled_for > cancelled[0].scheduled_for
+    # AJ lead+main pair moves together; superseded pair is cancelled.
+    assert sorted(n.kind for n in pending) == [
+        "commitment_due", "commitment_lead"]
+    assert len(cancelled) == 2
+    assert min(n.scheduled_for for n in pending) > min(
+        n.scheduled_for for n in cancelled)
 
 
 @pytest.mark.asyncio

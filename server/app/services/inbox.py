@@ -1021,6 +1021,22 @@ async def _surface_closure_card(
     from app.services.commitments import commitment_local_due_date
 
     record = match["record"]
+    # One pending closure decision per tracked obligation, however many
+    # sources announce it (sim c3 nurse: email + calendar produced two
+    # cards for one webinar; the actor accepted one, rejected the
+    # other, and the obligation stayed open). A second announcement
+    # while the first card is pending is the same decision, not a new
+    # ask. Decided cards do not block: a fresh announcement after a
+    # rejection is new evidence the owner may judge again.
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        ReviewItem.kind == "source_obligation",
+        ReviewItem.status == "pending",
+        ReviewItem.payload["cancellation"]["commitment_id"].as_string()
+        == str(record.id),
+    ).order_by(ReviewItem.created_at, ReviewItem.id))).scalars())
+    if pending:
+        return pending[0]
     from_due = commitment_local_due_date(record)
     summary = (
         f"{quote}\n{verb}: this matches tracked work \"{record.title}\""
@@ -1227,9 +1243,27 @@ async def review_source_obligation_claim(
         or action.get("operation") in {"finished", "cancelled", "canceled"}
     )
     if cancellation_language or (completion_read and not action.get("due_expression")):
-        match = await find_obligation_match(
-            session, owner=owner, title=action["title"], area_id=area_id,
-            source_capture_id=resolved_capture_id)
+        # The verbatim quote governs what is closing, not the reader's
+        # proposed title: sim c3 nurse's cancellation quote named the
+        # webinar exactly, but a title-swapped read proposed an
+        # unrelated tracked obligation and the card cancelled *that*
+        # (similarity 1.0 to the wrong work). Prefer a closure
+        # candidate extracted from the quote/title when it matches
+        # tracked work; fall back to the proposed title only when the
+        # quote carries no governing candidate match.
+        match = None
+        closure = closure_candidate(quote) or closure_candidate(_title_text)
+        if closure is not None:
+            candidate_match = await find_obligation_match(
+                session, owner=owner, title=closure[1], area_id=area_id,
+                source_capture_id=resolved_capture_id)
+            if candidate_match is not None and candidate_match["match"] in {
+                    "confident", "uncertain"}:
+                match = candidate_match
+        if match is None:
+            match = await find_obligation_match(
+                session, owner=owner, title=action["title"], area_id=area_id,
+                source_capture_id=resolved_capture_id)
         if match is not None and match["match"] in {"confident", "uncertain"}:
             verb = "Cancelled" if cancellation_language else "Done"
             return await _surface_closure_card(
