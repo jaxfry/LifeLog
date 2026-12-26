@@ -5,9 +5,14 @@ the board, ignore the Inbox for three days, and the deadline passes unnamed
 — no commitment, no reminder, brief reporting only a pending count. This
 module closes it deterministically:
 
-- ``escalation_entries`` names every pending source obligation due within
-  48 hours or overdue (title + due + bucket), derived from the same Inbox
-  preview accept would use, so brief/Inbox/notification can never disagree.
+- ``escalation_entries`` names every safe pending obligation due within
+  48 hours or overdue (title + due + bucket) as a *provisional*, hedged
+  obligation: briefed/reminded without ratification, never materialized
+  as a commitment and never treated as consent. Identity/structure/
+  merge/sensitive/conflicting/low-confidence items are excluded --
+  silence is not consent for identity (megaloop AB, RESULTS-c2 #1).
+  Derived from the same Inbox preview accept would use, so
+  brief/Inbox/notification can never disagree.
 - ``sweep_inbox_escalations`` raises those items to high priority and
   surfaces ONE digest notification per owner personal day. The digest counts
   as one proactive action against the owner's proactive cap (appending to
@@ -30,6 +35,60 @@ from app.models.files import Notification
 
 ESCALATION_WINDOW = timedelta(hours=48)
 NOTIFICATION_KIND = "inbox_escalation"
+# Obligation-shaped pending kinds that may surface provisionally.
+# Deliberately absent: inferred_structure / entity_merge / claim_conflict
+# / commitment_revision / commitment_update (identity, conflict, or a
+# change to already-tracked work -- silence must never ratify those),
+# and note_actions (a bundle with no single title/due to hedge safely).
+PROVISIONAL_KINDS = frozenset(
+    {"source_obligation", "claim_confirmation", "commitment_acceptance"})
+PROVISIONAL_MIN_CONFIDENCE = 0.70
+_TITLE_PREFIXES = (
+    "Track this obligation? ", "Check the photo before tracking: ",
+    "Confirm this task: ", "Confirm this obligation: ",
+    "Review discovered work: ",
+)
+_UNSAFE_FLAGS = frozenset(
+    {"pending_conflict", "date_conflict", "ambiguous_match",
+     "possible_duplicate", "cancellation"})
+
+
+def _provisional_title(item: ReviewItem, preview: dict) -> str:
+    title = str(preview.get("title") or item.title or "").strip()
+    for prefix in _TITLE_PREFIXES:
+        title = title.removeprefix(prefix)
+    return title.strip()
+
+
+def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
+    """Where safe: hedged surfacing must not launder a guess into fact."""
+    if not title:
+        return False
+    payload = item.payload or {}
+    # A cancellation / moved deadline / conflict changes tracked work or
+    # picks between readings; only an explicit verdict may do that.
+    if payload.get("cancellation") or payload.get("moved_deadline"):
+        return False
+    if payload.get("conflicting_claim_ids"):
+        return False
+    if preview.get("cancellation") or preview.get("pending_conflict"):
+        return False
+    if _UNSAFE_FLAGS & set(preview.get("flags") or []):
+        return False
+    if _UNSAFE_FLAGS & set(preview.get("blockers") or []):
+        return False
+    if preview.get("date_status") in {"conflict", "unknown"}:
+        return False
+    confidences = [float(c) for c in
+                   (preview.get("confidence"), item.confidence) if c is not None]
+    if confidences and min(confidences) < PROVISIONAL_MIN_CONFIDENCE:
+        return False
+    from app.services.amendments import sensitive_category_for
+
+    if sensitive_category_for(None, title) is not None:
+        return False
+    return True
+
 
 
 def _utcnow() -> datetime:
@@ -58,13 +117,22 @@ def escalation_entries(
     today: date,
     due_label=None,
 ) -> list[dict[str, Any]]:
-    """Unaccepted obligations due within 48h/overdue, most urgent first."""
+    """Provisional obligations due within 48h/overdue, most urgent first.
+
+    Hedged and unratified: naming one here creates no commitment, arms
+    no tracked reminder, and records no verdict. ``previews`` carries
+    source-obligation previews plus, for the other provisional kinds,
+    a synthesized {title, due_date/due_at, confidence} preview.
+    """
     entries: list[dict[str, Any]] = []
     for item in items:
-        if item.kind != "source_obligation" or item.status != "pending":
+        if item.kind not in PROVISIONAL_KINDS or item.status != "pending":
             continue
         preview = previews.get(item.id) or {}
-        if not preview.get("source_available"):
+        if item.kind == "source_obligation" and not preview.get("source_available"):
+            continue
+        title = _provisional_title(item, preview)
+        if not _provisionally_safe(item, preview, title):
             continue
         due_date: date | None = None
         if preview.get("due_date"):
@@ -91,14 +159,14 @@ def escalation_entries(
             continue
         # Precise deadlines escalate on the clock; date-only ones on the
         # owner's calendar (due in 2 days is inside the 48h promise).
-        if due_at is not None and due_at > now + ESCALATION_WINDOW:
+        # An explicit due_date governs over a late-evening due_at on
+        # that date, or date-only work would escalate a day late.
+        if (due_at is not None and not preview.get("due_date")
+                and due_at > now + ESCALATION_WINDOW):
             continue
         bucket = escalation_bucket(due_date, today)
         if bucket is None:
             continue
-        title = str(preview.get("title") or item.title).removeprefix(
-            "Track this obligation? ",
-        ).strip()
         entries.append({
             "review_item_id": str(item.id),
             "title": title,
@@ -108,6 +176,12 @@ def escalation_entries(
             "days_until_due": (due_date - today).days,
             "priority": "high",
             "unaccepted": True,
+            "provisional": True,
+            "hedge": (
+                f"Possible deadline (not confirmed): {title} "
+                f"due {due_date.isoformat()}"
+            ),
+            "kind": item.kind,
             "capture_id": preview.get("capture_id")
             or (str(item.capture_id) if item.capture_id else None),
             "date_status": preview.get("date_status"),
@@ -143,6 +217,99 @@ async def owner_timezone(session: AsyncSession, owner_user_id: uuid.UUID) -> Zon
         return ZoneInfo("UTC")
 
 
+async def provisional_entries_for_items(
+    session: AsyncSession,
+    items: list[ReviewItem],
+    *,
+    now: datetime,
+    today: date,
+    due_label=None,
+) -> list[dict[str, Any]]:
+    """Provisional entries for already-scoped pending items (brief path).
+
+    Synthesizes previews for claim_confirmation (due stamped on the
+    payload at charge time) and commitment_acceptance (due read from
+    the still-suggested commitment; reading it ratifies nothing).
+    """
+    from app.services.inbox import obligation_previews
+
+    candidates = [i for i in items if i.kind in PROVISIONAL_KINDS]
+    if not candidates:
+        return []
+    previews = await obligation_previews(
+        session, candidates, now=now, include_moved=False,
+    )
+    commitment_ids = []
+    for item in candidates:
+        if item.kind == "claim_confirmation":
+            # Only commitment claims ("Confirm this task:") are
+            # obligations; a measurement/memory confirmation with a
+            # date in its value is not a deadline to remind about.
+            if not str(item.title or "").startswith("Confirm this task:"):
+                continue
+            payload = item.payload or {}
+            previews[item.id] = {
+                "title": _provisional_title(item, {}),
+                "due_date": payload.get("due_date") or payload.get("due_local_date"),
+                "due_at": payload.get("due_at"),
+                "confidence": item.confidence,
+                "flags": list(payload.get("surface_flags") or []),
+            }
+        elif item.kind == "commitment_acceptance":
+            payload = item.payload or {}
+            previews[item.id] = {
+                "title": _provisional_title(item, {}),
+                "due_date": payload.get("due_date") or payload.get("due_local_date"),
+                "due_at": payload.get("due_at"),
+                "confidence": item.confidence,
+                "flags": [],
+            }
+            raw = payload.get("commitment_id") or (
+                str(item.source_id) if item.source_type == "commitment" else None)
+            if raw:
+                try:
+                    commitment_ids.append(uuid.UUID(str(raw)))
+                except ValueError:
+                    pass
+    if commitment_ids:
+        from app.models.files import Commitment
+
+        commitments = {
+            row.id: row for row in (await session.execute(
+                select(Commitment).where(col(Commitment.id).in_(commitment_ids))
+            )).scalars()
+            if row.owner_user_id in {i.user_id for i in candidates}
+            and row.status == "suggested"
+        }
+        for item in candidates:
+            if item.kind != "commitment_acceptance":
+                continue
+            payload = item.payload or {}
+            raw = payload.get("commitment_id") or (
+                str(item.source_id) if item.source_type == "commitment" else None)
+            try:
+                record = commitments.get(uuid.UUID(str(raw))) if raw else None
+            except ValueError:
+                record = None
+            if record is None:
+                # Already tracked/decided elsewhere: not provisional.
+                previews.pop(item.id, None)
+                continue
+            preview = previews[item.id]
+            preview["title"] = record.title
+            preview["due_at"] = (
+                record.due_at.isoformat() if record.due_at else preview["due_at"])
+            preview["due_date"] = (
+                (record.data or {}).get("due_date")
+                or (record.data or {}).get("due_local_date")
+                or preview["due_date"])
+            if preview["confidence"] is None:
+                preview["confidence"] = record.confidence
+    return escalation_entries(
+        candidates, previews, now=now, today=today, due_label=due_label,
+    )
+
+
 async def pending_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -151,7 +318,6 @@ async def pending_escalations(
 ) -> list[dict[str, Any]]:
     """Escalating pending obligations for one owner (suppression-aware)."""
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
-    from app.services.inbox import obligation_previews
 
     moment = now or _utcnow()
     from app.services.personal_day import (
@@ -170,19 +336,17 @@ async def pending_escalations(
     )
     items = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id,
-        ReviewItem.kind == "source_obligation",
+        col(ReviewItem.kind).in_(list(PROVISIONAL_KINDS)),
         ReviewItem.status == "pending",
     ))).scalars())
     if not items:
         return []
-    previews = await obligation_previews(
-        session, items, now=moment, include_moved=False,
+    entries = await provisional_entries_for_items(
+        session, items, now=moment, today=today, due_label=due_label,
     )
     patterns = await load_suppression_patterns(session, owner_user_id)
     return [
-        entry for entry in escalation_entries(
-            items, previews, now=moment, today=today, due_label=due_label,
-        )
+        entry for entry in entries
         if not matches_suppression(entry["title"], patterns)
     ]
 
@@ -221,6 +385,7 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
             "priority": "P1",
             "topic_key": f"review_item:{entry['review_item_id']}",
             "label": None,
+            "provisional": True,
             "why_now": {
                 "trigger": "unaccepted_due",
                 "source_refs": [{"type": "review_item", "id": entry["review_item_id"]}],
@@ -228,7 +393,7 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
                 "deadline": entry["due_date"],
                 "gate": {"tier": "T2", "priority": "P1",
                          "consequential": True, "verified": False},
-                "spoken": "it is due soon and not yet accepted",
+                "spoken": "possible deadline, not yet confirmed",
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
             },
             "expires_at": expires.replace(tzinfo=UTC).isoformat(),
@@ -246,7 +411,7 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
             "deadline": entries[0]["due_date"] if entries else None,
             "gate": {"tier": "T2", "priority": "P1",
                      "consequential": True, "verified": False},
-            "spoken": "unaccepted deadlines are due within 48 hours",
+            "spoken": "possible deadlines are due within 48 hours, not yet confirmed",
             "expires_at": (now + timedelta(hours=48)).replace(tzinfo=UTC).isoformat(),
         },
         "expires_at": (now + timedelta(hours=48)).replace(tzinfo=UTC).isoformat(),
@@ -340,15 +505,16 @@ async def sweep_inbox_escalations(
                 return result
 
     body = "; ".join(
-        f"{entry['title']} due {entry['due_date']} (not yet accepted)"
+        f"Possible deadline (not confirmed): {entry['title']} "
+        f"due {entry['due_date']}"
         for entry in entries[:5]
     )
     if len(entries) > 5:
-        body += f"; +{len(entries) - 5} more in your Inbox"
+        body += f"; +{len(entries) - 5} more possible deadlines"
     payload = escalation_payload(entries, now=moment)
     title = (
-        f"{len(entries)} unaccepted deadline{'s' if len(entries) != 1 else ''} "
-        "need you in your Inbox"
+        f"{len(entries)} possible deadline{'s' if len(entries) != 1 else ''} "
+        "coming up (not confirmed)"
     )
     if existing is not None:
         if existing.status != "pending":
@@ -476,11 +642,12 @@ async def prune_escalation_digests(
         notice.payload = {**(notice.payload or {}), "items": kept}
         if kept:
             notice.title = (
-                f"{len(kept)} unaccepted deadline{'s' if len(kept) != 1 else ''} "
-                "need you in your Inbox"
+                f"{len(kept)} possible deadline{'s' if len(kept) != 1 else ''} "
+                "coming up (not confirmed)"
             )
             notice.body = "; ".join(
-                f"{item['title']} due {item['due_date']} (not yet accepted)"
+                f"Possible deadline (not confirmed): {item['title']} "
+                f"due {item['due_date']}"
                 for item in kept[:5]
             )
         else:
@@ -497,7 +664,7 @@ async def sweep_all_inbox_escalations(
     """Worker-cadence sweep: owners who never open the Inbox still escalate."""
     owners = list((await session.execute(
         select(ReviewItem.user_id).where(
-            ReviewItem.kind == "source_obligation",
+            col(ReviewItem.kind).in_(list(PROVISIONAL_KINDS)),
             ReviewItem.status == "pending",
         ).distinct().limit(limit)
     )).scalars())

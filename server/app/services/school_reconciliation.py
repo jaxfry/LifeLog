@@ -364,7 +364,9 @@ async def _reconcile_work(
             await upsert_review_item(
                 session, user_id=connection.user_id, kind="commitment_acceptance", source_type="commitment",
                 source_id=current.id, title=f"Review discovered work: {title}", summary=description,
-                payload={"commitment_id": str(current.id), "source": reference}, consequential=True,
+                payload={"commitment_id": str(current.id), "source": reference,
+                         "due_at": current.due_at.isoformat() if current.due_at else None,
+                         "due_date": current.data.get("due_date")}, consequential=True,
                 choices=[{"id": "accept", "label": "Track this"}, {"id": "reject", "label": "Not my work"}],
             )
     for field in ("kind", "submission_method", "weighting_percent", "estimate_min_minutes",

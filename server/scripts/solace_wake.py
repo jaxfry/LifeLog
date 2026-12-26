@@ -119,12 +119,12 @@ def render_wake_script(data: dict, proposal: dict | None = None) -> str | None:
         if titles:
             soonest = _clean(unaccepted[0].get("due_date") or unaccepted[0].get("due"))
             line = (
-                f"{unaccepted_count} unaccepted deadline(s) need you in your Inbox"
+                f"{unaccepted_count} possible deadline(s), not confirmed"
                 + (f", soonest {soonest}" if soonest else "")
                 + f": {'; '.join(titles[:3])}."
             )
         else:
-            line = f"{unaccepted_count} unaccepted deadline(s) need you in your Inbox."
+            line = f"{unaccepted_count} possible deadline(s), not confirmed."
         sections.append((2, [line]))
 
     upcoming_lines: list[str] = []
@@ -150,6 +150,9 @@ def render_wake_script(data: dict, proposal: dict | None = None) -> str | None:
         counts.append(
             f"{data['unreadable_captures']} {noun} couldn't be read, so there may be more."
         )
+    # Inbox pending is not loud (AB): a neutral trailing count only
+    # (RT-08 shared-device privacy), never a headline/push and never
+    # a substitute for naming a provisional deadline above.
     if data.get("pending_inbox_count"):
         noun = "item" if data["pending_inbox_count"] == 1 else "items"
         counts.append(

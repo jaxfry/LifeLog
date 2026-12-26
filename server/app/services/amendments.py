@@ -391,15 +391,18 @@ BUDGET_CAPS: dict[str, dict[str, int]] = {
     # day 0-14: structure <=2/7d <=1/day; all <=3/7d; commitment <=2/7d
     "cold": {"structure_7d": 2, "structure_30d": 2, "structure_1d": 1,
              "all_7d": 3, "all_30d": 3, "commitment_7d": 2,
-             "commitment_30d": 2, "outstanding": 3},
+             "commitment_30d": 2, "outstanding": 3,
+             "structure_reserve_7d": 1, "structure_reserve_30d": 1},
     # day 15-90: structure <=3/7d <=1/day; all <=4/7d; commitment <=2/7d
     "forming": {"structure_7d": 3, "structure_30d": 3, "structure_1d": 1,
                 "all_7d": 4, "all_30d": 4, "commitment_7d": 2,
-                "commitment_30d": 2, "outstanding": 3},
+                "commitment_30d": 2, "outstanding": 3,
+                "structure_reserve_7d": 2, "structure_reserve_30d": 2},
     # day 91+: structure <=2/30d and <=1/7d; all <=4/30d; commitment <=3/30d
     "steady": {"structure_7d": 1, "structure_30d": 2, "structure_1d": 1,
                "all_7d": 4, "all_30d": 4, "commitment_7d": 3,
-               "commitment_30d": 3, "outstanding": 3},
+               "commitment_30d": 3, "outstanding": 3,
+               "structure_reserve_7d": 1, "structure_reserve_30d": 1},
 }
 VOICE_QUESTIONS_PER_DAY = 1
 
@@ -509,8 +512,28 @@ async def budget_denial_reason(
             col(AskLedgerEntry.surfaced_at) < moment - timedelta(days=30),
         )
     )).scalars().all())
-    if len(outstanding) + len(older_outstanding) >= caps["outstanding"]:
-        return "ask_outstanding_cap"
+    # Fair batching + structure reserve (megaloop AB, RESULTS-c2 #2):
+    # a batch is ONE outstanding ask however many cards it carries, and
+    # commitment batches -- exempt due/user-captured ones included --
+    # may not consume the last outstanding slot. Without this an ignorer's
+    # unanswered commitment cards filled depth=3 forever and structure
+    # ratification was budget-denied in every window.
+    all_outstanding = outstanding + older_outstanding
+    structure_outstanding = _count_asks(
+        [e for e in all_outstanding if e.ask_class in STRUCTURE_ASK_CLASSES])
+    non_structure_outstanding = _count_asks(
+        [e for e in all_outstanding
+         if e.ask_class not in STRUCTURE_ASK_CLASSES])
+    if ask_class in STRUCTURE_ASK_CLASSES:
+        effective_outstanding = structure_outstanding + min(
+            non_structure_outstanding, caps["outstanding"] - 1)
+        if effective_outstanding >= caps["outstanding"]:
+            return "ask_outstanding_cap"
+    else:
+        reserve_slot = 1 if structure_outstanding == 0 else 0
+        if (structure_outstanding + non_structure_outstanding
+                >= caps["outstanding"] - reserve_slot):
+            return "ask_outstanding_cap"
 
     def window(days: float) -> list[AskLedgerEntry]:
         # Rolling window is (moment-days, moment]: an ask exactly one
@@ -545,11 +568,47 @@ async def budget_denial_reason(
                 return "commitment_monthly_cap"
         elif _count_asks(commitment_7d) >= caps["commitment_7d"]:
             return "commitment_weekly_cap"
+    # Shared-window partition (AB): the all-window cap is split, not
+    # first-come-first-served. Commitment batches count fairly -- one
+    # charge per batch, and their contribution to the shared window is
+    # capped at the non-reserved share -- so ~9 exempt commitment
+    # batches/week (RESULTS-c2) cannot starve the reserved structure
+    # slots, while structure asks still count against the same total.
     if phase == "steady":
-        if _count_asks(entries) >= caps["all_30d"]:
-            return "ask_monthly_cap"
-    elif _count_asks(window(7)) >= caps["all_7d"]:
-        return "ask_weekly_cap"
+        window_entries, all_cap = entries, caps["all_30d"]
+        reserve = caps["structure_reserve_30d"]
+        commitment_cap = caps["commitment_30d"]
+        cap_reason = "ask_monthly_cap"
+    else:
+        window_entries, all_cap = window(7), caps["all_7d"]
+        reserve = caps["structure_reserve_7d"]
+        commitment_cap = caps["commitment_7d"]
+        cap_reason = "ask_weekly_cap"
+    structure_count = _count_asks(
+        [e for e in window_entries if e.ask_class in STRUCTURE_ASK_CLASSES])
+    commitment_count = _count_asks(
+        [e for e in window_entries if e.ask_class == "commitment"])
+    other_count = _count_asks(
+        [e for e in window_entries
+         if e.ask_class not in STRUCTURE_ASK_CLASSES
+         and e.ask_class != "commitment"])
+    if ask_class in STRUCTURE_ASK_CLASSES:
+        effective = (
+            structure_count
+            + min(commitment_count, max(0, all_cap - reserve))
+            + other_count
+        )
+        if effective >= all_cap:
+            return cap_reason
+    else:
+        effective = (
+            structure_count
+            + min(commitment_count, commitment_cap)
+            + other_count
+        )
+        reserve_remaining = max(0, reserve - structure_count)
+        if effective >= all_cap - reserve_remaining:
+            return "structure_reserve" if reserve_remaining else cap_reason
     return None
 
 

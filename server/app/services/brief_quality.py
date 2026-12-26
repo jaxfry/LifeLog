@@ -581,11 +581,13 @@ def render_compact(
     )
     if unaccepted_total:
         brief["unaccepted_due_count"] = unaccepted_total
+        brief["provisional_obligation_count"] = unaccepted_total
         brief["unaccepted_due"] = [
             {
                 "title": entry["title"],
                 "due": entry.get("due_date") or entry.get("due_at"),
                 "bucket": entry.get("bucket"),
+                "provisional": True,
                 "ref": entry.get("review_item_id"),
             }
             for entry in unaccepted
