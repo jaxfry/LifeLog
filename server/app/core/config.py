@@ -37,6 +37,14 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 90
     SOURCE_SECRET_KEY: str | None = None
     SOURCE_SECRET_PREVIOUS_KEYS: str = ""
+    # Optional deployment-default OAuth clients for the connector broker.
+    # BYO client id per connection (config.oauth_client_id) always wins;
+    # for Gmail/Spotify BYO is the expected self-hosted mode. Never set
+    # these to a real credential in the repo -- environment only.
+    GOOGLE_OAUTH_CLIENT_ID: str | None = None
+    GOOGLE_OAUTH_CLIENT_SECRET: str | None = None
+    SPOTIFY_OAUTH_CLIENT_ID: str | None = None
+    SPOTIFY_OAUTH_CLIENT_SECRET: str | None = None
 
     # CORS
     ALLOWED_HOSTS: str = "localhost,127.0.0.1"

@@ -30,9 +30,10 @@ from sqlmodel import col, select
 from app.models.captures import Capture
 from app.models.claims import ClaimEvidence, FactEvidence, MemoryClaim
 from app.models.context import ContextLink, MemoryPolicy, ReviewItem
-from app.models.files import Commitment
+from app.models.evidence import EvidenceDocument, EvidenceSpan
+from app.models.files import Commitment, CommitmentProgress
 from app.models.ingest import Event, RawLog
-from app.models.intelligence import DirtyScope, MemoryDependency
+from app.models.intelligence import DirtyScope, MemoryDependency, MemoryReading
 from app.models.kernel import Measurement, Relation
 from app.models.processing import Session as LifeSession
 from app.models.processing import TimelineEntry
@@ -169,15 +170,35 @@ async def disconnect_and_erase_source(
     counts["commitment_keep_drop_items"] = keep_drop_items
     await session.flush()
 
+    # Evidence documents derived from erased events: per-event reader
+    # spans and flood digests (member ids in structure). These carry the
+    # event text / digest identity keys, so erase must delete them too --
+    # and claims grounded in their spans are sole-evidence claims below.
+    erased_event_strs = {str(event_id) for event_id in event_ids}
+    evidence_documents = [
+        document for document in (await session.execute(select(EvidenceDocument).where(
+            EvidenceDocument.owner_user_id == owner_user_id))).scalars()
+        if document.source_event_id in event_ids
+        or (document.parser == "connector_flood_digest"
+            and erased_event_strs & set(
+                (document.structure or {}).get("member_event_ids") or []))
+    ] if event_ids else []
+    evidence_document_ids = {document.id for document in evidence_documents}
+    evidence_span_ids = set((await session.execute(
+        select(EvidenceSpan.id).where(
+            col(EvidenceSpan.document_id).in_(list(evidence_document_ids)))
+    )).scalars()) if evidence_document_ids else set()
+
     # Claims: sole-evidence claims die (tombstoned); multi-source claims
     # survive on remaining evidence with erased evidence rows removed.
     erased_evidence_ids = event_ids | record_ids
     claim_ids: set[uuid.UUID] = set()
-    if erased_evidence_ids:
+    if erased_evidence_ids or evidence_span_ids:
         claim_ids = set((await session.execute(
             select(ClaimEvidence.claim_id).where(or_(
                 col(ClaimEvidence.event_id).in_(list(erased_evidence_ids)),
                 col(ClaimEvidence.source_record_id).in_(list(erased_evidence_ids)),
+                col(ClaimEvidence.span_id).in_(list(evidence_span_ids)),
             ))
         )).scalars())
     candidate_entity_ids: set[uuid.UUID] = set()
@@ -194,6 +215,7 @@ async def disconnect_and_erase_source(
             row for row in evidence_rows
             if row.event_id not in erased_evidence_ids
             and row.source_record_id not in erased_evidence_ids
+            and row.span_id not in evidence_span_ids
         ]
         for entity_id in (claim.subject_entity_id, claim.object_entity_id):
             if entity_id is not None:
@@ -247,7 +269,8 @@ async def disconnect_and_erase_source(
         await session.flush()
 
     # Derived cascade: structures/memberships/open-loop quotes/entities.
-    erased_ids = record_ids | raw_ids | event_ids | capture_ids | claim_ids
+    erased_ids = (record_ids | raw_ids | event_ids | capture_ids | claim_ids
+                  | evidence_document_ids | evidence_span_ids)
     cascade_counts = await cascade_forget_derived(
         session, owner_user_id, erased_ids=erased_ids,
         candidate_entity_ids=candidate_entity_ids)
@@ -286,6 +309,36 @@ async def disconnect_and_erase_source(
         if scope_ids:
             await session.execute(delete(DirtyScope).where(
                 col(DirtyScope.id).in_(scope_ids)))
+
+    # Reader evidence documents/spans (incl. flood digests) before the
+    # events they point at; readings/progress grounded only there go too.
+    counts["evidence_documents_deleted"] = 0
+    if evidence_span_ids:
+        await session.execute(delete(ClaimEvidence).where(
+            col(ClaimEvidence.span_id).in_(list(evidence_span_ids))))
+        await session.execute(delete(CommitmentProgress).where(
+            col(CommitmentProgress.evidence_span_id).in_(list(evidence_span_ids))))
+        reading_ids = list((await session.execute(select(MemoryReading.id).where(or_(
+            col(MemoryReading.evidence_span_id).in_(list(evidence_span_ids)),
+            col(MemoryReading.evidence_document_id).in_(list(evidence_document_ids)),
+        )))).scalars())
+        if reading_ids:
+            from sqlalchemy import update as sa_update
+
+            await session.execute(sa_update(MemoryReading).where(
+                col(MemoryReading.superseded_by).in_(reading_ids),
+            ).values(superseded_by=None))
+            result = await session.execute(delete(MemoryReading).where(
+                col(MemoryReading.id).in_(reading_ids)))
+            counts["memory_readings_deleted"] = int(result.rowcount or 0)
+        result = await session.execute(delete(EvidenceSpan).where(
+            col(EvidenceSpan.id).in_(list(evidence_span_ids))))
+        counts["evidence_spans_deleted"] = int(result.rowcount or 0)
+    if evidence_document_ids:
+        result = await session.execute(delete(EvidenceDocument).where(
+            col(EvidenceDocument.id).in_(list(evidence_document_ids))))
+        counts["evidence_documents_deleted"] = int(result.rowcount or 0)
+    await session.flush()
 
     # Events, then sessions left empty, then raw logs, then records.
     if event_ids:
@@ -337,6 +390,10 @@ async def disconnect_and_erase_source(
                 SearchDocument.owner_user_id == owner_user_id,
                 col(SearchDocument.source_id).in_(list(erased_ids)),
             )) if erased_ids else 0,
+        "evidence_documents": await _count(
+            session, select(EvidenceDocument.id).where(
+                col(EvidenceDocument.id).in_(list(evidence_document_ids)),
+            )) if evidence_document_ids else 0,
     }
     verified = all(value == 0 for value in remaining.values())
 

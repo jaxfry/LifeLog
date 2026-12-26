@@ -327,6 +327,7 @@ class InterpretationDeps:
     authored_spans: set[uuid.UUID] = field(default_factory=set)
     run_id: uuid.UUID | None = None
     rejections: list[dict[str, str]] = field(default_factory=list)
+    flood_stats: dict[str, Any] = field(default_factory=dict)
 
 
 async def _begin_read(deps: InterpretationDeps) -> bool:
@@ -748,6 +749,115 @@ async def _fragments(session: AsyncSession, owner: uuid.UUID, span: EvidenceSpan
     return fragments
 
 
+async def _flood_digest_span(
+    session: AsyncSession, owner: uuid.UUID, reader_digest: Any,
+) -> EvidenceSpan:
+    """Citable evidence span for one flood digest (counts, no bodies).
+
+    The raw member Events stay untouched and searchable; this document is
+    only what the reader reads instead of each flooded event. Member ids
+    live in ``structure`` so source-erase can find and delete the digest
+    with its members (see app.services.source_erase).
+    """
+    digest = reader_digest.digest
+    text = json.dumps(
+        {"event_type": digest["type"], **digest["data"]}, sort_keys=True, default=str)
+    member_ids = sorted(str(event_id) for event_id in reader_digest.member_event_ids)
+    key = fingerprint({
+        "flood_digest": digest["data"].get("external_id"), "members": member_ids})
+    document = (await session.execute(select(EvidenceDocument).where(
+        EvidenceDocument.owner_user_id == owner, EvidenceDocument.derivation_key == key,
+    ))).scalar_one_or_none()
+    if document:
+        return (await session.execute(select(EvidenceSpan).where(
+            EvidenceSpan.document_id == document.id, EvidenceSpan.sequence == 0,
+        ))).scalar_one()
+    document = EvidenceDocument(
+        owner_user_id=owner, kind="structured", full_text=text,
+        source_content_hash=hashlib.sha256(text.encode()).hexdigest(),
+        parser="connector_flood_digest", parser_version="1", derivation_key=key,
+        structure={
+            "observed_at": digest["data"].get("start_time"),
+            "authorship": "source", "flood_digest": True,
+            "member_event_ids": member_ids,
+            "aggregated_type": digest["data"].get("aggregated_type"),
+            "event_count": digest["data"].get("event_count"),
+            "sensitivity": digest["data"].get("sensitivity"),
+        })
+    session.add(document)
+    await session.flush()
+    span = EvidenceSpan(document_id=document.id, sequence=0, text=text,
+                        char_start=0, char_end=len(text),
+                        content_hash=document.source_content_hash,
+                        locator={"flood_digest": True,
+                                 "event_count": digest["data"].get("event_count")})
+    session.add(span)
+    await session.flush()
+    representative = reader_digest.member_event_ids[0]
+    for source_kind, source_id, target_kind, target_id in (
+        ("event", representative, "evidence_document", document.id),
+        ("evidence_document", document.id, "evidence_span", span.id),
+    ):
+        await copy_context(session, from_type=source_kind, from_id=source_id,
+                           to_type=target_kind, to_id=target_id)
+        await copy_policy(session, user_id=owner, from_type=source_kind,
+                          from_id=source_id, to_type=target_kind, to_id=target_id)
+    return span
+
+
+async def _flood_selection(
+    session: AsyncSession, scope: DirtyScope,
+) -> tuple[set[uuid.UUID], list[tuple[Any, dict[str, Any], dict[uuid.UUID, Event]]], dict[str, Any]]:
+    """Sessionize/preaggregate connector events in this scope (§1.4.4).
+
+    Grouped by area so a digest never mixes privacy scopes, and every
+    candidate passes the same owner/visibility/lineage checks
+    ``_source_spans`` applies -- a revoked event must not leak even as a
+    count or identity key inside a digest. Explicitly requested
+    reconsideration and whole-document reads are never flood-filtered:
+    the user asked for those sources by name.
+    """
+    from app.services.flood_reader import DIGEST_EVENT_TYPES, select_reader_events
+    from lifelog_sdk.connectors import CONNECTOR_EVENT_TYPES
+
+    if ":document:" in scope.reason or ":requested" in scope.reason:
+        return set(), [], {"skipped": "explicit_read"}
+    by_area: dict[str | None, list[tuple[dict[str, Any], Event]]] = {}
+    for ref in scope.source_refs:
+        if ref.get("type") != "event":
+            continue
+        event = await session.get(Event, uuid.UUID(ref["id"]))
+        if event is None or event.event_type not in CONNECTOR_EVENT_TYPES \
+                or event.event_type in DIGEST_EVENT_TYPES:
+            continue
+        area = uuid.UUID(ref["area_id"]) if ref.get("area_id") else None
+        if await source_owner(session, "event", event.id) != scope.owner_user_id:
+            continue
+        if not await target_visible(session, user_id=scope.owner_user_id,
+                                    target_type="event", target_id=event.id, area_id=area):
+            continue
+        if not await lineage_permits(session, scope.owner_user_id, "event",
+                                     event.id, area, processing=True):
+            continue
+        by_area.setdefault(ref.get("area_id"), []).append((ref, event))
+    digested_ids: set[uuid.UUID] = set()
+    digest_items: list[tuple[Any, dict[str, Any], dict[uuid.UUID, Event]]] = []
+    stats: dict[str, Any] = {"input_events": 0, "digested_events": 0, "digest_events": 0,
+                             "passthrough_events": 0, "invalid_provenance_events": 0}
+    for area_key in sorted(by_area, key=lambda value: value or ""):
+        pairs = by_area[area_key]
+        selection = select_reader_events([event for _, event in pairs])
+        for key in stats:
+            stats[key] += int(selection.stats.get(key) or 0)
+        digested_ids |= selection.digested_event_ids
+        refs_by_id = {event.id: ref for ref, event in pairs}
+        events_by_id = {event.id: event for _, event in pairs}
+        for reader_digest in selection.digests:
+            first_ref = refs_by_id[reader_digest.member_event_ids[0]]
+            digest_items.append((reader_digest, first_ref, events_by_id))
+    return digested_ids, digest_items, stats
+
+
 async def _bundle(
     session: AsyncSession, scope: DirtyScope, deps: InterpretationDeps,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -755,7 +865,54 @@ async def _bundle(
     deferred = []
     size = 0
     whole_document = ":document:" in scope.reason
+    digested_ids, digest_items, flood_stats = await _flood_selection(session, scope)
+    deps.flood_stats = flood_stats
+    # Digests first: they are the cheap summary of the flood and must
+    # not be starved out of the bundle by passthrough text.
+    for reader_digest, first_ref, events_by_id in digest_items:
+        span = await _flood_digest_span(session, scope.owner_user_id, reader_digest)
+        member_ids = reader_digest.member_event_ids
+        deps.supplied_ids.update([*member_ids, span.id, span.document_id])
+        group_key = fingerprint({
+            "flood_digest": reader_digest.digest["data"].get("external_id"),
+            "members": sorted(str(event_id) for event_id in member_ids)})
+        deps.signal_keys.add(group_key)
+        if not whole_document and size + len(span.text) > MAX_BUNDLE_CHARS:
+            deferred.append({"type": "evidence_span", "id": str(span.id),
+                             "reason": "context_limit",
+                             "occurred_at": first_ref["occurred_at"],
+                             "area_id": first_ref.get("area_id")})
+            continue
+        members = [events_by_id[event_id] for event_id in member_ids]
+        deps.spans[span.id] = span
+        deps.intervals[span.id] = (
+            min(member.start_time for member in members),
+            max(member.end_time or member.start_time for member in members))
+        deps.grouped_event_ids[span.id] = {str(event_id) for event_id in member_ids}
+        groups[group_key] = {
+            "span_id": str(span.id), "text": span.text,
+            "source_count": len(member_ids),
+            "occurred_from": min(member.start_time for member in members).isoformat(),
+            "occurred_until": max(
+                member.end_time or member.start_time for member in members).isoformat(),
+            "source_type": "event", "source_id": str(member_ids[0]),
+            "flood_digest": {
+                "event_count": reader_digest.digest["data"].get("event_count"),
+                "aggregated_type": reader_digest.digest["data"].get("aggregated_type"),
+                "text_included": False,
+            },
+        }
+        groups[group_key].update(document_id=str(span.document_id),
+                                 page_number=span.page_number,
+                                 sequence=span.sequence, locator=span.locator)
+        size += len(span.text)
     for ref in scope.source_refs:
+        if ref.get("type") == "event" and uuid.UUID(ref["id"]) in digested_ids:
+            # Represented by its flood digest below; no per-event span is
+            # created and its body never enters the reader bundle. The
+            # raw Event itself is untouched evidence.
+            deps.supplied_ids.add(uuid.UUID(ref["id"]))
+            continue
         original_spans = await _source_spans(session, scope.owner_user_id, ref)
         spans = []
         for original in original_spans:
