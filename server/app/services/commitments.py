@@ -714,6 +714,64 @@ def _numeric_tokens(title: str) -> set[str]:
     return {token for token in _content_tokens(title) if any(ch.isdigit() for ch in token)}
 
 
+def _split_alnum(token: str) -> tuple[str, str] | None:
+    """'ps7' -> ('ps', '7'); None for pure alpha/numeric tokens."""
+    match = re.fullmatch(r"([a-z]+)(\d+)", token)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _abbreviation_signature(title: str) -> tuple[str, frozenset[str]] | None:
+    """Initials+numbers signature: 'Problem set 7' -> ('ps', {'7'}).
+
+    Boards abbreviate multi-word work to initials glued to its number
+    (PS7). The signature lets identity matching see through the rename
+    without pretending it is proof — callers grade it uncertain.
+    """
+    # Ordered tokens: initials must follow title word order, not set order.
+    ordered = [token for token in commitment_identity_tokens(title)
+               if token.isalnum() and token not in _TITLE_STOPWORDS]
+    alpha = [token for token in ordered if token.isalpha()]
+    numbers = {token for token in ordered if token.isdigit()}
+    for token in ordered:
+        split = _split_alnum(token)
+        if split:
+            numbers.add(split[1])
+    if len(alpha) < 2 or not numbers:
+        return None
+    return "".join(token[0] for token in alpha), frozenset(numbers)
+
+
+def _abbreviated_form(title: str) -> tuple[str, frozenset[str]] | None:
+    """'PS7' / 'PS 7' -> ('ps', {'7'}); None when not an initials form."""
+    tokens = _content_tokens(title)
+    if len(tokens) == 1:
+        split = _split_alnum(next(iter(tokens)))
+        if split and len(split[0]) >= 2:
+            return split[0], frozenset({split[1]})
+        return None
+    alpha = [token for token in tokens if token.isalpha()]
+    numbers = {token for token in tokens if token.isdigit()}
+    if len(alpha) == 1 and len(alpha[0]) >= 2 and numbers \
+            and len(tokens) == 1 + len(numbers):
+        return alpha[0], frozenset(numbers)
+    return None
+
+
+def rename_match(left: str, right: str) -> bool:
+    """One title is the initials-abbreviation of the other (PS7 ~ Problem set 7).
+
+    Numbers must agree exactly (PS7 is never PS8) and initials must cover
+    every content word, so 'Lab report 2' does not match 'LR2 draft 2'
+    style near misses beyond the abbreviation itself.
+    """
+    for short, long in ((left, right), (right, left)):
+        abbreviated = _abbreviated_form(short)
+        signature = _abbreviation_signature(long)
+        if abbreviated and signature and abbreviated == signature:
+            return True
+    return False
+
+
 async def find_obligation_match(
     session: AsyncSession, *, owner: uuid.UUID, title: str,
     area_id: uuid.UUID | None = None,
@@ -748,6 +806,11 @@ async def find_obligation_match(
         shared = _content_tokens(row.title) & _content_tokens(title)
         if similarity >= 0.55 and len(shared) >= 2:
             scored.append((similarity, row))
+        elif rename_match(row.title, title):
+            # Renamed restatement (PS7 for Problem set 7): plausible, never
+            # proof — uncertain grade flags possible-duplicate / moved
+            # deadline and keeps it out of bulk-accept and auto-merge.
+            scored.append((0.7, row))
     if not scored:
         return None
     scored.sort(key=lambda pair: pair[0], reverse=True)

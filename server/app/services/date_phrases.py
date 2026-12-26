@@ -58,6 +58,19 @@ MONTHS = {
 MONTH_ABBREVIATIONS = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
     "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    # French (immersion boards): full names and the abbreviations teachers
+    # actually write. Accented and unaccented spellings both occur.
+    "janvier": 1, "janv": 1, "février": 2, "fevrier": 2, "févr": 2,
+    "fevr": 2, "mars": 3, "avril": 4, "avr": 4, "mai": 5, "juin": 6,
+    "juillet": 7, "juil": 7, "août": 8, "aout": 8, "septembre": 9,
+    "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12,
+    "déc": 12,
+}
+# French weekday names expand to English in _normalize, like abbreviations.
+FRENCH_WEEKDAYS = {
+    "lundi": "monday", "mardi": "tuesday", "mercredi": "wednesday",
+    "jeudi": "thursday", "vendredi": "friday", "samedi": "saturday",
+    "dimanche": "sunday",
 }
 WEEKDAYS = {
     name: index
@@ -78,13 +91,17 @@ NUMBER_WORDS = {
 # A no-year month/day this far behind capture belongs to the next cycle.
 YEAR_ROLLOVER_DAYS = 120
 
+# Longer spellings first so "janvier"/"mars"/"décembre" win over their
+# abbreviations; the (?![a-z]) guards at use sites reject partial words.
 _MONTH_TOKEN = (
-    r"(?:january|jan\.?|february|feb\.?|march|mar\.?|april|apr\.?|may\.?|"
-    r"june|jun\.?|july|jul\.?|august|aug\.?|september|sept\.?|sep\.?|"
-    r"october|oct\.?|november|nov\.?|december|dec\.?)"
+    r"(?:january|janvier|janv\.?|jan\.?|february|février|fevrier|févr\.?|fevr\.?|feb\.?|"
+    r"march|mars|mar\.?|april|avril|apr\.?|avr\.?|may\.?|mai\.?|"
+    r"june|juin|jun\.?|july|juillet|juil\.?|jul\.?|august|août|aout|aug\.?|"
+    r"september|septembre|sept\.?|sep\.?|october|octobre|oct\.?|"
+    r"november|novembre|nov\.?|december|décembre|decembre|déc\.?|dec\.?)"
 )
 _WEEKDAY_TOKEN = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
-_ORDINAL = r"(?:st|nd|rd|th)?"
+_ORDINAL = r"(?:st|nd|rd|th|er|re)?"
 _YEAR = r"(?:\s+(?:(\d{4})|'(\d{2})))?"
 
 
@@ -129,6 +146,13 @@ def _normalize(phrase: str) -> str:
         lambda match: WEEKDAY_ABBREVIATIONS[match.group(1)],
         value,
     )
+    value = re.sub(
+        r"\b(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b",
+        lambda match: FRENCH_WEEKDAYS[match.group(1)],
+        value,
+    )
+    value = re.sub(r"\bdemain\b", "tomorrow", value)
+    value = re.sub(r"\baujourd'hui\b", "today", value)
     # Board shorthand expands to the word it abbreviates; the verbatim
     # phrase stays the evidence and grounding treats them as the same word.
     value = re.sub(r"\b(?:tmrw|tmrrw|tom)\b", "tomorrow", value)
@@ -481,11 +505,27 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
 
     if weekday is not None:
         # Bare/"this" weekday: the coming occurrence, today included.
-        # "next <weekday>": the coming occurrence, or +7 when that is today.
+        # "next <weekday>" is genuinely ambiguous when a nearer occurrence
+        # exists ("next Fri" said Monday: this Friday or the one after?).
+        # Surface both candidates with the nearer as provisional (an early
+        # reminder beats a late one) instead of asserting certainty.
+        # Said on the day itself, "next Fri" unambiguously means +7.
         target = weekday
         days_ahead = (target - anchor.weekday()) % 7
         if re.search(r"\bnext\s+" + _WEEKDAY_TOKEN + r"\b", value):
-            days_ahead = days_ahead or 7
+            if days_ahead == 0:
+                days_ahead = 7
+            else:
+                nearer = anchor.date() + timedelta(days=days_ahead)
+                farther = nearer + timedelta(days=7)
+                return _finish(
+                    nearer, anchor=anchor, timezone=timezone, clock=clock,
+                    precision="exact" if clock else "relative",
+                    status="ambiguous",
+                    flags=("next_weekday_ambiguous", "needs_review"),
+                    candidates=(nearer.isoformat(), farther.isoformat()),
+                    reason="'next <weekday>' could mean the coming one or the week after",
+                )
         day = anchor.date() + timedelta(days=days_ahead)
         return _finish(
             day, anchor=anchor, timezone=timezone, clock=clock,
@@ -778,7 +818,8 @@ _DAY_FIRST_ATOM = (
 )
 _WEEKDAY_ATOM = (
     r"(?:(?:next|this)\s+)?(?:monday|mon\.?|tuesday|tues\.?|tue\.?|wednesday|wed\.?"
-    r"|thursday|thurs\.?|thur\.?|thu\.?|friday|fri\.?|saturday|sat\.?|sunday|sun\.?)"
+    r"|thursday|thurs\.?|thur\.?|thu\.?|friday|fri\.?|saturday|sat\.?|sunday|sun\.?"
+    r"|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)"
     r"(?![a-z])"
 )
 _NUMERIC_ATOM = r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"

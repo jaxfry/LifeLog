@@ -38,7 +38,6 @@ def resolve(phrase, **kwargs):
         ("8th of Jan", "2027-01-08"),
         ("Aug 15", "2027-08-15"),  # >120 days past in anchor year: next cycle
         ("tomorrow", "2026-12-25"),
-        ("next Tuesday", "2026-12-29"),
         ("Tuesday", "2026-12-29"),
         ("this Friday", "2026-12-25"),
         ("in 2 weeks", "2027-01-07"),

@@ -149,6 +149,12 @@ _GROUNDING_STOPWORDS = frozenset({
     "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur",
     "thurs", "fri", "sat", "sun", "tomorrow", "tmrw", "today", "tonight",
     "am", "pm", "eod",
+    # French date words are date evidence, not title content.
+    "janvier", "janv", "février", "fevrier", "févr", "fevr", "mars",
+    "avril", "avr", "mai", "juin", "juillet", "juil", "août", "aout",
+    "septembre", "octobre", "novembre", "décembre", "decembre", "déc",
+    "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+    "dimanche", "demain", "le", "la", "remettre",
 })
 _ABBREVIATIONS = {
     "hwk": "homework", "homework": "hwk", "rpt": "report", "report": "rpt",
@@ -211,11 +217,17 @@ def _deadline_is_bound(quote: str | None, deadline_quote: str | None) -> bool:
 
 
 # Far-future bulk blockers, two tiers (integration of c1-ocr + c1-adv):
-# photo/scan obligations use the stricter capture-relative rule — a
-# school-board date >120d past capture is almost always a misread month
-# (Jan->Jun). Every other source uses the looser bulk rule: >365d from
-# today is a far-year typo. Either flags for a human; single accept open.
+# photo/scan obligations use the stricter capture-relative rule — a lone
+# school-board date >120d past capture is often a misread month
+# (Jan->Jun). But a semester is ~135-165d: a course-outline board's
+# January/June final is legitimately >120d out, and blocking exactly the
+# most important dates on the highest-value board of the year is its own
+# failure. So 121-200d with same-capture nearer siblings forming a
+# sequence (course-outline context) is flag-not-block; a lone far date,
+# or anything >200d, stays blocked. Every other source uses the looser
+# bulk rule: >365d from today is a far-year typo.
 FAR_FUTURE_DAYS = 120
+SEMESTER_FAR_FUTURE_DAYS = 200
 BULK_FAR_FUTURE_DAYS = 365
 
 
@@ -244,7 +256,8 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         "photo_file_id": str(photo_file_id) if photo_file_id else None,
         "photo_download_path": f"/api/v1/files/{photo_file_id}/download" if photo_file_id else None,
         "commitment_id": (item.payload or {}).get("commitment_id"),
-        "moved_deadline": None,
+        "moved_deadline": None, "cancellation": None,
+        "interpretation_confidence": None,
         # Same obligation pending from another source with a different
         # date: accepting in click order must not silently pick the date.
         "pending_conflict": None,
@@ -376,12 +389,19 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         flags.append("deadline_unbound")
         blockers.append("deadline_unbound")
     if re.search(
-        r"\b(?:marks|grades|results)\s+posted\b|\bhanded in\b|\balready submitted\b",
+        r"\b(?:marks|grades|results)\s+posted\b|\bhanded in\b|\balready submitted\b"
+        r"|\bcancell?ed\b|\bdo not (?:hand|turn) in\b",
         preview["quote"] or "", re.I,
     ):
         # Announcement/completed work promoted to an open obligation.
         flags.append("completed_or_announcement")
         blockers.append("completed_or_announcement")
+    if (item.payload or {}).get("cancellation"):
+        # Cancelling tracked work is a deliberate single decision, never
+        # a bulk one.
+        flags.append("cancellation")
+        blockers.append("cancellation_decision")
+        preview["cancellation"] = item.payload["cancellation"]
     crossed = re.search(r"\[crossed out:([^\]]+)\]", preview["quote"] or "", re.I)
     if crossed and phrase and phrase.casefold() in crossed.group(1).casefold():
         flags.append("crossed_out_date")
@@ -398,7 +418,16 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         if (date.fromisoformat(preview["due_date"]) - observed_local).days > FAR_FUTURE_DAYS:
             flags.append("far_future")
             blockers.append("far_future")
-    confidence = preview["confidence"]
+    # Gate on interpretation confidence (how sure the reader is it read
+    # the board), not conclusion confidence: the latter multiplies in the
+    # reported-third-party authority weight (0.83), so a 0.80 threshold on
+    # it silently demanded proposal >= 0.964 and an honest 0.9 reader
+    # could never bulk-accept a clean board. Authority still governs
+    # factual/reconciliation decisions elsewhere; bulk-accept is the
+    # owner confirming a reading, which is interpretation's question.
+    interpretation = getattr(claim, "interpretation_confidence", None)
+    preview["interpretation_confidence"] = interpretation
+    confidence = interpretation if interpretation is not None else preview["confidence"]
     if confidence is None:
         # Unknown confidence is not confident: bulk accept must not treat a
         # missing score as a passing one. Single accept stays available.
@@ -423,6 +452,62 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         elif days <= 2:
             preview["escalation"] = "due_within_48h"
     return preview
+
+
+async def _downgrade_semester_far_future(
+    session: AsyncSession, targets: list[ReviewItem], previews: dict[uuid.UUID, dict],
+) -> None:
+    """Course-outline context turns the photo far-future blocker into a flag.
+
+    A due date 121-200d past capture whose own capture also carries a
+    nearer dated obligation reads as the end of a semester sequence
+    (Sep board: quiz, midterm, project, January final), not a lone
+    misread month. The far_future flag stays visible; bulk-accept may
+    take it. Lone far dates and >200d stay blocked.
+    """
+    flagged = [
+        item for item in targets
+        if "far_future" in (previews[item.id].get("blockers") or [])
+        and previews[item.id].get("due_date")
+        and previews[item.id].get("captured_at")
+        and item.capture_id is not None
+    ]
+    if not flagged:
+        return
+    capture_ids = list({item.capture_id for item in flagged})
+    siblings = list((await session.execute(
+        select(ReviewItem).where(
+            col(ReviewItem.capture_id).in_(capture_ids),
+            ReviewItem.kind == "source_obligation",
+            col(ReviewItem.status).notin_(["rejected", "dismissed"]),
+        )
+    )).scalars())
+    sibling_due: dict[uuid.UUID, list[date]] = {}
+    for sibling in siblings:
+        raw = (sibling.payload or {}).get("due_date") or (
+            sibling.payload or {}).get("due_local_date")
+        if not raw:
+            continue
+        try:
+            sibling_due.setdefault(sibling.capture_id, []).append(
+                date.fromisoformat(str(raw)))
+        except ValueError:
+            continue
+    for item in flagged:
+        preview = previews[item.id]
+        due = date.fromisoformat(preview["due_date"])
+        captured = datetime.fromisoformat(preview["captured_at"]).date()
+        horizon = (due - captured).days
+        if not FAR_FUTURE_DAYS < horizon <= SEMESTER_FAR_FUTURE_DAYS:
+            continue
+        nearer = [day for day in sibling_due.get(item.capture_id, [])
+                  if captured <= day < due]
+        if not nearer:
+            continue
+        preview["blockers"] = [
+            blocker for blocker in preview["blockers"] if blocker != "far_future"]
+        preview["flags"] = list(dict.fromkeys([*preview["flags"], "far_future"]))
+        preview["confident"] = not preview["blockers"]
 
 
 async def obligation_previews(
@@ -486,6 +571,7 @@ async def obligation_previews(
         if capture is not None and capture.kind not in {"photo", "scan"}:
             photo_id = None
         previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
+    await _downgrade_semester_far_future(session, targets, previews)
     if not include_moved:
         return previews
     # Moved-deadline surface: if this restates an open commitment, say so
@@ -525,7 +611,12 @@ async def obligation_previews(
                 [*preview["blockers"], "ambiguous_match"]))
             preview["confident"] = False
         else:
-            preview["flags"] = list(dict.fromkeys([*preview["flags"], "possible_duplicate"]))
+            extra = ["possible_duplicate"]
+            if preview["moved_deadline"]["date_changed"]:
+                # Renamed-and-moved (PS7 Jan 11 vs Problem set 7 Jan 8):
+                # both dates must not stay live unflagged.
+                extra.append("moved_deadline")
+            preview["flags"] = list(dict.fromkeys([*preview["flags"], *extra]))
             preview["blockers"] = list(dict.fromkeys(
                 [*preview["blockers"], "possible_duplicate"]))
             preview["confident"] = False
@@ -547,6 +638,7 @@ async def _surface_pending_conflicts(
     from app.services.commitments import (
         _numeric_tokens,
         commitment_identity_tokens,
+        rename_match,
         title_similarity,
     )
 
@@ -605,7 +697,7 @@ async def _surface_pending_conflicts(
                 commitment_identity_tokens(preview["title"])
             similar = title_similarity(fact["title"], preview["title"]) >= 0.8 and \
                 _numeric_tokens(fact["title"]) == _numeric_tokens(preview["title"])
-            if exact or similar:
+            if exact or similar or rename_match(fact["title"], preview["title"]):
                 conflicts.append({key: fact[key] for key in (
                     "item_id", "title", "due_date", "capture_id",
                     "observed_at", "created_at")})
@@ -703,6 +795,67 @@ async def review_source_obligation_claim(
         action.get("intent") == "obligation"
         and action.get("operation", "track") == "track"
     )
+    # Cancellation/completion against an accepted commitment must surface,
+    # never vanish: "Lab report CANCELLED - do not hand in" read as
+    # intent=completed used to produce no card at all while the accepted
+    # commitment stayed planned and its reminder stayed armed. Explicit
+    # cancellation language always counts; a bare completed/finished read
+    # counts when it carries no future due date of its own (that shape is
+    # the reader misclassifying a live obligation, surfaced below as one).
+    cancellation_language = bool(re.search(
+        r"\bcancell?ed\b|\bcancellation\b|\bcalled off\b|\bno longer due\b"
+        r"|\bdo not (?:hand|turn) in\b|\bdon'?t (?:hand|turn) in\b"
+        r"|\bnot required\b|\bwithdrawn\b|\bannul[ée]\b",
+        f"{action.get('title') or ''} {quote}", re.I,
+    ))
+    completion_read = (
+        action.get("intent") == "completed"
+        or action.get("operation") in {"finished", "cancelled", "canceled"}
+    )
+    if cancellation_language or (completion_read and not action.get("due_expression")):
+        match = await find_obligation_match(
+            session, owner=owner, title=action["title"], area_id=area_id,
+            source_capture_id=resolved_capture_id)
+        if match is not None and match["match"] in {"confident", "uncertain"}:
+            record = match["record"]
+            from app.services.commitments import commitment_local_due_date
+
+            from_due = commitment_local_due_date(record)
+            verb = "Cancelled" if cancellation_language else "Done"
+            summary = (
+                f"{quote}\n{verb}: this matches tracked work \"{record.title}\""
+                f"{f' (due {from_due})' if from_due else ''}. "
+                "Accepting cancels it and its reminder; rejecting keeps tracking it."
+            )
+            item = await upsert_review_item(
+                session, user_id=owner, kind="source_obligation",
+                source_type="memory_claim", source_id=claim.id,
+                title=f"{verb}? Stop tracking: {record.title}",
+                summary=summary, consequential=True, life_area_id=area_id,
+                capture_id=resolved_capture_id,
+                confidence=claim.conclusion_confidence,
+                payload={
+                    "claim_id": str(claim.id),
+                    "cancellation": {
+                        "commitment_id": str(record.id),
+                        "title": record.title,
+                        "due_date": from_due,
+                        "match": match["match"],
+                        "similarity": match["similarity"],
+                    },
+                    "surface_flags": ["cancellation"],
+                },
+                choices=[{"id": "accept", "label": "Cancel obligation"},
+                         {"id": "reject", "label": "Keep tracking"}],
+            )
+            from app.services.memory_dependencies import depend
+
+            await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+            return item
+        if cancellation_language and not action.get("due_expression"):
+            # Nothing tracked matches, so there is no reminder to stop;
+            # do not invent an obligation card for cancelled work.
+            return None
     if not intent_ok:
         from app.services.abstention import obligation_like
 
@@ -771,6 +924,14 @@ async def review_source_obligation_claim(
     from app.services.memory_dependencies import depend
 
     await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+    if resolution.status == "resolved" and local_due_date(resolution):
+        # A later photo covering the same work with a real date retires
+        # the dateless split-board card from an earlier capture; without
+        # this it lingers pending next to the dated card forever.
+        await _dismiss_pending_cards_for_title(
+            session, item, action["title"],
+            reason="superseded_by_dated_card", dateless_only=True,
+            only_other_captures_from=resolved_capture_id)
     return item
 
 
@@ -899,6 +1060,100 @@ async def bulk_accept_confident(
             session.expire_all()
             failed.append({"item_id": str(item_id), "error": str(exc)})
     return {"accepted": accepted, "skipped": skipped, "failed": failed}
+
+
+def _titles_cover(accepted_title: str, pending_title: str) -> bool:
+    """A dated/accepted title covers a pending card for the same work.
+
+    Exact identity, initials rename (PS7), high similarity, or one
+    title's content tokens containing the other's ("Final project"
+    covers the dateless "Final project part 1 outline" split-board card).
+    Conflicting numbers on both sides never cover (PS7 != PS8).
+    """
+    from app.services.commitments import (
+        _content_tokens,
+        _numeric_tokens,
+        commitment_identity_tokens,
+        rename_match,
+        title_similarity,
+    )
+
+    if commitment_identity_tokens(accepted_title) == commitment_identity_tokens(pending_title):
+        return True
+    if rename_match(accepted_title, pending_title):
+        return True
+    accepted_numbers = _numeric_tokens(accepted_title)
+    pending_numbers = _numeric_tokens(pending_title)
+    if accepted_numbers and pending_numbers and accepted_numbers != pending_numbers:
+        return False
+    if title_similarity(accepted_title, pending_title) >= 0.8:
+        return True
+    accepted_tokens = _content_tokens(accepted_title)
+    pending_tokens = _content_tokens(pending_title)
+    shared = accepted_tokens & pending_tokens
+    return len(shared) >= 2 and (
+        accepted_tokens <= pending_tokens or pending_tokens <= accepted_tokens)
+
+
+async def _dismiss_pending_cards_for_title(
+    session: AsyncSession, decided: ReviewItem, title: str, *, reason: str,
+    dateless_only: bool = False,
+    only_other_captures_from: uuid.UUID | None = None,
+) -> int:
+    """Retire pending source-obligation cards the decided item supersedes.
+
+    Split boards leave a dateless card pending forever next to the dated
+    accepted one; a cancellation leaves dated cards that could resurrect
+    cancelled work on a later bulk-accept. Dismissed, not deleted: the
+    payload records why and what superseded it.
+    """
+    from app.models.claims import MemoryClaim
+
+    pending = list((await session.execute(
+        select(ReviewItem).where(
+            ReviewItem.user_id == decided.user_id,
+            ReviewItem.kind == "source_obligation",
+            ReviewItem.status == "pending",
+            ReviewItem.id != decided.id,
+        )
+    )).scalars())
+    if not pending:
+        return 0
+    claims = {
+        claim.id: claim
+        for claim in (await session.execute(select(MemoryClaim).where(
+            col(MemoryClaim.id).in_([row.source_id for row in pending]),
+        ))).scalars()
+    }
+    dismissed = 0
+    for row in pending:
+        if (row.payload or {}).get("cancellation"):
+            continue
+        if only_other_captures_from is not None \
+                and row.capture_id == only_other_captures_from:
+            continue
+        if dateless_only and any(
+                (row.payload or {}).get(key)
+                for key in ("due_date", "due_local_date", "due_at")):
+            continue
+        claim = claims.get(row.source_id)
+        pending_title = ((claim.data or {}).get("proposed_action") or {}).get("title") \
+            if claim is not None else None
+        if not pending_title or not _titles_cover(title, str(pending_title)):
+            continue
+        row.status = "dismissed"
+        row.decided_at = _now()
+        row.updated_at = _now()
+        row.payload = {
+            **(row.payload or {}),
+            "superseded_reason": reason,
+            "superseded_by_review_item": str(decided.id),
+        }
+        session.add(row)
+        dismissed += 1
+    if dismissed:
+        await session.flush()
+    return dismissed
 
 
 async def _mark_obligation_decision(session: AsyncSession, item: ReviewItem, decision: str) -> None:
@@ -1345,7 +1600,34 @@ async def decide_review_item(
     elif item.kind == "source_obligation":
         from app.services.commitments import confirm_source_obligation
 
-        if decision == "accept":
+        if decision == "accept" and (item.payload or {}).get("cancellation"):
+            if value:
+                raise ValueError("Corrections do not apply to a cancellation")
+            from app.models.files import Commitment
+            from app.services.commitments import ensure_due_reminder
+
+            target_id = uuid.UUID(str(item.payload["cancellation"]["commitment_id"]))
+            record = await session.get(Commitment, target_id)
+            if record is None or record.owner_user_id != item.user_id:
+                raise ValueError("Commitment no longer exists")
+            if record.status not in {"completed", "cancelled"}:
+                record.status = "cancelled"
+                record.data = {
+                    **(record.data or {}),
+                    "cancelled_via_review_item": str(item.id),
+                    "cancellation_quote": item.summary,
+                }
+                record.updated_at = _now()
+                session.add(record)
+                await session.flush()
+                # Terminal status retires the armed reminder.
+                await ensure_due_reminder(session, record)
+            item.payload = {**item.payload, "commitment_id": str(record.id)}
+            item.status = "accepted"
+            await _mark_obligation_decision(session, item, "accepted")
+            await _dismiss_pending_cards_for_title(
+                session, item, record.title, reason="cancelled")
+        elif decision == "accept":
             value = dict(value)
             acknowledged = bool(value.pop("acknowledge_pending_conflict", False))
             correction = validate_obligation_correction(value)
@@ -1415,6 +1697,12 @@ async def decide_review_item(
             item.payload = payload
             item.status = "accepted"
             await _mark_obligation_decision(session, item, "accepted")
+            if record.due_at is not None or (record.data or {}).get("due_date"):
+                # A dated acceptance covers the dateless split-board card
+                # for the same work; it must not linger pending forever.
+                await _dismiss_pending_cards_for_title(
+                    session, item, record.title,
+                    reason="superseded_by_dated_card", dateless_only=True)
         elif decision == "reject":
             if value:
                 raise ValueError("Corrections only apply when accepting an obligation")
