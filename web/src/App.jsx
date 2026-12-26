@@ -6,6 +6,7 @@ import Layout from './components/Layout';
 import ProtectedRoute from './components/ProtectedRoute';
 
 const Login = lazy(() => import('./pages/Login'));
+const Welcome = lazy(() => import('./pages/Welcome'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Timeline = lazy(() => import('./pages/Timeline'));
 const DailySummaries = lazy(() => import('./pages/DailySummaries'));
@@ -47,6 +48,8 @@ function App() {
           <Suspense fallback={<main className="p-6 text-slate-600">Loading LifeLog…</main>}>
             <Routes>
             <Route path="/login" element={<Login />} />
+            <Route path="/welcome" element={<Welcome />} />
+            <Route path="/start" element={<Welcome />} />
             <Route
               path="/"
               element={

@@ -1840,7 +1840,8 @@ async def put_planning_profile(
     values = body.model_dump()
     values["data"] = {**profile.data, **body.data}
     for controlled in ("note_action_policy", "deadline_reminder",
-                       "personal_day", "personal_day_proposal", "language"):
+                       "personal_day", "personal_day_proposal", "language",
+                       "roster", "roster_proposal"):
         if controlled in profile.data:
             values["data"][controlled] = profile.data[controlled]
         else:
