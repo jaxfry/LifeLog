@@ -76,7 +76,7 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
                 if len(candidates) >= 12:
                     break
             continue
-        phrase, start, end = match
+        _phrase, start, end = match
         title = quote[:start].strip(" \u2022*-\u2013\u2014:\t")
         if not title or not any(c.isalpha() for c in title):
             continue

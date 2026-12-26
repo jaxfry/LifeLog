@@ -352,7 +352,7 @@ def uncovered_obligation_lines(
     if not text:
         return []
     lines = [
-        line.strip(" \t•*-–—") for line in text.splitlines()
+        line.strip(" \t\u2022*-\u2013\u2014") for line in text.splitlines()
         if len(line.strip()) >= 8 and obligation_like(line.strip())
     ]
     if not lines:
