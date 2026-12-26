@@ -74,13 +74,22 @@ async def calendar_events_for_day(
     current: datetime,
     zone: ZoneInfo,
     include_selected_areas: bool = False,
+    day_start_utc: datetime | None = None,
+    day_end_utc: datetime | None = None,
+    day_label=None,
 ) -> list[dict]:
-    """Query non-cancelled scheduled calendar events overlapping the local calendar day."""
-    local_today = current.replace(tzinfo=UTC).astimezone(zone).date()
-    day_start_utc = datetime.combine(local_today, time.min, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
-    day_end_utc = datetime.combine(
-        local_today + timedelta(days=1), time.min, tzinfo=zone
-    ).astimezone(UTC).replace(tzinfo=None)
+    """Query non-cancelled scheduled calendar events overlapping the day.
+
+    The day is the owner's personal day (wake-to-wake) when the caller
+    passes its interval/label; otherwise the local calendar day.
+    """
+    local_today = day_label or current.replace(tzinfo=UTC).astimezone(zone).date()
+    if day_start_utc is None:
+        day_start_utc = datetime.combine(local_today, time.min, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+    if day_end_utc is None:
+        day_end_utc = datetime.combine(
+            local_today + timedelta(days=1), time.min, tzinfo=zone
+        ).astimezone(UTC).replace(tzinfo=None)
 
     # Fetch a 1-day margin around local day boundaries so UTC-midnight all-day events
     # are never missed in east-of-UTC zones or leaked from tomorrow in west-of-UTC zones.

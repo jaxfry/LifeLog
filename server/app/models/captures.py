@@ -25,6 +25,19 @@ class Capture(SQLModel, table=True):
             "'ready','partially_ready','failed','cancelled')",
             name="ck_captures_status",
         ),
+        CheckConstraint(
+            "actor_kind IN ('owner','other','unknown')",
+            name="ck_captures_actor_kind",
+        ),
+        CheckConstraint(
+            "subject_kind IN ('self','other','unknown')",
+            name="ck_captures_subject_kind",
+        ),
+        CheckConstraint(
+            "attribution_confidence IS NULL OR "
+            "(attribution_confidence >= 0 AND attribution_confidence <= 1)",
+            name="ck_captures_attribution_confidence",
+        ),
         UniqueConstraint("user_id", "idempotency_key", name="uq_capture_user_idempotency"),
         Index("ix_captures_user_created", "user_id", "created_at"),
         Index("ix_captures_user_captured_id", "user_id", "captured_at", "id"),
@@ -47,6 +60,17 @@ class Capture(SQLModel, table=True):
     context_hints: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     privacy: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     classification: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
+    # Actor/subject attribution (any-life P0-1 groundwork): who produced
+    # this capture and who it is about, distinct from the account owner.
+    # Defaults preserve the historical single-subject assumption for
+    # owner-device captures; shared-device captures can say other/unknown
+    # and are then quarantined from inference and briefs by default.
+    actor_kind: str = Field(default="owner", nullable=False, index=True)
+    actor_label: str | None = None
+    subject_kind: str = Field(default="self", nullable=False, index=True)
+    subject_label: str | None = None
+    attribution_confidence: float | None = None
+    attribution_source: str = Field(default="default", nullable=False)
     status: str = Field(default="received", nullable=False, index=True)
     processing_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)

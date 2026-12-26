@@ -9,7 +9,7 @@ module closes it deterministically:
   48 hours or overdue (title + due + bucket), derived from the same Inbox
   preview accept would use, so brief/Inbox/notification can never disagree.
 - ``sweep_inbox_escalations`` raises those items to high priority and
-  surfaces ONE digest notification per owner-local day. The digest counts
+  surfaces ONE digest notification per owner personal day. The digest counts
   as one proactive action against the owner's proactive cap (appending to
   today's digest is not a new action); a cap of 0 suppresses the
   interruption but never the brief's honesty — the brief names it anyway.
@@ -18,7 +18,7 @@ module closes it deterministically:
 """
 
 import uuid
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -56,6 +56,7 @@ def escalation_entries(
     *,
     now: datetime,
     today: date,
+    due_label=None,
 ) -> list[dict[str, Any]]:
     """Unaccepted obligations due within 48h/overdue, most urgent first."""
     entries: list[dict[str, Any]] = []
@@ -84,6 +85,8 @@ def escalation_entries(
                 except Exception:
                     zone = ZoneInfo("UTC")
                 due_date = due_at.replace(tzinfo=UTC).astimezone(zone).date()
+        if due_at is not None and due_label is not None:
+            due_date = due_label(due_at)
         if due_date is None:
             continue
         # Precise deadlines escalate on the clock; date-only ones on the
@@ -151,8 +154,20 @@ async def pending_escalations(
     from app.services.inbox import obligation_previews
 
     moment = now or _utcnow()
-    zone = await owner_timezone(session, owner_user_id)
-    today = moment.replace(tzinfo=UTC).astimezone(zone).date()
+    from app.services.personal_day import (
+        owner_anchor,
+        personal_day_label,
+        resolve_personal_day,
+    )
+
+    anchor, anchor_tz = await owner_anchor(session, owner_user_id)
+    # "Today" is the owner's personal day (wake-to-wake) when anchored;
+    # unanchored this is exactly the legacy owner-local calendar date.
+    today = resolve_personal_day(moment, anchor_tz, anchor).label
+    due_label = (
+        (lambda instant: personal_day_label(instant, anchor_tz, anchor))
+        if anchor is not None else None
+    )
     items = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id,
         ReviewItem.kind == "source_obligation",
@@ -165,13 +180,16 @@ async def pending_escalations(
     )
     patterns = await load_suppression_patterns(session, owner_user_id)
     return [
-        entry for entry in escalation_entries(items, previews, now=moment, today=today)
+        entry for entry in escalation_entries(
+            items, previews, now=moment, today=today, due_label=due_label,
+        )
         if not matches_suppression(entry["title"], patterns)
     ]
 
 
 async def _proactive_created_on(
     session: AsyncSession, owner_user_id: uuid.UUID, *, day_start_utc: datetime,
+    day_end_utc: datetime | None = None,
 ) -> int:
     from sqlalchemy import func
 
@@ -182,7 +200,7 @@ async def _proactive_created_on(
             AgentAuditEvent.owner_user_id == owner_user_id,
             AgentAuditEvent.action == "proactive_created",
             AgentAuditEvent.created_at >= day_start_utc,
-            AgentAuditEvent.created_at < day_start_utc + timedelta(days=1),
+            AgentAuditEvent.created_at < (day_end_utc or day_start_utc + timedelta(days=1)),
         )
     )
     return int(count or 0)
@@ -196,7 +214,7 @@ async def sweep_inbox_escalations(
 ) -> dict[str, Any]:
     """Raise priority + surface one capped digest for escalating items.
 
-    Idempotent per owner-local day: re-sweeps update today's digest instead
+    Idempotent per owner personal day: re-sweeps update today's digest instead
     of creating new proactive actions. The caller commits.
     """
     from app.services.attention import AttentionLevel, get_attention_settings
@@ -232,11 +250,12 @@ async def sweep_inbox_escalations(
         result["suppressed_reason"] = "attention_off"
         return result
 
-    zone = await owner_timezone(session, owner_user_id)
-    local_today = moment.replace(tzinfo=UTC).astimezone(zone).date()
-    day_start_utc = datetime.combine(
-        local_today, time.min, tzinfo=zone,
-    ).astimezone(UTC).replace(tzinfo=None)
+    from app.services.personal_day import owner_anchor, resolve_personal_day
+
+    anchor, anchor_tz = await owner_anchor(session, owner_user_id)
+    personal = resolve_personal_day(moment, anchor_tz, anchor)
+    local_today = personal.label
+    day_start_utc, day_end_utc = personal.start_utc, personal.end_utc
     idempotency_key = f"inbox-escalation:{owner_user_id}:{local_today.isoformat()}"
     existing = (await session.execute(select(Notification).where(
         Notification.idempotency_key == idempotency_key,
@@ -245,11 +264,12 @@ async def sweep_inbox_escalations(
     if existing is None:
         created_today = await _proactive_created_on(
             session, owner_user_id, day_start_utc=day_start_utc,
+            day_end_utc=day_end_utc,
         )
         if created_today >= settings.proactive_daily_cap:
             await _audit_suppressed_once(
                 session, owner_user_id, cap=settings.proactive_daily_cap,
-                day_start_utc=day_start_utc,
+                day_start_utc=day_start_utc, day_end_utc=day_end_utc,
             )
             result["suppressed_reason"] = "proactive_cap"
             return result
@@ -322,7 +342,7 @@ async def sweep_inbox_escalations(
 
 async def _audit_suppressed_once(
     session: AsyncSession, owner_user_id: uuid.UUID, *,
-    cap: int, day_start_utc: datetime,
+    cap: int, day_start_utc: datetime, day_end_utc: datetime | None = None,
 ) -> None:
     """One suppression audit per day — sweeps run on a cadence, not per nag."""
     from app.models.ownership import AgentAuditEvent
