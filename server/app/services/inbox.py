@@ -1291,13 +1291,20 @@ async def _dismiss_pending_cards_for_title(
         if only_other_captures_from is not None \
                 and row.capture_id == only_other_captures_from:
             continue
-        if dateless_only and any(
-                (row.payload or {}).get(key)
-                for key in ("due_date", "due_local_date", "due_at")):
-            continue
         claim = claims.get(row.source_id)
-        pending_title = ((claim.data or {}).get("proposed_action") or {}).get("title") \
-            if claim is not None else None
+        action = ((claim.data or {}).get("proposed_action") or {}) \
+            if claim is not None else {}
+        if dateless_only and (
+            any((row.payload or {}).get(key) for key in
+                ("due_date", "due_local_date", "due_at", "due_expression"))
+            # A dated card whose payload never recorded the resolved date
+            # is not dateless: the claim still carries its due phrase.
+            # Dismissing it would silently lose a distinct obligation
+            # (same-title bulk run, different dates).
+            or action.get("due_expression")
+        ):
+            continue
+        pending_title = action.get("title")
         if not pending_title or not _titles_cover(title, str(pending_title)):
             continue
         row.status = "dismissed"
