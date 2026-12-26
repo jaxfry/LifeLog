@@ -264,10 +264,11 @@ async def test_rescue_card_provisional_digest_and_accept(
     assert result["notification_id"]
     digest = (await session.execute(select(Notification).where(
         Notification.kind == "inbox_escalation"))).scalars().one()
-    # Push title names the deadline; body keeps the hedge.
+    # Push title names the deadline + due date; hedge in title+body
+    # (AT _digest_title superseded AR's inline title at integration).
     assert digest.title == (
-        "Possible deadline: Finish Calculus problem set 5 "
-        "(not confirmed)")
+        "Possible deadline (not confirmed): "
+        "Finish Calculus problem set 5 due " + due.isoformat())
     assert "not confirmed" in digest.body
 
     await decide_review_item(session, item, "accept")

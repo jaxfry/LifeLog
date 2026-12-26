@@ -406,8 +406,9 @@ async def provisional_entries_for_items(
                 "date_status": "resolved",
                 "flags": ["coverage_rescue"],
             })
+    # AR re-sort after coverage rescue; AT lead bucket ranks last.
     rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
-            "due_within_48h": 3}
+            "due_within_48h": 3, "due_within_lead_window": 4}
     entries.sort(key=lambda e: (
         rank[e["bucket"]], e["due_date"], e["title"].casefold(),
         e["review_item_id"]))
