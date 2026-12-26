@@ -125,6 +125,7 @@ class ProposeActionArgs(BaseModel):
     action: dict = Field(default_factory=dict)
     consequential: bool = False
     proposed_by: str | None = Field(default=None, max_length=120)
+    grant_id: str | None = Field(default=None, max_length=64)
 
 
 class PlanQueryArgs(BaseModel):
@@ -1131,6 +1132,10 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
     payload: dict = {"action": action}
     if proposer:
         payload["proposed_by"] = proposer
+    if args.grant_id:
+        # Provenance the owner can audit; revocation invalidates by id.
+        payload["grant_id"] = args.grant_id
+        payload["grant_name"] = proposer or None
     item = await upsert_review_item(
         session,
         user_id=user_id,

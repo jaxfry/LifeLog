@@ -132,6 +132,31 @@ async def revoke_grant(
         grant.is_active = False
         grant.revoked_at = _utcnow()
         session.add(grant)
+        # Staged proposals from this grant are invalidated, labelled with
+        # provenance: the owner must not accept a revoked agent's work
+        # blind, and it must never execute after revocation.
+        from app.models.context import ReviewItem
+
+        pending = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_user_id,
+            ReviewItem.kind == "proposed_action",
+            ReviewItem.status == "pending",
+        ))).scalars())
+        for item in pending:
+            payload = item.payload or {}
+            if str(payload.get("grant_id") or "") != str(grant.id):
+                continue
+            item.status = "dismissed"
+            item.decided_at = grant.revoked_at
+            item.updated_at = grant.revoked_at
+            item.payload = {**payload, "revoked_grant": {
+                "grant_id": str(grant.id), "grant_name": grant.name,
+                "revoked_at": grant.revoked_at.isoformat(),
+            }}
+            item.summary = (
+                f"Suggested by {grant.name}, whose access was revoked. "
+                "This proposal was invalidated and will not run.")
+            session.add(item)
         await session.commit()
         await session.refresh(grant)
     return grant

@@ -76,8 +76,30 @@ async def generate_daily_summary(
         )
     ]
     day_captures = day_captures[:20]
-    captures_text = _format_captures(day_captures)
     day_claims = await _day_claims(db_session, owner_user_id, logical_date) if owner_user_id else []
+    if owner_user_id:
+        # Suppression covers DayStory too: suppressed topics and
+        # brief-muted captures never enter the summarizer prompt, so a
+        # real summarizer cannot resurface them in the day story.
+        from app.services.brief_quality import (
+            load_suppression_patterns,
+            matches_suppression,
+        )
+
+        patterns = await load_suppression_patterns(db_session, owner_user_id)
+        if patterns:
+            entries = [entry for entry in entries if not (
+                matches_suppression(entry.activity, patterns)
+                or matches_suppression(entry.notes, patterns))]
+            day_claims = [claim for claim in day_claims if not (
+                matches_suppression((claim.data or {}).get("statement"), patterns)
+                or matches_suppression((claim.data or {}).get("quote"), patterns))]
+        day_captures = [capture for capture in day_captures
+                        if not (capture.privacy or {}).get("suppress_from_brief")
+                        and not matches_suppression(capture.text_content, patterns)
+                        and not matches_suppression(capture.intent, patterns)]
+        entries_text = _format_entries(entries)
+    captures_text = _format_captures(day_captures)
     claims_text = json.dumps([{
         "claim_id": str(claim.id), "statement": (claim.data.get("statement") or "")[:400],
         "quote": (claim.data.get("quote") or "")[:500],

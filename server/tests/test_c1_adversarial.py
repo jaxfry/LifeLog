@@ -410,3 +410,106 @@ async def test_restore_pending_obligation_area_remap_and_owner_search(
     decided = await async_client.post(
         f"/api/v1/inbox/{items[0]['id']}/decision", json={"decision": "accept"})
     assert decided.status_code == 200, decided.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_delete_capture_reports_pending_sibling(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    """A6: deleting a board photo reports the pending obligation it
+    removes, by title, with truthful claim/search counts."""
+    from tests.test_inbox_trust import seed_obligation
+
+    session.add(mock_user)
+    await session.commit()
+    item = await seed_obligation(
+        session, mock_user, title="Gamma essay", due_expression=_phrase(8))
+    deleted = await async_client.delete(f"/api/v1/captures/{item.capture_id}")
+    assert deleted.status_code == 200, deleted.text
+    report = deleted.json()
+    assert report["pending_review_items_deleted"] == 1, report
+    assert any("Gamma essay" in title
+               for title in report["pending_review_item_titles"]), report
+    assert report["claims_deleted"] >= 1, report
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_lemons_suppression_covers_chat_evidence_and_daystory(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A4: suppression filters chat starting evidence and the DayStory
+    summarizer prompt, not only brief/MCP."""
+    import json as json_module
+
+    session.add(mock_user)
+    await session.commit()
+    await _note(async_client, "I have no lemons left to clean the microwave, lemons.")
+    await _note(async_client, "Pack graphing calculator for physics tomorrow.")
+    suppressed = await async_client.post(
+        "/api/v1/brief/suppressions", json={"pattern": "lemons"})
+    assert suppressed.status_code in {200, 201}, suppressed.text
+
+    from app.services.context_assembly import starting_evidence
+
+    evidence = await starting_evidence(
+        session, owner=mock_user.id, area=None,
+        question="What about lemons and the microwave calculator?")
+    assert "lemon" not in str(evidence).lower(), evidence
+
+    prompts: list[str] = []
+
+    async def fake_llm(*args, **kwargs):
+        prompts.append(kwargs.get("user_prompt") or "")
+        return json_module.dumps({
+            "summary": "A school day.", "key_activities": ["physics prep"],
+            "open_loops": [], "productivity_score": None, "mood": None,
+            "inferences": [], "episodes": []})
+
+    import app.services.summarizer as summarizer
+
+    monkeypatch.setattr(summarizer, "call_llm", fake_llm)
+    await summarizer.generate_daily_summary(
+        session, _today().isoformat(), owner_user_id=mock_user.id, force=True)
+    assert prompts and all("lemon" not in prompt.lower() for prompt in prompts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_revoked_agent_staged_proposal_invalidated(
+    session: AsyncSession, async_client: AsyncClient, mock_user: User,
+) -> None:
+    """A9: revoking a grant dismisses its staged proposal with
+    provenance; accepting afterwards cannot execute it."""
+    session.add(mock_user)
+    await session.commit()
+    grant = await async_client.post("/api/v1/clients/grants", json={
+        "name": "agent", "client_type": "mcp", "scope_all_areas": True,
+        "area_ids": [], "capabilities": ["read", "capture", "propose"]})
+    assert grant.status_code == 201, grant.text
+    grant_id = grant.json()["grant"]["id"]
+    token = grant.json()["token"]
+    proposed = await async_client.post(
+        "/api/v1/mcp", headers={"Authorization": f"Bearer {token}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "lifelog_propose_action", "arguments": {
+                  "summary": "Save probe preference",
+                  "action_type": "save_user_context",
+                  "action": {"kind": "preference", "key": "revoke_probe",
+                             "content": "CANARYREVOKED preference"}}}})
+    assert proposed.status_code == 200, proposed.text
+    item_id = proposed.json()["result"]["structuredContent"]["review_item_id"]
+
+    revoked = await async_client.delete(f"/api/v1/clients/grants/{grant_id}")
+    assert revoked.status_code == 204, revoked.text
+    item = await session.get(ReviewItem, uuid.UUID(item_id))
+    assert item is not None and item.status == "dismissed", item
+    assert "revoked" in (item.summary or "")
+    assert item.payload["revoked_grant"]["grant_name"] == "agent"
+    accepted = await async_client.post(
+        f"/api/v1/inbox/{item_id}/decision", json={"decision": "accept"})
+    assert accepted.status_code == 409, accepted.text
+    context = await async_client.get("/api/v1/assistant/context")
+    assert "canaryrevoked" not in context.text.lower()

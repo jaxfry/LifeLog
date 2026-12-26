@@ -997,6 +997,19 @@ async def decide_review_item(
     elif item.kind == "proposed_action":
         action = item.payload.get("action") or {}
         action_type = action.get("type")
+        if decision == "accept" and (item.payload or {}).get("grant_id"):
+            from app.models.client_grants import ClientAccessGrant
+
+            try:
+                grant = await session.get(
+                    ClientAccessGrant, uuid.UUID(str(item.payload["grant_id"])))
+            except ValueError:
+                grant = None
+            if grant is None or grant.owner_user_id != item.user_id \
+                    or not grant.is_active or grant.revoked_at is not None:
+                raise ValueError(
+                    "This proposal came from an agent whose access was "
+                    "revoked; it was invalidated and will not run.")
         if decision == "accept":
             if item.source_type == "quick_intake":
                 from app.services.intake import resolve_intake_review

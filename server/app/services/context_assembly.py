@@ -34,6 +34,17 @@ async def starting_evidence(
     terms = _words(question)[:12]
     if not terms:
         return []
+    # Suppression covers chat recall too, not only brief/MCP: a topic the
+    # owner said to stop mentioning must not be quoted back by chat, and
+    # brief-muted captures stay out of the starting evidence.
+    from app.models.captures import Capture
+    from app.services.brief_quality import load_suppression_patterns, matches_suppression
+
+    patterns = await load_suppression_patterns(session, owner)
+    muted = set(await session.scalars(select(Capture.id).where(
+        Capture.user_id == owner,
+        Capture.privacy["suppress_from_brief"].as_boolean() == True,
+    )))
     seen: set[uuid.UUID] = set()
     chosen: list[dict] = []
 
@@ -65,10 +76,16 @@ async def starting_evidence(
         for hit in sorted(hits, key=lambda hit: ranks[hit.source_id], reverse=True):
             if hit.source_id in stale or hit.source_id in seen or not ranks[hit.source_id][0]:
                 continue
+            if hit.source_id in muted or matches_suppression(hit.content, patterns) \
+                    or matches_suppression(hit.title, patterns):
+                continue
             original = await selected_original(
                 session, owner=owner, area=area, kind=hit.source_type, identifier=hit.source_id,
             )
             if not original or len(original["content"]) > 900:
+                continue
+            if matches_suppression(original["content"], patterns) \
+                    or matches_suppression(original.get("title"), patterns):
                 continue
             if not set(words).intersection(_words(original["content"])):
                 continue
