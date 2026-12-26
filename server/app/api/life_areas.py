@@ -17,7 +17,6 @@ from app.services.context import (
     get_owned_area,
     link_target,
     normalize_slug,
-    set_policy,
     target_visible,
 )
 
@@ -221,23 +220,24 @@ async def write_memory_policy(
     user: User = Depends(get_current_user),
 ) -> MemoryPolicy:
     from app.core.lifecycle_lock import lock_memory
-    from app.services.memory_dependencies import invalidate
+    from app.services.memory_dependencies import rescope_privacy
 
     await lock_memory(session, user.id)
     for area_id in body.allowed_area_ids:
         if await get_owned_area(session, area_id, user.id) is None:
             raise HTTPException(status_code=400, detail=f"Unknown Life Area: {area_id}")
-    await invalidate(session, user.id, {(body.target_type, body.target_id)}, preserve_source_search=True)
-    policy = await set_policy(
-        session,
-        user.id,
-        body.target_type,
-        body.target_id,
-        visibility=body.visibility,
-        allowed_area_ids=body.allowed_area_ids,
-        sensitivity=body.sensitivity,
-        reason=body.reason,
+    # Privacy changes re-scope derived work; they never withdraw pending
+    # or accepted obligations (see rescope_privacy).
+    await rescope_privacy(
+        session, user.id, body.target_type, body.target_id,
+        visibility=body.visibility, allowed_area_ids=body.allowed_area_ids,
+        sensitivity=body.sensitivity, reason=body.reason,
     )
+    policy = (await session.execute(select(MemoryPolicy).where(
+        MemoryPolicy.user_id == user.id,
+        MemoryPolicy.target_type == body.target_type,
+        MemoryPolicy.target_id == body.target_id,
+    ))).scalars().first()
     await session.commit()
     await session.refresh(policy)
     return policy
