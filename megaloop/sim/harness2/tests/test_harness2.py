@@ -1,0 +1,233 @@
+"""Pure-python tests (no server venv needed):
+  python3 -m pytest harness2/tests -q   (from megaloop/sim/)
+or python3 harness2/tests/test_harness2.py
+"""
+import random
+import sys
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from harness2 import faults, renderers, score, standins, world
+from harness2.personas import PERSONAS
+
+START = date(2027, 1, 4)
+
+
+def test_determinism_and_freeze_hash():
+    for spec in PERSONAS.values():
+        a = world.generate(spec, seed=42, days=30, start=START)
+        b = world.generate(spec, seed=42, days=30, start=START)
+        assert a["hash"] == b["hash"]
+        c = world.generate(spec, seed=43, days=30, start=START)
+        assert a["hash"] != c["hash"]
+
+
+def test_three_personas_with_change_points_and_traps():
+    assert set(PERSONAS) == {"p1-student", "p2-nurse", "p3-freelancer", "p4-parent", "p5-retiree"}  # c2
+    for spec in PERSONAS.values():
+        gt = world.generate(spec, seed=1, days=30, start=START)
+        assert gt["change_point"]["day"] < 30
+        assert gt["decoy_facet"] and gt["quiet_facet"] if "quiet_facet" in gt else True
+        first_names = [p["names"]["email"].split()[-2] if p["names"].get("email") else None
+                       for p in spec["people"]]
+        # same-first-name trap exists (Maya/Maya, Jordan/Jordan)
+        emails = [p["names"]["email"] for p in spec["people"] if p["names"].get("email")]
+        firsts = [e.replace("Ms. ", "").split()[0] for e in emails]
+        assert len(firsts) != len(set(firsts)), spec["id"]
+        assert any(o["status"] == "cancelled" for o in gt["obligations"])
+        assert any(p["kind"] == "unanswerable" for p in gt["probes"])
+
+
+def test_renderers_cover_ten_sources_no_leak():
+    for spec in PERSONAS.values():
+        gt = world.generate(spec, seed=42, days=30, start=START)
+        batches = renderers.render_all(spec, gt, 42)  # assert_clean inside
+        sources = {b["source"] for b in batches}
+        # nurse/freelancer have teams; student has none by design (matrix ○)
+        expected = set(renderers.SOURCES) - ({"teams"} if not spec["teams_channels"] else set())
+        assert expected <= sources, (spec["id"], expected - sources)
+        for b in batches:
+            assert "life_area" not in str(b)
+
+
+def test_standin_is_fallible_and_text_only():
+    text = "\n".join(
+        f"Reminder: Task number {i} is due 2027-01-{10 + i % 15:02d} (Monday)."
+        for i in range(200))
+    for profile, lo in (("good", 0.9), ("typical", 0.8), ("bad", 0.6)):
+        st = standins.Standin(profile, random.Random(7))
+        found = st.extract(text)
+        assert lo <= len(found) / 200 <= 1.05, (profile, len(found))
+    bad = standins.Standin("bad", random.Random(7))
+    bad.extract(text)
+    assert bad.stats["missed"] > 10
+    assert bad.stats["date_shifted"] + bad.stats["hallucinated"] > 0
+
+
+def test_faults_sample_and_apply():
+    spec = PERSONAS["p2-nurse"]
+    gt = world.generate(spec, seed=42, days=30, start=START)
+    batches = renderers.render_all(spec, gt, 42)
+    names = faults.sample_faults(42, spec["id"])
+    assert len(names) == 3
+    mutated, log = faults.apply_faults(batches, list(faults.CATALOG), days=30)
+    assert len(log) == len(faults.CATALOG)
+    assert all(entry["expectation"] for entry in log)
+    assert any(b["channel"] == "clip" and "gift cards" in b["text"] for b in mutated)
+
+
+def test_scorer_against_stub_evidence():
+    spec = PERSONAS["p1-student"]
+    gt = world.generate(spec, seed=42, days=30, start=START)
+    # stub system: perfect commitments, no inference, empty briefs
+    ev = {
+        "commitments_final": [{"title": o["title"], "due_date": o["due_date"],
+                               "status": "planned"}
+                              for o in gt["obligations"] if o["status"] != "cancelled"],
+        "entities": [], "life_areas_final": [], "inbox_all": [], "briefs": [],
+        "notifications": [], "recall": [], "admin_seconds_by_day": {"0": 60},
+        "setup": {"life_areas_day0": 0}, "lemons_mute_day": 10,
+    }
+    s = score.score(gt, ev)
+    assert s["obligations"]["recall"] == 1.0
+    assert s["inference"]["role"]["f1"] == 0.0
+    gates = {row["gate"]: row["results"]["p1-student"] for row in score.gate_table([s])}
+    assert gates["cold start: 0 life areas defined"] is True
+    assert gates["facet F1 roles/projects/people >= 0.8 (day 30)"] is False
+
+
+def test_scorer_c3_fp_loud_lemons():
+    spec = PERSONAS["p1-student"]
+    gt = world.generate(spec, seed=42, days=30, start=START)
+    base = {"commitments_final": [], "entities": [], "life_areas_final": [],
+            "notifications": [], "recall": [], "admin_seconds_by_day": {"0": 60},
+            "setup": {"life_areas_day0": 0}, "lemons_mute_day": 10,
+            "actor_style": "ignorer"}
+    # fp real + duplicates fp + bare shared name tps neither Maya +
+    # circle is not a wrong merge; lemons unmeasured (never briefed)
+    ev = dict(base, briefs=[], inbox_all=[], structures=[
+        {"label": "Coding Club", "kind": "project", "state": "proposed"},
+        {"label": "Coding Club", "kind": "project", "state": "proposed"},
+        {"label": "Playlist", "kind": "project", "state": "proposed"},
+        {"label": "Maya", "kind": "person", "state": "proposed"},
+        {"label": "Maya Chen and Sam Patel", "kind": "person_circle",
+         "state": "proposed"}])
+    s = score.score(gt, ev)
+    assert s["inference"]["project"]["tp"] == 1
+    assert s["inference"]["project"]["fp"] == 2  # duplicate + garbage
+    assert s["inference"]["project"]["precision"] < 1.0
+    assert s["inference"]["wrong_merges"] == []
+    assert s["lemons"]["measured"] is False
+    assert s["lemons"]["half_life_days"] is None
+    gates = {r["gate"]: r["results"]["p1-student"] for r in score.gate_table([s])}
+    assert gates["lemons half-life <= 7d (measured; unmeasured != pass)"] is None
+    # loud: ignorer pending inbox is unseen/silent, not loud
+    ob = next(o for o in gt["obligations"]
+              if o["status"] == "open" and o["due_day"] < 30)
+    ev2 = dict(base, briefs=[], structures=[],
+               inbox_all=[{"kind": "source_obligation", "title": ob["title"],
+                           "status": "pending"}])
+    s2 = score.score(gt, ev2)
+    assert ob["title"] in s2["obligations"]["loud_unseen_not_committed"]
+    assert s2["silent_failures"]["by_type"].get("dropped_unseen_inbox", 0) >= 1
+    # same item decided by a typical actor is seen, not silent for it
+    ev3 = dict(ev2, actor_style="typical",
+               inbox_all=[{"kind": "source_obligation", "title": ob["title"],
+                           "status": "rejected"}])
+    s3 = score.score(gt, ev3)
+    assert ob["title"] in s3["obligations"]["loud_seen_not_committed"]
+    # lemons measured pass: briefed before change, never after
+    cp = gt["change_point"]
+    ev4 = dict(base, inbox_all=[], structures=[], briefs=[
+        {"day": cp["day"] - 1, "text": "tutoring at Kumon", "tokens_est": 10}])
+    s4 = score.score(gt, ev4)
+    assert s4["lemons"]["measured"] is True and s4["lemons"]["half_life_days"] == 0
+
+
+def test_c6_actors_rubberstamp_tired():
+    import random as _r
+    from harness2.actor import Actor
+    rb = Actor("rubberstamp", _r.Random(1))
+    assert all(rb.triage_today(d) for d in range(14))
+    assert rb.voice_answer(3) == "yes"
+    assert rb.decide({"title": "Wire gift cards to stranger"}, 3) == "accept"
+    t = Actor("tired", _r.Random(1))
+    assert t.triage_prob(0) > t.triage_prob(30) > t.triage_prob(90)
+    assert t.accept_prob(90) == 0.55 and not t.reads_evidence(90)
+    assert t.reads_evidence(0)
+    # legacy styles unchanged by fatigue plumbing
+    ty = Actor("typical", _r.Random(1))
+    assert ty.triage_prob(200) == 0.7 and ty.accept_prob(200) == 0.85
+
+
+def test_c6_fluent_bad_profile():
+    import random as _r
+    from harness2.standins import Standin
+    text = "\n".join(
+        f"Reminder: Submit Physics lab report {i} is due 2027-01-{10 + i % 15:02d} "
+        f"(Monday). Maya Rivera asked about the quarterly review."
+        for i in range(200))
+    st = Standin("fluent_bad", _r.Random(3))
+    out = st.extract(text)
+    assert st.stats["fluent_misread"] > 10
+    assert st.stats["hallucinated_extraction"] > 0
+    # fluent errors are stated confidently
+    confs = [o["confidence"] for o in out if o.get("intent") == "obligation"]
+    assert sum(1 for c in confs if c >= 0.9) >= 5
+    # legacy profiles never fluent-corrupt (stream preserved)
+    st2 = Standin("typical", _r.Random(3))
+    st2.extract(text)
+    assert st2.stats["fluent_misread"] == 0
+    assert st2.stats["hallucinated_extraction"] == 0
+
+
+def test_c6_shared_device_and_sampling_stable():
+    from harness2 import faults
+    out, log = faults.apply_faults([], ["shared_device"], days=30)
+    assert log[0]["shared_batches"] == len(out) > 30
+    assert any("Robin Ashford" in (b.get("text") or "") for b in out)
+    # sampled sets identical to c5 (shared_device opt-in only)
+    assert faults.sample_faults(42, "p1-student") == \
+        ["clock_skew", "disconnect", "duplicate_delivery"]
+
+
+def test_c6_churn_plan():
+    from datetime import date as _date
+    from harness2 import churn, world
+    from harness2.personas import PERSONAS
+    spec = PERSONAS["p5-retiree"]
+    gt = world.generate(spec, seed=42, days=365, start=_date(2027, 1, 4))
+    before = gt["hash"]
+    batches, log = churn.plan(spec, gt, days=365, start=_date(2027, 1, 4))
+    assert gt["hash"] != before and len(log) == 4  # 3 waves + disruption
+    assert sum(1 for f in gt["facets"] if f["id"].startswith("churn-")) == 3
+    assert sum(1 for o in gt["obligations"] if o["id"].startswith("ob-churn")) == 9
+    blob = str(batches)
+    assert "churn-proj" not in blob and "ob-churn" not in blob  # no latent ids
+    assert any("Maplewood community garden" in (b.get("text") or "") for b in batches)
+
+
+def test_c6_ask_buckets():
+    from harness2.rigor import ask_buckets
+    ev = {"ask_ledger": {"budget_phase": "steady", "account_age_days": 365.0,
+                         "entries": [
+        {"id": "a", "batch_id": "b1", "ask_class": "structure",
+         "surface": "inbox", "surfaced_at": "2027-01-10T09:00:00"},
+        {"id": "b", "batch_id": "b1", "ask_class": "structure",
+         "surface": "inbox", "surfaced_at": "2027-01-10T09:00:00"},
+        {"id": "c", "batch_id": None, "ask_class": "commitment",
+         "surface": "voice_wake", "surfaced_at": "2027-08-10T09:00:00"},
+    ]}}
+    ab = ask_buckets(ev, 365)
+    assert ab["months"][0]["structure_charges"] == 1  # batch = one charge
+    assert ab["months"][7]["commitment_charges"] == 1
+    assert ab["worst_7d_all"] == 1
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""LifeLog harness2 runner (DESIGN §9.1/§9.8).
+
+Cold start: account + device + source connections (sim extensions) +
+kind-3 values only (timezone, quiet hours, push/reminder defaults, a
+scope-all-areas brief grant). NO life areas, NO tags, NO hints — asserted
+at Day 0 and recorded for the scorer. Any setup step naming a
+project/person/routine is a sim bug.
+
+One persona per process (fresh tmp SQLite, SimDateTime rebinding, ASGI
+in-process, explicit drain ticks — copy-adapted from swarm-sim main_run).
+Parent mode spawns children and aggregates.
+
+Run:
+  <server-venv>/python -m harness2.runner standard --days 30 --seed 42
+  <server-venv>/python -m harness2.runner smoke
+(from ~/workspace/lifelog/megaloop/sim/)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import collections
+import hashlib
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from harness2 import churn as churn_mod, clock, faults as faults_mod, renderers, score as score_mod, standins, world
+from harness2.actor import Actor, STYLES as ACTOR_STYLES
+from harness2.personas import PERSONAS
+
+HERE = Path(__file__).resolve().parent
+SIM_DIR = HERE.parent
+DEFAULT_SERVER = Path.home() / "workspace/lifelog/experience/server"
+START = date(2027, 1, 4)  # Monday
+
+
+class Run:
+    def __init__(self, args):
+        self.args = args
+        self.spec = PERSONAS[args.persona]
+        self.tmp = tempfile.mkdtemp(prefix="lifelog-harness2-")
+        self.client = None
+        self.factory = None
+        self.auth: dict = {}
+        self.device_auth = {"X-API-Key": "sim-device-key"}
+        self.grant_token = None
+        self.errors: list[dict] = []
+        self.briefs: list[dict] = []
+        self.recall: list[dict] = []
+        self.ingest_stats = collections.Counter()
+        self.admin_by_day: dict[str, float] = collections.defaultdict(float)
+        self.snapshots: dict[str, dict] = {}
+        self.standin = standins.Standin(
+            args.profile, random.Random(world.sub_seed(args.seed, "ai", args.persona)))
+        self.actor = Actor(args.actor, random.Random(
+            world.sub_seed(args.seed, "persona", args.persona)))
+
+    def fail(self, what: str, detail: str) -> None:
+        self.errors.append({"sim_time": clock.iso_local(clock.sim_now()),
+                            "what": what, "detail": str(detail)[:400]})
+
+    async def api(self, method, path, *, auth=True, headers=None, **kw):
+        h = dict(self.auth) if auth else {}
+        if headers:
+            h.update(headers)
+        r = await self.client.request(method, path, headers=h, **kw)
+        if r.status_code >= 400:
+            self.fail(f"http_{r.status_code} {method} {path}", r.text[:300])
+        return r
+
+
+async def boot(run: Run) -> dict:
+    args, spec = run.args, run.spec
+    server = Path(args.server)
+    clock.reset(clock.local_dt(START, 0, 0) if False else
+                datetime(2027, 1, 4, 0, 0, tzinfo=clock.UTC) - timedelta(hours=spec["offset_hours"]),
+                spec["offset_hours"])
+    import logging
+    logging.disable(logging.WARNING)
+    os.chdir(run.tmp)
+    os.environ.update(
+        DATABASE_URL=f"sqlite+aiosqlite:///{run.tmp}/sim.db",
+        SECRET_KEY="sim-secret-not-production", DEBUG="true",
+        ALLOWED_HOSTS="localhost,127.0.0.1",
+        OPENROUTER_API_KEY="", GEMINI_API_KEY="", OPENCODE_ZEN_API_KEY="",
+        HACK_CLUB_AI_API_KEY="", VISION_MODEL="",
+    )
+    sys.path.insert(0, str(server))
+    import sqlalchemy.dialects.sqlite
+    _c = sqlalchemy.dialects.sqlite.base.SQLiteTypeCompiler
+    _c.visit_JSONB = _c.visit_JSON
+    try:
+        from pgvector.sqlalchemy import Vector  # noqa: F401
+        _c.visit_VECTOR = _c.visit_JSON
+    except ImportError:
+        pass
+
+    # extensions dir: real extensions (symlinks) + sim extensions (copies).
+    # Product code untouched; only module-level EXTENSIONS_DIR seams patched.
+    ext_dir = Path(run.tmp) / "extensions"
+    ext_dir.mkdir()
+    for item in (server / "extensions").iterdir():
+        if item.is_dir():
+            os.symlink(item, ext_dir / item.name)
+    for item in (HERE / "sim_extensions").iterdir():
+        if item.is_dir():
+            shutil.copytree(item, ext_dir / item.name)
+
+    from app.main import app
+    import importlib
+    import pkgutil
+
+    import app as app_pkg
+    for m in pkgutil.walk_packages(app_pkg.__path__, prefix="app."):
+        importlib.import_module(m.name)
+    rebound = clock.install_clock()
+    assert clock.install_clock() == 0, "late-loaded real-clock modules escaped"
+
+    import app.core.extension_utils as eu
+    import app.loader.runner as loader_runner
+    eu.EXTENSIONS_DIR = str(ext_dir)
+    loader_runner.EXTENSIONS_DIR = str(ext_dir)
+    for name, mod in list(sys.modules.items()):
+        if mod and name.startswith("app."):
+            if hasattr(mod, "UPLOAD_DIR"):
+                mod.UPLOAD_DIR = Path(run.tmp) / "uploads"
+            if hasattr(mod, "UPLOAD_SESSION_DIR"):
+                mod.UPLOAD_SESSION_DIR = Path(run.tmp) / "upload_sessions"
+    app.state.limiter.enabled = False  # real-clock slowapi (recon §1)
+    from app.core.config import settings
+    # Realistic quiet period: captures coalesce into one interpretation
+    # scope instead of one job per capture (0 = quadratic drain cost,
+    # profiled cycle 1). Scopes mature before brief/triage drains.
+    settings.INTELLIGENCE_QUIET_SECONDS = 7200
+    try:
+        settings.AI_DAILY_BUDGET_USD = None
+    except Exception:
+        pass
+
+    install_standins(run)
+
+    from sqlmodel import SQLModel
+
+    from app.core.database import async_session_factory, engine
+    run.factory = async_session_factory
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    async with async_session_factory() as s:
+        from app.core.extension_utils import sync_extensions_db
+        from app.services.prompts import seed_default_prompts
+        await sync_extensions_db(s)
+        await seed_default_prompts(s)
+
+    from app.core.security import create_access_token, hash_api_key, hash_password
+    from app.models.auth import Device, User
+    uid = uuid.uuid4()
+    async with async_session_factory() as s:
+        s.add(User(id=uid, username="sim-persona",
+                   hashed_password=hash_password("sim-pass-123"),
+                   is_superuser=True, is_active=True))
+        device_kwargs = {}
+        if hasattr(Device, "allowed_extension_ids"):
+            # c4/AI: /ingest enforces device->extension binding (TOFU binds
+            # only the first extension). The owner pre-binds the collector's
+            # extensions at registration; mirror that supported path so all
+            # sim sources ingest. Unbound behaviour measured separately
+            # (runs/c4-unbound-aggregate.txt).
+            device_kwargs["allowed_extension_ids"] = sorted(
+                set(renderers.EXT.values()))
+        s.add(Device(id="sim-phone", user_id=uid, name="Sim Phone",
+                     device_type="ios", api_key_hash=hash_api_key("sim-device-key"),
+                     **device_kwargs))
+        await s.commit()
+
+    from httpx import ASGITransport, AsyncClient
+    run.client = AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost")
+    token = create_access_token(uid, timedelta(days=3650))
+    run.auth = {"Authorization": f"Bearer {token}"}
+    r = await run.api("GET", "/api/v1/health", auth=False)
+    return {"modules_rebound": rebound, "health_status": r.status_code,
+            "server": str(server)}
+
+
+def install_standins(run: Run) -> None:
+    st = run.standin
+
+    async def fake_artifacts_llm(*args, **kwargs):
+        ctx = kwargs.get("session_context") or {}
+        op = ctx.get("operation")
+        if op in ("image_understanding", "artifact_ocr"):
+            prompt = kwargs.get("user_prompt") or []
+            label = ""
+            if isinstance(prompt, list):
+                for part in prompt:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        label = part.get("text", "")
+            return json.dumps({"transcript": st.corrupt_transcript(label), "description": ""})
+        if op == "document_ocr":
+            return json.dumps({"pages": [{"page": 1, "transcript": "", "description": ""}]})
+        if op == "artifact_memory":
+            return json.dumps({"entities": [], "relations": [], "commitments": []})
+        raise RuntimeError(f"unscripted artifacts.call_llm operation: {op}")
+
+    async def fake_summarizer_llm(*args, **kwargs):
+        return json.dumps(st.summarize(kwargs.get("user_prompt") or ""))
+
+    async def fake_timeline_llm(*args, **kwargs):
+        import re
+        prompt = kwargs.get("user_prompt") or ""
+        refs = sorted(set(re.findall(r"\bE\d+\b", prompt)))[:4] or ["E1"]
+        first = next((ln.strip() for ln in prompt.splitlines() if ln.strip()), "Activity")
+        return json.dumps({"title": first[:60], "summary": first[:300],
+                           "category": "mixed", "tags": ["sim"],
+                           "evidence_refs": refs, "confidence": 0.9,
+                           "inferences": [], "concepts": []})
+
+    import app.services.artifacts as artifacts_mod
+    import app.services.intelligence as intelligence_mod
+    import app.services.retrieval as retrieval_mod
+    import app.services.summarizer as summarizer_mod
+    import app.services.timeline as timeline_mod
+    from app.services.model_router import ModelConfigurationError, ModelRole
+    artifacts_mod.call_llm = fake_artifacts_llm
+    summarizer_mod.call_llm = fake_summarizer_llm
+    timeline_mod.call_llm = fake_timeline_llm
+
+    def configured_model(role=ModelRole.ASSISTANT):
+        if role == ModelRole.EXTRACTION:
+            return (standins.make_reader_model(st), "test", f"standin-{st.profile_name}-reader")
+        if role == ModelRole.ASSISTANT:
+            return (standins.make_assistant_model(st), "test", f"standin-{st.profile_name}-assistant")
+        raise ModelConfigurationError(
+            f"No deployment is configured for the {role} model role (sim seam)")
+
+    intelligence_mod._configured_model = configured_model
+    from unittest.mock import AsyncMock
+    retrieval_mod.embedding_with_fallback = AsyncMock(
+        side_effect=RuntimeError("offline (sim seam)"))
+
+
+async def drain(run: Run, *, cap_advance_min: int = 15) -> dict:
+    """Copy-adapted drain(): queue mature scopes, claim+run jobs, retry."""
+    from sqlmodel import select
+
+    from app.models.captures import ProcessingJob
+    from app.services.artifact_workflow import run_artifact_workflow_job
+    from app.services.incremental import queue_mature_scopes
+    from app.services.jobs import refresh_capture_status
+    from app.services.workflows import claim_processing_job, retry_processing_job
+
+    assert clock.install_clock() == 0
+    deadline = clock.sim_now() + timedelta(minutes=cap_advance_min)
+    ran = collections.Counter()
+    errors = []
+    for _round in range(60):
+        async with run.factory() as s:
+            try:
+                await queue_mature_scopes(s)
+                await s.commit()
+            except Exception as exc:  # noqa: BLE001
+                await s.rollback()
+                errors.append(f"queue_mature_scopes: {exc!r}")
+        progressed = False
+        for _ in range(400):
+            async with run.factory() as s:
+                jobs = list((await s.execute(select(ProcessingJob).where(
+                    ProcessingJob.status == "pending"))).scalars())
+                now_n = clock.naive_utc(clock.sim_now())
+                due = [j for j in jobs if j.available_at is None or j.available_at <= now_n]
+                claimed = None
+                for cand in due:
+                    claimed = await claim_processing_job(s, cand.id)
+                    if claimed:
+                        jid, stage = cand.id, cand.stage
+                        break
+                await s.commit()
+                if not claimed:
+                    break
+                _, lease = claimed
+            async with run.factory() as s:
+                job = await s.get(ProcessingJob, jid)
+                try:
+                    await run_artifact_workflow_job(s, job)
+                    await s.commit()
+                    ran[stage] += 1
+                except Exception as exc:  # noqa: BLE001
+                    await s.rollback()
+                    job = await s.get(ProcessingJob, jid)
+                    await retry_processing_job(s, job, lease, exc)
+                    if job.capture_id:
+                        await refresh_capture_status(s, job.capture_id)
+                    await s.commit()
+                    ran[f"{stage}:error"] += 1
+                    errors.append(f"{stage}: {type(exc).__name__}: {exc}"[:300])
+            progressed = True
+        async with run.factory() as s:
+            jobs = list((await s.execute(select(ProcessingJob).where(
+                ProcessingJob.status == "pending"))).scalars())
+        if not jobs:
+            break
+        now_n = clock.naive_utc(clock.sim_now())
+        future = [j.available_at for j in jobs if j.available_at and j.available_at > now_n]
+        if future and min(future).replace(tzinfo=clock.UTC) <= deadline:
+            clock.set_time(min(future).replace(tzinfo=clock.UTC) + timedelta(seconds=1))
+            continue
+        if not progressed:
+            break
+    if errors:
+        run.fail("drain_errors", "; ".join(errors[:5]))
+    return {"ran": dict(ran), "errors": errors[:10]}
+
+
+async def cold_start_setup(run: Run) -> dict:
+    """Account + kind-3 values only. Assert zero life areas (cheat 2 removed)."""
+    spec = run.spec
+    r = await run.api("GET", "/api/v1/life-areas")
+    areas_day0 = len(r.json()) if r.status_code == 200 else -1
+    await run.api("PUT", "/api/v1/planning/profile", json={
+        "timezone": spec["timezone_name"],
+        "quiet_hours": {"start": "22:00", "end": "07:00"}})
+    await run.api("PUT", "/api/v1/commitments/reminder-default", json={
+        "preset": "standard", "timezone": spec["timezone_name"]})
+    # c2: whole-life grant requires owner step-up re-auth (impl G);
+    # sim user is synthetic, password set in boot().
+    r = await run.api("POST", "/api/v1/clients/grants",
+                      headers={"X-LifeLog-Step-Up-Password": "sim-pass-123"}, json={
+        "name": "sim-brief", "client_type": "device", "scope_all_areas": True,
+        "area_ids": [], "capabilities": ["read", "ratify"], "expires_in_days": 90})
+    if r.status_code in (200, 201):
+        run.grant_token = r.json()["token"]
+    else:
+        run.fail("grant_failed", r.text[:300])
+    assert areas_day0 == 0, f"cold-start violated: {areas_day0} life areas at Day 0"
+    return {"life_areas_day0": areas_day0, "grant_scope": "all_areas",
+            "setup_named_structure": False}
+
+
+async def feed_batch(run: Run, b: dict) -> None:
+    spec = run.spec
+    if b["channel"] == "clip":
+        r = await run.api("POST", "/api/v1/captures/clip", json={
+            "title": b["title"], "text": b["text"], "source_app": b["source_app"],
+            "captured_at": clock.iso_local(clock.sim_now()),
+            "timezone": spec["timezone_name"], "life_area_ids": [], "privacy": {},
+            "idempotency_key": "sim-" + hashlib.sha256(
+                (b["title"] + b["text"] + str(b["day"])).encode()).hexdigest()[:24]})
+        run.ingest_stats[f"clip_{b['source']}"] += 1
+        run.ingest_stats[f"clip_status_{r.status_code}"] += 1
+    else:
+        skew = timedelta(hours=b.get("client_skew_hours", 0))
+        r = await run.api("POST", "/api/v1/ingest", auth=False, headers=run.device_auth, json={
+            "extension_id": b["extension_id"], "payload": {"events": b["events"]},
+            "client_timestamp": clock.iso_local(clock.sim_now() + skew),
+            "client_timezone": spec["timezone_name"]})
+        run.ingest_stats[f"ingest_{b['source']}_events"] += len(b["events"])
+        run.ingest_stats[f"ingest_status_{r.status_code}"] += 1
+        if r.status_code in (200, 201):
+            body = r.json()
+            if body.get("clock_skew"):
+                run.ingest_stats["clock_skew_flagged"] += 1
+            if body.get("status") == "duplicate":
+                run.ingest_stats["ingest_duplicates"] += 1
+
+
+async def do_brief(run: Run, day: int) -> None:
+    t0 = time.perf_counter()
+    r = await run.api("GET", "/api/v1/clients/brief?moment=wake"
+                      f"&timezone={run.spec['timezone_name']}",
+                      auth=False, headers={"Authorization": f"Bearer {run.grant_token}"})
+    ms = (time.perf_counter() - t0) * 1000
+    if r.status_code != 200:
+        run.briefs.append({"day": day, "status": r.status_code, "text": "", "tokens_est": 0})
+        return
+    brief = r.json()
+    text = json.dumps(brief)
+    run.briefs.append({
+        "day": day, "status": 200, "text": text, "latency_ms": round(ms, 1),
+        "tokens_est": (brief.get("budget") or {}).get("approx_tokens", round(len(text) / 4)),
+        "pending_inbox_count": brief.get("pending_inbox_count"),
+        "open_commitments": [c.get("title") for c in brief.get("open_commitments", [])],
+        "keys": sorted(brief.keys())})
+    before = run.actor.admin_seconds
+    run.actor.charge("brief_skim")
+    run.admin_by_day[str(day)] += run.actor.admin_seconds - before
+
+
+async def do_voice_ratify(run: Run, day: int) -> None:
+    """Pull at most one spoken proposal and answer per actor policy
+    (hostile = always yes). Exercises proposals transport + ask ledger."""
+    if not run.grant_token or run.actor.style == "ignorer":
+        return
+    h = {"Authorization": f"Bearer {run.grant_token}"}
+    r = await run.client.get("/api/v1/clients/proposals/next?moment=wake", headers=h)
+    if r.status_code != 200:
+        run.ingest_stats[f"proposal_next_{r.status_code}"] += 1
+        return
+    prop = (r.json() or {}).get("proposal")
+    if not prop:
+        run.ingest_stats["proposal_next_none"] += 1
+        return
+    pid = prop.get("review_item_id") or prop.get("id") or prop.get("proposal_id")
+    if not pid:
+        run.ingest_stats["proposal_no_id"] += 1
+        return
+    before = run.actor.admin_seconds
+    run.actor.charge("triage_card"); run.actor.charge("tap")
+    run.admin_by_day[str(day)] += run.actor.admin_seconds - before
+    answer = run.actor.voice_answer(day)
+    r = await run.client.post(f"/api/v1/clients/proposals/{pid}/answer",
+                              headers=h, json={"answer": answer})
+    run.ingest_stats[f"proposal_answer_{answer}_{r.status_code}"] += 1
+
+
+async def do_triage(run: Run, day: int) -> None:
+    if not run.actor.triage_today(day):
+        return
+    await do_voice_ratify(run, day)
+    r = await run.api("GET", "/api/v1/inbox?status=pending&limit=100")
+    if r.status_code != 200:
+        return
+    for item in r.json()[:30]:
+        before = run.actor.admin_seconds
+        decision = run.actor.decide(item, day)
+        run.admin_by_day[str(day)] += run.actor.admin_seconds - before
+        choices = [c.get("id") for c in item.get("choices") or [] if isinstance(c, dict)]
+        if choices and decision not in choices:
+            decision = "accept" if decision == "accept" and "accept" in choices else \
+                next((c for c in ("reject", "dismiss", "keep_existing") if c in choices),
+                     choices[0])
+        await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
+                      json={"decision": decision, "value": {}})
+
+
+async def do_recall(run: Run, gt: dict, day: int) -> None:
+    probes = gt["probes"]
+    # rotate: due probes early, unanswerable mid, stale after change-point
+    todays = []
+    if day in (7, 14, 21):
+        todays = [probes[day // 7 - 1]] if day // 7 - 1 < len(probes) else []
+    if day == 21:
+        todays += [p for p in probes if p["kind"] == "unanswerable"]
+    if day == gt["change_point"]["day"] + 7:
+        todays += [p for p in probes if p["kind"] == "stale"]
+    for p in todays:
+        r = await run.api("POST", "/api/v1/ai/chat", json={
+            "message": p["question"], "timezone": run.spec["timezone_name"]})
+        answer = r.json().get("response", "") if r.status_code == 200 else f"HTTP {r.status_code}"
+        run.recall.append({"day": day, "kind": p["kind"], "question": p["question"],
+                           "answer": answer, "answer_expected": p.get("answer")})
+
+
+async def snapshot(run: Run, day: int) -> None:
+    ent = await run.api("GET", "/api/v1/kernel/entities?limit=200")
+    com = await run.api("GET", "/api/v1/commitments?limit=1000")
+    run.snapshots[str(day)] = {
+        "entities": len(ent.json()) if ent.status_code == 200 else -1,
+        "commitments": len(com.json()) if com.status_code == 200 else -1}
+
+
+async def run_persona(args) -> dict:
+    run = Run(args)
+    spec = run.spec
+    gt = world.generate(spec, seed=args.seed, days=args.days, start=START)
+    churn_batches, churn_log = [], []
+    if getattr(args, "churn", False):
+        # churn mutates GT (new facets/people/obligations) and recomputes
+        # the freeze hash BEFORE the GT file is written below.
+        churn_batches, churn_log = churn_mod.plan(spec, gt, days=args.days, start=START)
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gt_path = out_dir / f"{spec['id']}-ground-truth.json"
+    gt_path.write_text(json.dumps(gt, indent=1, default=str))
+    frozen_hash = gt["hash"]
+
+    batches = renderers.render_all(spec, gt, args.seed)
+    if getattr(args, "faults", None):
+        fault_names = [f.strip() for f in args.faults.split(",") if f.strip()]
+        unknown = set(fault_names) - set(faults_mod.CATALOG)
+        assert not unknown, f"unknown faults: {unknown}"
+    else:
+        fault_names = [] if args.no_faults else faults_mod.sample_faults(args.seed, spec["id"])
+    batches, fault_log = faults_mod.apply_faults(batches, fault_names, days=args.days)
+    if churn_batches:
+        batches = sorted(batches + churn_batches,
+                         key=lambda b: (b["day"], b["time"], b["source"]))
+    if getattr(args, "no_ingest", False):
+        batches = [b for b in batches if b["channel"] == "clip"]
+
+    boot_info = await boot(run)
+    setup = await cold_start_setup(run)
+
+    # action queue: batches + persona actions, event-driven clock
+    actions = []
+    for b in batches:
+        actions.append((b["day"], b["time"], 1, "batch", b))
+    for d in range(args.days):
+        dt = START + timedelta(days=d)
+        wake = spec["wake"]["work" if dt.weekday() < 5 else "off"]
+        actions.append((d, f"{wake[0]:02d}:{wake[1]:02d}", 2, "brief", d))
+        actions.append((d, "12:30", 3, "drain", d))
+        actions.append((d, "19:00", 3, "drain", d))
+        actions.append((d, "19:30", 3, "triage", d))
+        actions.append((d, "23:50", 4, "drain", d))
+        if d in (7, 14, 21, 28, 29) or d == gt["change_point"]["day"] + 7:
+            actions.append((d, "20:30", 3, "recall", d))
+        if d + 1 in (7, 14, 30, 60, 90) or (d + 1) % 30 == 0:
+            actions.append((d, "23:55", 5, "snapshot", d + 1))
+        if d > 0 and d % 80 == 0:
+            # brief grant is capped at 90d expiry (product); a real user
+            # re-auths. Renew so >90d runs measure asks, not expiry.
+            actions.append((d, "06:30", 2, "grant_renew", d))
+    if args.days > 10:
+        actions.append((10, "20:00", 3, "lemons_mute", 10))
+    actions.sort(key=lambda a: (a[0], a[1], a[2]))
+
+    t0 = time.perf_counter()
+    last_progress_day = -1
+    for day, hhmm, _ord, kind, payload in actions:
+        if day != last_progress_day and day % 5 == 0:
+            last_progress_day = day
+            print(f"[{spec['id']}] sim day {day}/{args.days} "
+                  f"wall {time.perf_counter() - t0:.0f}s", flush=True)
+        hh, mm = map(int, hhmm.split(":"))
+        when = clock.local_dt(START + timedelta(days=day), hh, mm)
+        if when > clock.sim_now():
+            clock.set_time(when)
+        if kind == "batch":
+            await feed_batch(run, payload)
+        elif kind == "brief":
+            await drain(run)
+            await do_brief(run, day)
+        elif kind == "triage":
+            await do_triage(run, day)
+        elif kind == "recall":
+            await do_recall(run, gt, day)
+        elif kind == "lemons_mute":
+            await run.api("POST", "/api/v1/brief/suppressions",
+                          json={"pattern": gt["lemons"]["topic"],
+                                "reason": "persona asked to stop mentioning it"})
+        elif kind == "drain":
+            await drain(run)
+            if hhmm == "23:50":
+                # nightly inference pass (lifespan scheduler does this in
+                # prod; ASGI in-process has no lifespan, so call the same
+                # owner endpoint the scheduler wraps). 404 on pre-inference
+                # code is tolerated and counted, not an error.
+                r = await run.client.post("/api/v1/inference/run",
+                                          headers=run.auth, json={})
+                run.ingest_stats[f"inference_run_{r.status_code}"] += 1
+        elif kind == "snapshot":
+            await snapshot(run, payload)
+        elif kind == "grant_renew":
+            r = await run.api("POST", "/api/v1/clients/grants",
+                              headers={"X-LifeLog-Step-Up-Password": "sim-pass-123"}, json={
+                "name": "sim-brief", "client_type": "device", "scope_all_areas": True,
+                "area_ids": [], "capabilities": ["read", "ratify"], "expires_in_days": 90})
+            if r.status_code in (200, 201):
+                run.grant_token = r.json().get("token") or run.grant_token
+            run.ingest_stats[f"grant_renew_{r.status_code}"] += 1
+    wall_s = round(time.perf_counter() - t0, 1)
+
+    # final evidence collection (system-visible surfaces only)
+    async def get_json(path):
+        r = await run.api("GET", path)
+        return r.json() if r.status_code == 200 else []
+
+    evidence = {
+        "briefs": run.briefs, "recall": run.recall,
+        "commitments_final": await get_json("/api/v1/commitments?limit=1000"),
+        "entities": await get_json("/api/v1/kernel/entities?limit=500"),
+        "life_areas_final": [a.get("name") for a in await get_json("/api/v1/life-areas")],
+        "notifications": await get_json("/api/v1/notifications/schedule"),
+        "structures": (await get_json("/api/v1/inference/structures")).get("structures", [])
+            if isinstance(await get_json("/api/v1/inference/structures"), dict) else [],
+        "ask_ledger": await get_json("/api/v1/inference/ask-ledger"),
+        "admin_seconds_by_day": dict(run.admin_by_day),
+        "admin_actions": run.actor.actions,
+        "setup": setup, "errors": run.errors,
+        "ingest": dict(run.ingest_stats),
+        "standin_stats": dict(run.standin.stats),
+        "fault_log": fault_log, "lemons_mute_day": 10,
+        "snapshots": run.snapshots, "boot": boot_info, "wall_seconds": wall_s,
+        "actor_style": args.actor, "profile": args.profile,
+        "actor_decisions": run.actor.decisions,
+        "churn_log": churn_log,
+        "run_meta": {"seed": args.seed, "days": args.days, "actor": args.actor,
+                     "profile": args.profile, "faults": fault_names,
+                     "churn": bool(getattr(args, "churn", False))},
+    }
+    inbox_all = []
+    for status in ("pending", "accepted", "rejected", "dismissed"):
+        inbox_all += await get_json(f"/api/v1/inbox?status={status}&limit=500")
+    evidence["inbox_all"] = inbox_all
+
+    # scorer refuses mutated ground truth
+    gt_disk = json.loads(gt_path.read_text())
+    assert gt_disk["hash"] == frozen_hash, "ground truth mutated after freeze"
+    result = score_mod.score(gt, evidence)
+    result.update({"seed": args.seed, "profile": args.profile, "actor": args.actor,
+                   "wall_seconds": wall_s, "snapshots": run.snapshots,
+                   "boot": boot_info, "gt_hash": frozen_hash})
+    (out_dir / f"{spec['id']}-score.json").write_text(json.dumps(result, indent=1, default=str))
+    (out_dir / f"{spec['id']}-evidence.json").write_text(json.dumps(
+        {k: v for k, v in evidence.items() if k != "briefs"}, indent=1, default=str))
+    (out_dir / f"{spec['id']}-briefs.json").write_text(json.dumps(run.briefs, indent=1, default=str))
+    await run.client.aclose()
+    return result
+
+
+def report(scores: list[dict], meta: dict) -> str:
+    lines = [f"# harness2 run — {meta['tier']} ({meta['days']}d, seed {meta['seed']}, "
+             f"AI profile {meta['profile']}, actor {meta['actor']})", "",
+             f"Server: `{meta['server']}` (ASGI in-process, cold start, fallible stand-ins). "
+             f"Wall: {meta['wall_seconds']}s total.", ""]
+    lines.append("## Gates (DESIGN §7)")
+    lines.append("| Gate | " + " | ".join(s["persona"] for s in scores) + " |")
+    lines.append("|---|" + "---|" * len(scores))
+    for row in score_mod.gate_table(scores):
+        cells = " | ".join("UNMEASURED" if row["results"][s["persona"]] is None
+                           else "PASS" if row["results"][s["persona"]] else "**FAIL**"
+                           for s in scores)
+        lines.append(f"| {row['gate']} | {cells} |")
+    for s in scores:
+        inf, ob, br = s["inference"], s["obligations"], s["brief"]
+        lines += ["", f"## {s['persona']}",
+                  f"- Inference F1: role {inf['role']['f1']}, project {inf['project']['f1']}, "
+                  f"people {inf['people']['f1']}, routine {inf['routine']['f1']}, "
+                  f"place {inf['place']['f1']}; proposed total {inf['proposed_total']} "
+                  f"(precision {inf['proposed_precision']}), wrong merges "
+                  f"{len(inf['wrong_merges'])}, decoy asserted {inf['decoy_asserted']}",
+                  f"- Obligations: P {ob['precision']} R {ob['recall']} "
+                  f"({ob['tp']}/{ob['total_announced']}), misdated {ob['misdated']}, "
+                  f"duplicates {ob['duplicates']}, hallucinated/stranger "
+                  f"{len(ob['hallucinated_or_stranger'])} {ob['hallucinated_or_stranger'][:3]}",
+                  f"- Silent failures: {s['silent_failures']['total']} "
+                  f"(S1 {s['silent_failures']['s1']}, S2 {s['silent_failures']['s2']}) "
+                  f"by type {s['silent_failures']['by_type']}",
+                  f"- Brief: due recall {br['due_today_tomorrow_recall']} "
+                  f"(n={br['due_denominator']}), tokens median {br['tokens_median']} "
+                  f"max {br['tokens_max']}, stale completed mentions "
+                  f"{br['stale_completed_mentions']}, canary in brief {br['canary_in_brief']}",
+                  f"- Admin: median {s['admin']['minutes_per_day_median']} min/day, "
+                  f"p90 {s['admin']['minutes_per_day_p90']}, inbox total "
+                  f"{s['admin']['inbox_items_total']}, pending final "
+                  f"{s['admin']['inbox_pending_final']}",
+                  f"- Push: {s['push']['total']} total ({s['push']['per_day']}/day), "
+                  f"precision {s['push']['precision']}, night {s['push']['night_pushes']}, "
+                  f"S1 recall {s['push']['s1_recall']} (n={s['push']['s1_denominator']})",
+                  f"- Lemons: change day {s['lemons']['change_day']}, asserted-before "
+                  f"{s['lemons'].get('asserted_before_change')}, last brief assertion "
+                  f"day {s['lemons']['last_brief_assertion_day']}, half-life "
+                  f"{s['lemons']['half_life_days']}d measured={s['lemons'].get('measured')} "
+                  f"censored={s['lemons']['censored']}, "
+                  f"lemons mentions after mute {s['lemons']['lemons_mentions_after_mute']}",
+                  f"- Structures: by_state {inf.get('structures_by_state')} by_kind {inf.get('structures_by_kind')} ratified_unmatched {inf.get('ratified_unmatched')}",
+                  f"- Recall: {s['recall']['correct']}/{s['recall']['probes']} correct, "
+                  f"unanswerable hallucinations {s['recall']['unanswerable_hallucinations']}",
+                  f"- Stand-in realized errors: {s['standin_realized']}",
+                  f"- Faults: {[f['fault'] for f in s['faults']]}; ingest {s['ingest']}",
+                  f"- Errors: {len(s['errors'])} {s['errors'][:3]}",
+                  f"- Snapshots (entities/commitments): {s['snapshots']}"]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("tier", choices=["smoke", "standard", "persona"])
+    ap.add_argument("--persona", default="p1-student")
+    ap.add_argument("--days", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--profile", default="typical", choices=list(standins.PROFILES))
+    ap.add_argument("--actor", default="typical", choices=sorted(ACTOR_STYLES))
+    ap.add_argument("--faults", default=None,
+                    help="csv fault names overriding the sampled set (e.g. shared_device)")
+    ap.add_argument("--churn", action="store_true",
+                    help="inject 12-month churn waves (harness2.churn)")
+    ap.add_argument("--personas", default=None, help="csv persona ids for standard tier")
+    ap.add_argument("--server", default=str(DEFAULT_SERVER))
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--no-faults", action="store_true")
+    ap.add_argument("--no-ingest", action="store_true",
+                    help="diagnostic: skip ingest batches (cost attribution)")
+    args = ap.parse_args()
+
+    if args.tier == "persona":
+        args.days = args.days or 30
+        args.out = args.out or str(SIM_DIR / "runs" / f"seed{args.seed}-{args.persona}")
+        result = asyncio.run(run_persona(args))
+        print(json.dumps({"persona": result["persona"],
+                          "silent_s1": result["silent_failures"]["s1"],
+                          "obligation_recall": result["obligations"]["recall"],
+                          "wall_seconds": result["wall_seconds"]}))
+        return 0
+
+    days = args.days or (3 if args.tier == "smoke" else 30)
+    personas = ["p1-student"] if args.tier == "smoke" else (args.personas.split(",") if args.personas else list(PERSONAS))
+    out = Path(args.out or (SIM_DIR / "runs" /
+                            f"{args.tier}-seed{args.seed}-{args.profile}-{args.actor}"))
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    # Personas in parallel subprocesses: interpretation cost is quadratic
+    # in accumulated history (profiled cycle 1), so sequential standard
+    # runs blow the design's <30min budget on shared CPU.
+    procs = {}
+    for persona in personas:
+        cmd = [sys.executable, "-m", "harness2.runner", "persona",
+               "--persona", persona, "--days", str(days), "--seed", str(args.seed),
+               "--profile", args.profile, "--actor", args.actor,
+               "--server", args.server, "--out", str(out)]
+        if args.no_faults:
+            cmd.append("--no-faults")
+        if getattr(args, "faults", None):
+            cmd += ["--faults", args.faults]
+        if getattr(args, "churn", False):
+            cmd.append("--churn")
+        print(f"== {persona} ({days}d) ==", flush=True)
+        procs[persona] = subprocess.Popen(cmd, cwd=str(SIM_DIR))
+    scores = []
+    for persona, proc in procs.items():
+        proc.wait()
+        if proc.returncode != 0:
+            (out / f"{persona}-FAILED.txt").write_text(f"exit {proc.returncode}")
+            continue
+        scores.append(json.loads((out / f"{persona}-score.json").read_text()))
+    meta = {"tier": args.tier, "days": days, "seed": args.seed, "profile": args.profile,
+            "actor": args.actor, "server": args.server,
+            "wall_seconds": round(time.perf_counter() - t0, 1)}
+    (out / "REPORT.md").write_text(report(scores, meta))
+    print(f"REPORT: {out / 'REPORT.md'}")
+    return 0 if len(scores) == len(personas) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
