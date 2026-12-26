@@ -28,8 +28,20 @@ class ModelDeployment:
     supports_structured_output: bool = False
     embedding_dimensions: int | None = None
     timeout_seconds: float = 90.0
+    # Cost/latency/privacy awareness (vision s8.2 #4). privacy is a floor
+    # dimension: local > remote_no_train > remote. Prices are shadow anchors
+    # (USD/1M tokens) used for selection and reservation estimates, not a
+    # claim about what the provider charged.
     privacy: str = "remote"
+    price_tier: str = "cheap"
+    input_usd_per_million: float = 0.10
+    output_usd_per_million: float = 0.40
+    latency_class: str = "standard"  # fast | standard | slow
     extra_body: dict[str, Any] | None = None
+
+    def shadow_cost_usd(self, input_tokens: int, output_tokens: int) -> float:
+        return (input_tokens * self.input_usd_per_million
+                + output_tokens * self.output_usd_per_million) / 1_000_000
 
     def as_litellm_provider(self) -> dict[str, Any]:
         return {
@@ -79,6 +91,7 @@ class ModelRouter:
                         else settings.AI_REQUEST_TIMEOUT_SECONDS
                     ),
                     extra_body=self._openrouter_extra_body(role),
+                    price_tier="cheap", latency_class="standard",
                 )
             )
 
@@ -103,6 +116,9 @@ class ModelRouter:
                     supports_structured_output=role
                     in {ModelRole.EXTRACTION, ModelRole.RESOLUTION},
                     timeout_seconds=settings.AI_REQUEST_TIMEOUT_SECONDS,
+                    # Free access: charged $0, shadow-priced at cheap tier so
+                    # selection/caps survive the free tier ending.
+                    price_tier="free", latency_class="fast",
                 )
             )
 
@@ -125,6 +141,7 @@ class ModelRouter:
                             else None
                         ),
                         timeout_seconds=settings.AI_REQUEST_TIMEOUT_SECONDS,
+                        price_tier="free", latency_class="standard",
                     )
                 )
 
@@ -139,10 +156,56 @@ class ModelRouter:
                     supports_structured_output=role
                     in {ModelRole.EXTRACTION, ModelRole.RESOLUTION},
                     timeout_seconds=settings.AI_REQUEST_TIMEOUT_SECONDS,
+                    price_tier="cheap", latency_class="fast",
+                    input_usd_per_million=0.075, output_usd_per_million=0.30,
                 )
             )
 
         return self._deduplicate(deployments)
+
+    _PRIVACY_RANK = {"remote": 0, "remote_no_train": 1, "local": 2}
+    _LATENCY_RANK = {"fast": 0, "standard": 1, "slow": 2}
+
+    def select(
+        self, role: ModelRole, *, privacy_floor: str | None = None,
+        max_latency_class: str | None = None, deadline_seconds: float | None = None,
+        max_attempts: int | None = None,
+    ) -> list[ModelDeployment]:
+        """Cheapest deployments meeting privacy/latency floors (s8.2 #4).
+
+        Sorting is by shadow price, then latency class. ``deadline_seconds``
+        bounds total fallback: deployments whose timeout cannot fit are
+        dropped, and interactive callers pass max_attempts=2 so fallback
+        shares one deadline instead of stacking per-provider timeouts (s4).
+        """
+        candidates = self.require(role)
+        if privacy_floor is not None:
+            floor = self._PRIVACY_RANK.get(privacy_floor, 0)
+            candidates = [d for d in candidates
+                          if self._PRIVACY_RANK.get(d.privacy, 0) >= floor]
+        if max_latency_class is not None:
+            ceiling = self._LATENCY_RANK.get(max_latency_class, 2)
+            candidates = [d for d in candidates
+                          if self._LATENCY_RANK.get(d.latency_class, 1) <= ceiling]
+        if deadline_seconds is not None:
+            candidates = [d for d in candidates if d.timeout_seconds <= deadline_seconds] \
+                or candidates[:1]
+        candidates = sorted(
+            candidates,
+            # Free access is cheapest charged today; shadow price breaks
+            # ties so ordering stays sane if free access ends.
+            key=lambda d: (0 if d.price_tier == "free" else 1,
+                           d.input_usd_per_million + d.output_usd_per_million,
+                           self._LATENCY_RANK.get(d.latency_class, 1)),
+        )
+        if max_attempts is not None:
+            candidates = candidates[:max_attempts]
+        if not candidates:
+            raise ModelConfigurationError(
+                f"No {role.value} deployment meets privacy_floor={privacy_floor!r} "
+                f"max_latency_class={max_latency_class!r}"
+            )
+        return candidates
 
     def require(self, role: ModelRole) -> list[ModelDeployment]:
         deployments = self.deployments_for(role)
@@ -171,6 +234,9 @@ class ModelRouter:
                 "structured_output": [
                     deployment.supports_structured_output for deployment in deployments
                 ],
+                "price_tiers": [d.price_tier for d in deployments],
+                "latency_classes": [d.latency_class for d in deployments],
+                "privacy": [d.privacy for d in deployments],
             }
         return result
 

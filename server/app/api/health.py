@@ -99,6 +99,16 @@ async def intelligence_run(
             "provider": run.provider, "model": run.model, "result": run.output_refs}
 
 
+@router.get("/intelligence/meter")
+async def intelligence_meter(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    """Per-purpose cost meter: charged vs shadow, caps, degradation rung."""
+    from app.services.cost_controls import meter
+
+    return await meter(session, user.id)
+
+
 @router.get("/features")
 async def ui_features(user: User = Depends(get_current_user)) -> dict:
     return {"school": settings.SCHOOL_ENABLED}

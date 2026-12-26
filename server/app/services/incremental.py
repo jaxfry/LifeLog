@@ -989,7 +989,24 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session.add(job)
         await queue_processing_job(session, job, reason_key=f"budget:{job.available_at.isoformat()}")
         return
-    await ensure_ai_budget(session, owner_user_id=scope.owner_user_id)
+    from app.services.ai import DailyBudgetReached
+    from app.services.cost_controls import Purpose
+
+    try:
+        await ensure_ai_budget(session, owner_user_id=scope.owner_user_id,
+                               purpose=Purpose.INTERPRET)
+    except DailyBudgetReached as exc:
+        # Nested cap (purpose/background/monthly-reserve) bound: defer with
+        # coverage pending and no retry consumed, exactly like the monthly
+        # ceiling above. Capture and deterministic surfacing continue.
+        job.status, job.available_at = "pending", _now() + timedelta(hours=6)
+        job.lease_token, job.lease_expires_at = None, None
+        job.attempts = max(0, job.attempts - 1)
+        job.output_refs = {**job.output_refs, "coverage": "deferred",
+                           "reason": f"budget_cap:{exc.cap}"}
+        session.add(job)
+        await queue_processing_job(session, job, reason_key=f"budget:{job.available_at.isoformat()}")
+        return
     if not bundle:
         await complete_job(session, job, output_refs={"coverage": "incomplete" if deferred else "withdrawn",
                                                       "deferred": deferred})

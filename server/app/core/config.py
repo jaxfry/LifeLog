@@ -92,9 +92,36 @@ class Settings(BaseSettings):
     WORKER_JOB_TIMEOUT_SECONDS: int = Field(default=900, ge=60, le=3600)
     # OpenRouter accepts max/high/low/none. High is the provider default for the
     # configured reasoning model; OCR needs speed rather than deep reasoning.
-    OPENROUTER_REASONING_EFFORT: str = "high"
+    # Extraction/phrasing roles default low (cost/latency vision s4); reserve
+    # high for escalation and document runs (DOCUMENT_REASONING_EFFORT).
+    OPENROUTER_REASONING_EFFORT: str = "low"
     VISION_REASONING_EFFORT: str = "low"
+    # Legacy whole-owner daily cap; None disables only this layer. The nested
+    # caps below ship ON (vision s6): a cap that ships off is a dashboard.
     AI_DAILY_BUDGET_USD: float | None = None
+    # Nested cost controls (megaloop vision/cost-latency.md s6). Caps nest and
+    # the tightest binding cap wins. Set any to None/off to disable that layer
+    # by operator ratification; enforcement uses max(charged, shadow) cost.
+    AI_BACKGROUND_DAILY_CAP_USD: float | None = Field(default=0.25, gt=0)
+    AI_PURPOSE_DAILY_CAP_INTERPRET_USD: float | None = Field(default=0.15, gt=0)
+    AI_PURPOSE_DAILY_CAP_EXTRACT_USD: float | None = Field(default=0.15, gt=0)
+    AI_PURPOSE_DAILY_CAP_VISION_USD: float | None = Field(default=0.10, gt=0)
+    AI_PURPOSE_DAILY_CAP_STT_USD: float | None = Field(default=0.10, gt=0)
+    AI_PURPOSE_DAILY_CAP_EMBED_USD: float | None = Field(default=0.05, gt=0)
+    AI_PURPOSE_DAILY_CAP_BRIEF_USD: float | None = Field(default=0.05, gt=0)
+    AI_PURPOSE_DAILY_CAP_SYNTHESIS_USD: float | None = Field(default=0.05, gt=0)
+    AI_PURPOSE_DAILY_CAP_ESCALATE_USD: float | None = Field(default=0.10, gt=0)
+    AI_PURPOSE_DAILY_CAP_RECALL_USD: float | None = Field(default=0.10, gt=0)
+    AI_PURPOSE_DAILY_CAP_VOICE_USD: float | None = Field(default=0.10, gt=0)
+    # Per-run caps for purposes without an existing dedicated setting
+    # (interpretation: INTELLIGENCE_RUN_COST_USD, documents: DOCUMENT_MAX_COST_USD).
+    AI_VISION_RUN_CAP_USD: float = Field(default=0.05, gt=0)
+    AI_SYNTHESIS_RUN_CAP_USD: float = Field(default=0.05, gt=0)
+    # Fraction of the monthly ceiling background work may never touch, so the
+    # moment of need (recall/voice) is never starved by background spend.
+    AI_INTERACTIVE_RESERVE_FRACTION: float = Field(default=0.20, ge=0, lt=1)
+    AI_MAX_INTERPRET_RUNS_PER_DAY: int = Field(default=48, ge=1)
+    AI_RESERVATION_TTL_SECONDS: int = Field(default=900, ge=30, le=86400)
     # Background interpretation is a base capability, independent of Life Areas.
     INCREMENTAL_INTELLIGENCE_ENABLED: bool = True
     # Periodic longitudinal LLM synthesis is opt-in so scheduled jobs never spend
@@ -110,12 +137,20 @@ class Settings(BaseSettings):
     # evidence. "none" disables reasoning; low keeps latency/cost bounded.
     INTELLIGENCE_REASONING_EFFORT: str = "low"
     INTELLIGENCE_RUN_COST_USD: float = Field(default=0.02, gt=0)
-    AI_MONTHLY_WARNING_CAD: float = Field(default=20, gt=0)
-    AI_MONTHLY_OPTIONAL_CEILING_CAD: float | None = Field(default=40, gt=0)
+    AI_MONTHLY_WARNING_CAD: float = Field(default=5, gt=0)
+    AI_MONTHLY_OPTIONAL_CEILING_CAD: float | None = Field(default=10, gt=0)
     # An explicit operator conversion rate, not a claim of a live exchange rate.
     AI_USD_TO_CAD: float = Field(default=1.4, gt=0)
 
-    @field_validator("AI_MONTHLY_OPTIONAL_CEILING_CAD", mode="before")
+    @field_validator(
+        "AI_MONTHLY_OPTIONAL_CEILING_CAD", "AI_BACKGROUND_DAILY_CAP_USD",
+        "AI_PURPOSE_DAILY_CAP_INTERPRET_USD", "AI_PURPOSE_DAILY_CAP_EXTRACT_USD",
+        "AI_PURPOSE_DAILY_CAP_VISION_USD", "AI_PURPOSE_DAILY_CAP_STT_USD",
+        "AI_PURPOSE_DAILY_CAP_EMBED_USD", "AI_PURPOSE_DAILY_CAP_BRIEF_USD",
+        "AI_PURPOSE_DAILY_CAP_SYNTHESIS_USD", "AI_PURPOSE_DAILY_CAP_ESCALATE_USD",
+        "AI_PURPOSE_DAILY_CAP_RECALL_USD", "AI_PURPOSE_DAILY_CAP_VOICE_USD",
+        mode="before",
+    )
     @classmethod
     def parse_optional_ceiling(cls, value: object) -> object:
         if isinstance(value, str) and value.strip().casefold() in {"", "none", "null", "off", "disabled"}:

@@ -1172,7 +1172,10 @@ async def run_interactive_assistant(
                         "Check names and dates. Answer now if sufficient.\n" + json.dumps(evidence, ensure_ascii=False))
 
     try:
-        await ensure_ai_budget(session, owner_user_id=user_id)
+        from app.services.cost_controls import Purpose, Surface
+
+        await ensure_ai_budget(session, owner_user_id=user_id,
+                               purpose=Purpose.RECALL, surface=Surface.INTERACTIVE)
         model, provider, model_name = _configured_model()
     except (ModelConfigurationError, DailyBudgetReached) as exc:
         # Exact deadline list beats search excerpts even when starting
