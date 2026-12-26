@@ -162,14 +162,17 @@ async def test_calendar_exact_deadline_brief_and_morning_reminder(
     notices = [n for n in (await session.execute(
         select(Notification))).scalars() if n.commitment_id == ubc.id]
     pending = [n for n in notices if n.status == "pending"]
-    assert len(pending) == 1, [(n.status, n.scheduled_for) for n in notices]
-    local = pending[0].scheduled_for.replace(tzinfo=UTC).astimezone(
+    # AJ: source deadline gets the day-before lead + due-day main pair.
+    assert {n.kind for n in pending} == {"commitment_lead", "commitment_due"}, [
+        (n.kind, n.status, n.scheduled_for) for n in notices]
+    main = next(n for n in pending if n.kind == "commitment_due")
+    local = main.scheduled_for.replace(tzinfo=UTC).astimezone(
         ZoneInfo(ZONE))
     # Morning of the local due day: Jan 15, before noon local, and no
     # later than the Jan 15 morning brief.
     assert local.date() == date(2027, 1, 15), local
     assert local.hour < 12, local
-    assert pending[0].scheduled_for <= JAN15_MORNING_UTC + timedelta(
+    assert main.scheduled_for <= JAN15_MORNING_UTC + timedelta(
         hours=5), pending[0].scheduled_for
 
     grant = await _grant(session, uid)
@@ -219,7 +222,8 @@ async def test_moved_deadline_accept_cancels_stale_reminder(
     assert len(commitments) == 1
     assert commitments[0].data["due_date"] == "2027-01-13"
     before = list((await session.execute(select(Notification))).scalars())
-    assert len([n for n in before if n.status == "pending"]) == 1, [
+    assert {n.kind for n in before if n.status == "pending"} == {
+        "commitment_lead", "commitment_due"}, [
         (n.kind, n.status, n.scheduled_for, n.idempotency_key) for n in before]
 
     moved = await _obligation_item(
@@ -236,12 +240,14 @@ async def test_moved_deadline_accept_cancels_stale_reminder(
     assert commitments[0].data["due_date"] == "2027-01-15"
     notices = list((await session.execute(select(Notification))).scalars())
     pending = [n for n in notices if n.status == "pending"]
-    assert len(pending) == 1, [
+    # The moved deadline's lead+main pair is pending; the old pair retired.
+    assert {n.kind for n in pending} == {"commitment_lead", "commitment_due"}, [
         (n.kind, n.status, n.scheduled_for, n.idempotency_key) for n in notices]
-    local = pending[0].scheduled_for.replace(tzinfo=UTC).astimezone(
+    main = next(n for n in pending if n.kind == "commitment_due")
+    local = main.scheduled_for.replace(tzinfo=UTC).astimezone(
         ZoneInfo(ZONE))
     assert local.date() == date(2027, 1, 15), local
-    stale = [n for n in notices if n.id != pending[0].id]
+    stale = [n for n in notices if n.id not in {p.id for p in pending}]
     assert stale and all(n.status == "cancelled" for n in stale), [
         (n.kind, n.status, n.scheduled_for, n.idempotency_key) for n in notices]
 
@@ -304,10 +310,11 @@ async def test_restatement_accept_cancels_superseded_reminder_row(
 
     notices = list((await session.execute(select(Notification))).scalars())
     pending = [n for n in notices if n.status == "pending"]
-    assert len(pending) == 1, [
-        (n.status, n.scheduled_for, n.idempotency_key) for n in notices]
-    assert pending[0].scheduled_for.date() == date(2027, 1, 15)
-    stale = [n for n in notices if n.id != pending[0].id]
+    assert {n.kind for n in pending} == {"commitment_lead", "commitment_due"}, [
+        (n.kind, n.status, n.scheduled_for, n.idempotency_key) for n in notices]
+    main = next(n for n in pending if n.kind == "commitment_due")
+    assert main.scheduled_for.date() == date(2027, 1, 15)
+    stale = [n for n in notices if n.id not in {p.id for p in pending}]
     assert stale and all(n.status == "cancelled" for n in stale), [
         (n.status, n.scheduled_for, n.idempotency_key) for n in notices]
 

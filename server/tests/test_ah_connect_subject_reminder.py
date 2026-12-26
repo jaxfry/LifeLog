@@ -210,8 +210,8 @@ async def test_chosen_preset_can_be_handed_back_to_learning(
 
 
 def test_classroom_joined_the_oauth_broker_read_only() -> None:
-    from lifelog_sdk.oauth import provider_for_extension, validate_scopes
     from lifelog_sdk.connectors import ConnectorConfigError
+    from lifelog_sdk.oauth import provider_for_extension, validate_scopes
 
     provider = provider_for_extension("com.lifelog.classroom")
     assert provider.key == "google_classroom"

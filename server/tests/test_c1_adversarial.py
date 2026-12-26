@@ -88,7 +88,8 @@ async def test_scoped_capture_obligation_reaches_owner_inbox(
     notices = list((await session.execute(select(Notification).where(
         Notification.commitment_id == commitments[0].id,
         Notification.status == "pending"))).scalars())
-    assert len(notices) == 1
+    # AJ lead+main pair for a source-announced deadline.
+    assert {n.kind for n in notices} == {"commitment_lead", "commitment_due"}
 
 
 @pytest.mark.asyncio
@@ -286,7 +287,7 @@ async def test_duplicate_accept_merge_into_auto_activated_ensures_reminder(
     notices = list((await session.execute(select(Notification).where(
         Notification.commitment_id == commitments[0].id,
         Notification.status == "pending"))).scalars())
-    assert len(notices) == 1
+    assert {n.kind for n in notices} == {"commitment_lead", "commitment_due"}
 
 
 @pytest.mark.asyncio

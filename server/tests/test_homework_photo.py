@@ -149,7 +149,12 @@ async def test_one_photo_two_deadlines(
         notice for notice in (await async_client.get("/api/v1/notifications")).json()
         if notice["commitment_id"] == task["id"]
     ]
-    assert len(notices) == 1
+    if resumable:
+        assert len(notices) == 1
+    else:
+        # AJ: accepted source deadline gets lead+main pair.
+        assert {n["kind"] for n in notices} == {
+            "commitment_lead", "commitment_due"}, notices
     if resumable:
         assert task["reminder_default"] == "previous_evening"
         local = datetime.fromisoformat(task["reminder_at"]).astimezone(ZoneInfo(zone))
@@ -173,7 +178,7 @@ async def test_one_photo_two_deadlines(
     assert len([
         notice for notice in (await async_client.get("/api/v1/notifications/schedule")).json()
         if notice["commitment_id"] == task["id"]
-    ]) == 1
+    ]) == (1 if resumable else 2)  # AJ lead+main pair under standard
     assert not await starting_evidence(session, owner=mock_user.id, area=None, question=question)
 
 

@@ -89,8 +89,9 @@ async def test_standing_schedule_without_model_timing_and_personal_memory_stays_
     await read_batch(session, obligation(second, "Print concert posters", str(day)))
     assert len((await session.scalars(select(Commitment))).all()) == 2
     # Under the standard default the auto-tracked note obligation gets a
-    # reminder too (cycle-1 lane B: it previously got none, silently).
-    assert len((await session.scalars(select(Notification))).all()) == 2
+    # reminder too (cycle-1 lane B: it previously got none, silently) —
+    # AJ lead+main pair, so 1 (previous-evening) + 2 = 3 rows.
+    assert len((await session.scalars(select(Notification))).all()) == 3
 
 
 async def test_exact_deadline_window_even_with_large_archive(session: AsyncSession, mock_user: User) -> None:
