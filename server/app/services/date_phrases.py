@@ -25,7 +25,13 @@ Year inference for a month/day with no explicit year: the capture year,
 unless that date is more than 120 days before capture, in which case it is
 the next cycle ("Jan 8" photographed Dec 24 is next January; "Dec 18"
 photographed Dec 24 stays six days in the past). An explicit year is never
-rolled.
+rolled. One silent-wrong shape remains in that rule (BH audit): "Dec 18"
+photographed Jan 4 is 17 days past, yet the capture-year reading lands
+~11 months out. When a no-year date's most recent occurrence is recently
+past (<=60 days) while the committed reading is >300 days out, the result
+is ``ambiguous`` with both candidates and a ``recently_past_year_roll``
+flag — provisional future date, loud flag, never a silent Christmas
+reminder a year away for a stale board line.
 """
 
 import re
@@ -90,6 +96,11 @@ NUMBER_WORDS = {
 }
 # A no-year month/day this far behind capture belongs to the next cycle.
 YEAR_ROLLOVER_DAYS = 120
+# BH Dec-18 guard: most-recent occurrence within this window behind
+# capture while the committed reading is beyond the far threshold means
+# the phrase is as plausibly stale as it is next-cycle: flag, don't pick.
+RECENTLY_PAST_DAYS = 60
+YEAR_ROLL_FAR_DAYS = 300
 
 # Longer spellings first so "janvier"/"mars"/"décembre" win over their
 # abbreviations; the (?![a-z]) guards at use sites reject partial words.
@@ -371,6 +382,34 @@ def _date_range(value: str, anchor: date) -> tuple[date, date] | None:
     return None
 
 
+def _recently_past_roll(
+    day: date, value: str, anchor: datetime, timezone: ZoneInfo,
+    clock: time | None,
+) -> DateResolution | None:
+    """BH silent-wrong guard for no-year dates (see module docstring)."""
+    if re.search(r"\b\d{4}\b|'\d{2}\b", value):
+        return None  # explicit year is never second-guessed
+    if (day - anchor.date()).days <= YEAR_ROLL_FAR_DAYS:
+        return None
+    try:
+        recent = day.replace(year=day.year - 1)
+    except ValueError:  # Feb 29: no occurrence last year to be stale
+        return None
+    behind = (anchor.date() - recent).days
+    if not 1 <= behind <= RECENTLY_PAST_DAYS:
+        return None
+    return _finish(
+        day, anchor=anchor, timezone=timezone, clock=clock,
+        status="ambiguous",
+        flags=("recently_past_year_roll", "needs_review"),
+        candidates=(recent.isoformat(), day.isoformat()),
+        reason=(
+            f"no-year date was {behind} days ago; the far reading may be "
+            "a stale line rolled a year forward"
+        ),
+    )
+
+
 def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution:
     """Resolve an already-normalized phrase. ``anchor`` is tz-aware local."""
     if re.search(r"\b(?:or|either|between|around)\b", value):
@@ -488,6 +527,9 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
                 candidates=tuple(day.isoformat() for day in days),
                 reason="numeric date could be month/day or day/month",
             )
+        rolled = _recently_past_roll(days[0], value, anchor, timezone, clock)
+        if rolled is not None:
+            return rolled
         return _finish(days[0], anchor=anchor, timezone=timezone, clock=clock)
 
     if relative is not None:

@@ -421,7 +421,9 @@ explicit deadline, and ALWAYS include action.deadline_quote verbatim containing
 those exact words. Otherwise leave both null. Copy due_expression exactly as
 written, abbreviations included ("Fri Jan 8", "1/9"); optionally set
 action.due_expression_normalized expanding abbreviations only ("Friday,
-January 8"), never adding a month, day, or year the source did not state. The same rule applies to
+January 8"), never adding a month, day, or year the source did not state. Set action.status
+cancelled/uncertain (uncertain=true, date_candidates, flag_reason) instead of silently picking
+an ambiguous/conflicting/past date, and responsible_party for whose obligation it is. The same rule applies to
 fulfillment_action and fulfillment_quote. Keep uncertainty in information_gap
 with its subject, rather than discarding the obligation.
 Late evidence uses occurrence time, not arrival time. Preserve contradictory history.
