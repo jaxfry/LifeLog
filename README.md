@@ -12,7 +12,8 @@ already knowing what's due, under scoped, revocable grants — the vault
 and the dashboard serve that trust, not the other way round.
 
 - [The experience contract (2026-12-24)](docs/EXPERIENCE_2026-12-24.md) — the thesis, the guarantees, required config, known limits.
-- [Real-device proving run](docs/PROVING_RUN.md) — photograph a board, phone away, verify reminder + brief + source, revoke the grant.
+- [Real-device proving run](docs/PROVING_RUN.md) — <30 min, pass/fail per step: photograph a board, phone away, accept, reminder, brief + source, revoke, export. Boot-check any checkout first with `python3 scripts/proving.py check`.
+- [Merge pack](docs/MERGE_EXPERIENCE_2026-12-24.md) — PR-description summary of this branch vs `prod-refactor`: themes, migrations, test evidence, risks, rollback.
 - [The LifeLog experience](docs/LIFELOG_EXPERIENCE.md) — product direction, examples and limits.
 - [Product model](docs/PRODUCT_MODEL.md) — how one memory serves projects, relationships, school, health, and work without silos.
 - [Connected apps & MCP](docs/LIFELOG_MCP.md) — how scoped, revocable per-app access works under the hood (including MCP for Claude, Cursor, T3 Code, and Solace).
