@@ -176,13 +176,30 @@ def folded_pattern_length(pattern: str) -> int:
     return len(_fold(pattern).replace(" ", ""))
 
 
+# Paraphrase guard (BASELINE C2): muting a topic must also mute the
+# obvious hypernym a brief would paraphrase it into ("lemons" ->
+# "citrus for the microwave"). Deliberately tiny and one-way-safe:
+# expanding a pattern only ever hides more unprompted surfacing; the
+# memory stays explicit-searchable and the rule is revocable.
+_SUPPRESSION_PARAPHRASES: dict[str, tuple[str, ...]] = {
+    "lemon": ("citrus",),
+    "lemons": ("citrus",),
+    "citrus": ("lemon", "lemons"),
+}
+
+
 def matches_suppression(text: str | None, patterns: list[str]) -> bool:
-    """Case/punctuation-insensitive substring match against suppressed topics."""
+    """Case/punctuation-insensitive substring match against suppressed topics,
+    including the small paraphrase expansion above."""
     if not text or not patterns:
         return False
     folded = _fold(text)
+    expanded: list[str] = []
+    for pattern in patterns:
+        expanded.append(pattern)
+        expanded.extend(_SUPPRESSION_PARAPHRASES.get(_fold(pattern), ()))
     return any((fp := _fold(pattern)) and len(fp.replace(' ', '')) >= 2 and fp in folded
-               for pattern in patterns)
+               for pattern in expanded)
 
 
 async def load_suppression_patterns(

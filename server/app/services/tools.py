@@ -1402,13 +1402,16 @@ async def _visible_structures(session, *, user_id, area_id, whole_life=False):
     # H walls: scoped (non-whole-life) reads see ratified, non-sensitive,
     # explicitly-ratified structure only; whole-life owner reads may see
     # proposed hedged, but sensitive categories need consent.
-    from app.services.amendments import sensitive_consent
+    from app.services.amendments import sensitive_category_for, sensitive_consent
 
     consent = await sensitive_consent(session, user_id)
     visible = []
     for structure in structures:
         pattern = structure.pattern or {}
-        category = pattern.get("sensitive_category")
+        # Label fallback (RT-05/06): renamed-into-sensitive structures
+        # carry no pattern flag but are still sensitive-tier.
+        category = pattern.get("sensitive_category") or sensitive_category_for(
+            structure.kind, structure.label)
         if category and not consent.get(str(category)):
             continue
         if not whole_life and (

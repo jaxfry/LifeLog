@@ -236,7 +236,16 @@ async def brief_structure_payload(
         # H walls: sensitive-tier structure never enters brief/grant
         # payloads (even ratified/consented), and a legacy auto-ratified
         # row is unratified structure, never briefed as fact.
-        if pattern.get("sensitive_category") or pattern.get("auto_ratified"):
+        # Label fallback: a structure renamed into a sensitive label
+        # after ratification carries no pattern flag, but is still
+        # sensitive-tier and must never brief/grant (RT-05/06).
+        from app.services.amendments import sensitive_category_for
+
+        if (
+            pattern.get("sensitive_category")
+            or sensitive_category_for(structure.kind, structure.label)
+            or pattern.get("auto_ratified")
+        ):
             continue
         line = _descriptive_line(structure)
         if suppression_patterns:
@@ -264,6 +273,15 @@ async def brief_structure_payload(
         if len(payload) >= limit:
             break
     return payload
+
+
+def _sensitive_without_consent(structure, consent) -> bool:
+    from app.services.amendments import sensitive_category_for
+
+    category = (structure.pattern or {}).get(
+        "sensitive_category") or sensitive_category_for(
+        structure.kind, structure.label)
+    return bool(category and not consent.get(str(category)))
 
 
 # --------------------------------------------------------------------------
@@ -328,10 +346,7 @@ async def life_map(
              or s.existence_confidence >= 0.40)
         # Sensitive gate (H): non-consented categories never render,
         # even on the owner's draft map.
-        and not (
-            (s.pattern or {}).get("sensitive_category")
-            and not consent.get(str(s.pattern["sensitive_category"]))
-        )
+        and not _sensitive_without_consent(s, consent)
     ]
 
     evidence_by_structure: dict[uuid.UUID, list[dict]] = {}
