@@ -156,6 +156,7 @@ async def get_client_brief(
     request: Request,
     moment: str = Query(default="wake", min_length=1, max_length=60),
     area_id: uuid.UUID | None = Query(default=None),
+    timezone: str | None = Query(default=None, max_length=100),
     max_chars: int | None = Query(default=None, ge=400, le=16000),
     # No mode = wake/morning speaks compact, other moments full
     # (default_brief_mode); explicit mode always wins.
@@ -179,7 +180,7 @@ async def get_client_brief(
     brief = await compile_context_brief(
         session, grant, area_id=area_id, moment=moment,
         max_chars=default_brief_max_chars(moment, resolved_mode, max_chars),
-        mode=resolved_mode,
+        mode=resolved_mode, timezone=timezone,
     )
     if brief.get("error"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(brief["error"]))

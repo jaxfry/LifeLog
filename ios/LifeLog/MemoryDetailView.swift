@@ -255,6 +255,12 @@ struct QuestionConnections: View {
                             }
                         }
                     }
+                    if capture == nil, let more = matches?.moreQuestionsCount, more > 0 {
+                        Text("+ \(more) more \(more == 1 ? "question" : "questions") with possible answers")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
                 }.memoryPaper()
             } else if let open = matches?.openQuestion {
                 VStack(alignment: .leading, spacing: 6) {

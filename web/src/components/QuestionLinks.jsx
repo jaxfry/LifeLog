@@ -37,6 +37,7 @@ export default function QuestionLinks({ captureId = null, areaId = null }) {
     },
   });
   const items = query.isError ? [] : query.data?.items || [];
+  const moreQuestionsCount = query.isError ? 0 : query.data?.more_questions_count || 0;
   const first = items[0];
   const previous = query.data?.previous;
   const sourcePath = item => ['calendar', 'event'].includes(item.kind)
@@ -92,6 +93,11 @@ export default function QuestionLinks({ captureId = null, areaId = null }) {
           </div>
         </div>
       </div>)}
+      {!captureId && moreQuestionsCount > 0 && (
+        <p className="mt-3 text-xs text-[#445673]">
+          + {moreQuestionsCount} more {moreQuestionsCount === 1 ? 'question' : 'questions'} with possible answers
+        </p>
+      )}
     </article>}
     {decision.isError && <p role="alert" className="text-sm text-amber-900">{decision.error.response?.status === 404
       ? 'These originals are no longer available together.' : 'Couldn’t save your choice. Try again.'}</p>}

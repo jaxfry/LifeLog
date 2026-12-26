@@ -22,7 +22,7 @@ from app.models.ingest import Event, RawLog
 from app.models.kernel import Entity
 from app.models.planning import PlannerRun
 from app.models.sources import SourceConnection, SourceRecord
-from app.services.context import scoped_target_ids, target_visible
+from app.services.context import disclosure_clause, scoped_target_ids, target_visible
 from app.services.inbox import upsert_review_item
 from app.services.kernel import aggregate_duration, get_current_entity_by_name, get_entity_graph
 from app.services.measurements import aggregate_measurements
@@ -520,6 +520,7 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
+        disclosure_clause(user_id, "commitment", Commitment.id, area_id),
     )
     if area_id is not None:
         scoped = await scoped_target_ids(

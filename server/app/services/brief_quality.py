@@ -125,6 +125,7 @@ _OVERFLOW_LABELS = (
     ("due_tomorrow", "more due tomorrow"),
     ("needs_review", "more needing review"),
     ("unaccepted_due", "more unaccepted due soon"),
+    ("calendar_today", "more scheduled today"),
 )
 
 
@@ -280,14 +281,37 @@ def trim_brief(
     def record(entry: dict[str, Any], bucket: str | None = None) -> None:
         key = bucket or _entry_bucket(entry, today)
         overflow[key] = overflow.get(key, 0) + 1
+        brief["truncated"] = True
         brief["overflow"] = overflow
         line = overflow_line(overflow)
         if line:
             brief["overflow_line"] = line
 
     for section in _TRIM_ORDER:
+        if section == "highlights":
+            # Count lines (overflow, "+N more …", needs-review) are honesty
+            # signals, not prose: trim highlight prose around them.
+            protected = {brief.get("overflow_line")}
+            while _size(brief) > limit and len(brief.get("highlights") or []) > 1:
+                lines = brief["highlights"]
+                idx = next(
+                    (i for i in range(len(lines) - 1, 0, -1)
+                     if lines[i] not in protected
+                     and not str(lines[i]).startswith("+ ")),
+                    None,
+                )
+                if idx is None:
+                    break
+                lines.pop(idx)
+            continue
         while _size(brief) > limit and brief.get(section):
             brief[section].pop()
+    # Today's calendar yields before obligations, but dropped events are
+    # counted in overflow and mark the brief truncated, never silent.
+    while _size(brief) > limit and brief.get("calendar_today"):
+        brief["calendar_today"].pop()
+        record({}, "calendar_today")
+        brief["truncated"] = True
     if _size(brief) > limit and brief.get("activity_recent"):
         brief["activity_recent"] = None
     if _size(brief) > limit:
@@ -351,6 +375,9 @@ def render_compact(
     unaccepted_due_count: int | None = None,
     abstention_count: int = 0,
     adaptive: bool = False,
+    calendar_today: list[dict[str, Any]] | None = None,
+    timezone: str | None = None,
+    truncated: bool = False,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -385,8 +412,11 @@ def render_compact(
         and _entry_bucket(entry, today) in {"overdue", "due_today"}
     )
     effective_max = max_chars
-    if adaptive and max_chars >= 900 and protected_today > 5:
-        effective_max = min(1600, max(max_chars, 900 + 110 * (protected_today - 5)))
+    # Calendar lines are part of the spoken morning; a heavy day (protected
+    # obligations + today's events) raises the adaptive cap the same way.
+    heavy_today = protected_today + len(calendar_today or [])
+    if adaptive and max_chars >= 900 and heavy_today > 5:
+        effective_max = min(1600, max(max_chars, 900 + 110 * (heavy_today - 5)))
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -404,10 +434,21 @@ def render_compact(
                 **({"deadline_timezone": entry["deadline_timezone"]}
                    if entry.get("deadline_timezone")
                    and not entry.get("due_date") else {}),
+                # Urgency tags only when the due date alone cannot tell
+                # the clock (exact-time entries); date-only entries are
+                # bucketed wake-side against the brief timezone.
+                **({"is_overdue": True}
+                   if entry.get("is_overdue") and not entry.get("due_date") else {}),
+                **({"is_due_today": True}
+                   if entry.get("is_due_today") and not entry.get("due_date") else {}),
             }
             for entry in due
         ],
         "pending_inbox_count": pending_inbox_count,
+        **({"truncated": True} if truncated else {}),
+        **({"timezone": timezone} if timezone else {}),
+        **({"calendar_today": [dict(ev) for ev in calendar_today]}
+           if calendar_today else {}),
         **({"abstention_count": abstention_count} if abstention_count else {}),
     }
     # Compact overflow tracks only what a wake brief must not lose:
@@ -415,7 +456,8 @@ def render_compact(
     # the full brief's counts; here they would eat spoken-token budget.
     counts = {
         key: value for key, value in (overflow or {}).items()
-        if key in {"overdue", "due_today", "due_tomorrow", "needs_review"} and value
+        if key in {"overdue", "due_today", "due_tomorrow", "needs_review",
+                   "calendar_today"} and value
     }
     # needs_review detail may already be capped by the caller; the total is
     # the honesty signal and starts as overflow beyond the detail shown.
@@ -487,6 +529,11 @@ def render_compact(
         brief["unaccepted_due"].pop()
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
+    # Calendar detail yields before obligations; dropped events counted.
+    while _size(brief) > limit and brief.get("calendar_today"):
+        brief["calendar_today"].pop()
+        counts["calendar_today"] = counts.get("calendar_today", 0) + 1
+        sync_overflow()
     while _size(brief) > limit and brief["open_commitments"]:
         if brief["open_commitments"][-1].get("protected"):
             break
@@ -516,6 +563,12 @@ def render_compact(
             brief.pop("needs_review_count", None)
         if _size(brief) > limit and pending_inbox_count >= unreadable_captures:
             brief.pop("unreadable_captures", None)
+    if _size(brief) > limit:
+        # The zone name yields before any protected title shortens.
+        brief.pop("timezone", None)
+    if _size(brief) > limit:
+        # So does the truncated flag: overflow counts carry the signal.
+        brief.pop("truncated", None)
     # Last resort at tiny budgets: shorten titles rather than drop a
     # protected obligation or the last missed reminder.
     titled = lambda: (  # noqa: E731
@@ -553,4 +606,11 @@ def render_compact(
     for entry in brief["open_commitments"]:
         entry.pop("protected", None)
         entry.pop("deadline_timezone", None)
+    if counts and not brief.get("truncated"):
+        # Origin-shape honesty flag, present only when true (absence =
+        # nothing counted away). It yields to protected lines at tiny
+        # budgets: overflow/overflow_line already carry the signal.
+        brief["truncated"] = True
+        if _size(brief) + _budget_reserve(effective_max) > effective_max:
+            brief.pop("truncated", None)
     return _with_budget(brief, effective_max)
