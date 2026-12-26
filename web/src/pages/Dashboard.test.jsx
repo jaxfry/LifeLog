@@ -10,6 +10,7 @@ import {
   personalAPI,
   summariesAPI,
   timelineAPI,
+  lifemapAPI,
 } from '../services/api';
 
 vi.mock('../services/api', () => ({
@@ -26,6 +27,7 @@ vi.mock('../services/api', () => ({
   timelineAPI: { getTimeline: vi.fn() },
   summariesAPI: { getSummaryByDate: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
+  lifemapAPI: { get: vi.fn(), decide: vi.fn() },
 }));
 
 afterEach(cleanup);
@@ -40,6 +42,7 @@ beforeEach(() => {
   historyAPI.time.mockResolvedValue({ total_seconds: 0, observation_count: 0, groups: [] });
   timelineAPI.getTimeline.mockResolvedValue([]);
   summariesAPI.getSummaryByDate.mockResolvedValue(null);
+  lifemapAPI.get.mockResolvedValue({ proposals: [] });
 });
 
 function mountDashboard() {
@@ -56,11 +59,11 @@ function mountDashboard() {
 }
 
 describe('Today completeness (Real Calm, Never Hide Responsibilities)', () => {
-  it('shows all 5 overdue and due-today tasks, explicit upcoming overflow, calendar today, Inbox count, question cue, and return point overflow', async () => {
+  it('shows all 5 due tasks, explicit upcoming overflow, calendar today, consequence-only Inbox surfacing with no count, question cue, and return point overflow', async () => {
     personalAPI.workload.mockResolvedValue({
       next_action: null,
       pending_decisions: 3,
-      decisions: [{ id: 'rev-1', title: 'Confirm deadline change', summary: 'Moved to Friday.' }],
+      decisions: [{ id: 'rev-1', kind: 'missed_reminder', title: 'Reminder never reached your phone', summary: 'Moved to Friday.' }, { id: 'rev-2', kind: 'classification', title: 'Generic decision stays quiet' }],
       calendar_today: [
         {
           id: 'cal-1',
@@ -136,8 +139,10 @@ describe('Today completeness (Real Calm, Never Hide Responsibilities)', () => {
     expect(screen.getByText('Winter break begins')).toBeTruthy();
     expect(screen.getByText('All day')).toBeTruthy();
 
-    // Inbox card shows waiting count clearly
-    expect(screen.getByText('Needs your input · 3 waiting')).toBeTruthy();
+    // Consequence surfaces; generic decisions and every count stay off Today
+    expect(screen.getByText('Missed reminder')).toBeTruthy();
+    expect(screen.queryByText(/3 waiting|decisions waiting|Inbox clear/)).toBeNull();
+    expect(screen.queryByText('Generic decision stays quiet')).toBeNull();
 
     // Multi-question awareness cue is shown
     expect(screen.getByText('+ 2 more questions with possible answers')).toBeTruthy();

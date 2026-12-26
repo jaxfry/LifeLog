@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { inboxAPI, personalAPI } from '../services/api';
+import { personalAPI } from '../services/api';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { 
   LayoutDashboard,
@@ -67,45 +67,46 @@ const Layout = ({ children }) => {
     navigate('/login');
   };
 
-  const activeFocus = useQuery({ queryKey: ['active-focus'], queryFn: personalAPI.activeFocus, refetchInterval: 10000 });
   const features = useQuery({ queryKey: ['features'], queryFn: personalAPI.features });
-  const pendingInbox = useQuery({
-    queryKey: ['inbox', 'badge'],
-    queryFn: async () => (inboxAPI?.list ? (await inboxAPI.list('pending')) || [] : []),
-    refetchInterval: 30000,
-    retry: false,
+  // Developer surfaces are behind a flag that is off by default
+  // (REAUDIT-c3 items 18/30); routes still work by deep link.
+  const [developer, setDeveloper] = useState(() => {
+    try { return window.localStorage.getItem('lifelog:developer') === '1'; } catch { return false; }
   });
-  const inboxCount = Array.isArray(pendingInbox.data) ? pendingInbox.data.length : 0;
+  const toggleDeveloper = (on) => {
+    setDeveloper(on);
+    try { window.localStorage.setItem('lifelog:developer', on ? '1' : '0'); } catch { /* flag just won't persist */ }
+  };
 
+  // Collapsed nav: four primary doors. Everything else lives under one
+  // closed "More" disclosure; the Inbox carries no count (item 8).
   const navItems = [
     { name: 'Today', path: '/', icon: LayoutDashboard },
+    { name: 'Capture', path: '/captures', icon: Camera },
+    { name: 'Ask LifeLog', path: '/ai-insights', icon: Sparkles },
+    { name: 'Things to do', path: '/work', icon: Calendar },
+  ];
+  const moreItems = [
     { name: 'Memories', path: '/memory', icon: Network },
     { name: 'Your life map', path: '/life-map', icon: Heart },
     { name: 'Timeline', path: '/timeline', icon: Clock },
-    { name: 'Ask LifeLog', path: '/ai-insights', icon: Sparkles },
-    { name: 'Capture', path: '/captures', icon: Camera },
-  ];
-  const planningItems = [
-    { name: 'Things to do', path: '/work', icon: Calendar },
-    { name: 'Inbox', path: '/inbox', icon: Inbox, badge: inboxCount },
+    { name: 'Inbox', path: '/inbox', icon: Inbox },
     ...(features.data?.school ? [{ name: 'School', path: '/school', icon: GraduationCap }] : []),
-  ];
-  const moreItems = [
-    { name: 'Connected Apps', path: '/settings?tab=clients', icon: Plug },
-    { name: 'Your Data', path: '/settings?tab=ownership', icon: Download },
     { name: 'Search your life', path: '/search', icon: Search },
     { name: 'Life Areas', path: '/life-areas', icon: Layers3 },
+    { name: 'Connected Apps', path: '/settings?tab=clients', icon: Plug },
+    { name: 'Your Data', path: '/settings?tab=ownership', icon: Download },
     { name: 'Sources', path: '/sources', icon: Plug },
     { name: 'Files', path: '/files', icon: FileText },
     { name: 'Devices', path: '/devices', icon: Monitor },
     { name: 'Settings', path: '/settings', icon: Settings },
   ];
-  const developerItems = [
+  const developerItems = developer ? [
     { name: 'Extensions', path: '/extensions', icon: Package },
     { name: 'Data Explorer', path: '/data-explorer', icon: Database },
     { name: 'Daily Summaries', path: '/summaries', icon: Calendar },
     { name: 'Analytics', path: '/analytics', icon: BarChart3 },
-  ];
+  ] : [];
   const active = (item) => {
     const [base, query] = item.path.split('?');
     if (base === '/') return location.pathname === '/';
@@ -128,11 +129,6 @@ const Layout = ({ children }) => {
       className={`flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${active(item) ? 'bg-teal-50 text-teal-900 font-semibold' : 'text-stone-500 hover:bg-stone-100 hover:text-stone-900'}`}>
       <Icon size={20} />
       <span className="font-medium flex-1">{item.name}</span>
-      {item.badge > 0 && (
-        <span className="rounded-full bg-amber-100 text-amber-900 text-xs font-semibold px-2 py-0.5">
-          {item.badge}
-        </span>
-      )}
     </Link>;
   };
 
@@ -161,14 +157,14 @@ const Layout = ({ children }) => {
           {/* Navigation */}
           <nav aria-label="Main navigation" className="flex-1 overflow-y-auto p-4 space-y-1">
             {navItems.map(navLink)}
-            <div className="pt-3 mt-3 border-t border-stone-200">{planningItems.map(navLink)}</div>
-            <details open={[...moreItems, ...developerItems].some(active) || undefined} className="pt-3 mt-3 border-t border-gray-100">
-              <summary className="cursor-pointer px-4 py-2 text-sm font-semibold text-gray-500">Explore &amp; manage</summary>
+            <details open={[...moreItems, ...developerItems].some(active) || undefined} className="pt-3 mt-3 border-t border-stone-200">
+              <summary className="cursor-pointer px-4 py-2 text-sm font-semibold text-gray-500">More</summary>
               {moreItems.map(navLink)}
-              <details open={developerItems.some(active) || undefined} className="mt-2 pt-2 border-t border-stone-100">
-                <summary className="cursor-pointer px-4 py-2 text-xs font-medium text-stone-400 hover:text-stone-600">More tools</summary>
-                {developerItems.map(navLink)}
-              </details>
+              {developerItems.map(navLink)}
+              <label className="flex items-center gap-2 px-4 py-3 text-xs text-stone-400 cursor-pointer">
+                <input type="checkbox" checked={developer} onChange={event => toggleDeveloper(event.target.checked)} />
+                Developer tools
+              </label>
             </details>
           </nav>
 
@@ -200,7 +196,7 @@ const Layout = ({ children }) => {
             </button>
             
             <div className="text-sm text-gray-500">
-              {activeFocus.data?.commitment_id ? <Link className="text-teal-800 font-semibold" to={`/work/${activeFocus.data.commitment_id}`}>Continue focus session →</Link> : [...navItems, ...planningItems, ...moreItems, ...developerItems].find(active)?.name || 'LifeLog'}
+              {[...navItems, ...moreItems, ...developerItems].find(active)?.name || 'LifeLog'}
             </div>
           </div>
         </header>

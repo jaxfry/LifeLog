@@ -9,7 +9,6 @@ import { formatDate } from '../utils/dateUtils';
 export default function WorkDetail() {
   const { id } = useParams();
   const client = useQueryClient();
-  const [minutes, setMinutes] = useState(15);
   const [newStep, setNewStep] = useState('');
   const [localFocus, setFocus] = useState(null);
   const active = useQuery({ queryKey: ['active-focus'], queryFn: personalAPI.activeFocus, refetchInterval: 10000 });
@@ -20,10 +19,10 @@ export default function WorkDetail() {
   const invalidate = () => ['commitment', 'capture-understanding', 'inbox', 'breakdown', 'current-work', 'school-workload', 'school-work', 'school-today'].forEach((key) => client.invalidateQueries({ queryKey: [key] }));
   const change = useMutation({
     mutationFn: async ({ state }) => state === 'worked'
-      ? personalAPI.progress(id, { amount: minutes, unit: 'minutes', note: `Worked for ${minutes} minutes` })
+      ? personalAPI.progress(id, { note: 'Worked on it' })
       : personalAPI.outcome(id, state), onSuccess: invalidate,
   });
-  const start = useMutation({ mutationFn: () => personalAPI.startFocus({ commitment_id: id, planned_minutes: minutes }), onSuccess: (value) => { setFocus(value); client.setQueryData(['active-focus'], value); } });
+  const start = useMutation({ mutationFn: () => personalAPI.startFocus({ commitment_id: id, planned_minutes: 15 }), onSuccess: (value) => { setFocus(value); client.setQueryData(['active-focus'], value); } });
   const finish = useMutation({ mutationFn: () => personalAPI.finishFocus(focus.id, { status: 'completed' }), onSuccess: () => { setFocus(null); client.setQueryData(['active-focus'], null); invalidate(); } });
   const reminder = useMutation({
     mutationFn: (payload) => personalAPI.setReminder(id, { ...payload, deadline_timezone: detail.data?.data?.deadline_timezone || Intl.DateTimeFormat().resolvedOptions().timeZone }),
@@ -105,8 +104,7 @@ export default function WorkDetail() {
       )}
     </section>
     {record.description && <details className="rounded-2xl border border-stone-200 bg-white p-5"><summary className="cursor-pointer font-medium text-stone-800">Notes &amp; details</summary><p className="whitespace-pre-wrap mt-3 text-sm text-stone-700">{record.description}</p></details>}
-    {current && <p className="text-sm text-stone-600">Time logged so far: {current.confirmed_minutes || 0} minutes.</p>}
-    {active.data?.commitment_id && active.data.commitment_id !== id && <Link className="text-teal-800 underline" to={`/work/${active.data.commitment_id}`}>A focus session is already running. Open it to continue or finish.</Link>}
-    <section className="rounded-2xl border border-stone-200 bg-white p-5"><div className={closed && !focus ? "hidden" : "flex flex-wrap items-end gap-3"}><label className="text-sm font-medium text-stone-700">Minutes<input className="input-field mt-1 w-28" type="number" min="1" max="240" value={minutes} onChange={(event) => setMinutes(Number(event.target.value))} /></label>{focus ? <button className="btn-primary" disabled={finish.isPending} onClick={() => finish.mutate()}>Finish focus block</button> : <button className="btn-primary" disabled={start.isPending || record.status === 'completed'} onClick={() => start.mutate()}>Start work</button>}<button className="btn-secondary" disabled={change.isPending} onClick={() => change.mutate({ state: 'worked' })}>Record progress</button><button className="btn-secondary" disabled={change.isPending} onClick={() => change.mutate({ state: 'finished' })}>I finished the work</button>{delivery && <button className="btn-primary" disabled={change.isPending} onClick={() => change.mutate({ state: delivery[0] })}>{delivery[1]}</button>}</div>{record.data?.fulfillment_pending && <p className="text-amber-800 text-sm mt-3">Preparation is finished. Delivery or submission is still outstanding.</p>}{delivered && <p className="text-sm text-stone-600 mt-3">Outcome: {delivered.state}. {delivered.verified ? 'Verified by a source receipt.' : 'Reported by you; not independently verified.'}</p>}{(change.error || start.error || finish.error) && <p role="alert" className="text-rose-700 text-sm mt-3">Could not save that change. Please try again.</p>}{focus && <p role="status" className="text-teal-800 text-sm mt-3">Focus session started. Finish the block to record its elapsed time.</p>}</section>
+    {active.data?.commitment_id && active.data.commitment_id !== id && <Link className="text-teal-800 underline" to={`/work/${active.data.commitment_id}`}>You're already working on something else. Open it to continue or finish.</Link>}
+    <section className="rounded-2xl border border-stone-200 bg-white p-5"><div className={closed && !focus ? "hidden" : "flex flex-wrap items-end gap-3"}>{focus ? <button className="btn-primary" disabled={finish.isPending} onClick={() => finish.mutate()}>Finish for now</button> : <button className="btn-primary" disabled={start.isPending || record.status === 'completed'} onClick={() => start.mutate()}>Start work</button>}<button className="btn-secondary" disabled={change.isPending} onClick={() => change.mutate({ state: 'worked' })}>I worked on it</button><button className="btn-secondary" disabled={change.isPending} onClick={() => change.mutate({ state: 'finished' })}>I finished the work</button>{delivery && <button className="btn-primary" disabled={change.isPending} onClick={() => change.mutate({ state: delivery[0] })}>{delivery[1]}</button>}</div>{record.data?.fulfillment_pending && <p className="text-amber-800 text-sm mt-3">Preparation is finished. Delivery or submission is still outstanding.</p>}{delivered && <p className="text-sm text-stone-600 mt-3">Outcome: {delivered.state}. {delivered.verified ? 'Verified by a source receipt.' : 'Reported by you; not independently verified.'}</p>}{(change.error || start.error || finish.error) && <p role="alert" className="text-rose-700 text-sm mt-3">Could not save that change. Please try again.</p>}{focus && <p role="status" className="text-teal-800 text-sm mt-3">Working on it. Finish whenever — LifeLog remembers that you did.</p>}</section>
   </div>;
 }
