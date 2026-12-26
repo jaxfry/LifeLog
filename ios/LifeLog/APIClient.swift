@@ -675,7 +675,21 @@ struct LifeLogAPI: Sendable {
     }
 
     func deviceSchedule() async throws -> [LifeLogNotification] {
-        try await read("/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)")
+        // The schedule is paged (48/page, unacked future first); walk every
+        // page so a backlog can never hide later alerts, and so the
+        // retained set used to prune stale local requests is complete.
+        let pageSize = 48
+        var all: [LifeLogNotification] = []
+        var offset = 0
+        while offset < pageSize * 100 {
+            let page: [LifeLogNotification] = try await read(
+                "/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)"
+                + "&client_kind=phone&limit=\(pageSize)&offset=\(offset)")
+            all += page
+            if page.count < pageSize { break }
+            offset += page.count
+        }
+        return all
     }
 
     func pendingNotifications() async throws -> [LifeLogNotification] {
@@ -692,7 +706,7 @@ struct LifeLogAPI: Sendable {
             method: "POST"
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID])
+        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID, "client_kind": "phone"])
         _ = try await perform(request)
     }
 
@@ -703,7 +717,7 @@ struct LifeLogAPI: Sendable {
             method: "POST"
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID])
+        request.httpBody = try encoder.encode(["client_id": Self.notificationClientID, "client_kind": "phone"])
         _ = try await perform(request)
     }
 

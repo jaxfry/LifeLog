@@ -276,8 +276,28 @@ async def apply_deadline_default(
         return
     profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == record.owner_user_id))
     if not profile:
+        # No profile means no owner reminder choice on record. Record the
+        # no-reminder outcome as a visible decision instead of leaving
+        # auto-tracked work silently unreminded.
+        record.data = {**data, "reminder_decision": {
+            "state": "none", "reason": "no reminder default chosen yet"}}
+        session.add(record)
         return
-    preset = profile.data.get("deadline_reminder")
+    # "standard" is also the reported default when the owner never chose
+    # a preset (GET /commitments/reminder-default). It must stamp the
+    # record like every other preset: without the stamp, auto-tracked
+    # note obligations got no reminder row at all (ensure_due_reminder
+    # treats an unstamped auto-activated record as unconfirmed), while
+    # user-accepted work reminded fine — a silent 15% alert loss.
+    preset = profile.data.get("deadline_reminder") or "standard"
+    if preset == "standard":
+        # Stamp only the preset: standard timing is reminder_time's
+        # existing morning-of default, and inventing a deadline_timezone
+        # here would move reminders for records that never had one.
+        record.data = {**data, "reminder_default": "standard"}
+        record.data.pop("reminder_decision", None)
+        session.add(record)
+        return
     if preset == "instructions" and instruction_id:
         # Matching meaning is a reader proposal. Timing and permission come
         # exclusively from an active, owner-written reminder instruction.
@@ -288,6 +308,8 @@ async def apply_deadline_default(
         )
         rule = next((row for row in instructions if str(row.id) == instruction_id and row.area_id is None), None)
         if not rule or len(rule.content) > 400:
+            _record_no_reminder_decision(session, record, data,
+                                         "no matching reminder instruction")
             return
         request = re.fullmatch(
             r"(?:(?:when(?:ever)?|if) [^,;.!?]+,\s*)?remind me (?:the |one |a )?"
@@ -295,6 +317,8 @@ async def apply_deadline_default(
             " ".join(rule.content.casefold().split()),
         )
         if not request:
+            _record_no_reminder_decision(session, record, data,
+                                         "no matching reminder instruction")
             return
         timing = {"day before": "previous_morning", "evening before": "previous_evening", "morning of": "same_morning"}
         days, hour = REMINDER_PRESETS[timing[request[1]]]
@@ -302,9 +326,22 @@ async def apply_deadline_default(
     elif preset in REMINDER_PRESETS:
         days, hour = REMINDER_PRESETS[preset]
     else:
+        # Includes preset="instructions" with no instruction proposed for
+        # this record: tracked, no reminder, and that is a visible
+        # decision rather than a silent absence.
+        _record_no_reminder_decision(session, record, data,
+                                     "reminders follow your instructions only")
         return
     record.data = {**data, "reminder_default": preset, "reminder_lead_days": days, "reminder_local_hour": hour,
                    "deadline_timezone": data.get("deadline_timezone") or profile.timezone}
+    record.data.pop("reminder_decision", None)
+    session.add(record)
+
+
+def _record_no_reminder_decision(
+    session: AsyncSession, record: Commitment, data: dict, reason: str,
+) -> None:
+    record.data = {**data, "reminder_decision": {"state": "none", "reason": reason}}
     session.add(record)
 
 
@@ -458,6 +495,21 @@ async def ensure_due_reminder(
             item.status = "cancelled"
             record_event(item, "cancelled", reason="superseded")
             session.add(item)
+    if data.get("auto_activated") and not (
+        data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
+    ):
+        # Legacy auto-tracked records created before the standard default
+        # was stamped: under a standard (or unchosen) preset they get the
+        # reminder on the next ensure, not silence forever. Other presets
+        # keep the visible-decision path in apply_deadline_default.
+        legacy_profile = await session.scalar(select(PlanningProfile).where(
+            PlanningProfile.owner_user_id == commitment.owner_user_id))
+        if legacy_profile and (legacy_profile.data or {}).get(
+            "deadline_reminder") in (None, "standard"):
+            commitment.data = {**data, "reminder_default": "standard"}
+            commitment.data.pop("reminder_decision", None)
+            data = commitment.data
+            session.add(commitment)
     if data.get("auto_activated") and not (
         data.get("explicit_reminder_requested") or data.get("user_confirmed") or data.get("reminder_default")
     ):

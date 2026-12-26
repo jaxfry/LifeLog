@@ -154,7 +154,8 @@ async def test_one_photo_two_deadlines(
         assert task["reminder_default"] == "previous_evening"
         local = datetime.fromisoformat(task["reminder_at"]).astimezone(ZoneInfo(zone))
         assert local.date() == day + timedelta(days=1) and local.hour == 19
-        assert (await async_client.post(f"/api/v1/notifications/{notices[0]['id']}/delivered")).status_code == 200
+        assert (await async_client.post(f"/api/v1/notifications/{notices[0]['id']}/delivered",
+            json={"client_id": "ios-test", "client_kind": "phone"})).status_code == 200
         assert len((await async_client.get("/api/v1/notifications/schedule")).json()) == 1
     # Delete reports what happened to sourced work; never bare 204.
     deleted = await async_client.delete(f"/api/v1/captures/{capture_id}")

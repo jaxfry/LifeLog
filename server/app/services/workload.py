@@ -140,6 +140,16 @@ async def current_workload(
                 "reminder_catch_up": bool(reminder_states.get(record.id, {}).get("catch_up")),
                 "reminder_default": data.get("reminder_default"),
                 "reminder_disabled": bool(data.get("reminder_disabled")),
+                # Auto-tracked with a deadline but no reminder row: a
+                # visible decision, never a silent absence.
+                "tracked_without_reminder": bool(
+                    reminder_states.get(record.id, {}).get("state", "none") == "none"
+                    and data.get("auto_activated")
+                    and (record.due_at or data.get("due_date"))
+                    and not data.get("reminder_disabled")
+                    and record.status in {"planned", "in_progress"}
+                ),
+                "reminder_decision": data.get("reminder_decision"),
                 "due_date": data.get("due_date"), "deadline_timezone": data.get("deadline_timezone"),
                 "fulfillment_action": data.get("fulfillment_action"),
                 "date_precision": data.get("date_precision", "specified" if record.due_at else "unknown"),
@@ -159,6 +169,13 @@ async def current_workload(
                 "remaining_effort_known": remaining is not None,
                 "fulfillment_pending": bool(data.get("fulfillment_pending")),
                 "priority_score": 0.0, "priority_reasons": []}
+        if item["tracked_without_reminder"]:
+            decision = data.get("reminder_decision") or {}
+            item["reminder_message"] = (
+                "Tracked automatically, but no reminder is set for it"
+                + (f" ({decision['reason']})." if decision.get("reason") else ".")
+                + " Set a reminder if you want an alert."
+            )
         items.append(item)
         if not blockers:
             eligible.append(item)

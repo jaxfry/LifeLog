@@ -924,57 +924,81 @@ async def compile_context_brief(
     # fire, however confident the server schedule looks. Surface missed ones
     # prominently and say whether upcoming ones are actually on the phone.
     # Scoped exactly like commitments: titles never leak across Life Areas.
+    from sqlalchemy import case as _case
+    from sqlalchemy import or_ as _or
+
+    from app.models.context import ReviewItem as _ReviewItem
     from app.models.files import Notification
     from app.services.reminder_reliability import (
         REMINDER_KINDS,
         client_sync_state,
-        ledger_entry,
-        missed_notifications,
-        reminder_state,
+        state_condition,
     )
 
-    missed_rows = await missed_notifications(session, grant.owner_user_id, now=now, limit=200)
-    upcoming = list((await session.execute(select(Notification).where(
+    # Counts are real: state is decided by SQL predicates and the light
+    # candidate rows are fetched uncapped, then scope/suppression filter
+    # them. (Previously missed was capped at 200 and awaiting at the 50
+    # soonest upcoming, so both counts lied by omission at backlog size.)
+    _state_bucket = _case(
+        (state_condition("missed", now=now), "missed"), else_="awaiting")
+    notice_rows = list((await session.execute(select(
+        Notification.id, Notification.commitment_id, Notification.title,
+        Notification.scheduled_for, _state_bucket.label("bucket"),
+    ).where(
         Notification.owner_user_id == grant.owner_user_id,
-        Notification.status == "pending",
         Notification.kind.in_(REMINDER_KINDS),
-        Notification.scheduled_for > now,
-    ).order_by(col(Notification.scheduled_for).asc()).limit(50))).scalars())
+        _or(state_condition("missed", now=now),
+            state_condition("awaiting_phone_sync", now=now)),
+    ).order_by(col(Notification.scheduled_for).asc(),
+               col(Notification.id).asc()))).all())
     visible_notice_commitments = await visible_targets(
         session, user_id=owner,
-        targets=[("commitment", n.commitment_id) for n in missed_rows + upcoming
-                 if n.commitment_id is not None],
+        targets=[("commitment", row.commitment_id) for row in notice_rows
+                 if row.commitment_id is not None],
         area_ids=areas,
     )
 
-    def _notice_visible(notice: Notification) -> bool:
-        if notice.commitment_id is None:
+    def _notice_visible(row: Any) -> bool:
+        if row.commitment_id is None:
             return areas is None
-        return ("commitment", notice.commitment_id) in visible_notice_commitments
+        return ("commitment", row.commitment_id) in visible_notice_commitments
 
-    missed_reminders: list[dict[str, Any]] = []
-    missed_count = 0
-    for notice in missed_rows:
-        if matches_suppression(notice.title, patterns) or not _notice_visible(notice):
-            continue
-        missed_count += 1
-        if len(missed_reminders) >= 3:
-            continue
-        entry = ledger_entry(notice, now=now)
-        missed_reminders.append({
-            "title": notice.title[:140],
-            "commitment_id": entry["commitment_id"],
-            "scheduled_for": entry["scheduled_for"],
-            "message": f"Missed reminder: {notice.title} was due to remind you at "
-                       f"{notice.scheduled_for.replace(tzinfo=UTC).astimezone(owner_tz).strftime('%Y-%m-%d %H:%M %Z')} "
-                       f"but your phone never synced it.",
-        })
-    awaiting_sync = sum(
-        1 for notice in upcoming
-        if not matches_suppression(notice.title, patterns)
-        and reminder_state(notice, now=now) == "awaiting_phone_sync"
-        and _notice_visible(notice)
-    )
+    visible_rows = [
+        row for row in notice_rows
+        if not matches_suppression(row.title, patterns) and _notice_visible(row)
+    ]
+    missed_visible = [row for row in visible_rows if row.bucket == "missed"]
+    missed_count = len(missed_visible)
+    awaiting_sync = sum(1 for row in visible_rows if row.bucket == "awaiting")
+    missed_reminders = [{
+        "title": row.title[:140],
+        "commitment_id": str(row.commitment_id) if row.commitment_id else None,
+        "scheduled_for": row.scheduled_for.isoformat(),
+        "message": f"Missed reminder: {row.title} was due to remind you at "
+                   f"{row.scheduled_for.replace(tzinfo=UTC).astimezone(owner_tz).strftime('%Y-%m-%d %H:%M %Z')} "
+                   f"but your phone never synced it.",
+    } for row in missed_visible[:3]]
+    # Pending must include missed catch-ups the sweep has not created yet:
+    # the brief does not sweep, so count the unswept directly (anti-join
+    # in SQL). Already-surfaced items are in the pending count above;
+    # decided ones are not pending decisions anymore.
+    if missed_visible:
+        from app.models.files import Commitment as _Commitment
+
+        surfaced_ids = set((await session.execute(select(_ReviewItem.source_id).where(
+            _ReviewItem.user_id == owner,
+            _ReviewItem.source_type == "missed_reminder",
+            col(_ReviewItem.source_id).in_([row.id for row in missed_visible]),
+        ))).scalars())
+        closed_ids = set((await session.execute(select(_Commitment.id).where(
+            col(_Commitment.id).in_(
+                [row.commitment_id for row in missed_visible if row.commitment_id]),
+            _Commitment.status.in_(["completed", "cancelled"]),
+        ))).scalars())
+        pending_inbox_count += sum(
+            1 for row in missed_visible
+            if row.id not in surfaced_ids and row.commitment_id not in closed_ids
+        )
     sync_state = await client_sync_state(session, grant.owner_user_id)
     reminder_sync = {
         # Phone sync/fetch times are whole-device activity metadata; a
@@ -994,6 +1018,8 @@ async def compile_context_brief(
             unreadable_captures=unreadable_captures,
             pending_inbox_count=pending_inbox_count,
             missed_reminders=missed_reminders,
+            missed_count=missed_count,
+            awaiting_phone_sync_count=awaiting_sync,
             needs_review_count=needs_review_total,
             overflow=overflow,
             today=today,
@@ -1064,6 +1090,8 @@ async def compile_context_brief(
            if overflow and overflow_line(overflow) else
            ({"overflow": overflow} if overflow else {})),
         "missed_reminders": missed_reminders,
+        "missed_count": missed_count,
+        "awaiting_phone_sync_count": awaiting_sync,
         "reminder_sync": reminder_sync,
         "pull_tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
     }
@@ -1083,6 +1111,8 @@ async def compile_context_brief(
                 unreadable_captures=unreadable_captures,
                 pending_inbox_count=pending_inbox_count,
                 missed_reminders=missed_reminders,
+                missed_count=missed_count,
+                awaiting_phone_sync_count=awaiting_sync,
                 needs_review_count=needs_review_total,
                 overflow=overflow,
                 today=today,
@@ -1111,6 +1141,8 @@ async def compile_context_brief(
         unreadable_captures=unreadable_captures,
         pending_inbox_count=pending_inbox_count,
         missed_reminders=missed_reminders,
+        missed_count=missed_count,
+        awaiting_phone_sync_count=awaiting_sync,
         needs_review_count=needs_review_total,
         overflow=overflow,
         today=today,

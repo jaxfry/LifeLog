@@ -344,6 +344,8 @@ def render_compact(
     pending_inbox_count: int,
     max_chars: int,
     missed_reminders: list[dict[str, Any]] | None = None,
+    missed_count: int | None = None,
+    awaiting_phone_sync_count: int = 0,
     needs_review_count: int | None = None,
     overflow: dict[str, int] | None = None,
     today: date | None = None,
@@ -387,6 +389,10 @@ def render_compact(
     effective_max = max_chars
     if adaptive and max_chars >= 900 and protected_today > 5:
         effective_max = min(1600, max(max_chars, 900 + 110 * (protected_today - 5)))
+    if adaptive and awaiting_phone_sync_count:
+        # The awaiting-sync line is trust-critical; on the adaptive wake
+        # budget it raises the cap instead of displacing a due-today name.
+        effective_max += 140
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -433,7 +439,10 @@ def render_compact(
                 brief.pop("overflow_line", None)
 
     missed = missed_reminders or []
-    if missed:
+    # missed_count is the real total (SQL count by the caller), never the
+    # length of the capped detail list shown here.
+    missed_total = missed_count if missed_count is not None else len(missed)
+    if missed or missed_total:
         brief["missed_reminders"] = [
             {
                 "title": entry["title"],
@@ -442,7 +451,17 @@ def render_compact(
             }
             for entry in missed
         ]
-        brief["missed_count"] = len(missed)
+        brief["missed_count"] = missed_total
+    if awaiting_phone_sync_count:
+        # The wake surface is where "open your phone" matters — before
+        # the reminder time passes unsynced, not after it is missed.
+        # Count + line are trust-critical and never trimmed below.
+        noun = "reminder" if awaiting_phone_sync_count == 1 else "reminders"
+        brief["awaiting_phone_sync_count"] = awaiting_phone_sync_count
+        brief["awaiting_phone_sync_line"] = (
+            f"{awaiting_phone_sync_count} {noun} not synced to your phone "
+            "— open LifeLog there."
+        )
     if needs_review:
         brief["needs_review"] = [
             {"title": entry["title"], "reason": entry["reason"], "ref": entry["id"]}
