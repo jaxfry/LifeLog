@@ -812,9 +812,15 @@ async def confirm_source_obligation(
         if existing and existing.owner_user_id == owner:
             if correction:
                 return await correct_existing(existing)
-            # Accepting a restatement of already-moved work must still
-            # retire superseded-date reminder rows.
-            await cancel_superseded_reminders(session, existing)
+            # Accepting is user confirmation: an auto-activated commitment
+            # with no reminder must gain its due reminder here, not stay
+            # silently unreminded because the date did not change.
+            existing.data = {**(existing.data or {}), "user_confirmed": True,
+                             "confirmed_via": f"claim:{claim.id}"}
+            session.add(existing)
+            await session.flush()
+            await apply_deadline_default(session, existing)
+            await ensure_due_reminder(session, existing)
             return existing
     try:
         _claim_capture = uuid.UUID(str((claim.data or {}).get("capture_id")))
@@ -946,9 +952,20 @@ async def confirm_source_obligation(
 
         await regenerate_current_plan(session, owner)
     elif not created:
-        # Confident restatement, date unchanged: no reminder is
-        # (re)created here, but superseded-date rows must not survive.
-        await cancel_superseded_reminders(session, record)
+        # Confident restatement, date unchanged. Accepting confirms the
+        # work: if it was auto-activated without a reminder (own-note
+        # path), ensure the due reminder now instead of leaving the
+        # accepted obligation silently unreminded.
+        record.data = {
+            **(record.data or {}), "user_confirmed": True,
+            "capture_ids": sorted(set((record.data or {}).get("capture_ids", []))
+                                   | ({str(claim.data["capture_id"])}
+                                      if claim.data.get("capture_id") else set())),
+        }
+        session.add(record)
+        await session.flush()
+        await apply_deadline_default(session, record)
+        await ensure_due_reminder(session, record)
     return record
 
 
