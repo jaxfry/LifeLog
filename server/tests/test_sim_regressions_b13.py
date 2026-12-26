@@ -172,9 +172,13 @@ async def test_moved_deadline_cancels_stale_reminder_ledger_shows(
     ).order_by(Notification.scheduled_for))).scalars())
     pending = [n for n in notices if n.status == "pending"]
     cancelled = [n for n in notices if n.status == "cancelled"]
-    assert len(pending) == 1, [(n.status, n.scheduled_for) for n in notices]
-    assert len(cancelled) == 1
-    assert cancelled[0].scheduled_for < pending[0].scheduled_for
+    # AJ lead+main pair: exactly one active pair survives the move.
+    assert sorted(n.kind for n in pending) == [
+        "commitment_due", "commitment_lead"], [
+        (n.status, n.scheduled_for) for n in notices]
+    assert len(cancelled) == 2
+    assert max(n.scheduled_for for n in cancelled) < max(
+        n.scheduled_for for n in pending)
     events = cancelled[0].payload["delivery"]["events"]
     assert any(e["event"] == "cancelled" for e in events)
 

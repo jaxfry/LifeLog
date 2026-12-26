@@ -358,5 +358,8 @@ async def test_board_rephoto_moved_date_updates_school_commitment(
     assert commitments[0].data["due_date"] == new_due.isoformat()
     notices = list((await session.execute(select(Notification))).scalars())
     pending = [n for n in notices if n.status == "pending"]
-    assert len(pending) == 1, [(n.status, n.scheduled_for) for n in notices]
+    # AJ lead+main pair: one active pair, stale pair superseded.
+    assert sorted(n.kind for n in pending) == [
+        "commitment_due", "commitment_lead"], [
+        (n.status, n.scheduled_for) for n in notices]
     assert any(n.status == "cancelled" for n in notices), "stale reminder superseded"

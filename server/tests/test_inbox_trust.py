@@ -173,8 +173,9 @@ async def test_accept_with_due_date_correction_applies_and_audits(
 
     # Reminder follows the corrected date, not the extracted one.
     notices = (await async_client.get("/api/v1/notifications/schedule")).json()
-    assert len(notices) == 1
-    scheduled_local = datetime.fromisoformat(notices[0]["scheduled_for"]).astimezone(ZoneInfo(ZONE))
+    # AJ lead+main pair for source obligations; main is last.
+    assert [n["kind"] for n in notices] == ["commitment_lead", "commitment_due"]
+    scheduled_local = datetime.fromisoformat(notices[-1]["scheduled_for"]).astimezone(ZoneInfo(ZONE))
     assert scheduled_local.date() <= corrected
     assert scheduled_local.date() != extracted or corrected == extracted
 
@@ -200,7 +201,7 @@ async def test_accept_correction_can_supply_date_for_unresolved_item(
     assert commitment.data["date_status"] == "resolved"
     assert commitment.data["date_flags"] == [] and commitment.data["date_needs_review"] is False
     notices = (await async_client.get("/api/v1/notifications/schedule")).json()
-    assert len(notices) == 1
+    assert [n["kind"] for n in notices] == ["commitment_lead", "commitment_due"]
 
 
 @pytest.mark.asyncio
@@ -396,6 +397,7 @@ async def test_correction_applies_to_existing_matched_commitment(
     assert existing.data["user_correction"]["original"]["due_date"] == extracted.isoformat()
     assert existing.data["due_history"][-1]["due_date"] == extracted.isoformat()
     notices = (await async_client.get("/api/v1/notifications/schedule")).json()
+    # Existing matched work was not source-activated: single alert.
     assert len(notices) == 1 and notices[0]["commitment_id"] == str(existing.id)
 
 
