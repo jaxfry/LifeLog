@@ -55,6 +55,16 @@ def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for item in value.values() for s in _strings(item)]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return []
+
+
 async def _count(session: AsyncSession, stmt: Any) -> int:
     return len(list((await session.execute(stmt)).scalars()))
 
@@ -136,6 +146,33 @@ async def disconnect_and_erase_source(
             session, capture=capture, owner_user_id=owner_user_id)
         stored_paths.extend(paths)
         counts["captures_deleted"] += 1
+
+    # Derived copies quoting this source's content (chat answers,
+    # summaries, notifications...) must not outlive the erase. Capture
+    # erase scrubbed capture text; event/raw-only sources (email,
+    # calendar) had no such pass -- close that here with needles from
+    # the erased events/raw payloads themselves.
+    from app.services.conversation_scrub import (
+        distinctive_needles,
+        scrub_derived_copies,
+    )
+
+    needle_texts: list[str] = []
+    for event in events:
+        needle_texts.extend(_strings(event.data or {}))
+    for raw in raw_logs:
+        needle_texts.extend(_strings(raw.payload or {}))
+    needles = distinctive_needles(needle_texts) | {
+        str(value) for value in (event_ids | raw_ids | record_ids)
+    }
+    scrub_counts = await scrub_derived_copies(
+        session, owner_user_id, needles=needles,
+        invalidate_claims=False)
+    counts.update({f"scrub_{k}": v for k, v in scrub_counts.items() if v})
+    from app.services.cache import invalidate_cache
+
+    await invalidate_cache()
+
 
     keep_drop_items = 0
     for commitment in sole_commitments:
@@ -410,6 +447,15 @@ async def disconnect_and_erase_source(
             "provider-side; stored secrets here are deleted"),
         "backups_note": (
             "Exports/backups already taken are not changed by this erase"),
+        "residue_disclosure": [
+            "provider_side_copies: content already sent to an "
+            "LLM/embedding provider, and the upstream source itself, "
+            "are governed by those providers' retention",
+            "paraphrases_without_lineage: a paraphrase with no lineage "
+            "edge and no distinctive token cannot be proven absent",
+            "content_hashes_retained: tombstone hashes are kept so "
+            "erased records cannot silently resurrect on re-poll",
+        ],
         "erased_at": _utcnow().isoformat(),
     }
     await record_audit(
