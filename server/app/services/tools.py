@@ -212,6 +212,22 @@ class GroundedPracticeArgs(BaseModel):
     question_count: int = Field(default=5, ge=1, le=20)
 
 
+class ListStructuresArgs(BaseModel):
+    state: str | None = Field(default=None, max_length=50)
+    kind: str | None = Field(default=None, max_length=100)
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class StructureTimeArgs(BaseModel):
+    # Resolve by id, exact-ish label, or kind (job_hours defaults kind to
+    # employment). Ambiguity is returned, never guessed.
+    structure_id: uuid.UUID | None = None
+    label: str | None = Field(default=None, max_length=500)
+    kind: str | None = Field(default=None, max_length=100)
+    occurred_from: datetime
+    occurred_until: datetime
+
+
 TOOL_ARGS: dict[str, type[BaseModel]] = {
     "search_memories": SearchMemoriesArgs,
     "inspect_situation": SearchMemoriesArgs,
@@ -243,6 +259,9 @@ TOOL_ARGS: dict[str, type[BaseModel]] = {
     "simulate_school_plan": GeneratePlanArgs,
     "inspect_progress_candidates": InspectProgressCandidatesArgs,
     "generate_grounded_practice": GroundedPracticeArgs,
+    "list_structures": ListStructuresArgs,
+    "structure_time": StructureTimeArgs,
+    "job_hours": StructureTimeArgs,
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -314,6 +333,18 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "inspect_progress_candidates": "Inspect pending, provenance-bearing School progress suggestions.",
     "generate_grounded_practice": (
         "Return the exact cited lesson evidence from which the assistant may create practice questions."
+    ),
+    "list_structures": (
+        "List inferred life structures (job, school, clients, projects, routines, places) "
+        "with state and evidence summary. Proposed means inferred, not confirmed."
+    ),
+    "structure_time": (
+        "Deterministic time in one inferred structure over a window: certain + ambiguous "
+        "seconds, coverage, and session breakdown. Never estimate hours yourself; call this."
+    ),
+    "job_hours": (
+        "Deterministic job hours over a window (employment structure; certain + ambiguous, "
+        "coverage, breakdown). Use for 'how many hours did I work' questions."
     ),
 }
 
@@ -1349,6 +1380,140 @@ async def _current_workload(session, args: CurrentWorkArgs, *, user_id, area_id)
                                   now=args.now, available_minutes=args.available_minutes)
 
 
+_STRUCTURE_TIME_STATES = ("ratified", "proposed", "candidate", "dormant", "ended")
+
+
+async def _visible_structures(session, *, user_id, area_id, whole_life=False):
+    """Owner structures visible in this scope; area scope fails closed."""
+    from app.models.inference import InferredStructure
+
+    statement = select(InferredStructure).where(
+        InferredStructure.owner_user_id == user_id,
+        col(InferredStructure.state).in_(_STRUCTURE_TIME_STATES),
+    )
+    if area_id is not None:
+        statement = statement.where(InferredStructure.life_area_id == area_id)
+    elif not whole_life:
+        # No area and not whole-life: only structures ratified into an
+        # area are in scope; unscoped inferred structure stays owner-only.
+        statement = statement.where(
+            col(InferredStructure.life_area_id).is_not(None))
+    structures = list((await session.execute(statement)).scalars().all())
+    # H walls: scoped (non-whole-life) reads see ratified, non-sensitive,
+    # explicitly-ratified structure only; whole-life owner reads may see
+    # proposed hedged, but sensitive categories need consent.
+    from app.services.amendments import sensitive_consent
+
+    consent = await sensitive_consent(session, user_id)
+    visible = []
+    for structure in structures:
+        pattern = structure.pattern or {}
+        category = pattern.get("sensitive_category")
+        if category and not consent.get(str(category)):
+            continue
+        if not whole_life and (
+            structure.state != "ratified"
+            or category
+            or pattern.get("auto_ratified")
+        ):
+            continue
+        visible.append(structure)
+    return visible
+
+
+def _structure_summary(structure) -> dict:
+    from app.services.inference import serialize_structure
+
+    serialized = serialize_structure(structure)
+    return {
+        "structure_id": serialized["id"],
+        "kind": serialized["kind"],
+        "label": serialized["label"],
+        "state": serialized["state"],
+        "descriptive": serialized["descriptive"],
+        "evidence_summary": serialized["evidence_summary"],
+        "evidence_day_count": serialized["evidence_day_count"],
+        "last_evidence_at": serialized["last_evidence_at"],
+    }
+
+
+async def _list_structures(session, args: ListStructuresArgs, *, user_id, area_id,
+                           whole_life=False) -> dict:
+    structures = await _visible_structures(
+        session, user_id=user_id, area_id=area_id, whole_life=whole_life)
+    if args.state:
+        structures = [s for s in structures if s.state == args.state]
+    if args.kind:
+        structures = [s for s in structures if s.kind == args.kind]
+    structures.sort(key=lambda s: (
+        s.state != "ratified", -s.existence_confidence, s.created_at))
+    return {
+        "structures": [_structure_summary(s) for s in structures[:args.limit]],
+        "total": len(structures),
+        "note": "state=proposed/candidate is inferred, not confirmed by the owner",
+    }
+
+
+async def _structure_time_tool(session, args: StructureTimeArgs, *, user_id,
+                               area_id, whole_life=False,
+                               default_kind: str | None = None) -> dict:
+    from app.services.inference_calc import structure_time
+
+    if args.occurred_until <= args.occurred_from:
+        return {"error": "occurred_until must be after occurred_from"}
+    structures = await _visible_structures(
+        session, user_id=user_id, area_id=area_id, whole_life=whole_life)
+    if args.structure_id is not None:
+        matches = [s for s in structures if s.id == args.structure_id]
+    else:
+        matches = structures
+        kind = args.kind or default_kind
+        if kind:
+            matches = [s for s in matches if s.kind == kind]
+        if args.label:
+            needle = args.label.casefold().strip()
+            exact = [s for s in matches if s.label.casefold() == needle]
+            matches = exact or [
+                s for s in matches if needle in s.label.casefold()]
+        # A ratified structure beats an unratified guess of the same kind;
+        # two ratified (or two unratified) matches are ambiguity, returned.
+        ratified = [s for s in matches if s.state == "ratified"]
+        if ratified:
+            matches = ratified
+    if not matches:
+        return {
+            "error": "no matching structure",
+            "kind": args.kind or default_kind,
+            "label": args.label,
+            "note": "structure is inferred from data; none matched in scope",
+        }
+    if len(matches) > 1:
+        return {
+            "ambiguous": True,
+            "candidates": [_structure_summary(s) for s in matches],
+            "note": "more than one structure matches; ask which, do not guess",
+        }
+    structure = matches[0]
+    result = await structure_time(
+        session, owner_user_id=user_id, structure_id=structure.id,
+        start=args.occurred_from, end=args.occurred_until,
+    )
+    if result is None:
+        return {"error": "structure not found in scope"}
+    result["descriptive"] = _structure_summary(structure)["descriptive"]
+    result["hedge"] = (
+        None if structure.state == "ratified"
+        else f"inferred {structure.kind}, not yet confirmed by the owner")
+    return result
+
+
+async def _job_hours(session, args: StructureTimeArgs, *, user_id, area_id,
+                     whole_life=False) -> dict:
+    return await _structure_time_tool(
+        session, args, user_id=user_id, area_id=area_id,
+        whole_life=whole_life, default_kind="employment")
+
+
 _HANDLERS: dict[str, object] = {
     "investigate_information_gap": _investigate_information_gap,
     "inspect_situation": _inspect_situation,
@@ -1370,6 +1535,9 @@ _HANDLERS: dict[str, object] = {
     "inspect_user_context": _inspect_user_context,
     "search_conversations": _search_conversations,
     "current_workload": _current_workload,
+    "list_structures": _list_structures,
+    "structure_time": _structure_time_tool,
+    "job_hours": _job_hours,
 }
 
 # Domain composition may add handlers; disabling a domain must restore exactly

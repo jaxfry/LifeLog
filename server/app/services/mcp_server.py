@@ -569,6 +569,8 @@ async def compile_context_brief(
             "active_threads": [],
             "open_loops": [],
             "open_loop_count": 0,
+            "structures": [],
+            "structure_count": 0,
             "recent_captures": [],
             "activity_recent": None,
             "pending_inbox_count": 0,
@@ -1452,6 +1454,20 @@ async def compile_context_brief(
             noun = "open loop" if open_loop_count == 1 else "open loops"
             highlights.append(f"{open_loop_count} {noun} — {open_loop_items[0]['title']}")
 
+    # Inferred structure (impl J): ratified only, descriptive lines.
+    # Proposed/dormant structure is never briefed as present-tense fact;
+    # scoped grants see only structures ratified into their areas.
+    from app.services.inference_wiring import brief_structure_payload
+
+    structure_items = (
+        await brief_structure_payload(
+            session, owner,
+            area_ids=None if whole_life else list(areas or []),
+            suppression_patterns=patterns,
+        )
+        if mode != "compact" else []
+    )
+
     headline = highlights[0] if highlights else "All clear — nothing urgent right now."
 
     summary = {
@@ -1491,6 +1507,8 @@ async def compile_context_brief(
         "active_threads": active_threads[:5],
         "open_loops": open_loop_items,
         "open_loop_count": open_loop_count,
+        "structures": structure_items,
+        "structure_count": len(structure_items),
         "recent_captures": recent_captures,
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,

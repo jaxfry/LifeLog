@@ -1574,7 +1574,11 @@ async def decide_review_item(
         # One code path, two surfaces: Inbox card and /inference decision
         # both land in decide_structure, which writes the durable
         # constraint. Defer/dismiss is not ratification.
-        from app.services.inference import decide_structure, surface_proposals
+        from app.services.inference import (
+            decide_structure,
+            surface_dormant_asks,
+            surface_proposals,
+        )
 
         await decide_structure(
             session, owner_user_id=item.user_id, structure_id=item.source_id,
@@ -1590,6 +1594,7 @@ async def decide_review_item(
         session.add(item)
         await session.flush()
         await surface_proposals(session, item.user_id)
+        await surface_dormant_asks(session, item.user_id)
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")
