@@ -455,7 +455,8 @@ async def _extract_image_bundle(session: AsyncSession, capture: Capture, job: Pr
                 "quality_state": quality, "requires_review": quality != "unreviewed"}))
         if page.description.strip():
             blocks.append((page.description.strip(), "visual_description", {"page": index,
-                "parser": "vision_description", "quality_state": "model_inferred", "requires_review": True}))
+                "parser": "vision_description", "quality_state": "model_inferred", "requires_review": True,
+                "evidence_origin": "model_description"}))
         if not blocks:
             blocks = [("[No usable visual content extracted.]", "ocr_status", {"page": index,
                 "parser": "vision_ocr", "quality_state": "unusable", "requires_review": True})]

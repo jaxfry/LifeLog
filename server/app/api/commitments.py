@@ -1053,7 +1053,10 @@ async def mark_notification_fired(
     time, server receipt time and their divergence all land in the
     ledger, flagged when they differ by more than five minutes. Only a
     device-bound phone report closes the ledger; a web/unknown/
-    self-declared claim is recorded distinctly, like a web ack.
+    self-declared claim is recorded distinctly, like a web ack. One
+    bound: a claim more than an hour ahead of receipt is recorded as
+    ``fired_future_claim`` and does NOT close the ledger — the reminder
+    stays open for missed/presumed logic and a later honest report.
 
     A fired report for a cancelled/dismissed reminder is recorded as
     ``fired_after_cancel`` (200, state unchanged), not 409-erased: the
@@ -1064,6 +1067,7 @@ async def mark_notification_fired(
     """
     from app.services.reminder_reliability import (
         CLOCK_SKEW_FLAG,
+        FUTURE_FIRED_LIMIT,
         delivery,
         record_client_sync,
         record_event,
@@ -1083,6 +1087,28 @@ async def mark_notification_fired(
     effective_client_id = provenance["client_id"]
     skew_seconds = int((claimed - received_at).total_seconds())
     skew = abs(skew_seconds) > CLOCK_SKEW_FLAG.total_seconds() or None
+    if claimed - received_at > FUTURE_FIRED_LIMIT:
+        # Implausibly future fire claim: keep the evidence, flagged, but
+        # the ledger stays open — status, fired_at and per-client fired
+        # acks are untouched, so missed catch-up can still surface it.
+        record_event(notification, "fired_future_claim", at=claimed,
+                     client_id=effective_client_id,
+                     client_kind=provenance["kind"],
+                     provenance=provenance["provenance"],
+                     fired_received_at=received_at.isoformat(),
+                     fired_clock_skew_seconds=skew_seconds,
+                     clock_skew=True)
+        db_session.add(notification)
+        await record_client_sync(
+            db_session, current_user.id,
+            client_id=effective_client_id,
+            client_kind=provenance["kind"],
+            provenance=provenance["provenance"],
+            acked=provenance["kind"] == "phone",
+            client_acked=provenance["kind"] != "phone")
+        await db_session.commit()
+        await db_session.refresh(notification)
+        return notification
     if provenance["kind"] != "phone":
         record_event(notification, "client_fired_claim", at=claimed,
                      client_id=effective_client_id,
@@ -1182,9 +1208,11 @@ async def snooze_notification(
     a ``snoozed`` event naming the new row; the snooze row is a normal
     reminder (schedule fetch, per-client ack, missed/presumed states all
     apply) keyed ``snooze:<original>:...`` so deadline re-ensure never
-    cancels it as superseded. Snoozing a cancelled reminder (work
-    completed/moved) is a 409 — a stale alert must not resurrect alerts
-    for closed work. ``idempotency_key`` makes double-taps/retries safe.
+    cancels it as superseded. Snoozing a cancelled or dismissed
+    reminder (work completed/moved/dismissed) is a 409 — a stale alert
+    must not resurrect alerts for closed work. ``idempotency_key`` makes
+    double-taps/retries safe, and a 2-minute server dedupe window covers
+    double-taps that minted different keys.
     """
     from app.services.reminder_reliability import (
         mark_scheduled,
@@ -1214,7 +1242,25 @@ async def snooze_notification(
         if existing is not None:
             return existing
     notification = await _owned_notification(db_session, notification_id, current_user.id)
-    if notification.status in {"cancelled", "failed"}:
+    # Dedupe window, regardless of idempotency key: two taps straddling
+    # a second boundary minted different keys and two snooze rows (c3
+    # disprover). A snooze of this alert created moments ago for about
+    # the same time IS this snooze; return it instead of duplicating.
+    recent_snooze = (await db_session.execute(select(Notification).where(
+        Notification.owner_user_id == current_user.id,
+        Notification.payload["delivery"]["snooze_of"].as_string()
+        == str(notification.id),
+        Notification.status.in_(("pending", "delivered")),
+        Notification.created_at >= now - timedelta(minutes=2),
+        Notification.scheduled_for >= snooze_until - timedelta(minutes=2),
+        Notification.scheduled_for <= snooze_until + timedelta(minutes=2),
+    ).order_by(col(Notification.created_at).desc()))).scalars().first()
+    if recent_snooze is not None:
+        return recent_snooze
+    if notification.status in {"cancelled", "failed", "dismissed"}:
+        # Dismissed included: snooze-after-dismiss resurrecting an alert
+        # for work the user explicitly dismissed is the same closed-work
+        # resurrection as cancelled (c3 disprover).
         raise HTTPException(
             status_code=409,
             detail="Reminder is no longer active; snoozing it would alert for closed work",

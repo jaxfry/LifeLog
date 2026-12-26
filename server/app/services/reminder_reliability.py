@@ -83,6 +83,14 @@ REMINDER_STATES = ("awaiting_phone_sync", "synced_to_phone", "missed",
 # A fired report whose claimed time diverges from server receipt by more
 # than this is clock skew: recorded and flagged, never dropped.
 CLOCK_SKEW_FLAG = timedelta(minutes=5)
+# A fired report claiming a time more than this far in the FUTURE does
+# not close the ledger (c3 disprover): fired_at=now+3d for an alert due
+# in 2h read "fired" before its time and would have suppressed missed
+# catch-up if the phone then died. The claim is recorded flagged
+# (``fired_future_claim``) and the reminder stays open; a later honest
+# report (iOS re-reports delivered alerts every reconcile) still closes
+# it. Skew within the hour still closes, flagged as clock skew.
+FUTURE_FIRED_LIMIT = timedelta(hours=1)
 
 
 def clock_skew(claimed: datetime | None, received_at: datetime) -> tuple[bool, int | None]:
@@ -253,6 +261,19 @@ def record_event(
             "clock_skew": bool(details.get("clock_skew")),
         }
         _record_client_ack(ledger, moment, details, fired=True)
+    elif event == "fired_future_claim":
+        # Claimed fire time implausibly far ahead of receipt: evidence
+        # kept, ledger NOT closed — no fired_at, no per-client fired ack,
+        # state unchanged so missed/presumed logic still applies.
+        ledger["future_fired_claim"] = {
+            "at": moment.isoformat(),
+            "client_id": details.get("client_id"),
+            "client_kind": details.get("client_kind") or "phone",
+            "provenance": details.get("provenance"),
+            "received_at": details.get("fired_received_at"),
+            "clock_skew_seconds": details.get("fired_clock_skew_seconds"),
+            "clock_skew": True,
+        }
     elif event in {"rescheduled", "resync_required"}:
         # The phone holds a stale copy (or none): it must ack again before
         # anyone claims this reminder is on the phone. Per-client acks
@@ -261,7 +282,7 @@ def record_event(
                     "synced_client_kind", "synced_provenance", "fired_at",
                     "fired_client_id", "fired_client_kind", "fired_provenance",
                     "fired_received_at", "fired_clock_skew_seconds",
-                    "clock_skew", "client_acks"):
+                    "clock_skew", "client_acks", "future_fired_claim"):
             ledger.pop(key, None)
     notification.payload = {**(notification.payload or {}), "delivery": ledger}
 
@@ -410,6 +431,7 @@ def ledger_entry(notification: Notification, *, now: datetime | None = None) -> 
         "client_acks": client_acks(notification),
         "last_client_ack": ledger.get("last_client_ack"),
         "fired_at": _iso(fired_at(notification)),
+        "future_fired_claim": ledger.get("future_fired_claim"),
         "fired_after_cancel": ledger.get("fired_after_cancel"),
         "snooze_of": ledger.get("snooze_of"),
         "fired_received_at": ledger.get("fired_received_at"),

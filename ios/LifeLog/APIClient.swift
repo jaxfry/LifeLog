@@ -865,7 +865,11 @@ struct LifeLogAPI: Sendable {
         if http.statusCode == 401 { throw APIError.unauthenticated }
         guard (200..<300).contains(http.statusCode) else {
             let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
-            throw APIError.message(detail ?? "LifeLog couldn't complete this request (\(http.statusCode)). Try again.")
+            // Status preserved: the pending-action replay must tell a
+            // terminal refusal (409/404/422) from a transient failure.
+            throw APIError.httpStatus(
+                http.statusCode,
+                detail ?? "LifeLog couldn't complete this request (\(http.statusCode)). Try again.")
         }
         return data
     }
@@ -886,6 +890,7 @@ enum APIError: LocalizedError {
     case integrityMismatch
     case erasedCapture
     case message(String)
+    case httpStatus(Int, String)
 
     var errorDescription: String? {
         switch self {
@@ -894,6 +899,7 @@ enum APIError: LocalizedError {
         case .integrityMismatch: "The server copy did not match the encrypted local original. Upload stopped safely."
         case .erasedCapture: "This capture was deleted on the server."
         case .message(let value): value
+        case .httpStatus(_, let value): value
         }
     }
 }

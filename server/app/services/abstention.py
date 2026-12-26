@@ -367,18 +367,107 @@ def _normalized_line(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
 
 
+_MONTH_NUMBER = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6, "jul": 7,
+    "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_MONTH_WORD = (
+    r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+)
+# A line that is only a date ("Jan 14", "Fri Jan 14", "1/14"): no task
+# words at all. On a board with dated obligations this is the residue of
+# a crossed-out/replaced date whose task words were dropped by vision
+# (V07a) — or a section heading. Either way it must not pass silently
+# when no proposal uses that date.
+_BARE_DATE_LINE = re.compile(
+    rf"^(?:(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?\.?,?\s+)?"
+    rf"(?:{_MONTH_WORD}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?"
+    rf"|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH_WORD}(?:,?\s+\d{{4}})?"
+    rf"|\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?"
+    rf"|\d{{4}}-\d{{2}}-\d{{2}})$",
+    re.IGNORECASE,
+)
+_WEEKDAY_ONLY_LINE = re.compile(
+    r"^(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(?:day)?\.?$",
+    re.IGNORECASE,
+)
+
+
+def _date_keys(text: str | None) -> set[tuple]:
+    """(month, day) / (numeric m, d) keys for every date mention in text."""
+    keys: set[tuple] = set()
+    body = text or ""
+    for match in re.finditer(
+            rf"\b{_MONTH_WORD}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b", body, re.I):
+        keys.add(("md", _MONTH_NUMBER[match.group(1).casefold()],
+                  int(match.group(2))))
+    for match in re.finditer(
+            rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MONTH_WORD}\b", body, re.I):
+        keys.add(("md", _MONTH_NUMBER[match.group(2).casefold()],
+                  int(match.group(1))))
+    for match in re.finditer(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b", body):
+        keys.add(("md", int(match.group(1)), int(match.group(2))))
+    for match in re.finditer(r"\b\d{4}-(\d{2})-(\d{2})\b", body):
+        keys.add(("md", int(match.group(1)), int(match.group(2))))
+    return keys
+
+
+def orphan_date_lines(text: str | None, proposals: list[dict]) -> list[str]:
+    """Bare date lines no proposal's due date or quote accounts for.
+
+    Only in obligation context (the text also carries a dated obligation
+    line): a lone date in a note is not a nag. A bare date a proposal
+    actually uses ("Jan 14" heading over the lab report due Jan 14) is
+    covered; an unused one is exactly the V07a crossed-out residue.
+    """
+    if not text:
+        return []
+    raw_lines = [
+        line.strip(" \t\u2022*-\u2013\u2014").rstrip(".:") for line in text.splitlines()
+    ]
+    if not any(obligation_like(line) for line in raw_lines if line):
+        return []
+    used: set[tuple] = set()
+    used_weekdays: set[str] = set()
+    for proposal in proposals:
+        for field in ("due_expression", "quote"):
+            value = str(proposal.get(field) or "")
+            used |= _date_keys(value)
+            used_weekdays |= {
+                match.group(1).casefold()[:3]
+                for match in re.finditer(
+                    r"\b(mon|tue|wed|thu|fri|sat|sun)(?:day)?\b", value, re.I)
+            }
+    orphans: list[str] = []
+    for line in raw_lines:
+        if not line or line in orphans:
+            continue
+        if _BARE_DATE_LINE.match(line):
+            if not (_date_keys(line) & used):
+                orphans.append(line)
+        elif _WEEKDAY_ONLY_LINE.match(line) \
+                and line.casefold()[:3] not in used_weekdays:
+            orphans.append(line)
+    return orphans
+
+
 def uncovered_obligation_lines(
     text: str | None, proposals: list[dict],
 ) -> list[str]:
-    """Obligation-like lines no proposal covers (one proposal, one line)."""
+    """Obligation-like lines no proposal covers (one proposal, one line).
+
+    Plus orphan bare-date lines (see ``orphan_date_lines``): a dated
+    residue with no task words is still a coverage signal.
+    """
     if not text:
         return []
+    orphans = orphan_date_lines(text, proposals)
     lines = [
         line.strip(" \t\u2022*-\u2013\u2014") for line in text.splitlines()
         if len(line.strip()) >= 8 and obligation_like(line.strip())
     ]
     if not lines:
-        return []
+        return orphans
     scored: list[tuple[float, int, int]] = []
     for line_index, line in enumerate(lines):
         line_tokens = _line_tokens(line)
@@ -406,7 +495,10 @@ def uncovered_obligation_lines(
             continue
         covered_lines.add(line_index)
         used_proposals.add(proposal_index)
-    return [line for index, line in enumerate(lines) if index not in covered_lines]
+    uncovered = [
+        line for index, line in enumerate(lines) if index not in covered_lines
+    ]
+    return uncovered + [line for line in orphans if line not in uncovered]
 
 
 async def surface_coverage_hint(

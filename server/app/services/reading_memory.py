@@ -281,6 +281,12 @@ async def _claim_for_observation(
         "grounding_method": observation.get("grounding_method"),
         "grounding_score": observation.get("grounding_score"),
         "grounding_exact": observation.get("grounding_exact"),
+        # Provenance of the span the reader quoted: a vision-description
+        # span is model narration, not transcribed source text, and an
+        # obligation proposed from it must be flagged regardless of
+        # reader confidence (L19). The inbox preview reads this stamp.
+        "evidence_origin": (source_span.locator or {}).get("evidence_origin"),
+        "source_parser": (source_span.locator or {}).get("parser"),
         "interpretation_confidence": observation.get("interpretation_confidence"),
         "evidence_authority": observation.get("evidence_authority"),
         "authority_class": observation.get("authority_class"),

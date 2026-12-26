@@ -392,6 +392,9 @@ async def test_clock_skewed_fired_report_is_recorded_not_dropped(
     await _register_phone(async_client)
     await async_client.post(f"/api/v1/notifications/{skewed.id}/synced", json=PHONE)
     # Device clock +2h: it fired "early" and reports a future fired_at.
+    # c3 contract: a claim >1h ahead of receipt is recorded flagged
+    # (fired_future_claim), never dropped — but it no longer closes the
+    # ledger before the reminder's time.
     claimed = _now() + timedelta(hours=2)
     fired = await async_client.post(
         f"/api/v1/notifications/{skewed.id}/fired",
@@ -400,11 +403,12 @@ async def test_clock_skewed_fired_report_is_recorded_not_dropped(
     assert fired.status_code == 200, fired.text
     ledger = (await async_client.get("/api/v1/notifications/ledger")).json()
     entry = next(row for row in ledger["reminders"] if row["id"] == str(skewed.id))
-    assert entry["state"] == "fired"
-    assert entry["fired_at"] == claimed.isoformat()
-    assert entry["fired_received_at"] is not None
-    assert entry["clock_skew"] is True
-    assert abs(entry["fired_clock_skew_seconds"] - 7200) < 120
+    assert entry["state"] != "fired"
+    assert entry["fired_at"] is None
+    assert entry["future_fired_claim"]["at"] == claimed.isoformat()
+    assert entry["future_fired_claim"]["received_at"] is not None
+    assert entry["future_fired_claim"]["clock_skew"] is True
+    assert abs(entry["future_fired_claim"]["clock_skew_seconds"] - 7200) < 120
 
     # A web fired claim is recorded distinctly and does not close the ledger.
     claim = await async_client.post(

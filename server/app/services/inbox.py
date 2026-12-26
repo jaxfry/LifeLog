@@ -541,6 +541,31 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     if crossed and phrase and phrase.casefold() in crossed.group(1).casefold():
         flags.append("crossed_out_date")
         blockers.append("crossed_out_date")
+    # Merge-span (L05): one card whose quote spans two dated obligation
+    # lines has merged two obligations into one date; the other line's
+    # deadline is silently lost if bulk accept waves it through. A title
+    # line plus a due line is one dated line and stays confident.
+    from app.services.abstention import obligation_like
+
+    for evidence in (preview["quote"], preview["deadline_quote"]):
+        dated_lines = [
+            line for line in (evidence or "").splitlines()
+            if len(line.strip()) >= 8 and obligation_like(line.strip())
+        ]
+        if len(dated_lines) >= 2:
+            flags.append("merged_span")
+            blockers.append("merged_span_quote")
+            break
+    # Description-derived (L19): the quote came from the vision model's
+    # description span, not the transcribed board text. A description is
+    # the model narrating the photo — an obligation found only there is
+    # flagged for a human regardless of reader confidence. (Legacy claims
+    # without the stamp are caught by span locator in obligation_previews.)
+    claim_data = claim.data or {}
+    if claim_data.get("evidence_origin") == "model_description" \
+            or claim_data.get("source_parser") == "vision_description":
+        flags.append("description_derived")
+        blockers.append("description_derived")
     if preview["due_date"] and preview["capture_kind"] in {"photo", "scan"}:
         try:
             zone = ZoneInfo(timezone_name)
@@ -645,6 +670,69 @@ async def _downgrade_semester_far_future(
         preview["confident"] = not preview["blockers"]
 
 
+async def _apply_capture_level_blockers(
+    session: AsyncSession, targets: list[ReviewItem],
+    previews: dict[uuid.UUID, dict],
+) -> None:
+    """Blockers that live outside the single card (c3 fixable silents).
+
+    - Coverage hint pending for the card's capture (L05/V07a): the reader
+      demonstrably missed or merged a dated line on this capture, so no
+      card from it bulk-accepts until the owner looks — the hint names
+      the uncovered line, and single accept stays open.
+    - Description-span evidence (L19, legacy claims): the claim's direct
+      evidence span came from the vision description, not the transcript.
+      New claims carry the stamp in claim.data (checked in the preview);
+      this catches already-pending cards via the span locator.
+    """
+    from app.models.claims import ClaimEvidence
+    from app.models.evidence import EvidenceSpan
+    from app.services.abstention import COVERAGE_SOURCE_TYPE
+
+    def _block(preview: dict, flag: str) -> None:
+        if flag not in preview["blockers"]:
+            preview["blockers"] = [*preview["blockers"], flag]
+        if flag not in preview["flags"]:
+            preview["flags"] = [*preview["flags"], flag]
+        preview["confident"] = False
+
+    capture_ids = {
+        uuid.UUID(str(previews[item.id]["capture_id"]))
+        for item in targets if previews[item.id].get("capture_id")
+    }
+    if capture_ids:
+        hinted = set((await session.execute(
+            select(ReviewItem.capture_id).where(
+                col(ReviewItem.capture_id).in_(list(capture_ids)),
+                ReviewItem.source_type == COVERAGE_SOURCE_TYPE,
+                ReviewItem.status == "pending",
+            )
+        )).scalars())
+        for item in targets:
+            raw = previews[item.id].get("capture_id")
+            if raw and uuid.UUID(str(raw)) in hinted \
+                    and previews[item.id].get("source_available"):
+                _block(previews[item.id], "coverage_hint_pending")
+    claim_ids = [item.source_id for item in targets
+                 if previews[item.id].get("source_available")
+                 and "description_derived" not in previews[item.id]["blockers"]]
+    if claim_ids:
+        rows = (await session.execute(
+            select(ClaimEvidence.claim_id, EvidenceSpan.locator)
+            .join(EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id)
+            .where(col(ClaimEvidence.claim_id).in_(claim_ids),
+                   ClaimEvidence.role == "direct")
+        )).all()
+        description_claims = {
+            row.claim_id for row in rows
+            if (row.locator or {}).get("parser") == "vision_description"
+            or (row.locator or {}).get("evidence_origin") == "model_description"
+        }
+        for item in targets:
+            if item.source_id in description_claims:
+                _block(previews[item.id], "description_derived")
+
+
 async def obligation_previews(
     session: AsyncSession, items: list[ReviewItem], *,
     now: datetime | None = None, include_moved: bool = True,
@@ -731,6 +819,7 @@ async def obligation_previews(
             photo_id = None
         previews[item.id] = _obligation_preview(item, claim, capture, photo_id, now=moment)
     await _downgrade_semester_far_future(session, targets, previews)
+    await _apply_capture_level_blockers(session, targets, previews)
     if not include_moved:
         return previews
     # Moved-deadline surface: if this restates an open commitment, say so

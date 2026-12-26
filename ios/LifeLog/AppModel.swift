@@ -544,6 +544,44 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Replay queued snooze/dismiss actions for the current account, in
+    /// tap order. Success and terminal refusals (409 closed work, 404
+    /// gone, 422) dequeue — refusals surface in `reminderWarning`;
+    /// transient failures (offline, 5xx, signed out) keep the action
+    /// queued for the next reconcile and stop, preserving order.
+    /// Returns how many actions remain queued for this account.
+    @discardableResult
+    func replayPendingNotificationActions() async -> Int {
+        guard experience.signedIn else {
+            return PendingNotificationActionQueue.pending(
+                scope: experience.alertScope).count
+        }
+        let scope = experience.alertScope
+        for action in PendingNotificationActionQueue.pending(scope: scope) {
+            do {
+                switch action.kind {
+                case .snooze:
+                    try await experience.api.snoozeNotification(
+                        action.notificationID,
+                        minutes: action.minutes ?? 10,
+                        idempotencyKey: action.idempotencyKey
+                            ?? "snooze:\(action.notificationID.uuidString):\(action.minutes ?? 10)")
+                case .dismiss:
+                    try await experience.api.dismissNotification(action.notificationID)
+                }
+                PendingNotificationActionQueue.remove(action)
+            } catch APIError.httpStatus(let status, _) where [404, 409, 422].contains(status) {
+                PendingNotificationActionQueue.remove(action)
+                reminderWarning = action.kind == .snooze
+                    ? "That reminder was already closed, so the snooze didn't apply."
+                    : "That reminder was already gone, so the dismiss didn't apply."
+            } catch {
+                break
+            }
+        }
+        return PendingNotificationActionQueue.pending(scope: scope).count
+    }
+
     func deliverPendingNotifications(requestAuthorization: Bool = true) async {
         guard !updatingAlerts else { updateAlertsAgain = true; return }
         updatingAlerts = true
@@ -572,6 +610,11 @@ final class AppModel: ObservableObject {
         let previousAccount = managed.filter { $0.shouldRemove(scope: scope, retained: nil, now: .now) }
         center.removePendingNotificationRequests(withIdentifiers: previousAccount.map(\.id))
         guard let scope else { reminderWarning = nil; linkedCommitment = nil; return }
+        // Replay queued snooze/dismiss taps before fetching the schedule,
+        // so a replayed snooze row is in the schedule we are about to
+        // reconcile and gets scheduled locally in the same pass.
+        let unreplayedActions = await replayPendingNotificationActions()
+        guard identity == experience.connectionID else { return }
         do {
             let api = experience.api
             // Only reconcile against a successful, complete device queue. Offline
@@ -591,7 +634,10 @@ final class AppModel: ObservableObject {
             let retained = Set(schedule.map { $0.id.uuidString })
             let stale = managed.filter { $0.shouldRemove(scope: scope, retained: retained, now: .now) }
             center.removePendingNotificationRequests(withIdentifiers: stale.map(\.id))
-            reminderWarning = nil
+            // Unreplayed taps stay visible, never silently pending.
+            reminderWarning = unreplayedActions > 0
+                ? "A snooze or dismiss from earlier hasn't reached LifeLog yet. It will retry when you're back online."
+                : nil
             guard !schedule.isEmpty else { return }
             if await center.notificationSettings().authorizationStatus == .notDetermined {
                 // Background processing cannot present the authorization
@@ -762,15 +808,28 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         case LifeLogNotificationCategory.snooze10, LifeLogNotificationCategory.snooze60:
             guard let rawID, let id = UUID(uuidString: rawID) else { return }
             let minutes = response.actionIdentifier == LifeLogNotificationCategory.snooze10 ? 10 : 60
-            // Idempotent per delivered alert + action: a double-tap or
-            // retry creates one snooze row, a later snooze of the same
-            // alert (new delivery date) creates another.
-            let deliveredAt = Int(response.notification.date.timeIntervalSince1970)
+            // Stable idempotency key: alert row + action + its scheduled
+            // time (from userInfo), NOT the delivery timestamp — two
+            // taps straddling a second boundary used to mint different
+            // keys and duplicate snooze rows. The server also dedupes
+            // within a 2-minute window regardless of key.
+            let info = response.notification.request.content.userInfo
+            let scheduledAt = (info["lifelog_scheduled_at"] as? Double).map { Int($0) }
+            let key = scheduledAt.map { "snooze:\(id.uuidString):\(minutes):\($0)" }
+                ?? "snooze:\(id.uuidString):\(minutes)"
+            // Queue first, network second: an offline tap must replay on
+            // the next reconcile, never silently vanish. Scope comes
+            // from the alert itself so a signed-out tap still queues
+            // against the account that scheduled it.
+            let action = PendingNotificationAction(
+                kind: .snooze, notificationID: id, minutes: minutes,
+                idempotencyKey: key,
+                scope: info["lifelog_scope"] as? String ?? "",
+                queuedAt: .now)
+            PendingNotificationActionQueue.enqueue(action)
             Task { @MainActor in
-                guard let model = LifeLogApp.sharedModel, model.experience.signedIn else { return }
-                try? await model.experience.api.snoozeNotification(
-                    id, minutes: minutes,
-                    idempotencyKey: "snooze:\(id.uuidString):\(minutes):\(deliveredAt)")
+                guard let model = LifeLogApp.sharedModel else { return }
+                await model.replayPendingNotificationActions()
                 // Reconcile so the snooze alert is scheduled locally now,
                 // not whenever the app next opens.
                 await model.deliverPendingNotifications(requestAuthorization: false)
@@ -778,9 +837,16 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
             return
         case LifeLogNotificationCategory.dismiss, UNNotificationDismissActionIdentifier:
             guard let rawID, let id = UUID(uuidString: rawID) else { return }
+            let info = response.notification.request.content.userInfo
+            let action = PendingNotificationAction(
+                kind: .dismiss, notificationID: id, minutes: nil,
+                idempotencyKey: nil,
+                scope: info["lifelog_scope"] as? String ?? "",
+                queuedAt: .now)
+            PendingNotificationActionQueue.enqueue(action)
             Task { @MainActor in
-                guard let model = LifeLogApp.sharedModel, model.experience.signedIn else { return }
-                try? await model.experience.api.dismissNotification(id)
+                guard let model = LifeLogApp.sharedModel else { return }
+                await model.replayPendingNotificationActions()
             }
             return
         default:
