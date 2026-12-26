@@ -47,6 +47,7 @@ class ClientGrantCreate(BaseModel):
     expires_in_days: int | None = Field(default=30, ge=1, le=3650)
     stream_types: list[Literal[
         "brief", "captures", "commitments", "evidence", "timeline", "user_context",
+        "proposals",
     ]] = Field(default_factory=list)
     window_start: datetime | None = None
     window_end: datetime | None = None

@@ -158,6 +158,7 @@ async def _candidates(
     area_ids: list[uuid.UUID] | None,
 ) -> list[ReviewItem]:
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
+    from app.services.client_grants import moment_in_grant_window
 
     items = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == grant.owner_user_id,
@@ -170,6 +171,8 @@ async def _candidates(
     for item in items:
         if area_ids is not None and item.life_area_id not in set(area_ids):
             continue  # scoped grant: unscoped items fail closed
+        if not moment_in_grant_window(grant, item.created_at):
+            continue  # grant data window (impl-f) bounds proposals too
         if item.expires_at is not None and item.expires_at <= now:
             continue
         if _item_suppressed_for_voice(item, now=now):
@@ -382,6 +385,7 @@ async def answer_proposal(
 
     Never chains a second question: ``next_proposal`` is always None.
     """
+    from app.services.client_grants import moment_in_grant_window
     from app.services.inbox import decide_review_item
 
     if answer not in ANSWERS:
@@ -395,6 +399,7 @@ async def answer_proposal(
         or item.user_id != grant.owner_user_id
         or item.kind not in RATIFIABLE_KINDS
         or (area_ids is not None and item.life_area_id not in set(area_ids))
+        or not moment_in_grant_window(grant, item.created_at)
     ):
         raise LookupError("Proposal not found")
     if item.status != "pending":

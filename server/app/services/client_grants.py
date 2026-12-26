@@ -19,13 +19,20 @@ VALID_CLIENT_TYPES: tuple[str, ...] = ("mcp", "assistant", "device", "custom")
 # Finer grant algebra: areas x streams x window x purpose x mode x expiry.
 VALID_STREAMS: tuple[str, ...] = (
     "brief", "captures", "commitments", "evidence", "timeline", "user_context",
+    # Spoken-proposal stream (impl-c): a stream-restricted grant must name
+    # it explicitly to reach the ratification transport.
+    "proposals",
 )
 VALID_MODES: tuple[str, ...] = ("read", "propose", "act")
 VALID_TIERS: tuple[str, ...] = ("foreground", "background")
-# Mode is a ceiling over capabilities, checked per request server-side:
+# Mode is a ceiling over MCP capabilities, checked per request server-side:
 # read = observe only; propose = + stage confirmable actions;
-# act = + capture new notes. No mode ever ratifies, forgets, exports,
-# revokes, or widens a grant -- those are owner-only (tier 3).
+# act = + capture new notes. No MCP mode/tool ever ratifies, forgets,
+# exports, revokes, or widens a grant -- those verbs are not model-callable.
+# "ratify" (impl-c) is orthogonal to mode: an explicit, foreground-only,
+# owner-issued capability usable only on the spoken-proposal transport
+# (low-stakes reversible kinds, area-scoped), never via MCP. It is still
+# subject to liveness, tier, stream, purpose, window, and area checks.
 MODE_CAPABILITIES: dict[str, frozenset[str]] = {
     "read": frozenset({"read"}),
     "propose": frozenset({"read", "propose"}),
@@ -84,7 +91,9 @@ async def issue_grant(
         mode = "act" if "capture" in caps else "propose" if "propose" in caps else "read"
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}.")
-    if not set(caps) <= MODE_CAPABILITIES[mode]:
+    # Mode ceilings MCP capabilities only; ratify is orthogonal (above)
+    # but background tier already forbids it (caps must be exactly read).
+    if not (set(caps) - {"ratify"}) <= MODE_CAPABILITIES[mode]:
         raise ValueError(f"capabilities {caps} exceed mode {mode!r} ceiling.")
     if tier == "background" and mode != "read":
         raise ValueError("Background-tier grants must use mode 'read'.")
@@ -302,7 +311,7 @@ def authorize_grant_request(
     if capability not in (grant.capabilities or []):
         return f"Grant does not include the {capability!r} capability."
     mode = grant.mode or "act"
-    if capability not in MODE_CAPABILITIES.get(mode, frozenset()):
+    if capability != "ratify" and capability not in MODE_CAPABILITIES.get(mode, frozenset()):
         return f"Grant mode {mode!r} does not allow {capability!r}."
     if (grant.tier or "foreground") == "background" and capability != "read":
         return "Background-tier grants are read-only."

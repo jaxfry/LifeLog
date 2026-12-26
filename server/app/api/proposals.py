@@ -19,6 +19,7 @@ from app.core.rate_limit import limiter
 from app.models.client_grants import ClientAccessGrant
 from app.services.client_grants import (
     authenticate_grant,
+    authorize_grant_request,
     record_grant_usage,
     resolve_grant_areas,
 )
@@ -38,7 +39,7 @@ def _bearer_token(authorization: str | None) -> str | None:
 
 
 async def _ratify_grant(
-    session: AsyncSession, authorization: str | None,
+    session: AsyncSession, authorization: str | None, purpose: str | None = None,
 ) -> tuple[ClientAccessGrant, list[uuid.UUID] | None]:
     grant = await authenticate_grant(session, _bearer_token(authorization))
     if grant is None:
@@ -46,11 +47,13 @@ async def _ratify_grant(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid, expired, or revoked LifeLog token",
         )
-    if "ratify" not in (grant.capabilities or []):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Grant does not include ratify capability",
-        )
+    # F grant-broker enforcement on the C transport: liveness, ratify
+    # capability, foreground tier, proposals stream scope, exact purpose.
+    error = authorize_grant_request(
+        grant, capability="ratify", stream="proposals", purpose=purpose,
+    )
+    if error:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=error)
     area_ids, error = await resolve_grant_areas(session, grant)
     if error:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=error)
@@ -69,6 +72,7 @@ class ProposalAnswer(BaseModel):
     defer_when: Literal["tonight", "tomorrow_morning"] = "tomorrow_morning"
     topic: str | None = Field(default=None, max_length=200)
     idempotency_key: str | None = Field(default=None, max_length=200)
+    purpose: str | None = Field(default=None, max_length=200)
 
 
 @router.get("/clients/proposals/next")
@@ -76,11 +80,12 @@ class ProposalAnswer(BaseModel):
 async def get_next_proposal(
     request: Request,
     moment: str = Query(default="wake", min_length=1, max_length=60),
+    purpose: str | None = Query(default=None, max_length=200),
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
     """At most one spoken proposal within grant scope, or null (pull, free)."""
-    grant, area_ids = await _ratify_grant(session, authorization)
+    grant, area_ids = await _ratify_grant(session, authorization, purpose)
     proposal, reason = await next_proposal(
         session, grant, moment=moment, area_ids=area_ids,
     )
@@ -100,7 +105,7 @@ async def post_proposal_answer(
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
     """Apply a spoken answer via decide_review_item; never chains a question."""
-    grant, area_ids = await _ratify_grant(session, authorization)
+    grant, area_ids = await _ratify_grant(session, authorization, body.purpose)
     try:
         result = await answer_proposal(
             session, grant, proposal_id,

@@ -1,7 +1,7 @@
 """finer grant algebra + dry-run inference rules
 
-Revision ID: 045
-Revises: 044
+Revision ID: 049
+Revises: 048 (renumbered in megaloop integration 1; was 045 on impl-f)
 Create Date: 2026-12-25 23:59:00.000000
 
 Megaloop F (MCP + grant broker + exit proof):
@@ -20,8 +20,8 @@ from sqlalchemy.dialects import postgresql
 
 from alembic import op
 
-revision: str = "045"
-down_revision: str | Sequence[str] | None = "044"
+revision: str = "049"
+down_revision: str | Sequence[str] | None = "048"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
