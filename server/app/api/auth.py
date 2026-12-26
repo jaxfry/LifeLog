@@ -1,9 +1,9 @@
-
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -14,6 +14,7 @@ from app.core.rate_limit import limiter
 from app.core.security import (
     create_access_token,
     generate_refresh_token,
+    hash_password,
     hash_refresh_token,
     verify_password,
 )
@@ -37,8 +38,27 @@ def _issue_refresh_token(session: AsyncSession, user_id) -> str:
     return token
 
 
+async def _revoke_all_sessions(session: AsyncSession, user: User) -> None:
+    """Kill every session for ``user``: all refresh tokens revoked and
+    the access-token epoch bumped, so outstanding JWTs die at the next
+    request instead of living out their expiry. Caller commits."""
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.user_id == user.id, RefreshToken.revoked == False)
+        .values(revoked=True, revoked_reason="revoked")
+    )
+    user.token_version = (user.token_version or 0) + 1
+    user.updated_at = _utcnow()
+    session.add(user)
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=1024)
 
 
 @router.post("/token")
@@ -62,7 +82,7 @@ async def login(
     if not user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
 
-    access_token = create_access_token(subject=user.id)
+    access_token = create_access_token(subject=user.id, token_version=user.token_version or 0)
     refresh_token = _issue_refresh_token(session, user.id)
     await session.commit()
     return {
@@ -81,6 +101,67 @@ async def get_me(current_user: User = Depends(get_current_user)):
     }
 
 
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Log out everywhere: revoke all refresh tokens and bump the
+    access-token epoch. This is the server-side kill switch a stolen
+    refresh/access token previously did not have (finding 3 residual).
+    The presenting access token dies with the rest; sign in again."""
+    user = await session.get(User, current_user.id)
+    if user is not None:
+        await _revoke_all_sessions(session, user)
+        await session.commit()
+
+
+@router.post("/token/revoke", status_code=status.HTTP_204_NO_CONTENT)
+@limiter.limit("10/minute")
+async def revoke_refresh_token(
+    request: Request,
+    body: RefreshRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Revoke one refresh token (single-device logout, incl. when the
+    access token already expired). Idempotent and oracle-free: unknown
+    tokens get the same 204."""
+    await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.token_hash == hash_refresh_token(body.refresh_token))
+        .values(revoked=True, revoked_reason="revoked")
+    )
+    await session.commit()
+
+
+@router.post("/password/change")
+@limiter.limit("5/minute")
+async def change_password(
+    request: Request,
+    body: PasswordChangeRequest,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Change password (current password required) and revoke every
+    existing session, returning a fresh token pair for this device."""
+    user = await session.get(User, current_user.id)
+    if user is None or not verify_password(body.current_password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Current password is incorrect",
+        )
+    user.hashed_password = hash_password(body.new_password)
+    await _revoke_all_sessions(session, user)
+    access_token = create_access_token(subject=user.id, token_version=user.token_version)
+    refresh_token = _issue_refresh_token(session, user.id)
+    await session.commit()
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+    }
+
+
 @router.post("/token/refresh")
 @limiter.limit("10/minute")
 async def refresh_token(
@@ -94,7 +175,22 @@ async def refresh_token(
     result = await session.execute(statement)
     record = result.scalars().first()
 
-    if not record or record.revoked or record.expires_at < _utcnow():
+    if not record or record.expires_at < _utcnow():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    if record.revoked:
+        # Reuse of an already-rotated (but unexpired) refresh
+        # token is the classic stolen-token signal: one of the two
+        # holders is not the owner. Kill every session for the user
+        # rather than only rejecting this presentation.
+        if record.revoked_reason == "rotated":
+            user = await session.get(User, record.user_id)
+            if user is not None:
+                await _revoke_all_sessions(session, user)
+                await session.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token",
@@ -104,12 +200,25 @@ async def refresh_token(
     if not user or not user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
 
-    record.revoked = True
+    # Atomic rotation: exactly one concurrent refresh wins the
+    # revoked=False -> True transition; the loser gets 401 instead of
+    # a second live token pair (rotation race, finding 3 residual).
+    rotated = await session.execute(
+        update(RefreshToken)
+        .where(RefreshToken.id == record.id, RefreshToken.revoked == False)
+        .values(revoked=True, revoked_reason="rotated")
+    )
+    if rotated.rowcount != 1:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
     new_refresh_token = _issue_refresh_token(session, user.id)
     await session.commit()
 
     return {
-        "access_token": create_access_token(subject=user.id),
+        "access_token": create_access_token(subject=user.id, token_version=user.token_version or 0),
         "refresh_token": new_refresh_token,
         "token_type": "bearer",
     }

@@ -17,6 +17,7 @@ from app.services.context import (
     get_owned_area,
     link_target,
     normalize_slug,
+    target_owned_by,
     target_visible,
 )
 from app.services.textnorm import slug_variants
@@ -145,6 +146,11 @@ async def add_context_link(
 ) -> ContextLink:
     if await get_owned_area(session, area_id, user.id) is None:
         raise HTTPException(status_code=404, detail="Life Area not found")
+    # Target ownership (finding 6): only a known kind owned by the
+    # caller may be linked. Foreign, nonexistent, and unknown-kind
+    # targets are the same 404 -- no existence oracle.
+    if not await target_owned_by(session, user.id, body.target_type, body.target_id):
+        raise HTTPException(status_code=404, detail="Target not found")
     link = await link_target(
         session,
         area_id,
@@ -224,6 +230,8 @@ async def write_memory_policy(
     from app.core.lifecycle_lock import lock_memory
     from app.services.memory_dependencies import rescope_privacy
 
+    if not await target_owned_by(session, user.id, body.target_type, body.target_id):
+        raise HTTPException(status_code=404, detail="Target not found")
     await lock_memory(session, user.id)
     for area_id in body.allowed_area_ids:
         if await get_owned_area(session, area_id, user.id) is None:

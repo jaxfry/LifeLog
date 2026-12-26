@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +30,29 @@ async def ingest(
     device: Device = Depends(verify_device),
     session: AsyncSession = Depends(get_session),
 ):
+    # Device->extension binding (finding 11): a device key may only
+    # claim extension ids it is bound to, so a capture-only key cannot
+    # spoof another source's provenance (e.g. an iOS key writing as
+    # com.lifelog.gmail). Owners pre-bind at register/PATCH; migration
+    # 058 backfilled bindings from raw-log history. An unbound device
+    # TOFU-binds the first extension it ingests as -- pre-binding is
+    # the way to close even that first-use window.
+    bound_device = await session.get(Device, device.id) or device
+    allowed = list(bound_device.allowed_extension_ids or [])
+    if allowed and body.extension_id not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Device is not bound to extension {body.extension_id!r}; "
+                "the owner can bind it via PATCH /devices/{id} "
+                "allowed_extension_ids."
+            ),
+        )
+    if not allowed:
+        bound_device.allowed_extension_ids = [body.extension_id]
+        session.add(bound_device)
+        await session.commit()
+
     raw_log, created = await ingest_log(
         session=session,
         device_id=device.id,
