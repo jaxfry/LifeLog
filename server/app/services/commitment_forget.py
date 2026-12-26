@@ -211,8 +211,21 @@ async def forget_commitment(
     )
     counts.update({f"derived_{k}": v for k, v in cascade_counts.items()})
 
+    # Processing jobs targeting the commitment can quote its title in
+    # output/error fields; the local LLM cache can hold a paraphrase.
+    from app.models.captures import ProcessingJob
+
+    result = await session.execute(delete(ProcessingJob).where(
+        ProcessingJob.target_type == "commitment",
+        ProcessingJob.target_id == commitment_id,
+    ))
+    counts["processing_jobs_deleted"] = int(result.rowcount or 0)
+
     await session.delete(commitment)
     await session.flush()
+    from app.services.cache import invalidate_cache
+
+    await invalidate_cache()
     await record_audit(
         session, owner_user_id=owner_user_id, actor_type="owner",
         action="commitment_forgotten",
@@ -221,4 +234,7 @@ async def forget_commitment(
         # (keys look like "school:<contract>"), so it is not content-free.
         detail={"counts": counts},
     )
-    return {"forgotten": True, "commitment_id": str(commitment_id), "counts": counts}
+    from app.services.conversation_scrub import RESIDUE_DISCLOSURE
+
+    return {"forgotten": True, "commitment_id": str(commitment_id),
+            "counts": counts, "residue_disclosure": list(RESIDUE_DISCLOSURE)}

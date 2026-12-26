@@ -78,6 +78,32 @@ copies in the same transaction (`services/conversation_scrub.py`):
 - Claims quoting forgotten text are invalidated + scrubbed; search
   documents quoting it are deleted (preserved commitments keep theirs).
 - Escalation digests naming the erased capture/review items are pruned.
+- Cycle 9 (AL, FINAL-c7 finding 9 / R06): the scrub now covers every
+  owner-scoped copy class — raw-log payloads and event data (any
+  extension; non-iOS note text previously survived in `RawLog.payload`),
+  memory/daily summaries, timeline entries, notifications, review items,
+  user-context, inferred-structure labels/patterns, open-loop secondary
+  fields, AI-usage/derivation/ask-ledger payloads. Source disconnect-erase
+  scrubs with needles from its own events/raw payloads (event-only
+  sources had no pass). Shared content-addressed attachments linked from
+  a surviving capture are retained for that capture and counted
+  (`shared_blobs_retained`), never silently deleted or kept. Cascade
+  deletes chunk/file/event-sourced measurements/relations and
+  entity-merge snapshots. Every delete report/receipt carries
+  `residue_disclosure` for the classes no local transaction can reach:
+  provider-side copies, prior exports/backups, paraphrases without
+  lineage or distinctive tokens, retained dedup/tombstone hashes.
+
+## 4. Encrypted export option (AL)
+
+`GET /account/export?encrypted=true` (and subject export) wraps the ZIP
+in a `.llenc` container: scrypt (N=2^17) + AES-256-GCM in authenticated
+1 MiB frames, passphrase via `X-LifeLog-Export-Passphrase` header
+(≥12 chars, never stored). Plain temp ZIP is deleted immediately after
+encryption; stale `lifelog-export-*` temp files (>1h, crash-stranded)
+are swept on each export build. `POST /account/import` accepts either
+form; wrong passphrase is a loud 400. Plain ZIP remains available
+(anti-lock-in/open-format), so encryption is an option, not yet default.
 
 ## Leftovers
 

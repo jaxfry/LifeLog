@@ -167,8 +167,11 @@ async def assign_row(
 @limiter.limit("3/minute")
 async def export_subject(
     request: Request, subject_id: uuid.UUID,
+    encrypted: bool = False,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
+    export_passphrase: str | None = Header(
+        default=None, alias="X-LifeLog-Export-Passphrase"),
     step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
 ) -> Response:
     require_step_up(user, step_up_password,
@@ -179,6 +182,31 @@ async def export_subject(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     stamp = datetime.now(UTC).strftime("%Y%m%d")
+    if encrypted:
+        # Same .llenc container as account export (finding 9).
+        import asyncio
+
+        from app.services.encrypted_export import (
+            EncryptedExportError,
+            encrypt_export_bytes,
+        )
+
+        if not export_passphrase:
+            raise HTTPException(
+                status_code=400,
+                detail="Encrypted export requires the "
+                       "X-LifeLog-Export-Passphrase header")
+        try:
+            payload = await asyncio.to_thread(
+                encrypt_export_bytes, payload, export_passphrase)
+        except EncryptedExportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=payload, media_type="application/octet-stream",
+            headers={**NO_STORE,
+                     "X-LifeLog-Export-Encryption": "scrypt-aes-256-gcm",
+                     "Content-Disposition":
+                         f'attachment; filename="lifelog-subject-{stamp}.zip.llenc"'})
     return Response(
         content=payload, media_type="application/zip",
         headers={**NO_STORE,

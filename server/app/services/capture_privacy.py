@@ -52,26 +52,70 @@ async def suppress_note_source(session: AsyncSession, capture: Capture, *, erase
     return await suppress_note_event(session, event, erase=erase)
 
 
+_TEXT_KEYS = frozenset({"text", "body", "content", "note", "title", "summary"})
+
+
+def _scrub_raw_payload(value, *, external_id, text, erase: bool):
+    """Redact one note from a raw payload of any extension shape.
+
+    FINAL-c7 finding 9: this used to rewrite only ``com.lifelog.ios``
+    batches, so a non-iOS note's full text survived its own forget in
+    ``RawLog.payload``. Matching records (by id/external_id) lose their
+    text fields on erase and gain an exclusion marker either way;
+    exact copies of the note text anywhere else in the payload are
+    redacted on erase. Sibling records are untouched. Payload/ingest
+    hashes are retained deliberately: they are what makes re-ingesting
+    the same batch dedup onto this scrubbed row instead of resurrecting
+    the text (disclosed in the delete report).
+    """
+    if isinstance(value, dict):
+        record_id = value.get("id", value.get("external_id"))
+        if external_id is not None and record_id == external_id:
+            rewritten = {}
+            for key, item in value.items():
+                if erase and key in _TEXT_KEYS:
+                    continue
+                if key == "data" and isinstance(item, dict):
+                    rewritten[key] = (
+                        {"_lifelog_excluded": True} if erase
+                        else {**item, "_lifelog_excluded": True}
+                    )
+                else:
+                    rewritten[key] = _scrub_raw_payload(
+                        item, external_id=external_id, text=text, erase=erase)
+            if "data" not in rewritten:
+                rewritten["_lifelog_excluded"] = True
+            return rewritten
+        return {
+            key: _scrub_raw_payload(
+                item, external_id=external_id, text=text, erase=erase)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _scrub_raw_payload(item, external_id=external_id, text=text,
+                               erase=erase)
+            for item in value
+        ]
+    if erase and text and isinstance(value, str) and text in value:
+        return value.replace(text, "[forgotten]")
+    return value
+
+
 async def suppress_note_event(session: AsyncSession, event: Event, *, erase: bool = False) -> set[uuid.UUID]:
     """Remove a note from normalization and its source batch without discarding other signals."""
     external_id = (event.data or {}).get("external_id")
+    text = (event.data or {}).get("text")
     event.is_superseded = True
     await session.execute(update(Relation).where(Relation.source_event_id == event.id).values(is_superseded=True))
     if erase:
         event.data = {"capture_erased": True}
     session.add(event)
     raw = await session.get(RawLog, event.source_log_id)
-    if raw is not None and raw.extension_id == "com.lifelog.ios":
-        payload = dict(raw.payload or {})
-        records = payload.get("events", [])
-        rewritten = []
-        for record in records:
-            if isinstance(record, dict) and record.get("id") == external_id and record.get("type") == "note":
-                record = {**record, "data": {
-                    **({} if erase else record.get("data", {})), "_lifelog_excluded": True,
-                }}
-            rewritten.append(record)
-        raw.payload = {**payload, "events": rewritten}
+    if raw is not None:
+        raw.payload = _scrub_raw_payload(
+            raw.payload or {}, external_id=external_id,
+            text=text if isinstance(text, str) else None, erase=erase)
         session.add(raw)
     return {event.id}
 
@@ -292,11 +336,50 @@ async def erase_capture(
             )
         ).scalars().all()
     ) if file_ids else []
+    # Shared content-addressed blobs (finding 9): an attachment still
+    # linked from another capture is that capture's original too --
+    # erasing this capture must not delete it, its chunks, or its
+    # evidence. Likewise a blob whose stored_path is referenced by a
+    # surviving attachment row is retained by cleanup's refcount; both
+    # retentions are counted in the report, never silent.
+    shared_file_ids = set(
+        (
+            await session.execute(
+                select(CaptureArtifact.file_id).where(
+                    CaptureArtifact.file_id.in_(file_ids),
+                    CaptureArtifact.capture_id != capture.id,
+                )
+            )
+        ).scalars().all()
+    ) if file_ids else set()
+    deletable_file_ids = [fid for fid in file_ids if fid not in shared_file_ids]
+    deletable_attachments = [
+        item for item in attachments if item.id not in shared_file_ids
+    ]
+    retained_blob_paths = {
+        item.stored_path for item in attachments if item.id in shared_file_ids
+    }
+    if deletable_attachments:
+        surviving_paths = set(
+            (
+                await session.execute(
+                    select(FileAttachment.stored_path).where(
+                        FileAttachment.stored_path.in_(
+                            [item.stored_path for item in deletable_attachments]),
+                        FileAttachment.id.notin_(
+                            [item.id for item in deletable_attachments]),
+                    )
+                )
+            ).scalars().all()
+        )
+        retained_blob_paths |= surviving_paths
+    report["shared_blobs_retained"] = len(retained_blob_paths)
     chunk_ids = list(
         (
-            await session.execute(select(ContentChunk.id).where(ContentChunk.file_id.in_(file_ids)))
+            await session.execute(select(ContentChunk.id).where(
+                ContentChunk.file_id.in_(deletable_file_ids)))
         ).scalars().all()
-    ) if file_ids else []
+    ) if deletable_file_ids else []
     documents = list(
         (
             await session.execute(
@@ -304,7 +387,7 @@ async def erase_capture(
                     EvidenceDocument.owner_user_id == owner_user_id,
                     or_(
                         EvidenceDocument.capture_id == capture.id,
-                        EvidenceDocument.source_file_id.in_(file_ids) if file_ids else False,
+                        EvidenceDocument.source_file_id.in_(deletable_file_ids) if deletable_file_ids else False,
                     ),
                 )
             )
@@ -418,11 +501,11 @@ async def erase_capture(
 
     proposal_ids = list(
         (
-            await session.execute(select(MemoryProposal.id).where(MemoryProposal.file_id.in_(file_ids)))
+            await session.execute(select(MemoryProposal.id).where(MemoryProposal.file_id.in_(deletable_file_ids)))
         ).scalars().all()
     ) if file_ids else []
     all_source_ids = {
-        capture.id, *event_ids, *file_ids, *chunk_ids, *document_ids, *span_ids,
+        capture.id, *event_ids, *deletable_file_ids, *chunk_ids, *document_ids, *span_ids,
         *summary_ids, *proposal_ids, *domain_ids,
         *reading_ids, *claim_ids, *mention_ids,
     }
@@ -539,11 +622,11 @@ async def erase_capture(
         await session.execute(delete(WorkBreakdownItem).where(WorkBreakdownItem.commitment_id.in_(commitment_ids)))
         await session.execute(delete(Commitment).where(Commitment.id.in_(commitment_ids)))
 
-    if file_ids:
-        await session.execute(delete(AIUsage).where(AIUsage.source_file_id.in_(file_ids)))
-        await session.execute(delete(Relation).where(Relation.source_file_id.in_(file_ids)))
-        await session.execute(delete(Measurement).where(Measurement.source_file_id.in_(file_ids)))
-        await session.execute(delete(MemoryProposal).where(MemoryProposal.file_id.in_(file_ids)))
+    if deletable_file_ids:
+        await session.execute(delete(AIUsage).where(AIUsage.source_file_id.in_(deletable_file_ids)))
+        await session.execute(delete(Relation).where(Relation.source_file_id.in_(deletable_file_ids)))
+        await session.execute(delete(Measurement).where(Measurement.source_file_id.in_(deletable_file_ids)))
+        await session.execute(delete(MemoryProposal).where(MemoryProposal.file_id.in_(deletable_file_ids)))
     if event_ids:
         await session.execute(delete(Relation).where(Relation.source_event_id.in_(event_ids)))
         await session.execute(delete(Measurement).where(Measurement.source_event_id.in_(event_ids)))
@@ -575,8 +658,8 @@ async def erase_capture(
     if chunk_ids:
         await session.execute(delete(ContentChunk).where(ContentChunk.id.in_(chunk_ids)))
     await session.execute(delete(CaptureArtifact).where(CaptureArtifact.capture_id == capture.id))
-    if file_ids:
-        await session.execute(delete(FileAttachment).where(FileAttachment.id.in_(file_ids)))
+    if deletable_file_ids:
+        await session.execute(delete(FileAttachment).where(FileAttachment.id.in_(deletable_file_ids)))
     uploads = list(
         (
             await session.execute(select(UploadSession).where(UploadSession.capture_id == capture.id))
@@ -650,7 +733,14 @@ async def erase_capture(
     report["claims_deleted"] = len(set(claim_id_list) | pre_claim_ids)
     report["search_documents_deleted"] = max(
         pre_search_documents, len(search_ids))
-    paths = [Path(item.stored_path) for item in attachments] + [
+    from app.services.conversation_scrub import RESIDUE_DISCLOSURE
+
+    report["residue_disclosure"] = list(RESIDUE_DISCLOSURE) + (
+        ["shared_blobs_retained: a content-addressed original still "
+         "referenced by a surviving record was kept for that record"]
+        if report.get("shared_blobs_retained") else []
+    )
+    paths = [Path(item.stored_path) for item in deletable_attachments] + [
         Path(item.temp_path) for item in uploads
     ]
     return paths, report

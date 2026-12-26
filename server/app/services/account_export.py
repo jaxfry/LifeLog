@@ -294,11 +294,38 @@ def _write_export_zip_sync(
         )
 
 
+def sweep_stale_export_temp_files(max_age_seconds: float = 3600) -> int:
+    """Delete stranded export temp files (crash between build and stream).
+
+    R06: a readable whole-life ZIP stranded in the temp dir by a crash
+    is residue. Temp files are mkstemp (0600) and normally deleted by
+    the response background task; anything with our prefix older than
+    an hour is by definition stranded. Best-effort, never raises.
+    """
+    import time
+
+    removed = 0
+    cutoff = time.time() - max_age_seconds
+    try:
+        candidates = list(Path(tempfile.gettempdir()).glob("lifelog-export-*"))
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 async def build_account_export_file(session: AsyncSession, user: User) -> Path:
     """Assemble a verified portable ZIP export on disk and return its temp file path.
 
     Caller is responsible for deleting the returned temporary file after streaming it.
     """
+    sweep_stale_export_temp_files()
     exported_at = _utcnow()
 
     areas = list(

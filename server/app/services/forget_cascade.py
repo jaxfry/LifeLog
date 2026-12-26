@@ -42,7 +42,8 @@ from app.models.inference import (
     StructureEvidence,
     UserConstraint,
 )
-from app.models.kernel import Entity, EntityAlias, Measurement, Relation
+from app.models.intelligence import MemorySummary
+from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
 from app.models.open_loops import OpenLoop
 from app.models.retrieval import EmbeddingRecord, SearchDocument
 from app.services.forget_tombstones import record_tombstones
@@ -90,6 +91,9 @@ async def _entity_has_lineage(session: AsyncSession, entity_id: uuid.UUID) -> bo
             MemoryClaim.object_entity_id == entity_id)),
         select(InferredStructure.id).where(
             InferredStructure.entity_id == entity_id),
+        select(MemorySummary.id).where(
+            MemorySummary.scope_type == "entity",
+            MemorySummary.scope_id == entity_id),
     ]
     for stmt in checks:
         if (await session.execute(stmt.limit(1))).scalars().first() is not None:
@@ -123,9 +127,43 @@ async def cascade_forget_derived(
         "open_loops_scrubbed": 0,
         "open_loops_forgotten": 0,
         "entities_deleted": 0,
+        "measurements_deleted": 0,
+        "relations_deleted": 0,
         "tombstones_recorded": 0,
     }
     entity_candidates: set[uuid.UUID] = set(candidate_entity_ids or set())
+
+    # --- measurements/relations whose only lineage is an erased source --
+    # Callers delete some of these by event/file; chunk-sourced relations
+    # and any class a caller missed are closed here so an entity whose
+    # only support was erased can actually become an orphan below.
+    if erased_ids:
+        erased_list = list(erased_ids)
+        for model, source_attrs, count_key in (
+            (Measurement, ("source_event_id", "source_file_id"),
+             "measurements_deleted"),
+            (Relation,
+             ("source_event_id", "source_file_id", "source_chunk_id"),
+             "relations_deleted"),
+        ):
+            condition = or_(*(
+                col(getattr(model, attr)).in_(erased_list)
+                for attr in source_attrs
+            ))
+            rows = list((await session.execute(
+                select(model).where(
+                    model.owner_user_id == owner_user_id, condition)
+            )).scalars())
+            for row in rows:
+                for attr in ("entity_id", "subject_id", "object_id"):
+                    value = getattr(row, attr, None)
+                    if isinstance(value, uuid.UUID):
+                        entity_candidates.add(value)
+            if rows:
+                result = await session.execute(delete(model).where(
+                    model.owner_user_id == owner_user_id, condition))
+                counts[count_key] = int(result.rowcount or 0)
+        await session.flush()
 
     # --- memberships pointing at erased intervals -------------------------
     if erased_ids:
@@ -296,6 +334,11 @@ async def cascade_forget_derived(
                 [f"{entity.entity_type}:{identity}"])
         await session.execute(delete(EntityAlias).where(
             EntityAlias.entity_id == entity_id))
+        # Merge snapshots can carry the forgotten entity's name/data.
+        await session.execute(delete(EntityMerge).where(or_(
+            EntityMerge.survivor_id == entity_id,
+            EntityMerge.merged_id == entity_id,
+        )))
         await session.execute(delete(ReviewItem).where(
             ReviewItem.user_id == owner_user_id,
             ReviewItem.source_id == entity_id,

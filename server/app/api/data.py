@@ -127,32 +127,82 @@ def _cleanup_export(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+EXPORT_PASSPHRASE_HEADER = "X-LifeLog-Export-Passphrase"
+
+
 @router.get("/account/export")
 @limiter.limit("3/minute")
 async def export_account_archive(
     request: Request,
+    encrypted: bool = False,
     current_user: User = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_session),
     step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
+    export_passphrase: str | None = Header(
+        default=None, alias=EXPORT_PASSPHRASE_HEADER),
 ) -> FileResponse:
     """Stream a full portable open-format ZIP of the owner's LifeLog from disk.
 
     Step-up: the whole life in one ZIP requires password confirmation,
     not just a (possibly stolen) session token.
+
+    ``?encrypted=true`` wraps the ZIP in a passphrase-encrypted
+    ``.llenc`` container (scrypt + AES-256-GCM; passphrase in the
+    ``X-LifeLog-Export-Passphrase`` header, never stored). The plain
+    ZIP temp file is deleted as soon as encryption finishes, so the
+    readable life never sits on disk longer than the build itself.
+    Import accepts either form.
     """
     require_step_up(current_user, step_up_password,
                     action="export your full LifeLog archive")
     from app.services.account_export import build_account_export_file
 
-    zip_path = await build_account_export_file(db_session, current_user)
     stamp = datetime.now(UTC).strftime("%Y%m%d")
-    filename = f"lifelog-export-{stamp}.zip"
+    if not encrypted:
+        zip_path = await build_account_export_file(db_session, current_user)
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            filename=f"lifelog-export-{stamp}.zip",
+            headers={"Cache-Control": "private, no-store"},
+            background=BackgroundTask(_cleanup_export, zip_path),
+        )
+    from app.services.encrypted_export import (
+        EncryptedExportError,
+        encrypt_export_file,
+    )
+
+    if not export_passphrase:
+        raise HTTPException(
+            status_code=400,
+            detail="Encrypted export requires the "
+                   f"{EXPORT_PASSPHRASE_HEADER} header")
+    zip_path = await build_account_export_file(db_session, current_user)
+    import asyncio
+    import os
+    import tempfile
+    from pathlib import Path as _Path
+
+    fd, tmp_name = tempfile.mkstemp(prefix="lifelog-export-", suffix=".llenc")
+    os.close(fd)
+    enc_path = _Path(tmp_name)
+    try:
+        await asyncio.to_thread(
+            encrypt_export_file, zip_path, enc_path, export_passphrase)
+    except EncryptedExportError as exc:
+        enc_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        zip_path.unlink(missing_ok=True)
     return FileResponse(
-        path=zip_path,
-        media_type="application/zip",
-        filename=filename,
-        headers={"Cache-Control": "private, no-store"},
-        background=BackgroundTask(_cleanup_export, zip_path),
+        path=enc_path,
+        media_type="application/octet-stream",
+        filename=f"lifelog-export-{stamp}.zip.llenc",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-LifeLog-Export-Encryption": "scrypt-aes-256-gcm",
+        },
+        background=BackgroundTask(_cleanup_export, enc_path),
     )
 
 
@@ -166,11 +216,16 @@ async def import_account_archive(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_session),
+    export_passphrase: str | None = Header(
+        default=None, alias=EXPORT_PASSPHRASE_HEADER),
 ) -> dict:
-    """Restore an export ZIP into this (fresh) account.
+    """Restore an export ZIP (or encrypted ``.llenc``) into this account.
 
     Grants/secrets are never restored; connected apps must re-grant.
     Importing over a non-empty account is refused (409), not merged.
+    Encrypted archives need the passphrase in the
+    ``X-LifeLog-Export-Passphrase`` header; a wrong passphrase is a
+    loud 400, never a partial restore.
     """
     from app.services.account_import import (
         ImportConflict,
@@ -181,6 +236,20 @@ async def import_account_archive(
     content = await file.read(_MAX_IMPORT_BYTES + 1)
     if len(content) > _MAX_IMPORT_BYTES:
         raise HTTPException(status_code=413, detail="Export archive exceeds the 256 MiB upload limit")
+    from app.services.encrypted_export import (
+        EncryptedExportError,
+        decrypt_export_bytes,
+        is_encrypted_export,
+    )
+
+    if is_encrypted_export(content):
+        import asyncio
+
+        try:
+            content = await asyncio.to_thread(
+                decrypt_export_bytes, content, export_passphrase)
+        except EncryptedExportError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         summary = await import_account_export(db_session, current_user, content)
     except ImportConflict as exc:
