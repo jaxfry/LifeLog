@@ -189,8 +189,10 @@ async def voice_ask(
             "medium" if coverage >= 0.34 else "low")
         abstained = False
     else:
+        # One abstention phrasing on every ask surface (AE): voice
+        # says the same canonical line typed chat is held to.
         spoken = (
-            "I don't have anything saved that answers that. "
+            "I don't have a record of that. "
             "If you capture it, I'll remember it for next time.")
         confidence = "none"
         abstained = True

@@ -230,6 +230,7 @@ async def get_client_brief(
         session, grant, area_id=area_id, moment=moment,
         max_chars=default_brief_max_chars(moment, resolved_mode, max_chars),
         mode=resolved_mode, timezone=timezone,
+        explicit_mode=mode is not None,
     )
     if brief.get("error"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(brief["error"]))

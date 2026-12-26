@@ -10,6 +10,8 @@ clients do not need a second parser. Generated text renders in the
 owner's language and slow cadences carry their cadence block +
 highlight, exactly as the whole-life brief does (megaloop Z): putting
 up a wall must not silently drop the owner's language or rhythms.
+Provisional (unaccepted, hedged) obligations scoped to this partition
+ride here too (megaloop AB); other partitions' never do.
 """
 
 import json
@@ -136,6 +138,60 @@ async def compile_subject_brief(
         if len(highlights) >= 2:
             break
 
+    # Provisional obligations (AB) inside this wall: an ignorer with a
+    # partition must not lose hedged deadline value by putting the
+    # wall up (integration-6 rule for language/cadence, applied to
+    # AB), and another partition's provisional items must never
+    # borrow into this brief. Ancient provisional is counted, not
+    # named (AD lemons rule).
+    from app.models.context import ReviewItem
+    from app.services.brief_quality import (
+        load_suppression_patterns,
+        matches_suppression,
+    )
+    from app.services.escalation import (
+        PROVISIONAL_KINDS,
+        provisional_entries_for_items,
+    )
+    from app.services.personal_day import (
+        owner_anchor,
+        resolve_personal_day,
+    )
+
+    anchor, anchor_tz = await owner_anchor(session, owner)
+    today = resolve_personal_day(moment_now, anchor_tz, anchor).label
+    pending_items = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        col(ReviewItem.kind).in_(list(PROVISIONAL_KINDS)),
+        ReviewItem.status == "pending",
+    ))).scalars())
+    provisional_all = await provisional_entries_for_items(
+        session, pending_items, now=moment_now, today=today,
+    ) if pending_items else []
+    patterns = await load_suppression_patterns(session, owner)
+    provisional = []
+    for entry in provisional_all:
+        if matches_suppression(entry["title"], patterns):
+            continue
+        if not entry.get("subject_open", True):
+            continue
+        entry_subject = (
+            uuid.UUID(entry["subject_id"]) if entry.get("subject_id")
+            else None)
+        if not scope.allows_row(entry_subject, entry.get("subject_kind")):
+            continue
+        provisional.append(entry)
+    provisional_shown = [
+        e for e in provisional if e.get("days_until_due", 0) >= -7
+    ][:5]
+    for entry in provisional_shown[:2]:
+        highlights.append(msg(
+            language, "not_accepted", title=entry["title"],
+            when=msg(language, "when_overdue"
+                     if entry["bucket"] == "overdue" else "when_due"),
+            due=entry["due_date"],
+        ))
+
     result: dict = {
         "moment": moment,
         "language": language,
@@ -151,7 +207,11 @@ async def compile_subject_brief(
             "total_open_commitments": len(open_commitments),
             "recent_captures_count": len(recent),
         },
-        "counts": {"open_commitments": len(open_commitments), "overdue": overdue},
+        "counts": {"open_commitments": len(open_commitments), "overdue": overdue,
+                   "unaccepted_due": len(provisional)},
+        "unaccepted_due": provisional_shown,
+        "unaccepted_due_count": len(provisional),
+        "provisional_obligation_count": len(provisional),
         "open_commitments": open_commitments[:25],
         "recent_captures": recent,
         # Sections with no subject tagging yet are empty, never borrowed

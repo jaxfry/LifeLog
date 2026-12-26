@@ -915,10 +915,46 @@ async def find_obligation_match(
     """
     from app.services.context import target_visible
 
+    # Subject walls (Y) x closure detection (AD): a restatement or
+    # cancellation announcement only matches work in its own
+    # partition. A proxy capture saying "Cancelled: X" must not card
+    # (and on accept, cancel) the owner's same-titled commitment, nor
+    # a self capture name/cancel a sealed partition's. Unknown/other-
+    # unpartitioned captures belong to nobody and match nothing.
+    # No source capture keeps the legacy owner-wide behaviour.
+    partition_subject_id = None
+    partition_scoped = False
+    if source_capture_id is not None:
+        from app.models.captures import Capture
+
+        source_capture = await session.get(Capture, source_capture_id)
+        if source_capture is not None and source_capture.user_id == owner:
+            if source_capture.subject_id is None and (
+                    source_capture.subject_kind or "self") != "self":
+                return None
+            partition_scoped = True
+            partition_subject_id = source_capture.subject_id
+
     candidates = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["planned", "in_progress"]),
     ))).scalars())
+    if partition_scoped:
+        # Self-subject row and NULL are the same partition.
+        self_ids = set()
+        if partition_subject_id is not None:
+            from app.services.subjects import list_subjects
+
+            self_ids = {
+                subj.id for subj in await list_subjects(session, owner)
+                if subj.kind == "self"
+            }
+        def _same_partition(row) -> bool:
+            if partition_subject_id is None or partition_subject_id in self_ids:
+                return row.subject_id is None or row.subject_id in self_ids
+            return row.subject_id == partition_subject_id
+
+        candidates = [row for row in candidates if _same_partition(row)]
     scored: list[tuple[float, Commitment]] = []
     for row in candidates:
         if (row.data or {}).get("source_withdrawn"):

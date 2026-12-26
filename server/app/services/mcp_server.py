@@ -470,6 +470,7 @@ async def compile_context_brief(
     mode: str = "full",
     now: datetime | None = None,
     timezone: str | None = None,
+    explicit_mode: bool = False,
 ) -> dict[str, Any]:
     """Compile a fast, deterministic, token-budgeted context brief with zero LLM calls.
 
@@ -1299,7 +1300,23 @@ async def compile_context_brief(
         ]
     unaccepted_due_count = len(unaccepted_due)
     counts["unaccepted_due"] = unaccepted_due_count
-    unaccepted_shown = unaccepted_due[:5]
+    # AB x AD admission: provisional items obey the same
+    # obligations-first/ancient-decay rule as tracked ones. Ancient
+    # provisional (>7d overdue, the ignorer who never decided) is
+    # counted in the exact total + overflow, never named -- naming it
+    # daily forever is the lemons pile AD removed, and most-urgent-
+    # first ordering let it fill every shown slot ahead of due-today.
+    def _provisional_rank(entry):
+        days = entry.get("days_until_due", 0)
+        group = (0 if days == 0 else 1 if days == 1
+                 else 2 if days == 2 else 3 if days >= -7 else 4)
+        return (group, -days if days < 0 else days,
+                str(entry.get("title") or "").casefold())
+
+    unaccepted_due.sort(key=_provisional_rank)
+    unaccepted_shown = [
+        e for e in unaccepted_due if e.get("days_until_due", 0) >= -7
+    ][:5]
     if unaccepted_due_count > len(unaccepted_shown):
         overflow["unaccepted_due"] = (
             overflow.get("unaccepted_due", 0)
@@ -1693,8 +1710,25 @@ async def compile_context_brief(
     due_snapshot = [dict(entry) for entry in open_commitments]
     review_snapshot = [dict(entry) for entry in needs_review]
     trimmed = trim_brief(brief, max_chars, today=today)
+    if trimmed is not None and explicit_mode and mode == "full":
+        # Explicit mode=full always wins (API contract): AD's trim
+        # may now drop a far obligation the compact shape would keep,
+        # but shape-switching an explicit full request to compact
+        # breaks the caller who asked for the long brief. The dropped
+        # line is already counted in overflow, never silent.
+        return trimmed
     if trimmed is not None:
-        if len(trimmed.get("open_commitments", [])) < len(due_snapshot):
+        # Shape-switch only to rescue a protected (today/tomorrow/
+        # recent-overdue) obligation trimming forced out. Dropping a
+        # far/dateless line (counted in overflow) must not turn a
+        # full brief -- explicit or general-moment default -- into
+        # the compact shape (AD trim made that drop likelier).
+        kept_ids = {e.get("id") for e in trimmed.get("open_commitments", [])}
+        dropped_protected = any(
+            e.get("protected") and e.get("id") not in kept_ids
+            for e in due_snapshot)
+        if dropped_protected and len(
+                trimmed.get("open_commitments", [])) < len(due_snapshot):
             # The full skeleton forced obligations out; if the compact shape
             # keeps more of them inside the same budget, speak compact.
             compact = render_compact(
@@ -1866,6 +1900,7 @@ async def _dispatch_tool(
                 and moment.casefold() in {"wake", "morning"} else 6000
             ), grant.max_response_chars or 16000),
             mode=mode, timezone=tz_arg,
+            explicit_mode=arguments.get("mode") in {"full", "compact"},
         )
         return result, bool(result.get("error"))
 

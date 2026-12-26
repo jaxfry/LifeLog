@@ -2870,6 +2870,27 @@ async def run_inference(
             .order_by(col(Event.start_time).asc())
         )
     ).scalars().all())
+    # Subject walls (Y) x precision/ask-reserve (AC/AB): structures
+    # are owner-self inferences. Events explicitly partitioned to a
+    # non-self subject (open or sealed) are someone else's life;
+    # learning them into the owner's structures -- which AB now
+    # guarantees an ask slot -- would surface a proxy's patterns as
+    # the owner's ratification question. Per-subject inference is not
+    # built; partitioned events wait for it. NULL-partition events
+    # (legacy self + unattributed ingestion, the normal stream) and
+    # self-subject events stay in.
+    partitioned_ids = {e.subject_id for e in events if e.subject_id}
+    if partitioned_ids:
+        from app.services.subjects import list_subjects
+
+        self_ids = {
+            subj.id for subj in await list_subjects(session, owner_user_id)
+            if subj.kind == "self"
+        }
+        events = [
+            e for e in events
+            if e.subject_id is None or e.subject_id in self_ids
+        ]
     units = build_units(events)
     reference = reference_time or (
         max((u.end for u in units), default=None) or _now()

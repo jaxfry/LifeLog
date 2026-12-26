@@ -2273,6 +2273,14 @@ async def decide_review_item(
             record = await session.get(Commitment, target_id)
             if record is None or record.owner_user_id != item.user_id:
                 raise ValueError("Commitment no longer exists")
+            if record.subject_id is not None:
+                # Sealed since the card surfaced: consent withdrawal
+                # stops writes into the partition, cancellation
+                # included (Y wall; shape/inbox accept re-checks too).
+                from app.services.subjects import require_open_subject
+
+                await require_open_subject(
+                    session, item.user_id, record.subject_id)
             if record.status not in {"completed", "cancelled"}:
                 record.status = "cancelled"
                 record.data = {

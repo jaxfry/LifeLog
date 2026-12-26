@@ -309,9 +309,83 @@ async def provisional_entries_for_items(
                 or preview["due_date"])
             if preview["confidence"] is None:
                 preview["confidence"] = record.confidence
-    return escalation_entries(
+    entries = escalation_entries(
         candidates, previews, now=now, today=today, due_label=due_label,
     )
+    await _annotate_partitions(session, candidates, entries)
+    return entries
+
+
+async def _annotate_partitions(session, items, entries) -> None:
+    """Tag each provisional entry with its subject partition (Y walls).
+
+    AB predates subject partitions: without this, a sealed proxy's
+    unaccepted deadline would be named in the owner's digest push and
+    a walled brief could not tell its own provisional items from
+    another partition's. Partition comes from the suggested
+    commitment (commitment_acceptance) or the source capture;
+    unlinked legacy items are self. Unknown/other-unpartitioned
+    captures belong to nobody and are never open.
+    """
+    from app.models.captures import Capture
+    from app.models.files import Commitment
+    from app.services.subjects import list_subjects, subject_is_open
+
+    by_id = {str(i.id): i for i in items}
+    capture_ids = [i.capture_id for i in items if i.capture_id]
+    captures = {}
+    if capture_ids:
+        captures = {row.id: row for row in (await session.execute(
+            select(Capture).where(col(Capture.id).in_(capture_ids))
+        )).scalars()}
+    commitment_ids = []
+    for i in items:
+        if i.kind == "commitment_acceptance":
+            raw = (i.payload or {}).get("commitment_id") or (
+                str(i.source_id) if i.source_type == "commitment" else None)
+            try:
+                commitment_ids.append(uuid.UUID(str(raw)))
+            except (ValueError, TypeError):
+                pass
+    commitments = {}
+    if commitment_ids:
+        commitments = {row.id: row for row in (await session.execute(
+            select(Commitment).where(col(Commitment.id).in_(commitment_ids))
+        )).scalars()}
+    owners = {i.user_id for i in items}
+    subjects = {}
+    for owner in owners:
+        for subject in await list_subjects(session, owner):
+            subjects[subject.id] = subject
+    for entry in entries:
+        item = by_id.get(entry["review_item_id"])
+        subject_id = None
+        subject_kind = "self"
+        record = None
+        if item is not None and item.kind == "commitment_acceptance":
+            raw = (item.payload or {}).get("commitment_id") or (
+                str(item.source_id) if item.source_type == "commitment" else None)
+            try:
+                record = commitments.get(uuid.UUID(str(raw)))
+            except (ValueError, TypeError):
+                record = None
+        if record is not None:
+            subject_id = record.subject_id
+            subject_kind = "other" if subject_id else "self"
+        elif item is not None and item.capture_id in captures:
+            capture = captures[item.capture_id]
+            subject_id = capture.subject_id
+            subject_kind = capture.subject_kind or "self"
+        if subject_id is not None:
+            subject = subjects.get(subject_id)
+            is_open = subject is not None and subject_is_open(subject)
+            if subject is not None and subject.kind == "self":
+                subject_kind = "self"
+        else:
+            is_open = subject_kind == "self"
+        entry["subject_id"] = str(subject_id) if subject_id else None
+        entry["subject_kind"] = subject_kind
+        entry["subject_open"] = is_open
 
 
 async def pending_escalations(
@@ -352,6 +426,16 @@ async def pending_escalations(
     return [
         entry for entry in entries
         if not matches_suppression(entry["title"], patterns)
+        # Y walls: the digest is a push (broadcast-ish); a sealed or
+        # unknown-attribution partition is never named in it, even to
+        # the owner who operates it -- mirroring voice ask. Open
+        # partitions the owner operates may digest.
+        and entry.get("subject_open", True)
+        # AD lemons: an ancient provisional (>7d overdue) was named
+        # daily through its actionable window; after that it decays
+        # to counted-not-named in the brief and stops digesting,
+        # instead of asserting a possibly-ended facet forever.
+        and entry.get("days_until_due", 0) >= -7
     ]
 
 
