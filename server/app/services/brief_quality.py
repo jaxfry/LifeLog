@@ -336,6 +336,20 @@ def trim_brief(
         brief["truncated"] = True
     if _size(brief) > limit and brief.get("activity_recent"):
         brief["activity_recent"] = None
+    # Integration-4 (W x brief budget): connector sections are ambient.
+    # Empty ones carry no information and must not push the full
+    # skeleton into compact fallback; a populated summary yields like
+    # activity_recent (digests/headlines already trimmed above), with
+    # truncation marked, never silent.
+    if _size(brief) > limit:
+        for key in ("connector_headlines", "connector_digests"):
+            if not brief.get(key):
+                brief.pop(key, None)
+        if brief.get("connector_activity") is None:
+            brief.pop("connector_activity", None)
+    if _size(brief) > limit and brief.get("connector_activity"):
+        brief["connector_activity"] = None
+        brief["truncated"] = True
     if _size(brief) > limit:
         brief.pop("capabilities", None)
     if _size(brief) > limit:
