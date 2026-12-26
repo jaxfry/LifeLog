@@ -40,6 +40,7 @@ from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.ingest import Event
 from app.models.kernel import Entity
+from app.models.open_loops import OpenLoop
 from app.models.planning import WorkBreakdownItem
 from app.services.audit import record_audit
 
@@ -52,6 +53,10 @@ _CAPTURE_STATUSES = {
 }
 _COMMITMENT_STATUSES = {"suggested", "planned", "in_progress", "completed", "cancelled"}
 _STEP_STATUSES = {"suggested", "ready", "in_progress", "completed", "skipped", "cancelled"}
+_LOOP_KINDS = {"waiting_on_them", "owe_reply", "owe_deliverable",
+               "owed_to_me", "confirmed_watch", "inferred_gap"}
+_LOOP_STATES = {"proposed", "ratified", "snoozed", "closed", "dropped", "suppressed"}
+_LOOP_ORIGINS = {"deterministic", "extraction", "structured", "user"}
 
 
 class ImportRejected(ValueError):
@@ -229,6 +234,7 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (FileAttachment, FileAttachment.owner_user_id),
         (Event, Event.owner_user_id),
         (Entity, Entity.owner_user_id),
+        (OpenLoop, OpenLoop.owner_user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(
@@ -283,6 +289,7 @@ async def import_account_export(
     links_payload = _json(payloads, "context_links.json", [])
     policies_payload = _json(payloads, "memory_policies.json", [])
     review_items_payload = _json(payloads, "review_items.json", None)
+    open_loops_payload = _json(payloads, "open_loops.json", [])
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
         ("captures/index.json", captures_payload, list),
@@ -293,6 +300,7 @@ async def import_account_export(
         ("suppressions.json", suppressions_payload, list),
         ("context_links.json", links_payload, list),
         ("memory_policies.json", policies_payload, list),
+        ("open_loops.json", open_loops_payload, list),
     ):
         if not isinstance(value, kind):
             raise ImportRejected(f"{label} has the wrong shape")
@@ -588,6 +596,52 @@ async def import_account_export(
                              uuid.UUID(source_id), "review_item", item.id)
             restored_review_items += 1
 
+    # Open loops incl. dropped tombstones: the learned follow-up state
+    # (and what must never be re-proposed) survives restore (P9).
+    restored_open_loops = 0
+    for row in open_loops_payload:
+        if row.get("kind") not in _LOOP_KINDS or row.get("state") not in _LOOP_STATES \
+                or row.get("origin") not in _LOOP_ORIGINS or not row.get("dedupe_key"):
+            skipped.append(f"open loop not restored: {row.get('title')}")
+            continue
+        loop = OpenLoop(
+            owner_user_id=user.id, kind=row["kind"], state=row["state"],
+            origin=row["origin"], dedupe_key=str(row["dedupe_key"]),
+            counterparty_key=str(row.get("counterparty_key") or "unknown"),
+            counterparty_label=row.get("counterparty_label"),
+            title=str(row.get("title") or "Open loop")[:500],
+            evidence=row.get("evidence") or [],
+            topic_tokens=row.get("topic_tokens") or [],
+            confidence=min(1.0, max(0.0, float(row.get("confidence") or 0.5))),
+            opened_at=_dt(row.get("opened_at")) or datetime.now(UTC).replace(tzinfo=None),
+            due_at=_dt(row.get("due_at")),
+            cadence_baseline_hours=row.get("cadence_baseline_hours"),
+            why_now=row.get("why_now"),
+            closure_state=(row.get("closure_state")
+                           if row.get("closure_state") in {"none", "proposed", "confirmed"}
+                           else "none"),
+            closure_evidence=row.get("closure_evidence") or {},
+            closed_at=_dt(row.get("closed_at")),
+            resolution_label=row.get("resolution_label"),
+            snoozed_until=_dt(row.get("snoozed_until")),
+            snooze_count=int(row.get("snooze_count") or 0),
+            surface_history=row.get("surface_history") or [],
+            draft_text=row.get("draft_text"),
+            draft_state=(row.get("draft_state")
+                         if row.get("draft_state") in {"none", "staged", "approved", "discarded"}
+                         else "none"),
+            data=row.get("data") or {},
+        )
+        if _dt(row.get("created_at")):
+            loop.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        if _dt(row.get("updated_at")):
+            loop.updated_at = _dt(row["updated_at"])  # type: ignore[assignment]
+        session.add(loop)
+        await session.flush()
+        if row.get("id"):
+            id_map[str(row["id"])] = str(loop.id)
+        restored_open_loops += 1
+
     restored_about = 0
     for row in about_payload:
         source_capture = capture_ids.get(str(row.get("source_capture_id")))
@@ -743,6 +797,7 @@ async def import_account_export(
         "context_links": restored_links,
         "memory_policies": restored_policies,
         "pending_review_items": restored_review_items,
+        "open_loops": restored_open_loops,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,

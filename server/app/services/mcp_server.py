@@ -505,6 +505,8 @@ async def compile_context_brief(
             "needs_review": [],
             "answered_questions": [],
             "active_threads": [],
+            "open_loops": [],
+            "open_loop_count": 0,
             "recent_captures": [],
             "activity_recent": None,
             "pending_inbox_count": 0,
@@ -1322,6 +1324,22 @@ async def compile_context_brief(
     elif upcoming_count > 0:
         highlights.append(f"+ {upcoming_count} more upcoming")
 
+    # Open loops (megaloop D): owner-scoped follow-ups, whole-life grants
+    # only — a scoped-area client must not see loops from other streams.
+    # The brief is their ratification queue (pull surface); proposed
+    # extracted loops ride here labeled, never as push.
+    open_loop_items: list[dict[str, Any]] = []
+    open_loop_count = 0
+    if whole_life:
+        from app.services.open_loops import brief_open_loops
+
+        open_loop_items, open_loop_count = await brief_open_loops(
+            session, owner, now=now, limit=5
+        )
+        if open_loop_count:
+            noun = "open loop" if open_loop_count == 1 else "open loops"
+            highlights.append(f"{open_loop_count} {noun} — {open_loop_items[0]['title']}")
+
     headline = highlights[0] if highlights else "All clear — nothing urgent right now."
 
     summary = {
@@ -1358,6 +1376,8 @@ async def compile_context_brief(
         "needs_review": needs_review,
         "answered_questions": answered_questions[:3],
         "active_threads": active_threads[:5],
+        "open_loops": open_loop_items,
+        "open_loop_count": open_loop_count,
         "recent_captures": recent_captures,
         "activity_recent": activity_recent,
         "pending_inbox_count": pending_inbox_count,
