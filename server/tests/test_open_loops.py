@@ -365,13 +365,16 @@ async def test_brief_open_loops_labels_proposals(session):
     await svc.sync_open_loops(session, user.id, mail, now=NOW)
     items, total, proposal_count = await svc.brief_open_loops(session, user.id, now=NOW)
     # Tracked total excludes proposals; proposals are proposal-only asks.
-    assert total == 1 and proposal_count == 1
+    # Integration-4 (U x O): thread kinds are ask-regex proposals too
+    # (REAUDIT-c3 N4), so neither loop is tracked/auto-applied.
+    assert total == 0 and proposal_count == 2
     by_kind = {item["kind"]: item for item in items}
     assert by_kind["owe_deliverable"]["proposal"] is True
     assert by_kind["owe_deliverable"]["proposal_only"] is True
     assert by_kind["owe_deliverable"]["title"].startswith("Proposal only")
-    assert by_kind["waiting_on_them"]["ratification"] == "auto_applied_mechanical"
-    assert by_kind["waiting_on_them"]["next_step"].startswith("Draft a bump")
+    assert by_kind["waiting_on_them"]["proposal_only"] is True
+    assert by_kind["waiting_on_them"]["ratification"] == "proposed"
+    assert by_kind["waiting_on_them"]["title"].startswith("Proposal only")
     assert by_kind["waiting_on_them"]["evidence_quote"]
 
 
@@ -397,8 +400,12 @@ async def test_context_brief_includes_loops_whole_life_only(session):
     await session.commit()
 
     brief = await compile_context_brief(session, whole, max_chars=6000, now=NOW)
-    assert brief["open_loop_count"] == 1
+    # Integration-4 (U x O): a thread loop is a proposal, not a tracked
+    # fact, until the owner keeps it.
+    assert brief["open_loop_count"] == 0
+    assert brief["open_loop_proposal_count"] == 1
     assert brief["open_loops"][0]["kind"] == "waiting_on_them"
+    assert brief["open_loops"][0]["proposal_only"] is True
 
     scoped_brief = await compile_context_brief(session, scoped, max_chars=6000, now=NOW)
     assert scoped_brief["open_loop_count"] == 0

@@ -154,9 +154,13 @@ async def test_proposed_loop_brief_proposal_only_and_charged(
 
 
 @pytest.mark.asyncio
-async def test_deterministic_loop_is_auto_applied_not_user_ratified(
+async def test_thread_loop_is_proposal_not_auto_applied_or_user_ratified(
     session, mock_user,
 ):
+    # Integration-4 (U x O): REAUDIT-c3 N4 demotes ask-regex thread kinds
+    # to proposed; O's provenance/ledger walls then apply in full — the
+    # loop is a proposal-only ask charged to the ledger, never tracked
+    # or auto-applied, and only the owner's keep makes it explicit.
     now = datetime.now(UTC).replace(tzinfo=None)
     mail = [loops_svc.MessageEvent(
         stream="email", direction="outbound",
@@ -167,11 +171,17 @@ async def test_deterministic_loop_is_auto_applied_not_user_ratified(
     )]
     result = await loops_svc.sync_open_loops(session, mock_user.id, mail, now=now)
     loop = result.created[0]
-    assert loops_svc.ratification_provenance(loop) == "auto_applied_mechanical"
-    items, tracked, _ = await loops_svc.brief_open_loops(
+    assert loop.state == "proposed"
+    assert loops_svc.ratification_provenance(loop) == "proposed"
+    items, tracked, proposal_count = await loops_svc.brief_open_loops(
         session, mock_user.id, now=now)
-    assert tracked == 1
-    assert items[0]["ratification"] == "auto_applied_mechanical"
-    assert items[0]["proposal_only"] is False
-    # A tracked statement is not an ask: no ledger charge.
-    assert await _ledger(session, mock_user.id) == []
+    assert tracked == 0 and proposal_count == 1
+    assert items[0]["ratification"] == "proposed"
+    assert items[0]["proposal_only"] is True
+    entries = await _ledger(session, mock_user.id)
+    assert len(entries) == 1
+    assert entries[0].subject_type == "open_loop"
+    assert entries[0].surface == "brief"
+    kept = await loops_svc.ratify(session, mock_user.id, loop.id)
+    assert loops_svc.ratification_provenance(kept) == "explicit"
+    assert (kept.data or {}).get("ratified_by") == "user"
