@@ -59,6 +59,9 @@ class ObligationPreview(BaseModel):
     # updates that commitment's date (moved deadline); uncertain =
     # possible duplicate, flagged and never bulk-accepted/auto-merged.
     moved_deadline: dict[str, Any] | None = None
+    # Same obligation pending from another source with a different date.
+    pending_conflict: dict[str, Any] | None = None
+    due_local_date: str | None = None
     # Ignored-Inbox escalation: "overdue" / "due_within_48h" while pending.
     escalation: str | None = None
     days_until_due: int | None = None

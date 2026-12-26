@@ -42,11 +42,21 @@ def _now() -> datetime:
 
 def disclosure_clause(
     owner: uuid.UUID, target_type: object, target_id: object, area: uuid.UUID | None,
+    *, include_selected_areas: bool = False,
 ) -> ColumnElement[bool]:
-    """Filter policies and their descendants before ranking or aggregation."""
+    """Filter policies and their descendants before ranking or aggregation.
+
+    ``include_selected_areas`` is for the owner's own explicit whole-life
+    search only: selected-area records are theirs to find, while private
+    and excluded records stay hidden everywhere. Agent/brief recall must
+    never pass it.
+    """
     from app.models.intelligence import MemoryDependency
 
-    restricted = MemoryPolicy.visibility != "global" if area is None else or_(
+    if area is None and include_selected_areas:
+        restricted = MemoryPolicy.visibility == "private"
+    else:
+        restricted = MemoryPolicy.visibility != "global" if area is None else or_(
         MemoryPolicy.visibility == "private",
         and_(MemoryPolicy.visibility == "selected_areas",
              ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area}"')),
@@ -433,6 +443,7 @@ async def visible_targets(
     user_id: uuid.UUID,
     targets: list[tuple[str, uuid.UUID]],
     area_ids: list[uuid.UUID] | None,
+    include_selected_areas: bool = False,
 ) -> set[tuple[str, uuid.UUID]]:
     """Bulk ``target_visible``: targets visible in whole life or any listed area.
 
@@ -451,6 +462,15 @@ async def visible_targets(
         session, user_id=user_id, roots=roots,
     )
     if area_ids is None:
+        if include_selected_areas:
+            # Owner explicit whole-life search: selected-area records are
+            # findable; private/excluded lineage (blocked_all) is not.
+            return {
+                root for root in roots
+                if root not in blocked_all
+                and (policies.get(root) is None
+                     or policies[root].visibility in {"global", "selected_areas"})
+            }
         return {
             root for root in roots
             if root not in blocked_all and root not in selected_allowed

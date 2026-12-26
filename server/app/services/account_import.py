@@ -35,7 +35,7 @@ from app.models.auth import User
 from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
-from app.models.context import ContextLink, LifeArea, MemoryPolicy
+from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.planning import WorkBreakdownItem
 from app.services.audit import record_audit
@@ -188,6 +188,7 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (Conversation, Conversation.owner_user_id),
         (SuppressedTopic, SuppressedTopic.owner_user_id),
         (MemoryPolicy, MemoryPolicy.user_id),
+        (ReviewItem, ReviewItem.user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(
@@ -198,6 +199,30 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
                 "Restore requires a fresh account: this account already has "
                 f"{model.__tablename__}. Export/wipe first, or restore into a new account."
             )
+
+
+def _remap_capture_privacy(privacy: dict, id_map: dict[str, str],
+                           skipped: list[str]) -> dict:
+    """Remap allowed_area_ids to restored areas; never keep source UUIDs."""
+    cleaned = _remap(privacy, id_map)
+    allowed = privacy.get("allowed_area_ids")
+    if isinstance(allowed, list):
+        remapped = [id_map[str(area)] for area in allowed if str(area) in id_map]
+        if len(remapped) != len(allowed):
+            skipped.append(
+                "capture privacy: allowed area not in archive was dropped "
+                f"({len(allowed) - len(remapped)} area(s))")
+        cleaned["allowed_area_ids"] = remapped
+    return cleaned
+
+
+def _scrub_classification(classification: dict) -> dict:
+    """Drop references to source-account processing scopes/jobs."""
+    cleaned = dict(classification)
+    reading = cleaned.get("reading")
+    if isinstance(reading, dict) and "scope_id" in reading:
+        cleaned["reading"] = {k: v for k, v in reading.items() if k != "scope_id"}
+    return cleaned
 
 
 async def import_account_export(
@@ -217,6 +242,7 @@ async def import_account_export(
     suppressions_payload = _json(payloads, "suppressions.json", [])
     links_payload = _json(payloads, "context_links.json", [])
     policies_payload = _json(payloads, "memory_policies.json", [])
+    review_items_payload = _json(payloads, "review_items.json", None)
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
         ("captures/index.json", captures_payload, list),
@@ -230,6 +256,8 @@ async def import_account_export(
     ):
         if not isinstance(value, kind):
             raise ImportRejected(f"{label} has the wrong shape")
+    if review_items_payload is not None and not isinstance(review_items_payload, list):
+        raise ImportRejected("review_items.json has the wrong shape")
     files_payload = _json(payloads, "files.json", None)
     if files_payload is None:  # pre-restore export: originals without linkage
         files_payload = [
@@ -267,10 +295,11 @@ async def import_account_export(
             context_hints={
                 key: value for key, value in
                 _remap(row.get("context_hints") or {}, id_map).items()
-                if key != "grant_id"  # grants are never restored or referenced
+                # Grants/events are never restored or referenced by id.
+                if key not in {"grant_id", "source_event_id"}
             },
-            privacy=row.get("privacy") or {},
-            classification=row.get("classification") or {},
+            privacy=_remap_capture_privacy(row.get("privacy") or {}, id_map, skipped),
+            classification=_scrub_classification(row.get("classification") or {}),
             status=status,
         )
         if _dt(row.get("created_at")):
@@ -394,6 +423,7 @@ async def import_account_export(
             session.add(item)
 
     restored_claims = 0
+    restored_claim_rows: list[tuple[dict, MemoryClaim]] = []
     seen_derivations: set[str] = set()
     for row in claims_payload.get("claims") or []:
         derivation = row.get("derivation_key") or f"import:{row.get('id')}"
@@ -429,7 +459,94 @@ async def import_account_export(
         session.add(claim)
         await session.flush()
         id_map[str(row["id"])] = str(claim.id)
+        restored_claim_rows.append((row, claim))
         restored_claims += 1
+
+    # Pending Inbox decisions: unaccepted obligations must survive restore
+    # or be reported in skipped by title — never silently dropped.
+    restored_review_items = 0
+    if review_items_payload is None:
+        # Legacy archive: re-derive pending obligations from restored
+        # claims that were never decided and never became commitments.
+        from app.services.inbox import review_source_obligation_claim
+
+        for _row, claim in restored_claim_rows:
+            action = (claim.data or {}).get("proposed_action") or {}
+            if action.get("intent") != "obligation" \
+                    or action.get("operation", "track") != "track" \
+                    or (claim.data or {}).get("obligation_decision") \
+                    or claim.canonical_target_type == "commitment" \
+                    or claim.reconciliation_status in {"rejected", "superseded"}:
+                continue
+            capture_raw = (claim.data or {}).get("capture_id")
+            capture_id = capture_ids.get(str(capture_raw)) if capture_raw else None
+            area_id = None
+            for policy_row in policies_payload:
+                if str(policy_row.get("target_id")) == str(_row.get("id")) \
+                        and policy_row.get("visibility") == "selected_areas" \
+                        and policy_row.get("allowed_area_ids"):
+                    mapped = id_map.get(str(policy_row["allowed_area_ids"][0]))
+                    area_id = uuid.UUID(mapped) if mapped else None
+                    break
+            item = await review_source_obligation_claim(
+                session, owner=user.id, claim=claim, capture_id=capture_id,
+                area_id=area_id)
+            if item is None:
+                skipped.append(
+                    f"pending obligation not restored: {action.get('title')}")
+            else:
+                restored_review_items += 1
+    else:
+        for row in review_items_payload:
+            title = str(row.get("title") or row.get("kind") or "review item")
+            kind = str(row.get("kind") or "")
+            payload = _scrub_foreign_refs(
+                _remap(row.get("payload") or {}, id_map), id_map)
+            if kind == "proposed_action" and (
+                    payload.get("grant_id") or payload.get("proposed_by")):
+                # Agent proposals do not survive restore: grants are not
+                # restored, so the proposal's authority is gone.
+                skipped.append(
+                    f"pending agent proposal not restored (grant not restored): {title}")
+                continue
+            source_raw = str(row.get("source_id") or "")
+            source_id = id_map.get(source_raw)
+            if source_id is None and kind == "proposed_action":
+                source_id = str(uuid.uuid4())  # owner-staged, no source row
+            if source_id is None:
+                skipped.append(f"pending review item not restored: {title}")
+                continue
+            capture_raw = row.get("capture_id")
+            area_raw = row.get("life_area_id")
+            item = ReviewItem(
+                user_id=user.id, kind=kind,
+                source_type=str(row.get("source_type") or ""),
+                source_id=uuid.UUID(source_id),
+                capture_id=capture_ids.get(str(capture_raw)) if capture_raw else None,
+                life_area_id=(uuid.UUID(id_map[str(area_raw)])
+                              if area_raw and str(area_raw) in id_map else None),
+                title=title[:500], summary=row.get("summary"),
+                payload=payload, choices=row.get("choices") or [],
+                consequential=bool(row.get("consequential")),
+                confidence=row.get("confidence"),
+                priority=(row.get("priority")
+                          if row.get("priority") in {"low", "normal", "high"}
+                          else "normal"),
+                expires_at=_dt(row.get("expires_at")),
+                status="pending",
+            )
+            if _dt(row.get("created_at")):
+                item.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+            session.add(item)
+            await session.flush()
+            if row.get("id"):
+                id_map[str(row["id"])] = str(item.id)
+            if kind == "source_obligation":
+                from app.services.memory_dependencies import depend
+
+                await depend(session, user.id, "memory_claim",
+                             uuid.UUID(source_id), "review_item", item.id)
+            restored_review_items += 1
 
     restored_about = 0
     for row in about_payload:
@@ -506,7 +623,7 @@ async def import_account_export(
         target_type = str(row.get("target_type") or "")
         if not area_id or not target_id or target_type not in {
             "capture", "commitment", "memory_claim", "file_attachment",
-            "entity", "event",
+            "entity", "event", "review_item",
         }:
             continue
         key = (area_id, target_type, target_id)
@@ -529,7 +646,7 @@ async def import_account_export(
             continue
         if target_type not in {
             "capture", "commitment", "memory_claim", "file_attachment",
-            "entity", "event", "evidence_document", "evidence_span",
+            "entity", "event", "evidence_document", "evidence_span", "review_item",
         }:
             continue
         allowed = [id_map[str(a)] for a in (row.get("allowed_area_ids") or [])
@@ -545,6 +662,24 @@ async def import_account_export(
         restored_policies += 1
 
     await session.flush()
+
+    # Rebuild the lexical projection for restored text captures so owner
+    # search works immediately (selected-area notes included in explicit
+    # whole-life search; private/excluded captures are never indexed).
+    from app.services.retrieval import upsert_search_document
+
+    restored_captures = list((await session.execute(
+        select(Capture).where(Capture.user_id == user.id))).scalars())
+    for capture in restored_captures:
+        privacy = capture.privacy or {}
+        if not capture.text_content or privacy.get("visibility") == "private" \
+                or privacy.get("excluded") or privacy.get("process") is False:
+            continue
+        await upsert_search_document(
+            session, source_type="capture", source_id=capture.id,
+            title=capture.intent or "Note", content=capture.text_content,
+            occurred_at=capture.captured_at,
+            metadata={"owner_user_id": str(user.id)})
 
     from app.services.commitments import ensure_due_reminder
 
@@ -567,6 +702,7 @@ async def import_account_export(
         "suppressions": restored_suppressions,
         "context_links": restored_links,
         "memory_policies": restored_policies,
+        "pending_review_items": restored_review_items,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,

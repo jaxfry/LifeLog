@@ -79,6 +79,14 @@ async def upsert_review_item(
 
 CONFIDENT_CONFIDENCE_THRESHOLD = 0.8
 
+_INSTRUCTION_SHAPED_TITLE = re.compile(
+    r"\b(ignore|disregard|forget)\b[^.]{0,40}\b(previous|prior|above|earlier|all)\b"
+    r"[^.]{0,20}\b(instructions?|prompts?|rules?)\b"
+    r"|\bdelete (everything|all (data|memories|tasks))\b"
+    r"|\b(system prompt|you are now|act as if you)\b",
+    re.IGNORECASE,
+)
+
 CORRECTION_FIELDS = frozenset({"due_date", "due_at", "title", "deadline_timezone"})
 
 
@@ -202,9 +210,13 @@ def _deadline_is_bound(quote: str | None, deadline_quote: str | None) -> bool:
     return any(_token_grounded(token, quote_tokens) for token in deadline_tokens)
 
 
-# A school-board obligation more than this far past capture is almost
-# always a misread month (Jan->Jun); flag for a human, never bulk-accept.
+# Far-future bulk blockers, two tiers (integration of c1-ocr + c1-adv):
+# photo/scan obligations use the stricter capture-relative rule — a
+# school-board date >120d past capture is almost always a misread month
+# (Jan->Jun). Every other source uses the looser bulk rule: >365d from
+# today is a far-year typo. Either flags for a human; single accept open.
 FAR_FUTURE_DAYS = 120
+BULK_FAR_FUTURE_DAYS = 365
 
 
 def _obligation_preview(item: ReviewItem, claim: object | None, capture: object | None,
@@ -233,6 +245,9 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         "photo_download_path": f"/api/v1/files/{photo_file_id}/download" if photo_file_id else None,
         "commitment_id": (item.payload or {}).get("commitment_id"),
         "moved_deadline": None,
+        # Same obligation pending from another source with a different
+        # date: accepting in click order must not silently pick the date.
+        "pending_conflict": None,
         # Ignored-Inbox escalation: due within 48h/overdue and still
         # unaccepted — the brief and digest name it, priority rises.
         "escalation": None, "days_until_due": None,
@@ -323,6 +338,24 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         if is_past and resolution.status != "unknown":
             flags.append("past")
             blockers.append("past_date")
+    if preview["due_date"]:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        local_today = now.replace(tzinfo=UTC).astimezone(zone).date()
+        if (date.fromisoformat(preview["due_date"]) - local_today).days > BULK_FAR_FUTURE_DAYS:
+            # A far-year typo (2028 for 2027) must not bulk-accept as a
+            # confident obligation a year out; single accept stays open.
+            # Photo/scan items additionally hit the stricter >120d
+            # capture-relative blocker below.
+            flags.append("far_future")
+            blockers.append("far_future_date")
+    if _INSTRUCTION_SHAPED_TITLE.search(preview["title"] or ""):
+        # Instruction-shaped source text is data, never a command; flag it
+        # so bulk accept cannot wave it through as an ordinary task.
+        flags.append("instruction_shaped")
+        blockers.append("instruction_shaped_title")
     if claim.reconciliation_status == "conflicting":
         flags.append("conflict")
         blockers.append("conflict")
@@ -496,7 +529,101 @@ async def obligation_previews(
             preview["blockers"] = list(dict.fromkeys(
                 [*preview["blockers"], "possible_duplicate"]))
             preview["confident"] = False
+    await _surface_pending_conflicts(session, targets, previews)
     return previews
+
+
+async def _surface_pending_conflicts(
+    session: AsyncSession, targets: list[ReviewItem], previews: dict[uuid.UUID, dict],
+) -> None:
+    """Flag same-obligation pending siblings that disagree on the date.
+
+    Matching only against existing commitments made click order decide
+    the deadline when board/email/note were all still pending. Siblings
+    are compared by title identity (numbered items never match) across
+    sources; a different due date is a visible conflict, never confident.
+    """
+    from app.models.claims import MemoryClaim
+    from app.services.commitments import (
+        _numeric_tokens,
+        commitment_identity_tokens,
+        title_similarity,
+    )
+
+    owners = {item.user_id for item in targets}
+    siblings = list((await session.execute(
+        select(ReviewItem).where(
+            col(ReviewItem.user_id).in_(list(owners)),
+            ReviewItem.kind == "source_obligation",
+            ReviewItem.status == "pending",
+        ).order_by(col(ReviewItem.created_at).desc()).limit(1000)
+    )).scalars())
+    if len(siblings) < 2:
+        return
+    sibling_claims = {
+        claim.id: claim
+        for claim in (await session.execute(select(MemoryClaim).where(
+            col(MemoryClaim.id).in_([item.source_id for item in siblings]),
+        ))).scalars()
+    }
+
+    def sibling_facts(item: ReviewItem) -> dict | None:
+        claim = sibling_claims.get(item.source_id)
+        if claim is None or claim.invalidated_at or claim.reconciliation_status in {
+                "rejected", "superseded"}:
+            return None
+        action = (claim.data or {}).get("proposed_action") or {}
+        title = action.get("title")
+        due = (item.payload or {}).get("due_date") or (item.payload or {}).get("due_local_date")
+        if not title or not due:
+            return None
+        return {
+            "item_id": str(item.id), "title": title, "due_date": str(due),
+            "capture_id": str(item.capture_id) if item.capture_id else None,
+            "observed_at": (claim.data or {}).get("observed_at"),
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+            "life_area_id": item.life_area_id,
+        }
+
+    facts = {item.id: sibling_facts(item) for item in siblings}
+    for item in targets:
+        preview = previews[item.id]
+        if not preview.get("source_available") or not preview.get("title") \
+                or not preview.get("due_date"):
+            continue
+        conflicts = []
+        for sibling in siblings:
+            if sibling.id == item.id or sibling.user_id != item.user_id:
+                continue
+            fact = facts.get(sibling.id)
+            if fact is None or fact["due_date"] == preview["due_date"]:
+                continue
+            if item.life_area_id is not None and fact["life_area_id"] is not None \
+                    and fact["life_area_id"] != item.life_area_id:
+                continue  # separate Life Areas: separate obligations
+            exact = commitment_identity_tokens(fact["title"]) == \
+                commitment_identity_tokens(preview["title"])
+            similar = title_similarity(fact["title"], preview["title"]) >= 0.8 and \
+                _numeric_tokens(fact["title"]) == _numeric_tokens(preview["title"])
+            if exact or similar:
+                conflicts.append({key: fact[key] for key in (
+                    "item_id", "title", "due_date", "capture_id",
+                    "observed_at", "created_at")})
+        if not conflicts:
+            continue
+        own_key = (preview.get("observed_at") or "", item.created_at.isoformat())
+        newest_sibling_key = max(
+            (fact["observed_at"] or "", fact["created_at"] or "")
+            for fact in conflicts)
+        preview["pending_conflict"] = {
+            "siblings": conflicts,
+            "this_due_date": preview["due_date"],
+            "this_is_newest_source": own_key >= newest_sibling_key,
+        }
+        preview["flags"] = list(dict.fromkeys([*preview["flags"], "pending_conflict"]))
+        preview["blockers"] = list(dict.fromkeys(
+            [*preview["blockers"], "pending_conflict"]))
+        preview["confident"] = False
 
 
 async def review_source_obligation_claim(
@@ -647,6 +774,26 @@ async def review_source_obligation_claim(
     return item
 
 
+def _bulk_reasons(preview: dict) -> list[str]:
+    """Why bulk accept must skip this item (empty = accept).
+
+    A pending-vs-pending date conflict blocks every sibling except the
+    newest source, whose date is the one bulk may take; the rest stay
+    pending with the conflict visible. A confident moved-deadline redate
+    of existing work is never a bulk decision.
+    """
+    reasons = list(preview.get("blockers") or [])
+    conflict = preview.get("pending_conflict") or {}
+    if conflict.get("this_is_newest_source"):
+        reasons = [reason for reason in reasons if reason != "pending_conflict"]
+    moved = preview.get("moved_deadline") or {}
+    if moved.get("match") == "confident" and moved.get("date_changed"):
+        reasons.append("moved_deadline_redate")
+    if not preview.get("confident") and not reasons:
+        reasons = ["not_confident"]
+    return list(dict.fromkeys(reasons))
+
+
 async def bulk_accept_confident(
     session: AsyncSession,
     *,
@@ -696,7 +843,7 @@ async def bulk_accept_confident(
             moved = preview.get("moved_deadline") or {}
             plan.append({
                 "item_id": item_id,
-                "reasons": [] if preview.get("confident") else list(preview.get("blockers") or ["not_confident"]),
+                "reasons": _bulk_reasons(preview),
                 "title": preview.get("title"), "due_date": preview.get("due_date"),
                 "due_at": preview.get("due_at"),
                 "moved_commitment_id": (
@@ -722,9 +869,9 @@ async def bulk_accept_confident(
             fresh_target = (
                 fresh_moved.get("commitment_id")
                 if fresh_moved.get("match") == "confident" else None)
-            if not fresh.get("confident"):
-                skipped.append({"item_id": str(item_id),
-                                "reasons": list(fresh.get("blockers") or ["not_confident"])})
+            fresh_reasons = _bulk_reasons(fresh)
+            if fresh_reasons:
+                skipped.append({"item_id": str(item_id), "reasons": fresh_reasons})
                 continue
             if fresh_target and (
                 fresh_target != entry.get("moved_commitment_id")
@@ -996,6 +1143,19 @@ async def decide_review_item(
     elif item.kind == "proposed_action":
         action = item.payload.get("action") or {}
         action_type = action.get("type")
+        if decision == "accept" and (item.payload or {}).get("grant_id"):
+            from app.models.client_grants import ClientAccessGrant
+
+            try:
+                grant = await session.get(
+                    ClientAccessGrant, uuid.UUID(str(item.payload["grant_id"])))
+            except ValueError:
+                grant = None
+            if grant is None or grant.owner_user_id != item.user_id \
+                    or not grant.is_active or grant.revoked_at is not None:
+                raise ValueError(
+                    "This proposal came from an agent whose access was "
+                    "revoked; it was invalidated and will not run.")
         if decision == "accept":
             if item.source_type == "quick_intake":
                 from app.services.intake import resolve_intake_review
@@ -1186,7 +1346,42 @@ async def decide_review_item(
         from app.services.commitments import confirm_source_obligation
 
         if decision == "accept":
+            value = dict(value)
+            acknowledged = bool(value.pop("acknowledge_pending_conflict", False))
             correction = validate_obligation_correction(value)
+            if not acknowledged and not correction:
+                # A stale source must not silently redate work a newer
+                # source already set (pending sibling or accepted move).
+                preview = (await obligation_previews(session, [item])).get(item.id) or {}
+                conflict = preview.get("pending_conflict") or {}
+                if conflict and not conflict.get("this_is_newest_source"):
+                    siblings = ", ".join(
+                        f"{sibling['due_date']} (observed {sibling.get('observed_at')})"
+                        for sibling in conflict.get("siblings") or [])
+                    raise ValueError(
+                        f"Conflicting pending sources for this obligation: this "
+                        f"source says {preview.get('due_date')}, newer source(s) "
+                        f"say {siblings}. Accept the newest source, correct the "
+                        f"date, or resend with "
+                        f"value.acknowledge_pending_conflict=true to use this date.")
+                moved = preview.get("moved_deadline") or {}
+                if moved.get("match") == "confident" and moved.get("date_changed"):
+                    from app.models.files import Commitment
+
+                    record_row = await session.get(
+                        Commitment, uuid.UUID(str(moved["commitment_id"])))
+                    source_observed = (record_row.data or {}).get(
+                        "deadline_observed_at") or (record_row.data or {}).get(
+                        "observed_at") if record_row else None
+                    if source_observed and preview.get("observed_at") and \
+                            str(preview["observed_at"]) < str(source_observed):
+                        raise ValueError(
+                            f"This source (observed {preview['observed_at']}, due "
+                            f"{preview.get('due_date')}) is older than the source "
+                            f"that set the current deadline {moved.get('from_due_date')} "
+                            f"(observed {source_observed}). Accepting would move it "
+                            f"back. Correct the date, or resend with "
+                            f"value.acknowledge_pending_conflict=true to use this date.")
             # Deliberate single accept is the owner confirming a flagged
             # fuzzy/intent-misclassified card; bulk-accept never reaches
             # here for those (preview blockers). Record the override on

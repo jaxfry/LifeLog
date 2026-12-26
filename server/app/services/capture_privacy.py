@@ -193,7 +193,35 @@ async def erase_capture(
         "conversation_turns_scrubbed": 0,
     }
     from app.services.cache import invalidate_cache
-    from app.services.memory_dependencies import invalidate
+    from app.services.memory_dependencies import descendant_targets, invalidate
+
+    # Snapshot unaccepted work before invalidation wipes it: deleting a
+    # photo must report the pending obligations it takes with it, by
+    # title, not silently delete them behind zeroed scrub counts.
+    descendants = await descendant_targets(
+        session, owner_user_id, {("capture", capture.id)})
+    descendant_ids = {identifier for _kind, identifier in descendants}
+    pending_items = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_user_id,
+        ReviewItem.status == "pending",
+        or_(ReviewItem.capture_id == capture.id,
+            ReviewItem.id.in_([identifier for kind, identifier in descendants
+                               if kind == "review_item"] or [capture.id])),
+    ))).scalars())
+    report["pending_review_items_deleted"] = len(pending_items)
+    report["pending_review_item_titles"] = [item.title for item in pending_items]
+    report["pending_review_item_ids"] = sorted(str(item.id) for item in pending_items)
+    pre_search_documents = len(list((await session.execute(
+        select(SearchDocument.id).where(
+            SearchDocument.owner_user_id == owner_user_id,
+            SearchDocument.source_id.in_(list(descendant_ids)),
+        ))).scalars()))
+    pre_claim_ids = {identifier for kind, identifier in descendants
+                     if kind == "memory_claim"}
+    pre_claim_ids.update((await session.execute(select(MemoryClaim.id).where(
+        MemoryClaim.owner_user_id == owner_user_id,
+        MemoryClaim.data["capture_id"].as_string() == str(capture.id),
+    ))).scalars())
 
     await invalidate(session, owner_user_id, {("capture", capture.id)})
     await invalidate_cache()
@@ -585,6 +613,9 @@ async def erase_capture(
     report["preserved_commitment_ids"] = sorted(str(v) for v in preserved_ids)
     report["commitments_deleted"] = len(set(commitment_ids))
     report["deleted_commitment_ids"] = sorted(str(v) for v in set(commitment_ids))
+    report["claims_deleted"] = len(set(claim_id_list) | pre_claim_ids)
+    report["search_documents_deleted"] = max(
+        pre_search_documents, len(search_ids))
     paths = [Path(item.stored_path) for item in attachments] + [
         Path(item.temp_path) for item in uploads
     ]

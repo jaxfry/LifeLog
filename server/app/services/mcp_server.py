@@ -1731,6 +1731,7 @@ async def _call_tool(
                 "action": action,
                 "consequential": bool(arguments.get("consequential", False)),
                 "proposed_by": grant.name,
+                "grant_id": str(grant.id),
             },
         )
         if res.get("error"):

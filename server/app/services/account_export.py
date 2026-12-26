@@ -8,6 +8,8 @@ large media vaults never OOM the API worker):
 - memories.json (derived interpretations, kept separate from raw originals)
 - about_me.json (structured owner declarations; LIFE.md is the rendering)
 - suppressions.json (owner "stop mentioning X" rules; restored on import)
+- review_items.json (pending Inbox decisions; unaccepted obligations
+  must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
   policies, so restore never widens a private/selected record to global)
 - files.json (every exported original + which captures it belongs to)
@@ -37,7 +39,7 @@ from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
-from app.models.context import ContextLink, LifeArea, MemoryPolicy
+from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.planning import WorkBreakdownItem
 from app.services.assistant_context import render_life_markdown
@@ -143,6 +145,7 @@ def _write_export_zip_sync(
     suppressions_payload: list[dict],
     links_payload: list[dict],
     policies_payload: list[dict],
+    review_items_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -216,6 +219,7 @@ def _write_export_zip_sync(
         write_json(archive, "suppressions.json", suppressions_payload)
         write_json(archive, "context_links.json", links_payload)
         write_json(archive, "memory_policies.json", policies_payload)
+        write_json(archive, "review_items.json", review_items_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -233,6 +237,7 @@ def _write_export_zip_sync(
                 "suppressions": len(suppressions_payload),
                 "context_links": len(links_payload),
                 "memory_policies": len(policies_payload),
+                "pending_review_items": len(review_items_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -522,6 +527,36 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for policy in policy_rows
     ]
 
+    review_rows = list(
+        (
+            await session.execute(
+                select(ReviewItem)
+                .where(ReviewItem.user_id == user.id, ReviewItem.status == "pending")
+                .order_by(ReviewItem.created_at)
+            )
+        ).scalars()
+    )
+    review_items_payload = [
+        {
+            "id": str(row.id),
+            "kind": row.kind,
+            "source_type": row.source_type,
+            "source_id": str(row.source_id),
+            "capture_id": str(row.capture_id) if row.capture_id else None,
+            "life_area_id": str(row.life_area_id) if row.life_area_id else None,
+            "title": row.title,
+            "summary": row.summary,
+            "payload": row.payload or {},
+            "choices": row.choices or [],
+            "consequential": row.consequential,
+            "confidence": row.confidence,
+            "priority": row.priority,
+            "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in review_rows
+    ]
+
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
 
@@ -684,6 +719,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             suppressions_payload=suppressions_payload,
             links_payload=links_payload,
             policies_payload=policies_payload,
+            review_items_payload=review_items_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

@@ -104,6 +104,293 @@ async def invalidate_day(session: AsyncSession, owner: uuid.UUID | None, day: st
                          include_owner_memory=False)
 
 
+async def descendant_targets(
+    session: AsyncSession, owner: uuid.UUID, sources: set[tuple[str, uuid.UUID]],
+) -> set[tuple[str, uuid.UUID]]:
+    """Transitive dependency descendants of ``sources`` (roots included)."""
+    seen = set(sources)
+    pending = list(sources)
+    while pending:
+        kind, identifier = pending.pop()
+        edges = (
+            await session.execute(
+                select(MemoryDependency.target_type, MemoryDependency.target_id).where(
+                    MemoryDependency.owner_user_id == owner,
+                    MemoryDependency.source_type == kind,
+                    MemoryDependency.source_id == identifier,
+                )
+            )
+        ).all()
+        for target in edges:
+            target = (target[0], target[1])
+            if target not in seen:
+                seen.add(target)
+                pending.append(target)
+    return seen
+
+
+# Kinds whose copied policy/link must follow a privacy rescope so area
+# views keep working; everything else is governed by lineage checks.
+_RESCOPE_POLICY_KINDS = frozenset({
+    "capture", "event", "file_attachment", "evidence_document", "evidence_span",
+    "memory_reading", "memory_claim", "review_item", "commitment",
+})
+# Disposable interpretations: withdrawn on rescope (rebuilt under the new
+# scope), unlike owner work product (pending/accepted review items,
+# commitments, claims, readings), which a privacy change must never lose.
+_RESCOPE_DISPOSABLE_KINDS = frozenset({
+    "daily_summary", "memory_summary", "timeline", "conversation_turn",
+})
+_VISIBILITY_RANK = {"global": 0, "selected_areas": 1, "private": 2}
+
+
+async def rescope_privacy(
+    session: AsyncSession,
+    owner: uuid.UUID,
+    target_type: str,
+    target_id: uuid.UUID,
+    *,
+    visibility: str,
+    allowed_area_ids: list[uuid.UUID] | list[str] | None = None,
+    sensitivity: str | None = None,
+    reason: str | None = None,
+) -> dict:
+    """Apply a privacy change without withdrawing the owner's own work.
+
+    Tightening (or widening) a capture's scope is not a source withdrawal:
+    pending obligations stay pending and owner-visible (re-tagged to an
+    allowed area), accepted work stays accepted, and claims/readings keep
+    their content. Copied policies and area links on descendants follow
+    the new scope, disposable projections are withdrawn for rebuild, and
+    a not-yet-read capture is re-queued for interpretation in the new
+    scope instead of being silently abandoned with understanding pending
+    forever. Returns a report of what was preserved/re-queued.
+    """
+    from app.models.captures import Capture, ProcessingJob
+    from app.models.context import MemoryPolicy, ReviewItem
+    from app.models.intelligence import DirtyScope, MemoryReading, MemorySummary
+    from app.models.processing import DailySummary, TimelineEntry
+    from app.models.retrieval import EmbeddingRecord, SearchDocument
+    from app.services.context import link_target, set_policy
+
+    await lock_memory(session, owner)
+    allowed = [str(area) for area in (allowed_area_ids or [])]
+    roots: set[tuple[str, uuid.UUID]] = {(target_type, target_id)}
+    capture: Capture | None = None
+    if target_type == "capture":
+        capture = await session.get(Capture, target_id)
+        if capture is not None and capture.user_id == owner:
+            # Direct relations the dependency graph may not fully edge:
+            # review items, readings, evidence, claims, commitments.
+            from app.models.claims import MemoryClaim
+            from app.models.evidence import EvidenceDocument, EvidenceSpan
+            from app.models.files import Commitment
+
+            for item_id in (await session.execute(select(ReviewItem.id).where(
+                ReviewItem.user_id == owner, ReviewItem.capture_id == target_id,
+            ))).scalars():
+                roots.add(("review_item", item_id))
+            for reading_id in (await session.execute(select(MemoryReading.id).where(
+                MemoryReading.owner_user_id == owner, MemoryReading.capture_id == target_id,
+            ))).scalars():
+                roots.add(("memory_reading", reading_id))
+            document_ids = list((await session.execute(select(EvidenceDocument.id).where(
+                EvidenceDocument.owner_user_id == owner,
+                EvidenceDocument.capture_id == target_id,
+            ))).scalars())
+            roots.update(("evidence_document", doc_id) for doc_id in document_ids)
+            if document_ids:
+                for span_id in (await session.execute(select(EvidenceSpan.id).where(
+                    EvidenceSpan.document_id.in_(document_ids),
+                ))).scalars():
+                    roots.add(("evidence_span", span_id))
+            for claim_id in (await session.execute(select(MemoryClaim.id).where(
+                MemoryClaim.owner_user_id == owner,
+                MemoryClaim.data["capture_id"].as_string() == str(target_id),
+            ))).scalars():
+                roots.add(("memory_claim", claim_id))
+            for record in (await session.execute(select(Commitment).where(
+                Commitment.owner_user_id == owner,
+            ))).scalars():
+                if str(target_id) in ((record.data or {}).get("capture_ids") or []):
+                    roots.add(("commitment", record.id))
+    targets = await descendant_targets(session, owner, roots)
+
+    prior = (await session.execute(select(MemoryPolicy).where(
+        MemoryPolicy.user_id == owner, MemoryPolicy.target_type == target_type,
+        MemoryPolicy.target_id == target_id,
+    ))).scalars().first()
+    prior_visibility = prior.visibility if prior else "global"
+    prior_allowed = {str(area) for area in (prior.allowed_area_ids or [])} if prior else set()
+    tightening = (
+        _VISIBILITY_RANK.get(visibility, 0) > _VISIBILITY_RANK.get(prior_visibility, 0)
+        or (visibility == prior_visibility == "selected_areas"
+            and not set(allowed) >= prior_allowed)
+    )
+
+    # Withdraw disposable projections + their search docs; keep the rest.
+    disposable = {(kind, identifier) for kind, identifier in targets
+                  if kind in _RESCOPE_DISPOSABLE_KINDS
+                  and (kind, identifier) != (target_type, target_id)}
+    for kind, identifier in disposable:
+        docs = list((await session.execute(select(SearchDocument.id).where(
+            SearchDocument.owner_user_id == owner,
+            SearchDocument.source_type == kind,
+            SearchDocument.source_id == identifier,
+        ))).scalars())
+        if docs:
+            await session.execute(delete(EmbeddingRecord).where(
+                EmbeddingRecord.search_document_id.in_(docs)))
+            await session.execute(delete(SearchDocument).where(
+                SearchDocument.id.in_(docs)))
+        if kind == "daily_summary":
+            row = await session.get(DailySummary, identifier)
+            if row and row.owner_user_id == owner:
+                row.summary_text, row.key_activities, row.open_loops = (
+                    "Source changed; rebuild required.", [], [])
+                row.inferences, row.mood, row.productivity_score = [], None, None
+                row.status = "ready"
+                session.add(row)
+        elif kind == "memory_summary":
+            row = await session.get(MemorySummary, identifier)
+            if row and row.owner_user_id == owner:
+                row.summary_text, row.observations, row.evidence_refs = (
+                    "Source withdrawn", [], [])
+                row.is_superseded = True
+                session.add(row)
+        elif kind == "timeline":
+            row = await session.get(TimelineEntry, identifier)
+            if row and row.owner_user_id == owner:
+                row.activity, row.notes, row.tags, row.inferences = (
+                    "Source changed", None, [], [])
+                row.evidence_event_ids = []
+                row.category, row.confidence = None, None
+                session.add(row)
+        elif kind == "conversation_turn":
+            from app.models.assistant_context import ConversationTurn
+
+            row = await session.get(ConversationTurn, identifier)
+            if row and row.role == "assistant":
+                row.content, row.result = (
+                    "Response withdrawn because its evidence changed.", {})
+                row.retracted_at = datetime.now(UTC).replace(tzinfo=None)
+                session.add(row)
+
+    # Cancel stale-scope interpretation scopes; remember what to re-read.
+    replay_refs: list[dict] = []
+    scope_ids = [identifier for kind, identifier in targets if kind == "dirty_scope"]
+    pending_scopes = list((await session.execute(select(DirtyScope).where(
+        DirtyScope.owner_user_id == owner, DirtyScope.status.in_(["pending", "queued"]),
+    ))).scalars()) if target_type == "capture" else []
+    root_ref_ids = {str(identifier) for _kind, identifier in roots}
+    for scope in pending_scopes:
+        refs = scope.source_refs or []
+        if scope.id in scope_ids or any(
+                str(ref.get("id")) in root_ref_ids for ref in refs if isinstance(ref, dict)):
+            if scope.reason.startswith("incremental:"):
+                replay_refs.extend(ref for ref in refs if isinstance(ref, dict))
+            scope.status = "cancelled"
+            session.add(scope)
+            scope_ids.append(scope.id)
+    if scope_ids:
+        await session.execute(
+            update(ProcessingJob).where(
+                ProcessingJob.target_type == "dirty_scope",
+                ProcessingJob.target_id.in_(scope_ids),
+                ProcessingJob.status.in_(["pending", "running"]),
+            ).values(status="cancelled",
+                     completed_at=datetime.now(UTC).replace(tzinfo=None)))
+
+    # Policies + links follow the new scope; review items stay decided as
+    # they were, pending ones re-tagged into an allowed area.
+    preserved_pending = 0
+    for kind, identifier in sorted(targets, key=lambda item: (item[0], str(item[1]))):
+        if kind not in _RESCOPE_POLICY_KINDS:
+            continue
+        # Spans need their own policy/link too: the reader gates each span
+        # with target_visible(area), and a span created before the capture
+        # was area-linked would otherwise reject as source_unavailable.
+        await set_policy(
+            session, owner, kind, identifier, visibility=visibility,
+            allowed_area_ids=allowed,
+            sensitivity=sensitivity if (kind, identifier) == (target_type, target_id) else None,
+            reason=reason if (kind, identifier) == (target_type, target_id) else None,
+        )
+        if visibility == "selected_areas":
+            for area in allowed:
+                await link_target(session, uuid.UUID(area), kind, identifier,
+                                  source="privacy_scope")
+        if kind == "review_item":
+            item = await session.get(ReviewItem, identifier)
+            if item is not None and item.user_id == owner:
+                if visibility == "selected_areas" and allowed and (
+                        item.life_area_id is None
+                        or str(item.life_area_id) not in allowed):
+                    item.life_area_id = uuid.UUID(allowed[0])
+                item.payload = {**(item.payload or {}), "privacy_scope": {
+                    "visibility": visibility, "allowed_area_ids": allowed}}
+                item.updated_at = datetime.now(UTC).replace(tzinfo=None)
+                session.add(item)
+                if item.status == "pending":
+                    preserved_pending += 1
+    await session.flush()
+
+    # Re-queue interpretation in the new scope when work was pending or
+    # the capture was never read; private captures are never processed.
+    requeued = 0
+    if capture is not None and visibility != "private":
+        from app.services.context import capture_processable
+        from app.services.incremental import record_evidence_change
+
+        if capture_processable(capture):
+            seen_refs: set[tuple[str, str]] = set()
+            refs = []
+            for ref in replay_refs:
+                key = (str(ref.get("type")), str(ref.get("id")))
+                if key not in seen_refs and key[0] in {"capture", "evidence_document"}:
+                    seen_refs.add(key)
+                    refs.append(ref)
+            if not refs:
+                has_reading = await session.scalar(select(MemoryReading.id).where(
+                    MemoryReading.owner_user_id == owner,
+                    MemoryReading.capture_id == capture.id,
+                    MemoryReading.is_superseded == False,
+                ).limit(1))
+                if has_reading is None and (capture.text_content or any(
+                        kind == "evidence_document" for kind, _id in roots)):
+                    refs = [{"type": "capture", "id": str(capture.id),
+                             "occurred_at": capture.captured_at.isoformat()}]
+            for ref in refs:
+                scope = await record_evidence_change(
+                    session, owner=owner, kind=ref["type"],
+                    identifier=uuid.UUID(ref["id"]),
+                    occurred_at=datetime.fromisoformat(ref["occurred_at"]),
+                    immediate=True,
+                )
+                if scope is not None and scope.status != "cancelled":
+                    requeued += 1
+                    capture.classification = {
+                        **(capture.classification or {}),
+                        "reading": {"status": "pending", "scope_id": str(scope.id)},
+                        "actions": {"status": "waiting_for_understanding"},
+                    }
+                    session.add(capture)
+    if capture is not None and tightening:
+        # A DayStory built from the wider scope must rebuild, not leak.
+        from app.services.summarizer import _capture_logical_date
+
+        await invalidate_day(session, owner, _capture_logical_date(capture))
+    await session.flush()
+    return {
+        "visibility": visibility,
+        "allowed_area_ids": allowed,
+        "tightening": tightening,
+        "pending_review_items_preserved": preserved_pending,
+        "disposable_projections_withdrawn": len(disposable),
+        "interpretation_requeued": requeued,
+    }
+
+
 async def invalidate(
     session: AsyncSession,
     owner: uuid.UUID,

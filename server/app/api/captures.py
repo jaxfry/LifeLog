@@ -354,6 +354,13 @@ async def _new_capture(
             sensitivity=privacy.get("sensitivity"),
             reason=privacy.get("reason"),
         )
+        if visibility == "selected_areas":
+            # Allowed areas are also relevance links: without them the
+            # scoped reader/search cannot see the capture in its own scope
+            # and a scoped obligation silently never surfaces.
+            for area_id in allowed_area_ids:
+                await link_target(session, area_id, "capture", capture.id,
+                                  source="privacy_scope")
     return capture, True
 
 
@@ -686,7 +693,9 @@ def processing_summary(
         actions = "disabled"
     elif pending_review or result.get("review_required"):
         actions = "needs_review"
-    if (capture.privacy or {}).get("process") is False or (capture.privacy or {}).get("excluded"):
+    if (capture.privacy or {}).get("process") is False or (capture.privacy or {}).get("excluded") \
+            or (capture.privacy or {}).get("visibility") == "private":
+        # Private means preservation only: say so instead of pending forever.
         reading, actions = "disabled", "disabled"
     return {"preservation": "saved", "indexing": stage("text_indexing"),
             **({"understanding_reason": "provider_billing"} if reading == "failed" and interpretation
@@ -886,12 +895,17 @@ async def update_capture_privacy(
     session.add(capture)
     stop_processing = body.process is False or body.excluded is True
     if body.visibility is not None or body.allowed_area_ids is not None or stop_processing:
-        from app.services.memory_dependencies import invalidate
+        from app.services.memory_dependencies import rescope_privacy
 
-        await invalidate(session, actor.user.id, {("capture", capture.id)})
+        # A privacy change is not a source withdrawal: pending/accepted
+        # obligations are preserved and re-scoped, never silently
+        # dismissed, and an unread capture is re-queued in its new scope.
         visibility = "private" if stop_processing else capture.privacy.get("visibility") or "global"
-        await set_policy(session, actor.user.id, "capture", capture.id,
-                         visibility=visibility, allowed_area_ids=capture.privacy.get("allowed_area_ids") or [])
+        await rescope_privacy(
+            session, actor.user.id, "capture", capture.id,
+            visibility=visibility,
+            allowed_area_ids=capture.privacy.get("allowed_area_ids") or [],
+        )
         if capture.text_content and not stop_processing:
             await upsert_search_document(session, source_type="capture", source_id=capture.id,
                 title=capture.intent or "Note", content=capture.text_content, occurred_at=capture.captured_at,
