@@ -18,12 +18,27 @@ module closes it deterministically:
   as one proactive action against the owner's proactive cap (appending to
   today's digest is not a new action); a cap of 0 suppresses the
   interruption but never the brief's honesty — the brief names it anyway.
+- Provisional lead alerts (megaloop AT): the digest alone left the
+  ignorer (never ratifies) with S1 items silent — it fired only inside
+  48h, only when a sweep ran, and its title named nobody. A
+  high-stakes provisional item (consequential as proposed, passing
+  the same >= 0.70 provisional-safety confidence gate as brief/digest)
+  now also gets ONE named, explicitly
+  unconfirmed lead alert scheduled for 09:00 owner-local three days
+  before due (quiet-hours clamped, never at night), allocated against
+  the same proactive push budget on its *firing* day, cancelled the
+  moment the item is decided/suppressed/sealed, and never resurrected
+  after dismissal. Ladder: lead (due-3d) -> digest (<=48h, title names
+  the top item) -> brief overdue naming, decaying to counted-not-named
+  after 7d overdue. Scheduling charges no ask budget and ratifies
+  nothing: silence is not consent, and a typical user who triages
+  before the lead fires never sees it.
 
 ``now`` is injectable everywhere so escalation is testable without clocks.
 """
 
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,6 +62,21 @@ PROVISIONAL_KINDS = frozenset(
      # rescue payload and never surface provisionally.
      "reader_abstention"})
 PROVISIONAL_MIN_CONFIDENCE = 0.70
+# Provisional lead alert (AT): one named hedged push per high-stakes
+# provisional item, scheduled ahead so ratification cancels it before
+# it ever fires. High-stakes is a structured signal (consequential
+# flag set by the proposing service + the consequential confidence
+# threshold), never a keyword guess at money/health/legal.
+LEAD_KIND = "provisional_lead"
+LEAD_MIN_CONFIDENCE = 0.70
+LEAD_WINDOW_DAYS = 14
+LEAD_DAYS_BEFORE = 3
+# Rung offsets tried in order when the nominal firing day's push
+# budget is full: earlier is still protection. Never inside the 48h
+# digest window -- that rung owns due-2..due, and a lead firing the
+# same day as the digest would spend the shared budget twice on one
+# item (late-surfacing items compress to digest+brief, by design).
+_LEAD_OFFSETS = (3, 4, 5)
 _TITLE_PREFIXES = (
     "Track this obligation? ", "Check the photo before tracking: ",
     "Confirm this task: ", "Confirm this obligation: ",
@@ -99,7 +129,9 @@ def _utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def escalation_bucket(due: date, today: date) -> str | None:
+def escalation_bucket(
+    due: date, today: date, *, window_days: int = 2,
+) -> str | None:
     """Bucket for a due date, or None when it is not yet escalating."""
     days = (due - today).days
     if days < 0:
@@ -110,6 +142,8 @@ def escalation_bucket(due: date, today: date) -> str | None:
         return "due_tomorrow"
     if days == 2:
         return "due_within_48h"
+    if days <= window_days:
+        return "due_within_lead_window"
     return None
 
 
@@ -120,8 +154,12 @@ def escalation_entries(
     now: datetime,
     today: date,
     due_label=None,
+    window_days: int = 2,
 ) -> list[dict[str, Any]]:
     """Provisional obligations due within 48h/overdue, most urgent first.
+
+    ``window_days`` > 2 widens to the lead-alert window (AT); brief and
+    digest callers keep the 48h default so their admission is unchanged.
 
     Hedged and unratified: naming one here creates no commitment, arms
     no tracked reminder, and records no verdict. ``previews`` carries
@@ -169,10 +207,12 @@ def escalation_entries(
         # owner's calendar (due in 2 days is inside the 48h promise).
         # An explicit due_date governs over a late-evening due_at on
         # that date, or date-only work would escalate a day late.
+        horizon = (ESCALATION_WINDOW if window_days <= 2
+                   else timedelta(days=window_days + 1))
         if (due_at is not None and not preview.get("due_date")
-                and due_at > now + ESCALATION_WINDOW):
+                and due_at > now + horizon):
             continue
-        bucket = escalation_bucket(due_date, today)
+        bucket = escalation_bucket(due_date, today, window_days=window_days)
         if bucket is None:
             continue
         entries.append({
@@ -190,12 +230,24 @@ def escalation_entries(
                 f"due {due_date.isoformat()}"
             ),
             "kind": item.kind,
+            # Stakes as proposed, not as escalated: the digest sweep
+            # flips consequential for priority, and that flip must not
+            # launder a low-stakes item into lead-alert eligibility.
+            "consequential": bool(item.consequential) and not (
+                item.payload or {}).get("escalation_consequential"),
+            "confidence": min(
+                [float(c) for c in
+                 (preview.get("confidence"), item.confidence)
+                 if c is not None],
+                default=None,
+            ),
             "capture_id": preview.get("capture_id")
             or (str(item.capture_id) if item.capture_id else None),
             "date_status": preview.get("date_status"),
             "flags": list(preview.get("flags") or []),
         })
-    rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2, "due_within_48h": 3}
+    rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
+            "due_within_48h": 3, "due_within_lead_window": 4}
     entries.sort(key=lambda e: (
         rank[e["bucket"]], e["due_date"], e["title"].casefold(),
         e["review_item_id"],
@@ -232,6 +284,7 @@ async def provisional_entries_for_items(
     now: datetime,
     today: date,
     due_label=None,
+    window_days: int = 2,
 ) -> list[dict[str, Any]]:
     """Provisional entries for already-scoped pending items (brief path).
 
@@ -315,6 +368,7 @@ async def provisional_entries_for_items(
                 preview["confidence"] = record.confidence
     entries = escalation_entries(
         candidates, previews, now=now, today=today, due_label=due_label,
+        window_days=window_days,
     )
     # Coverage rescue (AR): each verbatim dated line the reader missed is
     # a hedged provisional obligation, same safety screen as a pending
@@ -455,6 +509,7 @@ async def pending_escalations(
     owner_user_id: uuid.UUID,
     *,
     now: datetime | None = None,
+    window_days: int = 2,
 ) -> list[dict[str, Any]]:
     """Escalating pending obligations for one owner (suppression-aware)."""
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
@@ -483,6 +538,7 @@ async def pending_escalations(
         return []
     entries = await provisional_entries_for_items(
         session, items, now=moment, today=today, due_label=due_label,
+        window_days=window_days,
     )
     patterns = await load_suppression_patterns(session, owner_user_id)
     return [
@@ -568,6 +624,250 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
     }
 
 
+
+def _lead_fire_time(
+    due: date, offset_days: int, *, zone: ZoneInfo, quiet_hours: dict,
+    now: datetime,
+) -> datetime | None:
+    """09:00 owner-local ``offset_days`` before due, as naive UTC.
+
+    Quiet hours push it later; a hard night guard (before 08:00 or
+    from 21:00 local) defers to 08:00 -- an unconfirmed item never
+    earns a night push. Returns None when that moment is already past
+    (the caller tries an earlier rung).
+    """
+    from app.services.notifications import _after_quiet_hours
+
+    local = datetime.combine(
+        due - timedelta(days=offset_days), time(9, 0), tzinfo=zone)
+    fire = local.astimezone(UTC).replace(tzinfo=None)
+    fire = _after_quiet_hours(
+        fire, timezone_name=str(zone), quiet_hours=quiet_hours or {})
+    local_fire = fire.replace(tzinfo=UTC).astimezone(zone)
+    if local_fire.hour < 8 or local_fire.hour >= 21:
+        target = local_fire.date()
+        if local_fire.hour >= 21:
+            target += timedelta(days=1)
+        fire = datetime.combine(target, time(8, 0), tzinfo=zone) \
+            .astimezone(UTC).replace(tzinfo=None)
+        fire = _after_quiet_hours(
+            fire, timezone_name=str(zone), quiet_hours=quiet_hours or {})
+    return fire if fire > now else None
+
+
+async def _provisional_push_days(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, zone: ZoneInfo,
+) -> dict[date, int]:
+    """Provisional pushes already allocated per owner-local firing day.
+
+    Leads count on the day they fire; digests on the day they were
+    created (they fire immediately). Cancelled/dismissed leads free
+    their slot -- a typical user who triages returns budget to the
+    pool instead of the ignorer's items starving behind ghosts.
+    """
+    rows = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        col(Notification.kind).in_([LEAD_KIND, NOTIFICATION_KIND]),
+        col(Notification.status).in_(["pending", "delivered"]),
+    ))).scalars())
+    days: dict[date, int] = {}
+    for row in rows:
+        moment = row.scheduled_for or row.created_at
+        if moment is None:
+            continue
+        day = moment.replace(tzinfo=UTC).astimezone(zone).date()
+        days[day] = days.get(day, 0) + 1
+    return days
+
+
+async def schedule_provisional_leads(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Schedule/cancel named unconfirmed lead alerts (AT ladder rung 1).
+
+    Candidates: provisional-safe (same gates as brief/digest),
+    consequential as proposed, confidence >= LEAD_MIN_CONFIDENCE
+    (the provisional-safety gate; the alert is hedged, not asserted,
+    and budget/dismissal bound false-lead cost), due within
+    LEAD_WINDOW_DAYS and not more than a day overdue (decay: older
+    items keep only the digest/brief rungs). One lead per item ever:
+    a dismissed/delivered lead is never resurrected, a decided item's
+    pending lead is cancelled, and allocation respects the owner's
+    proactive cap on the firing day (daily + rolling weekly), shared
+    with the digest. No ask is charged and nothing is ratified.
+    The caller commits.
+    """
+    from app.models.planning import PlanningProfile
+    from app.services.attention import (
+        AttentionLevel,
+        get_attention_settings,
+        weekly_cap_for,
+    )
+    from app.services.audit import record_audit
+
+    moment = now or _utcnow()
+    entries = await pending_escalations(
+        session, owner_user_id, now=moment, window_days=LEAD_WINDOW_DAYS)
+    candidates = [
+        entry for entry in entries
+        if entry.get("consequential")
+        and (entry.get("confidence") or 0) >= LEAD_MIN_CONFIDENCE
+        and entry.get("days_until_due", 0) >= -1
+    ]
+    candidate_keys = {
+        f"provisional-lead:{e['review_item_id']}:{e['due_date']}"
+        for e in candidates
+    }
+    existing = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        Notification.kind == LEAD_KIND,
+    ))).scalars())
+    # Reconcile: a lead whose item left the candidate set (decided,
+    # suppressed, sealed, date moved, decayed) must not fire.
+    for row in existing:
+        if row.status == "pending" and row.idempotency_key not in candidate_keys:
+            row.status = "cancelled"
+            session.add(row)
+    await session.flush()
+
+    settings = await get_attention_settings(session, owner_user_id)
+    if (settings.level == AttentionLevel.OFF.value
+            or settings.proactive_daily_cap <= 0):
+        return []
+    zone = await owner_timezone(session, owner_user_id)
+    profile = await session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == owner_user_id))
+    quiet_hours = profile.quiet_hours if profile else {}
+    allocated = await _provisional_push_days(session, owner_user_id, zone=zone)
+    daily_cap = settings.proactive_daily_cap
+    weekly_cap = weekly_cap_for(daily_cap)
+    by_key = {row.idempotency_key: row for row in existing}
+    scheduled: list[dict[str, Any]] = []
+
+    def _budget_ok(day: date) -> bool:
+        if allocated.get(day, 0) >= daily_cap:
+            return False
+        week = sum(
+            allocated.get(day - timedelta(days=back), 0)
+            for back in range(7))
+        return week < weekly_cap
+
+    for entry in candidates:
+        key = f"provisional-lead:{entry['review_item_id']}:{entry['due_date']}"
+        keeper = by_key.get(key)
+        if keeper is not None:
+            # Pending keeper already holds its slot; dismissed/delivered
+            # is a verdict on the alert itself -- never resurrect.
+            continue
+        due = date.fromisoformat(entry["due_date"])
+        fire = None
+        for offset in _LEAD_OFFSETS:
+            candidate_fire = _lead_fire_time(
+                due, offset, zone=zone, quiet_hours=quiet_hours, now=moment)
+            if candidate_fire is None:
+                continue
+            fire_day = candidate_fire.replace(tzinfo=UTC) \
+                .astimezone(zone).date()
+            if _budget_ok(fire_day):
+                fire = candidate_fire
+                break
+        if fire is None:
+            continue
+        expires = datetime.combine(
+            due + timedelta(days=1), time(23, 59), tzinfo=zone) \
+            .astimezone(UTC).replace(tzinfo=None)
+        notice = Notification(
+            owner_user_id=owner_user_id,
+            kind=LEAD_KIND,
+            idempotency_key=key,
+            throttle_key=f"provisional-lead:{entry['review_item_id']}",
+            channel="local",
+            title=(
+                f"Unconfirmed deadline: {entry['title']} "
+                f"due {entry['due_date']}"
+            ),
+            body=(
+                "Not confirmed: this was spotted in your sources and "
+                "you have not accepted it, so it is not tracked yet. "
+                "Silence will not confirm it. Confirm it to track it, "
+                "or dismiss it and these alerts stop."
+            ),
+            scheduled_for=fire,
+            deep_link="lifelog://inbox",
+            payload={
+                "items": [{
+                    "review_item_id": entry["review_item_id"],
+                    "capture_id": entry["capture_id"],
+                    "title": entry["title"],
+                    "due_date": entry["due_date"],
+                    "bucket": entry["bucket"],
+                    "priority": "P1",
+                    "topic_key": f"review_item:{entry['review_item_id']}",
+                    "label": None,
+                    "provisional": True,
+                    "why_now": {
+                        "trigger": "unaccepted_lead",
+                        "source_refs": [{
+                            "type": "review_item",
+                            "id": entry["review_item_id"],
+                        }],
+                        "observed_at": moment.replace(tzinfo=UTC).isoformat(),
+                        "deadline": entry["due_date"],
+                        "gate": {"tier": "T2", "priority": "P1",
+                                 "consequential": True, "verified": False},
+                        "spoken": (
+                            "possible deadline in a few days, "
+                            "not yet confirmed"),
+                        "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+                    },
+                    "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+                }],
+                "priority": "P1",
+                "label": None,
+                "provisional": True,
+                "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+            },
+        )
+        session.add(notice)
+        await session.flush()
+        fire_day = fire.replace(tzinfo=UTC).astimezone(zone).date()
+        allocated[fire_day] = allocated.get(fire_day, 0) + 1
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="provisional_lead_scheduled",
+            target_type="notification", target_id=notice.id,
+            detail={"kind": LEAD_KIND, "priority": "P1",
+                    "trigger": "unaccepted_lead",
+                    "cap": daily_cap,
+                    "fire_day": fire_day.isoformat()},
+        )
+        scheduled.append({
+            "review_item_id": entry["review_item_id"],
+            "title": entry["title"],
+            "due_date": entry["due_date"],
+            "scheduled_for": fire.isoformat(),
+            "notification_id": str(notice.id),
+        })
+    return scheduled
+
+
+
+def _digest_title(entries: list[dict[str, Any]]) -> str:
+    """Name the most urgent item: a lock screen that names nobody
+    protects nobody (AT). Hedge stays in the title itself."""
+    if not entries:
+        return "Possible deadlines coming up (not confirmed)"
+    top = entries[0]
+    extra = f" (+{len(entries) - 1} more possible)" if len(entries) > 1 else ""
+    return (
+        f"Possible deadline (not confirmed): {top['title']} "
+        f"due {top['due_date']}{extra}"
+    )
+
+
 async def sweep_inbox_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -592,6 +892,11 @@ async def sweep_inbox_escalations(
         session, owner_user_id,
         keep_review_item_ids={entry["review_item_id"] for entry in entries},
     )
+    # Ladder rung 1 (AT): named lead alerts for high-stakes items due
+    # within the lead window, scheduled even when nothing is inside
+    # the 48h digest window yet. Idempotent; budget-shared below.
+    result["leads"] = await schedule_provisional_leads(
+        session, owner_user_id, now=moment)
     if not entries:
         return result
 
@@ -602,6 +907,11 @@ async def sweep_inbox_escalations(
     ))).scalars():
         if item.priority != "high" or not item.consequential:
             item.priority = "high"
+            if not item.consequential:
+                item.payload = {
+                    **(item.payload or {}),
+                    "escalation_consequential": True,
+                }
             item.consequential = True
             item.updated_at = moment
             session.add(item)
@@ -633,6 +943,28 @@ async def sweep_inbox_escalations(
         weekly_created = await _proactive_created_since(
             session, owner_user_id, since=moment - timedelta(days=7),
         )
+        # AT: lead alerts firing today/this week spend the same push
+        # budget as the digest -- the ladder is one budget, not two.
+        from sqlalchemy import func as _func
+
+        leads_today = int(await session.scalar(
+            select(_func.count()).select_from(Notification).where(
+                Notification.owner_user_id == owner_user_id,
+                Notification.kind == LEAD_KIND,
+                col(Notification.status).in_(["pending", "delivered"]),
+                Notification.scheduled_for >= day_start_utc,
+                Notification.scheduled_for < day_end_utc,
+            )) or 0)
+        leads_week = int(await session.scalar(
+            select(_func.count()).select_from(Notification).where(
+                Notification.owner_user_id == owner_user_id,
+                Notification.kind == LEAD_KIND,
+                col(Notification.status).in_(["pending", "delivered"]),
+                Notification.scheduled_for >= moment - timedelta(days=7),
+                Notification.scheduled_for < day_end_utc,
+            )) or 0)
+        created_today += leads_today
+        weekly_created += leads_week
         daily_full = created_today >= settings.proactive_daily_cap
         weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
         if daily_full or weekly_full:
@@ -662,12 +994,9 @@ async def sweep_inbox_escalations(
     if len(entries) > 5:
         body += f"; +{len(entries) - 5} more possible deadlines"
     payload = escalation_payload(entries, now=moment)
-    # The push title names the deadline itself (hedged in the body):
-    # a generic "N possible deadlines" title is the one line the owner
-    # actually reads on a lock screen, and it must carry the obligation
-    # or the alert cannot be acted on without opening the app.
-    title = f"Possible deadline: {entries[0]['title']} (not confirmed)" + (
-        f" +{len(entries) - 1} more" if len(entries) > 1 else "")
+    # AR+AT: title names the top deadline, its due date, and the hedge
+    # (AT's _digest_title supersets AR's inline title).
+    title = _digest_title(entries)
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
@@ -771,6 +1100,20 @@ async def prune_escalation_digests(
     still-escalating set; with ``remove_review_item_ids`` decided items
     are dropped immediately at decision time. Empty digests cancel.
     """
+    if remove_review_item_ids:
+        # AT: a decided item's pending lead alert cancels immediately,
+        # whatever the verdict -- ratification replaces it with the
+        # tracked reminder, rejection/dismissal ends the nagging.
+        for lead in list((await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner_user_id,
+            Notification.kind == LEAD_KIND,
+            Notification.status == "pending",
+        ))).scalars()):
+            lead_items = (lead.payload or {}).get("items") or []
+            if any(str(i.get("review_item_id")) in remove_review_item_ids
+                   for i in lead_items):
+                lead.status = "cancelled"
+                session.add(lead)
     notices = list((await session.execute(select(Notification).where(
         Notification.owner_user_id == owner_user_id,
         Notification.kind == NOTIFICATION_KIND,
@@ -793,10 +1136,7 @@ async def prune_escalation_digests(
             continue
         notice.payload = {**(notice.payload or {}), "items": kept}
         if kept:
-            notice.title = (
-                f"{len(kept)} possible deadline{'s' if len(kept) != 1 else ''} "
-                "coming up (not confirmed)"
-            )
+            notice.title = _digest_title(kept)
             notice.body = "; ".join(
                 f"Possible deadline (not confirmed): {item['title']} "
                 f"due {item['due_date']}"

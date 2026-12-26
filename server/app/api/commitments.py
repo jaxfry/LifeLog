@@ -1051,6 +1051,13 @@ async def device_schedule(
     )
 
     await cancel_suppressed_class_reminders(db_session, owner_user_id=current_user.id)
+    # AT: a device sync must return a complete queue -- reconcile
+    # provisional lead alerts/digest for unratified deadlines first,
+    # so protection never waits on an Inbox open or worker cadence.
+    # Idempotent and push-budget capped inside the sweep.
+    from app.services.escalation import sweep_inbox_escalations
+
+    await sweep_inbox_escalations(db_session, current_user.id)
     provenance = await resolve_ack_provenance(
         db_session, current_user.id, client_id=client_id,
         client_kind=client_kind, device_api_key=x_api_key,
