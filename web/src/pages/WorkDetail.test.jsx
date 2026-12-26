@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import WorkDetail from './WorkDetail';
 import { personalAPI } from '../services/api';
 
-vi.mock('../services/api', () => ({ personalAPI: { setReminder: vi.fn(), activeFocus: vi.fn(), commitment: vi.fn(), breakdown: vi.fn(), workload: vi.fn(), progress: vi.fn(), outcome: vi.fn(), startFocus: vi.fn(), finishFocus: vi.fn() } }));
+vi.mock('../services/api', () => ({ personalAPI: { setReminder: vi.fn(), reminderFeedback: vi.fn(), activeFocus: vi.fn(), commitment: vi.fn(), breakdown: vi.fn(), workload: vi.fn(), progress: vi.fn(), outcome: vi.fn(), startFocus: vi.fn(), finishFocus: vi.fn() } }));
 let record;
 afterEach(cleanup);
 beforeEach(() => {
@@ -39,6 +39,19 @@ describe('Shared work without School setup', () => {
     await user.click(screen.getByRole('button', { name: 'Off' }));
     expect(personalAPI.setReminder).toHaveBeenCalledWith('task', { clear: true, deadline_timezone: 'America/Vancouver' });
     await screen.findByText('Pending reminder cleared.');
+  });
+
+  it('corrects reminder timing on the reminder itself, no settings maze', async () => {
+    const user = userEvent.setup();
+    personalAPI.workload.mockResolvedValue({ items: [{ id: 'task', reminder_at: '2027-01-01T17:00:00Z', reminder_default: 'learned' }] });
+    personalAPI.reminderFeedback.mockResolvedValue({ cleared: false, scheduled_for: '2027-01-01T19:00:00Z' });
+    view();
+    await screen.findByText(/Timed from your habits/);
+    await user.click(screen.getByRole('button', { name: 'Too early' }));
+    expect(personalAPI.reminderFeedback).toHaveBeenCalledWith('task', 'too_early');
+    await screen.findByText(/Future reminders will lean that way too/);
+    expect(screen.getByRole('button', { name: 'Too late' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Never for this' })).toBeTruthy();
   });
 
   it('shows a date without inventing a clock time and separates preparation from submission', async () => {

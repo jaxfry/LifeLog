@@ -145,7 +145,7 @@ def learn_timing(
         return None
 
     evidence: list[dict[str, Any]] = []
-    for kind in ("snooze", "completion"):
+    for kind in ("snooze", "completion", "feedback"):
         rows = [(s, w) for s, w in weighted if s.kind == kind]
         if rows:
             evidence.append({
@@ -250,6 +250,7 @@ async def gather_signals(
     *,
     timezone_name: str | None,
     now: datetime | None = None,
+    profile_data: dict | None = None,
 ) -> list[ReminderSignal]:
     """Behavioural signals already in the record: snoozes + completions.
 
@@ -365,6 +366,31 @@ async def gather_signals(
             kind="completion", local_minutes=minutes, lead_days=lead,
             weight=1.0, at=row.completed_at,
         ))
+
+    # Explicit too-early/too-late taps on a reminder (REAUDIT-c7 item
+    # 9): the owner naming the direction is the clearest signal there
+    # is, recorded at tap time as the timing they asked for instead.
+    # "Never for this" is deliberately not recorded here — like a
+    # dismissal it is ambiguous, and learning silence from it would
+    # teach the wrong lesson.
+    for entry in (profile_data or {}).get("reminder_feedback") or []:
+        if not isinstance(entry, dict):
+            continue
+        subject_id = entry.get("subject_id")
+        try:
+            if subject_id and uuid.UUID(str(subject_id)) in sealed_subject_ids:
+                continue
+            at = datetime.fromisoformat(str(entry["at"]))
+            minutes = int(entry["local_minutes"])
+            lead = float(entry["lead_days"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if at < since or not 0 <= minutes < 1440 or not -1 <= lead <= 14:
+            continue
+        signals.append(ReminderSignal(
+            kind="feedback", local_minutes=minutes, lead_days=lead,
+            weight=1.5, at=at,
+        ))
     return signals
 
 
@@ -389,6 +415,7 @@ async def learned_timing_for_owner(
     signals = await gather_signals(
         session, owner_user_id,
         timezone_name=profile.timezone if profile else "UTC", now=now,
+        profile_data=profile.data if profile else None,
     )
     return learn_timing(
         signals, now=now,
@@ -396,7 +423,70 @@ async def learned_timing_for_owner(
     )
 
 
+
+# One tap moves a reminder one rung. The rungs are the timings the old
+# preset list offered (morning/evening, day-before/morning-of, hours
+# before), ordered earliest to latest — correction on the reminder
+# itself replaces choosing among them in Settings.
+FEEDBACK_LADDER: tuple[dict[str, int], ...] = (
+    {"lead_days": 3, "local_hour": 9, "local_minute": 0},
+    {"lead_days": 2, "local_hour": 9, "local_minute": 0},
+    {"lead_days": 1, "local_hour": 9, "local_minute": 0},
+    {"lead_days": 1, "local_hour": 19, "local_minute": 0},
+    {"lead_days": 0, "local_hour": 9, "local_minute": 0},
+    {"lead_days": 0, "local_hour": 19, "local_minute": 0},
+    {"lead_minutes": 120},
+    {"lead_minutes": 30},
+)
+
+
+def _rung_sort_key(rung: dict[str, int]) -> float:
+    """Minutes before the due moment, roughly; larger = earlier."""
+    if "lead_minutes" in rung:
+        return float(rung["lead_minutes"])
+    return rung["lead_days"] * 1440 + (1440 - (
+        rung["local_hour"] * 60 + rung.get("local_minute", 0)))
+
+
+def shift_timing(
+    current: dict[str, int] | None, label: str, *, has_due_time: bool,
+) -> dict[str, int]:
+    """Move one rung later (too_early) or earlier (too_late).
+
+    ``current`` is the commitment's stamped timing (lead_days /
+    local_hour / local_minute / lead_minutes), or None for the
+    standard morning-of. Date-only deadlines have no due time, so
+    the hours-before rungs do not exist for them.
+    """
+    rungs = [r for r in FEEDBACK_LADDER
+             if has_due_time or "lead_minutes" not in r]
+    if current and "lead_minutes" in current:
+        key = float(current["lead_minutes"])
+    elif current and "lead_days" in current:
+        key = _rung_sort_key({
+            "lead_days": int(current["lead_days"]),
+            "local_hour": int(current.get("local_hour", 9)),
+            "local_minute": int(current.get("local_minute", 0)),
+        })
+    else:
+        key = _rung_sort_key({"lead_days": STANDARD_LEAD_DAYS,
+                              "local_hour": 9, "local_minute": 0})
+    keys = [_rung_sort_key(r) for r in rungs]
+    # Nearest rung to the current timing; ties go to the earlier rung
+    # so a too-early tap always visibly moves later.
+    index = min(range(len(rungs)),
+                key=lambda i: (abs(keys[i] - key), -keys[i]))
+    if label == "too_early":
+        index = min(index + 1, len(rungs) - 1)
+    elif label == "too_late":
+        index = max(index - 1, 0)
+    else:
+        raise ValueError(f"unknown reminder feedback label {label!r}")
+    return dict(rungs[index])
+
+
 __all__ = [
+    "FEEDBACK_LADDER",
     "MIN_CONFIDENCE",
     "MIN_EFFECTIVE_WEIGHT",
     "LearnedTiming",
@@ -404,4 +494,5 @@ __all__ = [
     "gather_signals",
     "learn_timing",
     "learned_timing_for_owner",
+    "shift_timing",
 ]

@@ -12,6 +12,7 @@ import {
   aiChatAPI,
   capturesAPI,
   clientGrantsAPI,
+  subjectsAPI,
   experienceAPI,
   inboxAPI,
   lifeAreasAPI,
@@ -21,6 +22,10 @@ import {
 
 vi.mock('../services/api', () => ({
   clientGrantsAPI: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
+  subjectsAPI: {
+    list: vi.fn(), create: vi.fn(), recordConsent: vi.fn(),
+    revokeConsent: vi.fn(), end: vi.fn(), exportZip: vi.fn(), erase: vi.fn(),
+  },
   userContextAPI: { list: vi.fn(), markdown: vi.fn(), save: vi.fn(), remove: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
@@ -52,6 +57,7 @@ afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
   lifeAreasAPI.list.mockResolvedValue([{ id: 'area-1', name: 'Family' }]);
+  subjectsAPI.list.mockResolvedValue([]);
 });
 
 describe('Connected Apps permissions UI', () => {
@@ -86,6 +92,7 @@ describe('Connected Apps permissions UI', () => {
     await screen.findByText(/No external apps connected yet/i);
 
     await userEvent.type(screen.getByLabelText('App or device name'), 'Solace');
+    await userEvent.click(screen.getByLabelText(/Part of my life/));
     await userEvent.click(screen.getByLabelText('Family'));
     await userEvent.click(screen.getByLabelText(/Suggest tasks & reminders/i));
     await userEvent.click(screen.getByRole('button', { name: /Allow access/i }));
@@ -97,6 +104,8 @@ describe('Connected Apps permissions UI', () => {
       client_type: 'mcp',
       scope_all_areas: false,
       area_ids: ['area-1'],
+      subject_ids: [],
+      scope_all_subjects: false,
       capabilities: ['read', 'propose'],
       expires_in_days: 30,
     });

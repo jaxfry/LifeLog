@@ -103,6 +103,10 @@ class ExtensionManifest(BaseModel):
     ] = Field(default_factory=lambda: ["normalizer"])
     permissions: list[Literal["network", "filesystem", "notifications"]] = Field(default_factory=list)
     scheduler_cron: str | None = None
+    # Adapters that poll on their own cadence (Gmail/Calendar/Spotify)
+    # declare it here; a connection created without an explicit cron
+    # inherits it, so connecting never requires typing a schedule.
+    poll_cadence_hint: str | None = None
     fact_mappings: list[FactMapping] = Field(default_factory=list)
     entity_mappings: list[EntityMapping] = Field(default_factory=list)
     relation_mappings: list[RelationMapping] = Field(default_factory=list)
@@ -112,7 +116,7 @@ class ExtensionManifest(BaseModel):
     ontology_predicates: list[OntologyPredicateDefinition] = Field(default_factory=list)
     life_areas: list[LifeAreaDefinition] = Field(default_factory=list)
 
-    @field_validator("scheduler_cron")
+    @field_validator("scheduler_cron", "poll_cadence_hint")
     @classmethod
     def validate_scheduler_cron(cls, value: str | None) -> str | None:
         if value:

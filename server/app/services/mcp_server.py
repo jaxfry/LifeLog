@@ -1872,8 +1872,12 @@ async def _dispatch_tool(
         return {"error": subject_err or "Subject scope denied."}, True
     walls = await walls_active(session, grant.owner_user_id)
     # Fail-closed filtering applies whenever this grant may not read
-    # every open partition and partitioned content exists.
-    wall_filter = walls and not subject_scope.all_subjects
+    # every open partition and partitioned content exists — and always
+    # for an explicit person-scoped grant, even before that partition
+    # holds anything: until the first client row lands, an unfiltered
+    # search would hand the client the owner's own records.
+    wall_filter = subject_scope.explicit or (
+        walls and not subject_scope.all_subjects)
 
     owner = grant.owner_user_id
 
@@ -2466,7 +2470,19 @@ async def handle_mcp_rpc(
             return fail(-32603, denied)
         if uri == "lifelog://life-md":
             from app.services.assistant_context import render_life_markdown
+            from app.services.subjects import resolve_grant_subjects
 
+            # LIFE.md is owner-self context with no subject tag; a
+            # grant scoped to someone else must not read it just
+            # because its area scope is unrestricted.
+            subject_scope, subject_err = await resolve_grant_subjects(
+                session, grant)
+            if subject_err or subject_scope is None:
+                return fail(-32603, subject_err or "Subject scope denied.")
+            if not subject_scope.include_self_null:
+                return fail(-32603, (
+                    "Life context belongs to the owner-self partition "
+                    "and is outside this grant's subject scope."))
             areas, err = await resolve_grant_areas(session, grant, None)
             if err:
                 return fail(-32603, err)

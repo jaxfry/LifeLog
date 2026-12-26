@@ -125,7 +125,10 @@ async def save_note_action_policy(
 
 class ReminderDefault(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    preset: Literal["standard", "instructions", "previous_morning", "previous_evening", "same_morning"]
+    # "learned" clears a previously chosen preset, handing timing
+    # back to behaviour. It is the only direction the UI offers now
+    # that the preset list is gone (REAUDIT-c7 item 9).
+    preset: Literal["standard", "instructions", "previous_morning", "previous_evening", "same_morning", "learned"]
     timezone: str = Field(default="UTC", max_length=80)
 
 
@@ -168,10 +171,24 @@ async def set_reminder_default(
     await lock_memory(session, user.id)
     profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
     profile = profile or PlanningProfile(owner_user_id=user.id, timezone=body.timezone)
-    profile.data = {**profile.data, "deadline_reminder": body.preset}
+    data = {**profile.data}
+    if body.preset == "learned":
+        data.pop("deadline_reminder", None)
+    else:
+        data["deadline_reminder"] = body.preset
+    profile.data = data
     session.add(profile)
     await session.commit()
-    return {"preset": body.preset}
+    from app.services.reminder_learning import learned_timing_for_owner
+
+    learned = await learned_timing_for_owner(session, user.id, profile=profile)
+    chosen = profile.data.get("deadline_reminder")
+    return {
+        "preset": chosen or "standard",
+        "preset_chosen": chosen is not None,
+        "learned": learned.as_dict() if learned else None,
+        "learned_applies": bool(learned and chosen is None),
+    }
 
 
 class LanguageWrite(BaseModel):
@@ -649,6 +666,132 @@ async def update_commitment_reminder(
         "reminder_lead_days": data.get("reminder_lead_days"),
         "reminder_lead_minutes": data.get("reminder_lead_minutes"),
         "reminder_local_hour": data.get("reminder_local_hour"),
+    }
+
+
+class ReminderFeedback(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: Literal["too_early", "too_late", "never"]
+
+
+@router.post("/commitments/{commitment_id}/reminder-feedback")
+async def reminder_feedback(
+    commitment_id: uuid.UUID,
+    body: ReminderFeedback,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Correct a reminder where it lives: too early / too late / never.
+
+    Replaces the Settings preset maze (REAUDIT-c7 item 9). Too-early
+    and too-late move this reminder one rung and record the asked-for
+    timing as a learning signal, so future reminders lean that way.
+    Never clears only this reminder and teaches nothing — silence
+    learned from one dismissal would be the wrong lesson.
+    """
+    from app.services.reminder_learning import shift_timing
+    from app.services.reminder_reliability import ledger_entry, record_event
+
+    commitment = await _owned_commitment(db_session, commitment_id, current_user.id)
+    if commitment is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
+    if commitment.status in {"completed", "cancelled"}:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot adjust a reminder on a closed commitment")
+    data = dict(commitment.data or {})
+
+    if body.label == "never":
+        data["reminder_disabled"] = True
+        data["explicit_reminder_requested"] = False
+        commitment.data = data
+        commitment.updated_at = _utcnow()
+        db_session.add(commitment)
+        for stale in (await db_session.execute(select(Notification).where(
+            Notification.commitment_id == commitment.id,
+            outstanding_notifications(),
+        ))).scalars():
+            stale.status = "cancelled"
+            record_event(stale, "cancelled", reason="reminder_never")
+            db_session.add(stale)
+        await db_session.commit()
+        return {"commitment_id": str(commitment.id), "label": body.label,
+                "scheduled_for": None, "cleared": True, "state": "none"}
+
+    if commitment.due_at is None and not data.get("due_date"):
+        raise HTTPException(
+            status_code=400,
+            detail="Set a deadline first; there is no reminder to adjust")
+    current: dict[str, int] | None = None
+    if data.get("reminder_lead_minutes") is not None:
+        current = {"lead_minutes": int(data["reminder_lead_minutes"])}
+    elif data.get("reminder_lead_days") is not None:
+        current = {
+            "lead_days": int(data["reminder_lead_days"]),
+            "local_hour": int(data.get("reminder_local_hour") or 9),
+            "local_minute": int(data.get("reminder_local_minute") or 0),
+        }
+    rung = shift_timing(
+        current, body.label, has_due_time=commitment.due_at is not None)
+    for key in ("reminder_at", "reminder_lead_days", "reminder_lead_minutes",
+                "reminder_local_hour", "reminder_local_minute",
+                "reminder_quote", "reminder_default",
+                "reminder_instruction_id"):
+        data.pop(key, None)
+    data.update(rung)
+    data["reminder_disabled"] = False
+    data["explicit_reminder_requested"] = True
+    data["user_confirmed"] = True
+    commitment.data = data
+    commitment.updated_at = _utcnow()
+    db_session.add(commitment)
+
+    # Record the asked-for timing as a learning signal.
+    profile = await db_session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == current_user.id))
+    profile = profile or PlanningProfile(
+        owner_user_id=current_user.id,
+        timezone=data.get("deadline_timezone") or "UTC")
+    if "lead_minutes" in rung and commitment.due_at is not None:
+        from zoneinfo import ZoneInfo
+
+        try:
+            zone = ZoneInfo(data.get("deadline_timezone") or profile.timezone)
+        except Exception:
+            zone = ZoneInfo("UTC")
+        instant = (commitment.due_at.replace(tzinfo=UTC)
+                   - timedelta(minutes=rung["lead_minutes"]))
+        local = instant.astimezone(zone)
+        local_minutes = local.hour * 60 + local.minute
+        lead_days = rung["lead_minutes"] / 1440
+    else:
+        local_minutes = rung["local_hour"] * 60 + rung.get("local_minute", 0)
+        lead_days = float(rung["lead_days"])
+    entries = list((profile.data or {}).get("reminder_feedback") or [])
+    entries.append({
+        "label": body.label,
+        "local_minutes": local_minutes,
+        "lead_days": lead_days,
+        "at": _utcnow().isoformat(),
+        "subject_id": str(commitment.subject_id)
+        if getattr(commitment, "subject_id", None) else None,
+    })
+    profile.data = {**(profile.data or {}),
+                    "reminder_feedback": entries[-50:]}
+    db_session.add(profile)
+
+    notice = await ensure_due_reminder(
+        db_session, commitment,
+        deep_link=f"lifelog://commitments/{commitment.id}")
+    await db_session.commit()
+    entry = ledger_entry(notice) if notice else None
+    return {
+        "commitment_id": str(commitment.id),
+        "label": body.label,
+        "scheduled_for": notice.scheduled_for.isoformat() if notice else None,
+        "state": entry["state"] if entry else "none",
+        "cleared": False,
+        "timing": rung,
     }
 
 

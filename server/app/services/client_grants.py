@@ -107,11 +107,18 @@ async def issue_grant(
     if tier == "background" and mode != "read":
         raise ValueError("Background-tier grants must use mode 'read'.")
 
+    # Subject scope is a wall of its own: a grant scoped to one person
+    # (or to all subjects) needs no Life Area. Requiring one was the
+    # create-a-Life-Area trap — the owner had to invent taxonomy to
+    # share a single partition (REAUDIT-c7 item 3).
+    subject_scoped = bool(subject_ids) or scope_all_subjects
     normalized_area_ids: list[str] = []
     if not scope_all_areas:
         requested = list(dict.fromkeys(area_ids or []))
-        if not requested:
-            raise ValueError("Select at least one Life Area, or enable Whole Life access.")
+        if not requested and not subject_scoped:
+            raise ValueError(
+                "Choose a scope: just you, one person, part of your "
+                "life, or everyone and everything.")
         owned_areas = list(
             (
                 await session.execute(
@@ -291,6 +298,21 @@ async def resolve_grant_areas(
 
     configured = [uuid.UUID(str(value)) for value in (grant.area_ids or [])]
     if not configured:
+        if grant.subject_ids or grant.scope_all_subjects:
+            # Person-scoped grant: no area lens, the subject wall is
+            # the scope (enforced by resolve_grant_subjects callers).
+            if requested_area_id is None:
+                return None, None
+            area = await session.scalar(
+                select(LifeArea.id).where(
+                    LifeArea.id == requested_area_id,
+                    LifeArea.user_id == grant.owner_user_id,
+                    LifeArea.is_active == True,
+                )
+            )
+            if area is None:
+                return None, "Requested Life Area was not found or is inactive."
+            return [area], None
         return None, "This grant has no authorized Life Areas."
     active_allowed = list(
         (
