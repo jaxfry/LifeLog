@@ -1260,7 +1260,35 @@ async def review_source_obligation_claim(
             if candidate_match is not None and candidate_match["match"] in {
                     "confident", "uncertain"}:
                 match = candidate_match
-        if match is None:
+        if match is None and closure is not None:
+            # The quote named something specific that does not match
+            # tracked work in this partition (untracked, or another
+            # subject's). Falling back to an unrelated reader title
+            # would resurrect the nurse title-swap cancel; only a
+            # reader title that is plainly the same work (token
+            # overlap with the quote candidate) may fall back.
+            def _closure_tokens(text: str) -> set[str]:
+                return {
+                    t for t in re.findall(r"[a-z0-9]+", text.casefold())
+                    if len(t) >= 3 and t not in {
+                        "the", "and", "for", "cancelled", "canceled",
+                        "completed", "done", "finished",
+                    }
+                }
+            quote_tokens = _closure_tokens(closure[1])
+            title_tokens = _closure_tokens(_title_text)
+            overlap = (
+                len(quote_tokens & title_tokens)
+                / max(1, min(len(quote_tokens), len(title_tokens)))
+            )
+            if overlap < 0.5:
+                match = None
+            else:
+                match = await find_obligation_match(
+                    session, owner=owner, title=action["title"],
+                    area_id=area_id,
+                    source_capture_id=resolved_capture_id)
+        elif match is None:
             match = await find_obligation_match(
                 session, owner=owner, title=action["title"], area_id=area_id,
                 source_capture_id=resolved_capture_id)

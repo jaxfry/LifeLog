@@ -111,9 +111,21 @@ export const authAPI = {
     return response.data;
   },
 
-  logout: () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('refresh_token');
+  logout: async () => {
+    // Revoke this device's refresh token server-side (AI session
+    // revocation) so a copied token dies with sign-out; other devices
+    // stay signed in. Local clear happens whatever the network does.
+    const refreshToken = localStorage.getItem('refresh_token');
+    try {
+      if (refreshToken) {
+        await api.post('/token/revoke', { refresh_token: refreshToken });
+      }
+    } catch {
+      // Offline sign-out still clears locally.
+    } finally {
+      localStorage.removeItem('token');
+      localStorage.removeItem('refresh_token');
+    }
   },
 };
 
