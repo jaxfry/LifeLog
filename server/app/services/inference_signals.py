@@ -33,6 +33,10 @@ STOPWORDS = frozenset({
 })
 
 # Tokens so generic they glue unrelated clusters together if used as seeds.
+# Includes single-token *label* junk (megaloop c2 finding 3): a recurring
+# "Playlist" / "Notes" / "Shift" / "Update" window-title token is texture
+# of an app the user lives in, not a project. A generic token may still
+# appear in a multi-word label; it just cannot be a structure's identity.
 GENERIC_TOKENS = frozenset({
     "chrome", "google", "firefox", "safari", "edge", "windows", "macos",
     "explorer", "finder", "settings", "search", "docs", "drive", "gmail",
@@ -40,9 +44,47 @@ GENERIC_TOKENS = frozenset({
     "file", "files", "document", "documents", "desktop", "downloads",
     "users", "home", "src", "main", "index", "readme", "code", "visual",
     "studio", "microsoft", "apple", "zoom", "teams", "slack", "outlook",
+    "playlist", "playlists", "notes", "note", "update", "updates", "shift",
+    "shifts", "schedule", "schedules", "site", "sites", "guidelines",
+    "guideline", "payroll", "invoice", "invoices", "dashboard", "portal",
+    "meeting", "meetings", "reminder", "reminders", "task", "tasks",
+    "homework", "assignment", "assignments", "lecture", "lectures",
+    "tutorial", "tutorials", "exam", "exams", "quiz", "rubric", "focus",
+    "session", "sessions", "review", "reviews", "report", "reports",
+    "presentation", "slides", "chapter", "lesson", "lessons", "class",
+    "classes", "course", "courses", "project", "projects", "work",
+    "working", "team", "channel", "message", "messages", "email",
+    "emails", "notification", "notifications", "account", "profile",
+    "library", "music", "song", "songs", "album", "video", "videos",
+    "watch", "listening", "reading", "article", "news", "weather", "map",
+    "directions", "trip", "travel", "order", "receipt", "payment", "bill",
+    "billing", "subscription", "renewal", "quote", "quotes", "calendar",
+    "inbox", "folder", "untitled", "draft", "final", "copy", "version",
+    "student", "students", "teacher", "teachers", "admin", "user",
+    "username", "personal", "private", "shared", "general", "misc",
 })
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+\.[\w.-]+)")
+# A real hostname: dot-separated labels, alphabetic TLD. This is what
+# stops a display name like "c. delaney" (initial + surname, no @)
+# being parsed as the org domain "c. delaney" and minting a client
+# labelled "C" (megaloop c2, parent persona).
+_HOST_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$")
+
+# Sources whose from/to/counterparty fields name *places or merchants*,
+# not people: a transit trip's from="Alder St stop" is not a person
+# (megaloop c2 finding 3), a bank counterparty is not a person, a
+# health provider is not a person. From these sources only an actual
+# email address counts as a person identifier.
+_NON_PEOPLE_SOURCE_MARKERS = (
+    "transit", "gps", "location", "banking", "bank", "health",
+    "spotify", "activitywatch", "fitness", "device", "weather",
+)
+
+
+def is_people_bearing_source(source_kind: str) -> bool:
+    kind = str(source_kind or "").casefold()
+    return not any(marker in kind for marker in _NON_PEOPLE_SOURCE_MARKERS)
 
 
 def tokenize(text: object) -> frozenset[str]:
@@ -63,15 +105,19 @@ def domain_of(value: object) -> str | None:
     text = str(value).strip().casefold()
     if "@" in text:
         match = _EMAIL_RE.search(text)
-        return match.group(1).strip(".") if match else None
+        host = match.group(1).strip(".") if match else None
+        return host if host and _HOST_RE.match(host) else None
+    if " " in text:
+        return None  # a display name ("c. delaney"), never a hostname
     if "://" in text or "/" in text or "." in text:
         host = urlparse(text if "://" in text else f"https://{text}").hostname
         if host:
-            return host.removeprefix("www.")
+            host = host.removeprefix("www.")
+            return host if _HOST_RE.match(host) else None
     return None
 
 
-def _people_from(data: dict) -> frozenset[str]:
+def _people_from(data: dict, source_kind: str = "") -> frozenset[str]:
     people: set[str] = set()
     for key in ("attendees", "participants", "people", "recipients", "to", "cc"):
         value = data.get(key)
@@ -89,6 +135,10 @@ def _people_from(data: dict) -> frozenset[str]:
             value = value.get("email") or value.get("name")
         if value:
             people.add(str(value).strip().casefold())
+    if not is_people_bearing_source(source_kind):
+        # Transit from/to are stops, bank counterparties are merchants:
+        # only an email-shaped identifier is a person from these sources.
+        people = {p for p in people if "@" in p}
     return frozenset(p for p in people if p)
 
 
@@ -246,7 +296,7 @@ def facets_for_event(event: Event) -> Facets:
     path_tokens = tokenize(data.get("path")) | tokenize(data.get("document"))
     if url:
         path_tokens |= tokenize(urlparse(str(url)).path)
-    people = _people_from(data)
+    people = _people_from(data, source_kind_for(event))
     place_key, geo = _place_key(data)
     user_side, inbound_only, automated, shared = _provenance_for_event(event, data)
     status = str(data.get("status") or data.get("state") or "").casefold()
@@ -293,6 +343,16 @@ class UnitFeatures:
     titles: list[str] = field(default_factory=list)
     people: set[str] = field(default_factory=set)
     org_domains: set[str] = field(default_factory=set)
+    # Anchor provenance: which source kinds actually carried each
+    # person/token/place/domain. Units merge every source in a 30-min
+    # window, so the unit-level source union (banking+health+transit
+    # riding along in a Spotify window) must never be read as
+    # corroboration for the anchor (megaloop c2: existence 0.99).
+    people_source_kinds: dict[str, set[str]] = field(default_factory=dict)
+    token_source_kinds: dict[str, set[str]] = field(default_factory=dict)
+    token_apps: dict[str, set[str]] = field(default_factory=dict)
+    place_source_kinds: dict[str, set[str]] = field(default_factory=dict)
+    domain_source_kinds: dict[str, set[str]] = field(default_factory=dict)
     place_keys: Counter = field(default_factory=Counter)
     geo_points: list[tuple[float, float]] = field(default_factory=list)
     afk_seconds: float = 0.0
@@ -351,8 +411,22 @@ def _unit_from_facets(
             unit.titles.append(facet.title)
         unit.people |= set(facet.people)
         unit.org_domains |= set(facet.org_domains)
+        for person in facet.people:
+            unit.people_source_kinds.setdefault(person, set()).add(
+                facet.source_kind)
+        for token in facet.title_tokens | facet.path_tokens:
+            unit.token_source_kinds.setdefault(token, set()).add(
+                facet.source_kind)
+            if facet.app:
+                unit.token_apps.setdefault(token, set()).add(
+                    facet.app.casefold())
+        for domain in facet.org_domains:
+            unit.domain_source_kinds.setdefault(domain, set()).add(
+                facet.source_kind)
         if facet.place_key:
             unit.place_keys[facet.place_key] += seconds
+            unit.place_source_kinds.setdefault(facet.place_key, set()).add(
+                facet.source_kind)
         if facet.geo:
             unit.geo_points.append(facet.geo)
         unit.is_calendar = unit.is_calendar or facet.is_calendar
