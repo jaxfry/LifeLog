@@ -1,0 +1,21 @@
+{
+  "id": "com.lifelog.anilist",
+  "name": "AniList",
+  "version": "0.1.0",
+  "api_version": "2",
+  "capabilities": [
+    "collector",
+    "normalizer"
+  ],
+  "permissions": [
+    "network"
+  ],
+  "event_types": [
+    "media.list_entry.observed.v1",
+    "media.activity.observed.v1"
+  ],
+  "provenance_required": true,
+  "sim": false,
+  "fake_available": true,
+  "real_poller": true
+}

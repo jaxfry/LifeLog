@@ -19,8 +19,17 @@ async def run_poller_contract(
 def validate_normalizer(
     normalize: Callable[[dict[str, Any]], list[dict[str, Any]]],
     payload: dict[str, Any],
+    *,
+    require_provenance: bool = False,
 ) -> list[EventEnvelope]:
-    return [EventEnvelope.model_validate(item) for item in normalize(payload)]
+    """Validate normalizer output; connector normalizers must pass provenance."""
+    events = normalize(payload)
+    if require_provenance:
+        from lifelog_sdk.provenance import validate_connector_event
+
+        for event in events:
+            validate_connector_event(event)
+    return [EventEnvelope.model_validate(item) for item in events]
 
 
 def assert_no_secret_echo(page: PollPage, context: PollContext) -> None:

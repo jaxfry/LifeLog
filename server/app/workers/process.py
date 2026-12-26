@@ -116,6 +116,16 @@ async def process_log(session: AsyncSession, log_id: UUID, *, managed: bool = Fa
 
     try:
         events_data = run_normalization(log.extension_id, log.payload)
+        # Connector contracts carry mandatory provenance (authorship /
+        # observation_kind / sensitivity / identity_keys). A record that
+        # cannot state it fails the job visibly instead of entering memory
+        # with a silently defaulted authorship. Legacy/school contracts
+        # have their own schemas and are not gated here.
+        from lifelog_sdk.provenance import requires_provenance, validate_connector_event
+
+        for event_data in events_data:
+            if requires_provenance(str(event_data.get("type") or "")):
+                validate_connector_event(event_data)
         created_events = []
         for event_data in events_data:
             data = event_data.get("data", {})
