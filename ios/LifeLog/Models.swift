@@ -378,19 +378,6 @@ struct SchoolClassArtifact: Codable, Sendable, Identifiable {
     var id: UUID { attachment.id }
 }
 
-struct SchoolReadinessCapability: Identifiable, Codable, Sendable {
-    let key: String
-    let label: String
-    let status: String
-    let detail: String
-    var id: String { key }
-}
-
-struct SchoolReadiness: Codable, Sendable {
-    let status: String
-    let capabilities: [SchoolReadinessCapability]
-}
-
 struct SchoolLearningObjective: Identifiable, Codable, Sendable {
     let id: UUID
     let description: String
@@ -627,7 +614,7 @@ struct ClientConfiguration: Codable, Sendable {
 struct PrivacyRules: Codable, Sendable {
     var redactSecrets = true
     var redactFinancialNumbers = true
-    var redactEmailAddresses = false
+    var redactEmailAddresses = true
     var excludedOrigins: Set<String> = []
     var customPatterns: [String] = []
     var privateGeofences: [PrivateGeofence] = []

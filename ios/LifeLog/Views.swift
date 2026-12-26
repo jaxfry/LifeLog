@@ -31,22 +31,19 @@ struct SchoolWorkDetailView: View {
                     }.font(.subheadline).foregroundStyle(.secondary)
                     if let description = detail.commitment.description { Text(description) }
                     HStack {
-                        Menu("Start focus") {
-                            ForEach([5, 15, 25], id: \.self) { minutes in
-                                Button("\(minutes) minutes") {
-                                    let item = SchoolWorkItem(
-                                        academicWork: detail.academicWork,
-                                        commitment: detail.commitment,
-                                        course: detail.course,
-                                        isOverdue: false
-                                    )
-                                    Task { await model.startFocus(item, minutes: minutes) }
-                                }
-                            }
+                        Button("Start on this") {
+                            let item = SchoolWorkItem(
+                                academicWork: detail.academicWork,
+                                commitment: detail.commitment,
+                                course: detail.course,
+                                isOverdue: false
+                            )
+                            Task { await model.startFocus(item) }
                         }.buttonStyle(.borderedProminent).tint(lifeLogPurple)
+                            .controlSize(.large)
                         if detail.commitment.status != "completed" {
                             Button("Mark finished") { Task { await model.completeSchoolWork(detail.commitment.id); await load() } }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(.bordered).controlSize(.large)
                         }
                     }
                     GroupBox("Why LifeLog believes this") {
@@ -63,7 +60,7 @@ struct SchoolWorkDetailView: View {
                     GroupBox("Small steps") {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(detail.breakdown) { item in
-                                HStack { Text(item.title); Spacer(); Text("\(item.estimatedMinutes) min").foregroundStyle(.secondary) }
+                                Text(item.title)
                             }
                             HStack {
                                 TextField("One concrete next step", text: $nextStep)
@@ -276,89 +273,85 @@ struct SchoolMobileView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var composer: SchoolComposer?
+    @State private var deciding = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("SCHOOL").font(.caption.bold()).tracking(1.3).foregroundStyle(lifeLogPurple)
-                        Text("What matters next.").font(.system(size: 36, weight: .bold, design: .rounded))
-                        Text("Classes, due work, and one-tap capture without holding it all in your head.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                        HStack {
-                            if model.schoolTerms.isEmpty {
-                                Button("Set up School") { composer = .setup }
-                                    .buttonStyle(.borderedProminent).tint(lifeLogPurple)
-                            } else {
-                                Button("Add course") { composer = .course }.buttonStyle(.bordered)
-                                if !model.schoolCourses.isEmpty {
-                                    Button("Class time") { composer = .timetable }.buttonStyle(.bordered)
-                                    Button("Add work") { composer = .work }
-                                        .buttonStyle(.borderedProminent).tint(lifeLogPurple)
-                                }
-                            }
-                        }.padding(.top, 8)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("School").font(.largeTitle.bold())
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Photograph the board, say what's due, and put your phone away. LifeLog sorts out the rest.")
+                            .font(.body).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            composer = .work
+                        } label: {
+                            Label("Add something due", systemImage: "plus")
+                                .font(.headline).frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent).tint(lifeLogPurple)
+                        .controlSize(.large)
+                        Button {
+                            dismiss()
+                            model.selectedTab = .capture
+                        } label: {
+                            Label("Photograph it instead", systemImage: "camera")
+                                .font(.headline).frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered).controlSize(.large)
                     }
-                    if model.schoolTerms.isEmpty {
-                        Label(
-                            "Add your school year first. Then courses, assignments, and class capture all work here on your phone.",
-                            systemImage: "graduationcap.circle"
-                        )
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .padding(18).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
-                    } else if model.schoolCourses.isEmpty {
-                        Label(
-                            "Add your first course so captures and schoolwork have the right context.",
-                            systemImage: "books.vertical"
-                        )
-                        .font(.subheadline).foregroundStyle(.secondary)
-                        .padding(18).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
-                    } else {
+
+                    if let activation = model.schoolActivation,
+                       activation.isProposed, !model.schoolProposalSnoozed {
+                        schoolProposalCard(activation)
+                    } else if !model.schoolIsPartOfLife {
+                        // Default off, and that's fine: no setup, no gate.
+                        // Captures still work; school appears only if the
+                        // evidence earns a proposal and it is ratified.
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Nothing to set up", systemImage: "checkmark.circle")
+                                .font(.headline)
+                            Text("School stays off until your captures show it's part of your life — then LifeLog will ask, once, in plain words. Anything you photograph or add here is kept either way.")
+                                .font(.body).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(18)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
+                    }
+
+                    if !model.schoolCourses.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 10) {
                                 ForEach(model.schoolCourses) { course in
                                     NavigationLink(value: course) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(course.displayName).font(.headline)
-                                            Text([course.code, course.room].compactMap { $0 }.joined(separator: " · "))
-                                                .font(.caption).foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            let detail = [course.code, course.room]
+                                                .compactMap { $0 }.joined(separator: " · ")
+                                            if !detail.isEmpty {
+                                                Text(detail).font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         }
-                                        .frame(width: 170, alignment: .leading).padding(14)
-                                        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 18))
+                                        .frame(minWidth: 150, alignment: .leading).padding(14)
+                                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
                                     }.buttonStyle(.plain)
                                 }
                             }
                         }
                     }
-                    if let readiness = model.schoolReadiness {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("READINESS").font(.caption.bold()).tracking(1.2).foregroundStyle(lifeLogPurple)
-                                Spacer()
-                                Text(readiness.status == "ready" ? "Core ready" : "Needs setup")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(readiness.status == "ready" ? lifeLogGreen : lifeLogPink)
-                            }
-                            ForEach(readiness.capabilities) { capability in
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(systemName: capability.status == "ready" ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                                        .foregroundStyle(capability.status == "ready" ? lifeLogGreen : .orange)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(capability.label).font(.subheadline.bold())
-                                        Text(capability.detail).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
-                    }
+
                     if let active = model.activeClassCapture {
                         activeClass(active)
                     } else if let next = model.schoolToday?.nextMeeting,
                               let course = model.schoolCourses.first(where: { $0.id == next.courseSectionID }) {
                         nextClass(next, course: course)
-                    } else {
+                    } else if model.schoolIsPartOfLife {
                         emptyClass
                     }
                     if let focus = model.activeFocus, let item = model.activeFocusItem {
@@ -366,35 +359,52 @@ struct SchoolMobileView: View {
                     }
                     if !model.schoolReviews.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("REVIEW").font(.caption.bold()).tracking(1.2).foregroundStyle(lifeLogPink)
                             Text("A few things need your call").font(.title3.bold())
                             ForEach(model.schoolReviews.prefix(5)) { item in reviewRow(item) }
                         }
                     }
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Needs attention").font(.title2.bold())
-                            if let today = model.schoolToday {
-                                Text("\(today.openWork.count) open · \(today.overdueCount) overdue")
-                                    .font(.caption).foregroundStyle(.secondary)
+                    if model.schoolIsPartOfLife {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Needs attention").font(.title2.bold())
+                                if let today = model.schoolToday {
+                                    Text("\(today.openWork.count) open · \(today.overdueCount) overdue")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
                             }
+                            Spacer()
+                            if model.schoolLoading { ProgressView() }
                         }
-                        Spacer()
-                        if model.schoolLoading { ProgressView() }
+                        if let work = model.schoolToday?.openWork, !work.isEmpty {
+                            ForEach(work.prefix(12)) { item in workRow(item) }
+                        } else {
+                            ContentUnavailableView(
+                                "Nothing urgent",
+                                systemImage: "checkmark.circle.fill",
+                                description: Text("When assignments or tests arrive, they will be ordered here.")
+                            ).frame(minHeight: 180)
+                        }
                     }
-                    if let work = model.schoolToday?.openWork, !work.isEmpty {
-                        ForEach(work.prefix(12)) { item in workRow(item) }
-                    } else {
-                        ContentUnavailableView(
-                            "Nothing urgent",
-                            systemImage: "checkmark.circle.fill",
-                            description: Text("When assignments or tests arrive, they will be ordered here.")
-                        ).frame(minHeight: 180)
+
+                    // Correction path, demoted: courses and class times are
+                    // inferred; typing them by hand is never the front door.
+                    DisclosureGroup("Fix something yourself") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Button("Add a course by hand") { composer = .course }
+                            if !model.schoolCourses.isEmpty {
+                                Button("Add a class time by hand") { composer = .timetable }
+                            }
+                            Text("You don't need to do this. Photograph a timetable or connect your calendar and LifeLog will propose the pattern for you to confirm.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
                     }
+                    .font(.headline)
                 }
                 .padding(20)
             }
-            .background(Color.black)
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .top, spacing: 0) { schoolHeader }
             .navigationDestination(for: SchoolWorkItem.self) { item in
@@ -409,7 +419,6 @@ struct SchoolMobileView: View {
             .task { await model.refreshSchool() }
             .sheet(item: $composer) { value in
                 switch value {
-                case .setup: SchoolSetupForm()
                 case .course: SchoolCourseForm()
                 case .timetable: SchoolTimetableForm()
                 case .work: SchoolWorkForm()
@@ -418,10 +427,41 @@ struct SchoolMobileView: View {
         }
     }
 
-    /// The School surface hides the system navigation bar for its dark, edge-to-edge
-    /// look, so it must provide its own always-visible way out. A refresh control is
-    /// also offered here instead of pull-to-refresh, because a refresh gesture at the
-    /// top of the scroll view competes with the sheet's swipe-down dismissal.
+    private func schoolProposalCard(_ activation: SchoolActivation) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Worth a quick check", systemImage: "graduationcap")
+                .font(.subheadline.bold()).foregroundStyle(lifeLogPurple)
+            Text(activation.proposalSentence)
+                .font(.title3.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Saying no is fine. Nothing changes until you say yes.")
+                .font(.body).foregroundStyle(.secondary)
+            proposalButtons
+        }
+        .padding(18)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
+        .accessibilityElement(children: .contain)
+    }
+
+    private var proposalButtons: some View {
+        RatificationButtons(disabled: deciding) { answer in
+            switch answer {
+            case .notNow:
+                model.schoolProposalSnoozed = true
+            case .right, .wrong:
+                deciding = true
+                Task {
+                    if !(await model.decideSchoolActivation(ratify: answer == .right)) {
+                        model.reportCaptureError("That answer didn't save. Try again.")
+                    }
+                    deciding = false
+                }
+            }
+        }
+    }
+
+    /// The School surface hides the system navigation bar, so it must
+    /// provide its own always-visible way out.
     private var schoolHeader: some View {
         HStack(spacing: 12) {
             Text("School").font(.headline)
@@ -431,52 +471,56 @@ struct SchoolMobileView: View {
                 Task { await model.refreshSchool() }
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .frame(width: 32, height: 32)
+                    .frame(width: 44, height: 44)
             }
             .accessibilityLabel("Refresh School")
             .disabled(model.schoolLoading)
             Button {
                 dismiss()
             } label: {
-                Text("Done").font(.subheadline.bold())
-                    .padding(.horizontal, 14).padding(.vertical, 7)
-                    .background(.white.opacity(0.12), in: Capsule())
+                Text("Done").font(.body.bold())
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.thinMaterial, in: Capsule())
             }
             .accessibilityLabel("Close School")
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
         .background(.bar)
     }
 
     private func nextClass(_ meeting: SchoolClassMeeting, course: SchoolCourse) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("NEXT CLASS").font(.caption.bold()).foregroundStyle(.white.opacity(0.75))
-                    Text(course.displayName).font(.title2.bold())
-                    Text(meeting.scheduledStartAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.subheadline).foregroundStyle(.white.opacity(0.8))
-                }
-                Spacer()
-                Image(systemName: "book.closed.fill").font(.largeTitle).foregroundStyle(.white.opacity(0.8))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Next class").font(.subheadline.bold()).foregroundStyle(.white.opacity(0.85))
+                Text(course.displayName).font(.title2.bold())
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(meeting.scheduledStartAt.formatted(date: .abbreviated, time: .shortened))
+                    .font(.body).foregroundStyle(.white.opacity(0.9))
             }
             Button {
                 Task {
                     await model.startClassCapture(course: course, meeting: meeting)
-                    if model.audio.isRecording { model.selectedTab = .capture }
+                    if model.audio.isRecording {
+                        dismiss()
+                        model.selectedTab = .capture
+                    }
                 }
             } label: {
-                Label("Start class capture", systemImage: "waveform.circle.fill")
-                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 12)
+                Label("Record this class", systemImage: "waveform.circle.fill")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
                     .background(.white, in: RoundedRectangle(cornerRadius: 14))
                     .foregroundStyle(lifeLogPurple)
             }
+            Text("Only record when your school and teacher allow it. Recording never starts on its own.")
+                .font(.subheadline).foregroundStyle(.white.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
             NavigationLink(value: meeting) {
                 Label("Open class details", systemImage: "doc.text.magnifyingglass")
-                    .font(.subheadline.bold()).frame(maxWidth: .infinity)
+                    .font(.body.bold()).frame(maxWidth: .infinity)
             }
         }
+        .foregroundStyle(.white)
         .padding(20)
         .background(
             LinearGradient(colors: [lifeLogPurple, lifeLogPink.opacity(0.9)], startPoint: .topLeading, endPoint: .bottomTrailing),
@@ -485,13 +529,16 @@ struct SchoolMobileView: View {
     }
 
     private func activeClass(_ active: ActiveClassCapture) -> some View {
-        Button { model.selectedTab = .capture } label: {
+        Button {
+            dismiss()
+            model.selectedTab = .capture
+        } label: {
             HStack(spacing: 14) {
                 Image(systemName: "waveform.circle.fill").font(.largeTitle).foregroundStyle(lifeLogPink)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(active.courseName).font(.headline)
                     Text("Recording · tap to add board photos or notes")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -502,60 +549,60 @@ struct SchoolMobileView: View {
 
     private var emptyClass: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("No class scheduled next", systemImage: "calendar.badge.clock").font(.headline)
-            Text("Your timetable will make the right course and capture button appear here automatically.")
-                .font(.subheadline).foregroundStyle(.secondary)
+            Label("No class coming up", systemImage: "calendar.badge.clock").font(.headline)
+            Text("Photograph your timetable or connect your calendar, and the right class will show up here on its own.")
+                .font(.body).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading).padding(18)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private func workRow(_ item: SchoolWorkItem) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Button { Task { await model.completeSchoolWork(item.commitment.id) } } label: {
                 Image(systemName: "circle").font(.title3).foregroundStyle(item.isOverdue ? lifeLogPink : .secondary)
+                    .frame(width: 44, height: 44)
             }
+            .accessibilityLabel("Mark finished: \(item.commitment.title)")
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.course.displayName).font(.caption.bold()).foregroundStyle(lifeLogPurple)
+                Text(item.course.displayName).font(.subheadline.bold()).foregroundStyle(lifeLogPurple)
                 Text(item.commitment.title).font(.headline)
-                Text(item.commitment.dueAt?.formatted(date: .abbreviated, time: .shortened) ?? "No due date")
-                    .font(.caption).foregroundStyle(item.isOverdue ? lifeLogPink : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(item.commitment.dueAt?.formatted(date: .abbreviated, time: .shortened) ?? "No due date yet")
+                    .font(.subheadline).foregroundStyle(item.isOverdue ? lifeLogPink : .secondary)
+                HStack(spacing: 16) {
+                    Button("Start on this") { Task { await model.startFocus(item) } }
+                        .font(.body.bold()).foregroundStyle(lifeLogPurple)
+                        .disabled(model.activeFocus != nil)
+                    NavigationLink(value: item) { Text("Details") }
+                        .font(.body)
+                }
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 9) {
-                Text(item.academicWork.kind.capitalized).font(.caption2).padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(.white.opacity(0.07), in: Capsule())
-                Button("Focus") { Task { await model.startFocus(item) } }
-                    .font(.caption.bold()).foregroundStyle(lifeLogPurple)
-                    .disabled(model.activeFocus != nil)
-                NavigationLink(value: item) { Image(systemName: "chevron.right") }
-            }
+            Spacer(minLength: 0)
         }
-        .padding(16).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 20))
+        .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20))
     }
 
     private func focusPanel(_ focus: SchoolFocusSession, item: SchoolWorkItem) -> some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle().stroke(.white.opacity(0.12), lineWidth: 6)
-                Image(systemName: "target").foregroundStyle(lifeLogGreen)
-            }.frame(width: 52, height: 52)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("FOCUSING").font(.caption.bold()).foregroundStyle(lifeLogGreen)
-                Text(item.commitment.title).font(.headline).lineLimit(1)
-                Text("Started \(focus.startedAt.formatted(date: .omitted, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Working on this", systemImage: "target")
+                .font(.subheadline.bold()).foregroundStyle(lifeLogGreen)
+            Text(item.commitment.title).font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Started \(focus.startedAt.formatted(date: .omitted, time: .shortened))")
+                .font(.subheadline).foregroundStyle(.secondary)
             Menu("Check in") {
-                Button("Done with this block") { Task { await model.finishFocus() } }
-                Button("Finished assignment") { Task { await model.finishFocus(completeCommitment: true) } }
-                Button("Blocked") { Task { await model.finishFocus(status: "blocked") } }
-                Button("Skip and replan") { Task { await model.finishFocus(status: "abandoned") } }
+                Button("Done for now") { Task { await model.finishFocus() } }
+                Button("Finished it") { Task { await model.finishFocus(completeCommitment: true) } }
+                Button("I'm stuck") { Task { await model.finishFocus(status: "blocked") } }
+                Button("Skip it") { Task { await model.finishFocus(status: "abandoned") } }
             }
             .buttonStyle(.borderedProminent).tint(lifeLogGreen).foregroundStyle(.black)
+            .controlSize(.large)
         }
-        .padding(16).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 22))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private func reviewRow(_ item: SchoolReviewItem) -> some View {
@@ -564,16 +611,17 @@ struct SchoolMobileView: View {
                 Image(systemName: item.consequential ? "exclamationmark.triangle.fill" : "questionmark.circle.fill")
                     .foregroundStyle(item.consequential ? lifeLogPink : lifeLogPurple)
                 Text(item.title).font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let summary = item.summary {
-                Text(summary).font(.subheadline).foregroundStyle(.secondary)
+                Text(summary).font(.body).foregroundStyle(.secondary)
             }
-            if let context = item.decisionContext { Text(context).font(.subheadline) }
+            if let context = item.decisionContext { Text(context).font(.body) }
             HStack {
                 if item.choices.isEmpty {
-                    Button("Confirm") { Task { await model.decideSchoolReview(item, decision: "accept") } }
+                    Button("Right") { Task { await model.decideSchoolReview(item, decision: "accept") } }
                         .buttonStyle(.borderedProminent).tint(lifeLogPurple)
-                    Button("Not right") { Task { await model.decideSchoolReview(item, decision: "reject") } }
+                    Button("Wrong") { Task { await model.decideSchoolReview(item, decision: "reject") } }
                         .buttonStyle(.bordered)
                 } else {
                     ForEach(item.choices, id: \.id) { choice in
@@ -584,13 +632,14 @@ struct SchoolMobileView: View {
                     }
                 }
             }
+            .controlSize(.large)
         }
-        .padding(16).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 20))
+        .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20))
     }
 }
 
 private enum SchoolComposer: String, Identifiable {
-    case setup, course, timetable, work
+    case course, timetable, work
     var id: String { rawValue }
 }
 
@@ -644,68 +693,6 @@ private struct SchoolTimetableForm: View {
     }
 }
 
-private struct SchoolSetupForm: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var name = "Grade 12"
-    @State private var startsOn = Date.now
-    @State private var endsOn = Calendar.current.date(byAdding: .day, value: 300, to: .now) ?? .now
-    @State private var saving = false
-    @State private var capacityMinutes = 90
-    @State private var quietStart = "21:30"
-    @State private var quietEnd = "07:00"
-    @State private var recordingPermissionAcknowledged = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("School year") {
-                    TextField("Grade 12", text: $name)
-                    DatePicker("First day", selection: $startsOn, displayedComponents: .date)
-                    DatePicker("Last day", selection: $endsOn, displayedComponents: .date)
-                }
-                Section("Planning") {
-                    Stepper("School-day homework: \(capacityMinutes) min", value: $capacityMinutes, in: 15...480, step: 15)
-                    TextField("Quiet hours start (21:30)", text: $quietStart)
-                    TextField("Quiet hours end (07:00)", text: $quietEnd)
-                }
-                Section("Recording privacy") {
-                    Toggle("I will only record when permitted by my school and teacher", isOn: $recordingPermissionAcknowledged)
-                    Text("Recording always requires an explicit tap. LifeLog never starts the microphone secretly.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("Set up School")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving…" : "Save") {
-                        saving = true
-                        Task {
-                            if await model.setupSchool(
-                                name: name,
-                                startsOn: schoolDate(startsOn),
-                                endsOn: schoolDate(endsOn),
-                                capacityMinutes: capacityMinutes,
-                                quietStart: quietStart,
-                                quietEnd: quietEnd,
-                                recordingPermissionAcknowledged: recordingPermissionAcknowledged
-                            ) { dismiss() }
-                            saving = false
-                        }
-                    }.disabled(
-                        saving
-                        || name.trimmingCharacters(in: .whitespaces).isEmpty
-                        || !recordingPermissionAcknowledged
-                        || !quietStart.contains(":")
-                        || !quietEnd.contains(":")
-                    )
-                }
-            }
-        }
-    }
-}
-
 private struct SchoolCourseForm: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -743,63 +730,54 @@ private struct SchoolWorkForm: View {
     @Environment(\.dismiss) private var dismiss
     @State private var courseID: UUID?
     @State private var title = ""
-    @State private var kind = "assignment"
-    @State private var hasDueDate = true
+    @State private var hasDueDate = false
     @State private var dueAt = Date.now.addingTimeInterval(86_400)
-    @State private var estimate = "25"
     @State private var saving = false
+    @FocusState private var titleFocused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Course", selection: $courseID) {
-                    ForEach(model.schoolCourses) { course in
-                        Text(course.displayName).tag(Optional(course.id))
-                    }
+                Section {
+                    TextField("What needs doing?", text: $title, axis: .vertical)
+                        .font(.title3)
+                        .focused($titleFocused)
+                    Text("That's all LifeLog needs. A photo of the board works too.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
-                TextField("What needs doing?", text: $title)
-                Picker("Type", selection: $kind) {
-                    ForEach(["assignment", "test", "quiz", "project", "reading", "practice"], id: \.self) {
-                        Text($0.capitalized).tag($0)
+                Section("Only if you want to") {
+                    Picker("Class", selection: $courseID) {
+                        Text("LifeLog will sort it out").tag(UUID?.none)
+                        ForEach(model.schoolCourses) { course in
+                            Text(course.displayName).tag(Optional(course.id))
+                        }
                     }
+                    Toggle("It has a due date", isOn: $hasDueDate)
+                    if hasDueDate { DatePicker("Due", selection: $dueAt) }
                 }
-                Toggle("Has a due date", isOn: $hasDueDate)
-                if hasDueDate { DatePicker("Due", selection: $dueAt) }
-                TextField("Estimated minutes", text: $estimate).keyboardType(.numberPad)
             }
-            .navigationTitle("Add schoolwork")
-            .onAppear { courseID = courseID ?? model.schoolCourses.first?.id }
+            .navigationTitle("Add something due")
+            .onAppear { titleFocused = true }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving…" : "Add") {
-                        guard let courseID else { return }
+                    Button(saving ? "Saving…" : "Save") {
                         saving = true
                         Task {
                             if await model.addSchoolWork(
                                 courseID: courseID,
-                                title: title,
-                                kind: kind,
-                                dueAt: hasDueDate ? dueAt : nil,
-                                estimateMinutes: Int(estimate)
+                                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                                dueAt: hasDueDate ? dueAt : nil
                             ) { dismiss() }
                             saving = false
                         }
                     }
-                    .disabled(saving || courseID == nil || title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .bold()
+                    .disabled(saving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
     }
-}
-
-private func schoolDate(_ value: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = TimeZone.current
-    formatter.dateFormat = "yyyy-MM-dd"
-    return formatter.string(from: value)
 }
 
 private func schoolTime(_ value: Date) -> String {
@@ -896,47 +874,122 @@ struct PrivacyView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Before anything uploads") {
-                    Toggle("Secrets and API keys", isOn: $store.privacyRules.redactSecrets)
-                    Toggle("Financial numbers", isOn: $store.privacyRules.redactFinancialNumbers)
-                    Toggle("Email addresses", isOn: $store.privacyRules.redactEmailAddresses)
-                    Text("Text observations are redacted before they enter the queue. Files and recordings are encrypted locally; exclusions can prevent their upload, but binary content is not silently rewritten.").font(.caption).foregroundStyle(.secondary)
+                Section {
+                    Label("You're already covered", systemImage: "lock.shield")
+                        .font(.headline)
+                    Text("Before anything leaves this iPhone, LifeLog hides secrets and keys, card and account numbers, and email addresses in text it reads. Photos and recordings are locked on this iPhone first and are never quietly changed. You don't need to set anything up here.")
+                        .font(.body).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Section("Excluded origins") {
-                    ForEach(store.privacyRules.excludedOrigins.sorted(), id: \.self) { Text($0) }
-                        .onDelete { offsets in
-                            let values = store.privacyRules.excludedOrigins.sorted()
-                            for offset in offsets { store.privacyRules.excludedOrigins.remove(values[offset]) }
-                        }
-                    HStack { TextField("Bundle ID or source", text: $newOrigin).textInputAutocapitalization(.never); Button("Add") { if !newOrigin.isEmpty { store.privacyRules.excludedOrigins.insert(newOrigin); newOrigin = "" } } }
+                Section("If something should never be kept") {
+                    Button("Forget the last 15 minutes", role: .destructive) {
+                        Task { await model.excludeRecent() }
+                    }
+                    .font(.body.bold())
+                    Text("Removes anything from the last 15 minutes that hasn't uploaded yet. LifeLog remembers only that you asked.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
-                Section("Private places") {
+                Section("Places where LifeLog pauses") {
                     ForEach($store.privacyRules.privateGeofences) { $place in
-                        VStack(alignment: .leading) {
-                            Text(place.name)
-                            Stepper("Pause within \(Int(place.radiusMeters)) m", value: $place.radiusMeters, in: 25...2_000, step: 25)
-                                .font(.caption).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(place.name).font(.body)
+                            Stepper("Pause within \(Int(place.radiusMeters)) metres",
+                                    value: $place.radiusMeters, in: 25...2_000, step: 25)
+                                .font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
                     .onDelete { store.privacyRules.privateGeofences.remove(atOffsets: $0) }
                     HStack {
                         TextField("Name this place", text: $privatePlaceName)
-                        Button("Use current") { model.addCurrentPrivatePlace(name: privatePlaceName); privatePlaceName = "" }
-                            .disabled(model.location.lastLocation == nil)
+                        Button("Pause here") {
+                            model.addCurrentPrivatePlace(name: privatePlaceName)
+                            privatePlaceName = ""
+                        }
+                        .disabled(model.location.lastLocation == nil)
+                    }
+                    if model.location.lastLocation == nil {
+                        Text("LifeLog doesn't know where you are right now, so it can't pause this spot yet.")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
-                Section("Custom redaction") {
-                    ForEach(store.privacyRules.customPatterns, id: \.self) { Text($0).font(.caption.monospaced()) }
-                        .onDelete { store.privacyRules.customPatterns.remove(atOffsets: $0) }
-                    HStack { TextField("Regular expression", text: $newPattern).textInputAutocapitalization(.never); Button("Add") { if (try? NSRegularExpression(pattern: newPattern)) != nil { store.privacyRules.customPatterns.append(newPattern); newPattern = "" } } }
+                Section {
+                    DisclosureGroup("Choose what gets hidden") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Toggle("Secrets and keys", isOn: $store.privacyRules.redactSecrets)
+                            Toggle("Card and account numbers", isOn: $store.privacyRules.redactFinancialNumbers)
+                            Toggle("Email addresses", isOn: $store.privacyRules.redactEmailAddresses)
+                            Text("These are on by default. Turning one off means that kind of text can upload as written.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 8)
+                    }
+                    DisclosureGroup("Apps and sources to ignore") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(store.privacyRules.excludedOrigins.sorted(), id: \.self) { origin in
+                                HStack {
+                                    Text(origin)
+                                    Spacer()
+                                    Button("Stop ignoring", role: .destructive) {
+                                        store.privacyRules.excludedOrigins.remove(origin)
+                                    }
+                                    .font(.subheadline)
+                                }
+                            }
+                            HStack {
+                                TextField("Name of an app or source", text: $newOrigin)
+                                    .textInputAutocapitalization(.never)
+                                Button("Ignore it") {
+                                    let value = newOrigin.trimmingCharacters(in: .whitespaces)
+                                    if !value.isEmpty {
+                                        store.privacyRules.excludedOrigins.insert(value)
+                                        newOrigin = ""
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    DisclosureGroup("Advanced: hide text that matches a pattern") {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("For people who know regular expressions. Anything matching is hidden before upload. Most people never need this.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            ForEach(store.privacyRules.customPatterns, id: \.self) { pattern in
+                                HStack {
+                                    Text(pattern).font(.subheadline.monospaced())
+                                    Spacer()
+                                    Button("Remove", role: .destructive) {
+                                        store.privacyRules.customPatterns.removeAll { $0 == pattern }
+                                    }
+                                    .font(.subheadline)
+                                }
+                            }
+                            HStack {
+                                TextField("Regular expression", text: $newPattern)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Button("Add") {
+                                    if (try? NSRegularExpression(pattern: newPattern)) != nil {
+                                        store.privacyRules.customPatterns.append(newPattern)
+                                        newPattern = ""
+                                    }
+                                }
+                                .disabled((try? NSRegularExpression(pattern: newPattern)) == nil || newPattern.isEmpty)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    DisclosureGroup("Advanced: copies kept on this iPhone") {
+                        Stepper("Keep verified originals for \(store.configuration.keepOriginalDays) days",
+                                value: $store.configuration.keepOriginalDays, in: 1...365)
+                            .padding(.top, 8)
+                    }
+                } header: {
+                    Text("Only if you want to change something")
                 }
-                Section("Emergency control") {
-                    Button("Exclude the last 15 minutes", role: .destructive) { Task { await model.excludeRecent() } }
-                    Text("Removes unsynced payloads from the recent local buffer and records only that you excluded the period.").font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Local originals") { Stepper("Keep verified originals for \(store.configuration.keepOriginalDays) days", value: $store.configuration.keepOriginalDays, in: 1...365) }
             }
-            .navigationTitle("Privacy on device")
+            .navigationTitle("Privacy")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
     }

@@ -32,7 +32,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var schoolCourses: [SchoolCourse] = []
     @Published private(set) var schoolTerms: [SchoolTerm] = []
     @Published private(set) var schoolReviews: [SchoolReviewItem] = []
-    @Published private(set) var schoolReadiness: SchoolReadiness?
+    @Published private(set) var schoolActivation: SchoolActivation?
+    /// "Not now" on the school proposal: quiet for this session only.
+    @Published var schoolProposalSnoozed = false
+    @Published var pendingPairing: PairingInvite?
+    @Published var pairingError: String?
     @Published private(set) var schoolLoading = false
     @Published private(set) var activeFocus: SchoolFocusSession?
     @Published private(set) var activeFocusItem: SchoolWorkItem?
@@ -125,16 +129,26 @@ final class AppModel: ObservableObject {
         } catch { lastCaptureError = error.localizedDescription }
     }
 
+    /// Kinds switched on by the one plain "let this iPhone help" decision.
+    /// Location, health and contacts stay opt-in, one by one, below it.
+    static let defaultCollectorKinds: Set<String> = ["device", "calendar", "reminders", "motion"]
+
     func enableAutomaticCollection() async {
         guard !configurationStore.configuration.deviceAPIKey.isEmpty else { return }
         configurationStore.configuration.automaticCollectionEnabled = true
+        if configurationStore.configuration.enabledCapabilities.isEmpty {
+            configurationStore.configuration.enabledCapabilities = Self.defaultCollectorKinds
+        }
         configurationStore.configuration.enabledCapabilities.insert("device")
         deviceState.start()
         let enabled = configurationStore.configuration.enabledCapabilities
         if enabled.contains("location") { location.start(precise: configurationStore.configuration.preciseLocationMode) }
-        if enabled.contains("motion"), CMMotionActivityManager.authorizationStatus() == .authorized { motion.start() }
+        // First start is the OS permission ask; denied stays off quietly.
+        if enabled.contains("motion"),
+           CMMotionActivityManager.authorizationStatus() != .denied,
+           CMMotionActivityManager.authorizationStatus() != .restricted { motion.start() }
         if enabled.contains("health") { await health.resume() }
-        if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.resume(sources: enabled) }
+        if !enabled.isDisjoint(with: ["calendar", "reminders"]) { await schedule.requestAndStart(sources: enabled) }
         if enabled.contains("contacts") { await contacts.resume() }
         await refreshSnapshot()
     }
@@ -352,63 +366,49 @@ final class AppModel: ObservableObject {
         lastCaptureError = message
     }
 
+    /// School is inferred, never set up. Refresh is best-effort: a
+    /// server without school (or before AU) simply yields no school
+    /// surface, not an error the user must fix.
     func refreshSchool() async {
         guard !configurationStore.configuration.bearerToken.isEmpty else { return }
         schoolLoading = true
         defer { schoolLoading = false }
-        do {
-            let api = LifeLogAPI(configuration: configurationStore.configuration)
-            async let today = api.schoolToday()
-            async let courses = api.schoolCourses()
-            async let terms = api.schoolTerms()
-            async let reviews = api.pendingReviews()
-            async let readiness = api.schoolReadiness()
-            schoolToday = try await today
-            schoolCourses = try await courses
-            schoolTerms = try await terms
-            schoolReviews = try await reviews
-            schoolReadiness = try await readiness
-            await deliverPendingNotifications()
-        } catch {
-            lastCaptureError = "School could not refresh: \(error.localizedDescription)"
-        }
+        let api = LifeLogAPI(configuration: configurationStore.configuration)
+        schoolActivation = try? await api.schoolActivation() ?? nil
+        schoolToday = try? await api.schoolToday()
+        schoolCourses = (try? await api.schoolCourses()) ?? []
+        schoolTerms = (try? await api.schoolTerms()) ?? []
+        schoolReviews = (try? await api.pendingReviews()) ?? []
+        await deliverPendingNotifications()
     }
 
-    func setupSchool(
-        name: String,
-        startsOn: String,
-        endsOn: String,
-        capacityMinutes: Int,
-        quietStart: String,
-        quietEnd: String,
-        recordingPermissionAcknowledged: Bool
-    ) async -> Bool {
+    /// True when school should show as a place in this life: ratified,
+    /// or legacy school data already exists (never stranded).
+    var schoolIsPartOfLife: Bool {
+        schoolActivation?.isActive == true
+            || !schoolTerms.isEmpty || !schoolCourses.isEmpty
+            || !(schoolToday?.openWork.isEmpty ?? true)
+    }
+
+    @discardableResult
+    func decideSchoolActivation(ratify: Bool) async -> Bool {
         do {
-            let api = LifeLogAPI(configuration: configurationStore.configuration)
-            _ = try await api.setupSchool(
-                name: name,
-                startsOn: startsOn,
-                endsOn: endsOn,
-                recordingPermissionAcknowledged: recordingPermissionAcknowledged
-            )
-            try await api.saveSchoolPlanningProfile(
-                capacityMinutes: capacityMinutes,
-                quietStart: quietStart,
-                quietEnd: quietEnd
-            )
+            schoolActivation = try await LifeLogAPI(
+                configuration: configurationStore.configuration
+            ).decideSchoolActivation(ratify: ratify)
+            schoolProposalSnoozed = false
             await refreshSchool()
             return true
         } catch {
-            lastCaptureError = "School setup could not be saved: \(error.localizedDescription)"
             return false
         }
     }
 
     func addSchoolCourse(name: String, code: String, room: String) async -> Bool {
-        guard let term = schoolTerms.first else { return false }
         do {
             _ = try await LifeLogAPI(configuration: configurationStore.configuration)
-                .createSchoolCourse(termID: term.id, name: name, code: code, room: room)
+                .createSchoolCourse(
+                    termID: schoolTerms.first?.id, name: name, code: code, room: room)
             await refreshSchool()
             return true
         } catch {
@@ -417,28 +417,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Title is the only requirement. No course, no estimate: LifeLog
+    /// files it and inference sorts out the rest.
     func addSchoolWork(
-        courseID: UUID,
+        courseID: UUID?,
         title: String,
-        kind: String,
-        dueAt: Date?,
-        estimateMinutes: Int?
+        kind: String = "assignment",
+        dueAt: Date? = nil
     ) async -> Bool {
         do {
             _ = try await LifeLogAPI(configuration: configurationStore.configuration)
                 .createSchoolWork(
-                    courseID: courseID,
-                    title: title,
-                    kind: kind,
-                    dueAt: dueAt,
-                    estimateMinutes: estimateMinutes
-                )
+                    courseID: courseID, title: title, kind: kind, dueAt: dueAt)
             await refreshSchool()
             return true
         } catch {
-            lastCaptureError = "The schoolwork could not be saved: \(error.localizedDescription)"
+            lastCaptureError = "That couldn't be saved. Try again."
             return false
         }
+    }
+
+    private static func isoDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
     }
 
     func addMeetingPattern(
@@ -447,7 +452,7 @@ final class AppModel: ObservableObject {
         startsAt: String,
         endsAt: String
     ) async -> Bool {
-        guard let term = schoolTerms.first else { return false }
+        let today = Self.isoDay(.now)
         do {
             try await LifeLogAPI(configuration: configurationStore.configuration)
                 .createMeetingPattern(
@@ -455,8 +460,9 @@ final class AppModel: ObservableObject {
                     weekday: weekday,
                     startsAt: startsAt,
                     endsAt: endsAt,
-                    effectiveFrom: term.startsOn,
-                    effectiveUntil: term.endsOn
+                    effectiveFrom: schoolTerms.first?.startsOn ?? today,
+                    effectiveUntil: schoolTerms.first?.endsOn
+                        ?? Self.isoDay(.now.addingTimeInterval(365 * 86_400))
                 )
             await refreshSchool()
             return true
@@ -696,9 +702,42 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Store a redeemed pairing: this phone can now upload captures.
+    /// Pairing mints a device key, not an account session, so shared
+    /// memory still asks for sign-in — said plainly in the pairing UI.
+    func applyPairing(_ redeemed: PairingRedeemed) -> Bool {
+        var configuration = configurationStore.configuration
+        let origin = redeemed.origin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !configuration.bearerToken.isEmpty,
+           configuration.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) != origin {
+            pairingError = "This phone is signed in to a different LifeLog. "
+                + "Sign out first, then pair again."
+            return false
+        }
+        configuration.serverURL = origin
+        configuration.deviceAPIKey = redeemed.apiKey
+        configurationStore.configuration = configuration
+        // pendingPairing stays set until the pairing sheet dismisses
+        // itself, so the "paired" confirmation can actually be read.
+        pairingError = nil
+        Task {
+            await refreshSnapshot()
+            await syncEngine.syncNow()
+            await experience.refresh()
+        }
+        return true
+    }
+
     func openDeepLink(_ url: URL) {
         guard url.scheme == "lifelog" else { return }
         switch url.host {
+        case "pair":
+            do {
+                pendingPairing = try PairingInvite.parse(url)
+                pairingError = nil
+            } catch {
+                pairingError = error.localizedDescription
+            }
         case "commitments":
             selectedTab = .today
             guard let id = UUID(uuidString: url.lastPathComponent) else { return }

@@ -9,18 +9,25 @@ collection. The app targets iOS 18 and builds with Xcode 26.
 2. Select your personal development team for the LifeLog target.
 3. Enable HealthKit and Background Modes (`Audio`, `Location updates`,
    and `Background processing`) in Signing & Capabilities.
-4. Install on your iPhone. Open **Capture → Settings → Connect LifeLog**
-   and sign in to a reachable LifeLog server. Use HTTPS for a remote server.
+4. Install on your iPhone. Pair it: on a signed-in device make a pairing
+   code, then in the app open **Settings → Connect LifeLog → Scan pairing
+   code** and confirm the matching digits on the other device. Pairing
+   lets this phone upload captures; sign in once as well to see shared
+   memories, commitments and questions. Use HTTPS for a remote server.
    The phone's loopback address points to the phone itself. Local networking
    is enabled in the app's transport settings.
-5. Take a photo or save a note. Follow the [continuity pilots](../docs/CONTINUITY_PILOTS.md)
-   to check upload, review, recall and local reminders. The Inbox and work
-   views require account sign-in. A device key alone can upload captures.
+5. Photograph something or say it from Today or Capture — no forms first.
+   The receipt means it is saved; put your phone away. Follow the
+   [continuity pilots](../docs/CONTINUITY_PILOTS.md) to check upload,
+   review, recall and local reminders.
 
-School, automatic signals and recording a class are optional. Open School
-from Settings to configure courses and timetable entries. A class recording
-is segmented and encrypted locally. Related artifacts keep the same capture
-ID and their audio offsets.
+School is never set up by hand: it stays off until captures show it is
+part of your life, then LifeLog proposes it once (Right / Wrong / Not
+now). Adding something due needs only a title; the class is optional.
+Automatic collection is one plain decision in Settings (calendar,
+reminders, movement, phone state); location, health and contacts stay
+opt-in. A class recording is segmented and encrypted locally. Related
+artifacts keep the same capture ID and their audio offsets.
 
 ## Automatic collection
 
