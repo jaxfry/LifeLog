@@ -28,6 +28,12 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.brief_quality import load_suppression_patterns, matches_suppression
+from app.services.recall_gate import (
+    assess_evidence,
+    canonical_abstention,
+    partition_visible,
+    salient_terms,
+)
 from app.services.retrieval import retrieve
 
 MAX_SPOKEN_CHARS = 480
@@ -94,33 +100,6 @@ def _spoken_cap(text: str) -> str:
     return f"{cut}…"
 
 
-async def _partition_speakable(
-    session: AsyncSession, owner_user_id: uuid.UUID, hit: Any,
-) -> bool:
-    """Sealed partitions and unknown rows stay unspoken (Y x AA).
-
-    Only partition-tagged source types can be checked row-wise; derived
-    types (claims/readings/summaries) carry no subject tag yet, so while
-    any wall holds content they fail closed like the walled brief does.
-    """
-    from app.models.captures import Capture
-    from app.models.files import Commitment
-    from app.models.ingest import Event
-    from app.services.subjects import get_subject, subject_is_open, walls_active
-
-    model = {"capture": Capture, "event": Event,
-             "commitment": Commitment}.get(hit.source_type)
-    if model is None:
-        return not await walls_active(session, owner_user_id)
-    row = await session.get(model, hit.source_id)
-    if row is None:
-        return False
-    if row.subject_id is not None:
-        subject = await get_subject(session, owner_user_id, row.subject_id)
-        return subject is not None and subject_is_open(subject)
-    return getattr(row, "subject_kind", "self") == "self"
-
-
 async def voice_ask(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -150,10 +129,26 @@ async def voice_ask(
         )
     patterns = await load_suppression_patterns(session, owner_user_id)
     hits = [hit for hit in hits
-            if await _partition_speakable(session, owner_user_id, hit)]
+            if await partition_visible(
+                session, owner_user_id, hit.source_type, hit.source_id)]
+    usable = [
+        hit for hit in hits
+        if not matches_suppression(hit.content, patterns)
+        and not (hit.title and matches_suppression(hit.title, patterns))
+    ]
+    # Same evidence threshold as typed chat (AS): a near-miss record
+    # (right person, wrong city/date) or one shared term is not an
+    # answer to speak aloud. Below threshold: canonical abstention,
+    # identical whether the record is absent or sealed.
+    gate = assess_evidence(
+        normalized,
+        [f"{hit.title or ''}\n{hit.content or ''}\n{hit.occurred_at or ''}"
+         + (hit.occurred_at.strftime(" %A %B") if hit.occurred_at else "")
+         for hit in usable],
+    )
     citations: list[dict[str, Any]] = []
     seen_sources: set[tuple[str, str]] = set()
-    for hit in hits:
+    for hit in usable if gate.passed else []:
         if len(citations) >= _MAX_CITATIONS:
             break
         key = (hit.source_type, str(hit.source_id))
@@ -162,8 +157,8 @@ async def voice_ask(
         if matches_suppression(hit.content, patterns) or (
                 hit.title and matches_suppression(hit.title, patterns)):
             continue  # suppressed topic: never spoken, never cited
-        sentence, coverage = _best_sentence(hit.content, terms)
-        if not sentence or coverage <= 0:
+        sentence, coverage = _best_sentence(hit.content, set(salient_terms(normalized)))
+        if not sentence or coverage <= 0.5:
             continue
         seen_sources.add(key)
         citations.append({
@@ -191,9 +186,7 @@ async def voice_ask(
     else:
         # One abstention phrasing on every ask surface (AE): voice
         # says the same canonical line typed chat is held to.
-        spoken = (
-            "I don't have a record of that. "
-            "If you capture it, I'll remember it for next time.")
+        spoken = canonical_abstention(normalized)
         confidence = "none"
         abstained = True
 
