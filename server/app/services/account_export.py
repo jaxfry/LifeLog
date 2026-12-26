@@ -9,6 +9,9 @@ large media vaults never OOM the API worker):
 - about_me.json (structured owner declarations; LIFE.md is the rendering)
 - suppressions.json (owner "stop mentioning X" rules; restored on import)
 - open_loops.json (follow-up loops incl. dropped-loop tombstones + drafts)
+- inferred_structures.json (structures + evidence + soft memberships +
+  user constraints: the learned structure, not just raw originals)
+- forget_tombstones.json (content-free hashes; a forget survives restore)
 - review_items.json (pending Inbox decisions; unaccepted obligations
   must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
@@ -42,7 +45,14 @@ from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
+from app.models.inference import (
+    InferredStructure,
+    MembershipAssignment,
+    StructureEvidence,
+    UserConstraint,
+)
 from app.models.open_loops import OpenLoop
+from app.models.ownership import ForgetTombstone
 from app.models.planning import WorkBreakdownItem
 from app.services.assistant_context import render_life_markdown
 
@@ -149,6 +159,8 @@ def _write_export_zip_sync(
     policies_payload: list[dict],
     review_items_payload: list[dict],
     open_loops_payload: list[dict],
+    inferred_payload: dict,
+    tombstones_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -224,6 +236,8 @@ def _write_export_zip_sync(
         write_json(archive, "memory_policies.json", policies_payload)
         write_json(archive, "review_items.json", review_items_payload)
         write_json(archive, "open_loops.json", open_loops_payload)
+        write_json(archive, "inferred_structures.json", inferred_payload)
+        write_json(archive, "forget_tombstones.json", tombstones_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -243,6 +257,11 @@ def _write_export_zip_sync(
                 "memory_policies": len(policies_payload),
                 "pending_review_items": len(review_items_payload),
                 "open_loops": len(open_loops_payload),
+                "inferred_structures": len(inferred_payload["structures"]),
+                "structure_evidence": len(inferred_payload["evidence"]),
+                "memberships": len(inferred_payload["memberships"]),
+                "user_constraints": len(inferred_payload["constraints"]),
+                "forget_tombstones": len(tombstones_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -412,6 +431,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "snooze_count": loop.snooze_count,
             "surface_history": loop.surface_history,
             "draft_text": loop.draft_text,
+            "draft_staged_at": loop.draft_staged_at.isoformat() if loop.draft_staged_at else None,
             "draft_state": loop.draft_state,
             "data": loop.data,
             "created_at": loop.created_at.isoformat(),
@@ -603,6 +623,101 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for row in review_rows
     ]
 
+    structure_rows = list((await session.execute(
+        select(InferredStructure)
+        .where(InferredStructure.owner_user_id == user.id)
+        .order_by(col(InferredStructure.created_at))
+    )).scalars())
+    structure_ids = [row.id for row in structure_rows]
+    evidence_rows = list((await session.execute(
+        select(StructureEvidence)
+        .where(col(StructureEvidence.structure_id).in_(structure_ids))
+        .order_by(col(StructureEvidence.occurred_at))
+    )).scalars()) if structure_ids else []
+    membership_rows = list((await session.execute(
+        select(MembershipAssignment)
+        .where(MembershipAssignment.owner_user_id == user.id)
+        .order_by(col(MembershipAssignment.start_time))
+    )).scalars())
+    constraint_rows = list((await session.execute(
+        select(UserConstraint)
+        .where(UserConstraint.owner_user_id == user.id)
+        .order_by(col(UserConstraint.created_at))
+    )).scalars())
+    inferred_payload = {
+        "structures": [
+            {
+                "id": str(row.id), "kind": row.kind, "label": row.label,
+                "label_source": row.label_source, "state": row.state,
+                "existence_confidence": row.existence_confidence,
+                "label_confidence": row.label_confidence,
+                "confidence_components": row.confidence_components,
+                "pattern": row.pattern,
+                "entity_id": str(row.entity_id) if row.entity_id else None,
+                "life_area_id": str(row.life_area_id) if row.life_area_id else None,
+                "claim_id": str(row.claim_id) if row.claim_id else None,
+                "valid_from": row.valid_from.isoformat() if row.valid_from else None,
+                "valid_until": row.valid_until.isoformat() if row.valid_until else None,
+                "last_evidence_at": row.last_evidence_at.isoformat() if row.last_evidence_at else None,
+                "evidence_day_count": row.evidence_day_count,
+                "source_kinds": row.source_kinds,
+                "derivation_key": row.derivation_key,
+                "detector": row.detector,
+                "detector_version": row.detector_version,
+                "superseded_by": str(row.superseded_by) if row.superseded_by else None,
+                "created_at": row.created_at.isoformat(),
+                "updated_at": row.updated_at.isoformat(),
+            } for row in structure_rows
+        ],
+        "evidence": [
+            {
+                "id": str(row.id), "structure_id": str(row.structure_id),
+                "target_type": row.target_type, "target_id": str(row.target_id),
+                "role": row.role, "signal_group": row.signal_group,
+                "weight": row.weight, "detail": row.detail,
+                "occurred_at": row.occurred_at.isoformat(),
+                "created_at": row.created_at.isoformat(),
+            } for row in evidence_rows
+        ],
+        "memberships": [
+            {
+                "id": str(row.id), "structure_id": str(row.structure_id),
+                "target_type": row.target_type, "target_id": str(row.target_id),
+                "start_time": row.start_time.isoformat(),
+                "end_time": row.end_time.isoformat(),
+                "p": row.p, "band": row.band, "origin": row.origin,
+                "method": row.method, "method_version": row.method_version,
+                "components": row.components,
+                "derivation_key": row.derivation_key,
+                "created_at": row.created_at.isoformat(),
+                "updated_at": row.updated_at.isoformat(),
+            } for row in membership_rows
+        ],
+        "constraints": [
+            {
+                "id": str(row.id), "constraint_type": row.constraint_type,
+                "structure_id": str(row.structure_id) if row.structure_id else None,
+                "target_type": row.target_type,
+                "target_id": str(row.target_id) if row.target_id else None,
+                "payload": row.payload, "fingerprint": row.fingerprint,
+                "source_review_item_id": (
+                    str(row.source_review_item_id) if row.source_review_item_id else None),
+                "active": row.active,
+                "created_at": row.created_at.isoformat(),
+            } for row in constraint_rows
+        ],
+    }
+    tombstone_rows = list((await session.execute(
+        select(ForgetTombstone)
+        .where(ForgetTombstone.owner_user_id == user.id)
+        .order_by(col(ForgetTombstone.created_at))
+    )).scalars())
+    tombstones_payload = [
+        {"kind": row.kind, "key_hash": row.key_hash,
+         "created_at": row.created_at.isoformat()}
+        for row in tombstone_rows
+    ]
+
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
 
@@ -783,6 +898,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             policies_payload=policies_payload,
             review_items_payload=review_items_payload,
             open_loops_payload=open_loops_payload,
+            inferred_payload=inferred_payload,
+            tombstones_payload=tombstones_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

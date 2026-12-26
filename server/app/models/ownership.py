@@ -43,3 +43,29 @@ class AgentAuditEvent(SQLModel, table=True):
     detail: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     revoked_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False, index=True)
+
+
+class ForgetTombstone(SQLModel, table=True):
+    """Content-free suppression key: forgotten things must not re-derive.
+
+    Only a SHA-256 of the derivation/dedupe/identity key is stored, never
+    the key itself (keys embed seed features / counterparty / quotes).
+    Checked before inference proposals, open-loop upserts and restore, so
+    a forget survives reprocessing, re-polling and export->restore.
+    """
+
+    __tablename__ = "forget_tombstones"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('structure_derivation','claim_derivation','open_loop_dedupe',"
+            "'entity_identity','source_record')",
+            name="ck_forget_tombstones_kind",
+        ),
+        Index("ix_forget_tombstones_owner_kind", "owner_user_id", "kind"),
+    )
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    owner_user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False, index=True)
+    kind: str = Field(nullable=False, index=True)
+    key_hash: str = Field(nullable=False, max_length=64, index=True)
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)

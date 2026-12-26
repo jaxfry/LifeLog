@@ -454,6 +454,12 @@ def validate_proposal(proposal: ExtractionProposal) -> str | None:
 async def _upsert(
     session: AsyncSession, owner: uuid.UUID, candidate: LoopCandidate, result: SyncResult
 ) -> OpenLoop | None:
+    from app.services.forget_tombstones import is_tombstoned
+
+    if await is_tombstoned(session, owner, "open_loop_dedupe", candidate.dedupe_key):
+        # Forgotten loop (evidence erased): never re-propose it.
+        result.suppressed_skipped += 1
+        return None
     existing = await session.scalar(
         select(OpenLoop).where(
             OpenLoop.owner_user_id == owner, OpenLoop.dedupe_key == candidate.dedupe_key

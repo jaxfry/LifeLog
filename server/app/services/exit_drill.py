@@ -1,5 +1,10 @@
 """Exit proof drill: export -> restore -> continue + forget + revoke.
 
+Cycle-2 extension: inferred structures/evidence/memberships/constraints,
+open loops and forget tombstones round-trip the restore; forget cascades
+into derived structures and open-loop quotes; disconnect-and-erase a
+source leaves a verified receipt and an export with no trace of it.
+
 The anti-lock-in claim is only real if it is exercised end to end. This
 drill seeds a throwaway life (area, capture, commitment, scoped grant),
 exports it, restores it into a fresh account, proves the restored life
@@ -72,6 +77,54 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         status="planned", due_at=now + timedelta(days=3), data={},
     )
     session.add_all([capture, commitment])
+    await session.flush()
+    from app.models.inference import (
+        InferredStructure,
+        MembershipAssignment,
+        StructureEvidence,
+        UserConstraint,
+    )
+    from app.models.open_loops import OpenLoop
+    from app.services.forget_tombstones import record_tombstones
+
+    structure = InferredStructure(
+        owner_user_id=owner.id, kind="routine", label=f"{marker} studio",
+        state="ratified", existence_confidence=0.9, label_confidence=0.8,
+        pattern={"seed_features": [marker]}, life_area_id=area.id,
+        evidence_day_count=3, source_kinds=["note"],
+        derivation_key=f"inference:drill:{suffix}", detector="drill",
+    )
+    session.add(structure)
+    await session.flush()
+    session.add_all([
+        StructureEvidence(
+            structure_id=structure.id, target_type="capture",
+            target_id=capture.id, role="support", signal_group="drill",
+            weight=1.0, detail={"quote": marker}, occurred_at=now),
+        MembershipAssignment(
+            owner_user_id=owner.id, structure_id=structure.id,
+            target_type="capture", target_id=capture.id,
+            start_time=now, end_time=now + timedelta(hours=1),
+            p=0.9, band="certain",
+            derivation_key=f"inference:membership:drill:{suffix}"),
+        UserConstraint(
+            owner_user_id=owner.id, constraint_type="rename",
+            structure_id=structure.id, payload={"label": f"{marker} studio"},
+            fingerprint=f"drill-{suffix}", active=True),
+        OpenLoop(
+            owner_user_id=owner.id, kind="owe_reply", state="ratified",
+            origin="deterministic", dedupe_key=f"drill-loop:{suffix}",
+            counterparty_key="drill-person", counterparty_label="Drill Person",
+            title=f"{marker} reply about recorder",
+            evidence=[{"stream": "note", "quote": f"{marker} recorder quote",
+                       "source_ref": str(capture.id)}],
+            topic_tokens=["recorder"], confidence=0.9, opened_at=now,
+            draft_text=f"{marker} draft", draft_state="staged",
+            draft_staged_at=now,
+        ),
+    ])
+    await record_tombstones(
+        session, owner.id, "structure_derivation", [f"inference:forgotten:{suffix}"])
     await session.commit()
     grant, token = await issue_grant(
         session, owner_user_id=owner.id, name="drill-client",
@@ -131,6 +184,42 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
            str(data)[:300])
     steps["continue"] = True
 
+    # 4b. Learned structure + loops + tombstones survived restore.
+    from app.models.inference import (
+        InferredStructure as _Structure,
+    )
+    from app.models.inference import MembershipAssignment as _Membership
+    from app.models.inference import StructureEvidence as _Evidence
+    from app.models.inference import UserConstraint as _Constraint
+    from app.models.open_loops import OpenLoop as _Loop
+    from app.services.forget_tombstones import is_tombstoned
+
+    restored_structure = await session.scalar(select(_Structure).where(
+        _Structure.owner_user_id == restored.id,
+        _Structure.derivation_key == f"inference:drill:{suffix}"))
+    _check("restore_structure", restored_structure is not None
+           and restored_structure.state == "ratified", str(summary))
+    assert restored_structure is not None
+    _check("restore_structure_evidence", await session.scalar(
+        select(_Evidence).where(
+            _Evidence.structure_id == restored_structure.id)) is not None)
+    _check("restore_membership", await session.scalar(
+        select(_Membership).where(
+            _Membership.structure_id == restored_structure.id)) is not None)
+    _check("restore_constraint", await session.scalar(
+        select(_Constraint).where(
+            _Constraint.structure_id == restored_structure.id)) is not None)
+    restored_loop = await session.scalar(select(_Loop).where(
+        _Loop.owner_user_id == restored.id,
+        _Loop.dedupe_key == f"drill-loop:{suffix}"))
+    _check("restore_open_loop", restored_loop is not None
+           and restored_loop.draft_state == "staged"
+           and restored_loop.draft_staged_at is not None)
+    _check("restore_tombstone", await is_tombstoned(
+        session, restored.id, "structure_derivation",
+        f"inference:forgotten:{suffix}"))
+    steps["restore_derived"] = True
+
     # 5. Forget the restored commitment; capture/sibling survive.
     assert restored_commitment is not None
     forgotten = await forget_commitment(session, restored.id, restored_commitment.id)
@@ -144,6 +233,30 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         marker in row["title"] for row in data.get("deadlines", [])), str(data)[:300])
     steps["forget"] = True
 
+    # 5b. Forgetting the restored capture cascades: its structure (sole
+    # evidence) and the open loop quoting it must not survive.
+    from app.services.capture_privacy import erase_capture
+
+    assert restored_capture is not None
+    await erase_capture(
+        session, capture=restored_capture, owner_user_id=restored.id)
+    await session.commit()
+    _check("forget_cascade_structure", await session.scalar(
+        select(_Structure).where(
+            _Structure.id == restored_structure.id)) is None)
+    scrubbed_loop = await session.scalar(select(_Loop).where(
+        _Loop.owner_user_id == restored.id,
+        _Loop.dedupe_key == f"drill-loop:{suffix}"))
+    _check("forget_cascade_loop", scrubbed_loop is not None
+           and scrubbed_loop.state == "dropped"
+           and marker not in scrubbed_loop.title
+           and not scrubbed_loop.evidence
+           and not scrubbed_loop.draft_text)
+    _check("forget_cascade_tombstone", await is_tombstoned(
+        session, restored.id, "structure_derivation",
+        f"inference:drill:{suffix}"))
+    steps["forget_cascade"] = True
+
     # 6. Revoke the original grant: auth and in-flight MCP both die now.
     await revoke_grant(session, owner.id, grant.id)
     _check("revoke_auth", await authenticate_grant(session, token) is None)
@@ -154,5 +267,56 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
     })
     _check("revoke_mcp", bool(body and body.get("error")), str(body)[:300])
     steps["revoke"] = True
+
+    # 7. Disconnect-and-erase a source: secrets/records/derivations gone,
+    # receipt verified, export after erase has no trace of the marker.
+    from app.models.config import Extension
+    from app.models.ingest import Event, RawLog
+    from app.models.sources import (
+        SourceCheckpoint,
+        SourceConnection,
+        SourceRecord,
+    )
+    from app.services.source_erase import disconnect_and_erase_source
+    from app.services.source_secrets import set_source_secret
+
+    source_marker = f"source-erase-{suffix}"
+    extension = Extension(id=f"com.drill.{suffix}", version="1")
+    connection = SourceConnection(
+        user_id=owner.id, extension_id=extension.id, name="drill source",
+        config={"endpoint": "https://example.invalid"})
+    session.add_all([extension, connection])
+    await session.flush()
+    record = SourceRecord(
+        connection_id=connection.id, external_key=f"{source_marker}-1",
+        current_revision="1")
+    raw = RawLog(
+        owner_user_id=owner.id, device_id="drill", extension_id=extension.id,
+        source_connection_id=connection.id, external_key=f"{source_marker}-1",
+        payload={"text": source_marker}, payload_hash=source_marker)
+    session.add_all([record, raw, SourceCheckpoint(
+        connection_id=connection.id, stream="default", value={"cursor": 1})])
+    await session.flush()
+    record.current_raw_log_id = raw.id
+    session.add(record)
+    session.add(Event(
+        owner_user_id=owner.id, source_log_id=raw.id, event_type="note",
+        start_time=now, end_time=now, data={"text": source_marker}))
+    await set_source_secret(session, connection.id, "api_token", "drill-secret")
+    await session.commit()
+    receipt, _paths = await disconnect_and_erase_source(
+        session, owner_user_id=owner.id, connection=connection)
+    await session.commit()
+    _check("source_erase_verified", receipt["verified"] is True, str(receipt))
+    _check("source_erase_counts",
+           receipt["counts"].get("secrets_deleted") == 1
+           and receipt["counts"].get("source_records_deleted") == 1
+           and receipt["counts"].get("raw_logs_deleted") == 1
+           and receipt["counts"].get("events_deleted") == 1, str(receipt))
+    archive_after = await build_account_export_zip(session, owner)
+    _check("source_erase_export_clean",
+           source_marker.encode() not in archive_after
+           and b"drill-secret" not in archive_after)
+    steps["source_erase"] = True
 
     return {"ok": True, "marker": marker, "steps": steps}

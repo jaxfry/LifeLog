@@ -641,6 +641,24 @@ async def _record_projection_claim(
         )
     ).scalar_one_or_none()
     if claim is None:
+        from app.services.forget_tombstones import is_tombstoned
+
+        if await is_tombstoned(
+                session, owner_user_id, "claim_derivation", derivation_key):
+            from datetime import UTC, datetime
+
+            claim = MemoryClaim(
+                owner_user_id=owner_user_id, kind="attribute",
+                predicate="forgotten", value=None,
+                reconciliation_status="rejected",
+                extractor="forget-tombstone", extraction_version=1,
+                ontology_version="1", derivation_key=derivation_key,
+                data={"forgotten": True},
+                invalidated_at=datetime.now(UTC).replace(tzinfo=None),
+            )
+            session.add(claim)
+            await session.flush()
+            return claim
         claim = MemoryClaim(
             owner_user_id=owner_user_id,
             kind=kind,
