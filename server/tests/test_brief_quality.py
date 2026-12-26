@@ -143,7 +143,9 @@ async def test_compact_wake_brief_is_speakable_and_small(
     assert all(entry["due"] for entry in brief["open_commitments"])
     # Typical morning: ~100-150 tokens.
     assert brief["budget"]["approx_tokens"] <= 150, brief
-    assert len(json.dumps(brief)) <= 600
+    # +scope label ("whole_life") over the old 600: the coverage signal
+    # is worth its ~25 chars; tokens stay within the speakable cap.
+    assert len(json.dumps(brief)) <= 640
 
 
 # ------------------------------------------------------- rejected / dismissed

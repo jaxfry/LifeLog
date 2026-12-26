@@ -22,7 +22,7 @@ from app.models.ingest import Event, RawLog
 from app.models.kernel import Entity
 from app.models.planning import PlannerRun
 from app.models.sources import SourceConnection, SourceRecord
-from app.services.context import disclosure_clause, scoped_target_ids, target_visible
+from app.services.context import disclosure_clause, scope_coverage, scoped_target_ids, target_visible
 from app.services.inbox import upsert_review_item
 from app.services.kernel import aggregate_duration, get_current_entity_by_name, get_entity_graph
 from app.services.measurements import aggregate_measurements
@@ -373,7 +373,8 @@ async def _investigate_information_gap(
     return await investigate_information_gap(session, user_id=user_id, area_id=area_id, claim_id=args.claim_id)
 
 
-async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_id) -> dict:
+async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_id,
+                           whole_life: bool = False) -> dict:
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
 
     patterns = await load_suppression_patterns(session, user_id)
@@ -390,6 +391,9 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         allow_semantic=args.allow_semantic,
         exclude_source_ids=set(args.exclude_source_ids),
         stats=retrieval_stats,
+        # Whole life (owner / scope_all_areas grant) includes records
+        # scoped to any selected Life Area; area scope stays scoped.
+        include_selected_areas=whole_life and area_id is None,
     )
     import re as _re
 
@@ -403,6 +407,8 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         return best[:300]
 
     return {
+        "scope_coverage": scope_coverage(None if whole_life and area_id is None
+                                         else [area_id] if area_id else []),
         "truncated": bool(retrieval_stats.get("candidates_truncated")),
         "candidates_considered": retrieval_stats.get("candidates_considered", 0),
         "hits": [
@@ -500,7 +506,8 @@ async def _aggregate_measurements(session, args: AggregateMeasurementsArgs, *, u
     return {"measurements": rows}
 
 
-async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id) -> dict:
+async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id,
+                          whole_life: bool = False) -> dict:
     """All matching open commitments, sorted, with date honesty intact.
 
     Deadline questions ("what's due today") must be exact, so this never
@@ -518,10 +525,12 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
         owner_tz = ZoneInfo(args.timezone)
     except Exception:
         owner_tz = ZoneInfo("UTC")
+    include_selected = whole_life and area_id is None
     statement = select(Commitment).where(
         Commitment.owner_user_id == user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
-        disclosure_clause(user_id, "commitment", Commitment.id, area_id),
+        disclosure_clause(user_id, "commitment", Commitment.id, area_id,
+                          include_selected_areas=include_selected),
     )
     if area_id is not None:
         scoped = await scoped_target_ids(
@@ -529,13 +538,15 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
         )
         if not scoped:
             return {"deadlines": [], "truncated": False, "total_matching": 0,
-                    "dateless_count": 0, "needs_review_count": 0}
+                    "dateless_count": 0, "needs_review_count": 0,
+                    "scope_coverage": scope_coverage([area_id])}
         statement = statement.where(Commitment.id.in_(list(scoped)))
     rows = list((await session.execute(statement)).scalars())
     visible = await visible_targets(
         session, user_id=user_id,
         targets=[("commitment", row.id) for row in rows],
         area_ids=[area_id] if area_id is not None else None,
+        include_selected_areas=include_selected,
     )
     patterns = await load_suppression_patterns(session, user_id)
 
@@ -629,6 +640,8 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id)
             "original_due_phrase": data.get("original_due_phrase"),
         })
     return {
+        "scope_coverage": scope_coverage(
+            None if include_selected else [area_id] if area_id else []),
         "deadlines": deadlines,
         "truncated": len(matched) > len(deadlines),
         "total_matching": len(matched),
@@ -866,8 +879,9 @@ async def _plan_query(_session, args: PlanQueryArgs, **_) -> dict:
 
 
 async def _inspect_evidence(
-    session, args: InspectEvidenceArgs, *, user_id, area_id, **_
+    session, args: InspectEvidenceArgs, *, user_id, area_id, whole_life: bool = False, **_
 ) -> dict:
+    include_selected = whole_life and area_id is None
     from app.models.intelligence import MemorySummary
 
     derived_claim_ids = []
@@ -877,13 +891,15 @@ async def _inspect_evidence(
         if (derived.owner_user_id != user_id or derived.invalidated_at
                 or derived.reconciliation_status in {"rejected", "superseded"}
                 or not await target_visible(session, user_id=user_id, target_type="memory_claim",
-                                            target_id=derived.id, area_id=area_id)):
+                                            target_id=derived.id, area_id=area_id,
+                                            include_selected_areas=include_selected)):
             return {"error": "Claim unavailable in this scope."}
         derived_claim_ids.append(derived.id)
     elif summary is not None:
         if (summary.owner_user_id != user_id or summary.invalidated_at or summary.is_superseded
                 or not await target_visible(session, user_id=user_id, target_type="memory_summary",
-                                            target_id=summary.id, area_id=area_id)):
+                                            target_id=summary.id, area_id=area_id,
+                                            include_selected_areas=include_selected)):
             return {"error": "Summary unavailable in this scope."}
         for ref in summary.evidence_refs[:100]:
             if ref.get("type") == "memory_claim":
@@ -935,6 +951,7 @@ async def _inspect_evidence(
             session, user_id=user_id,
             targets=[("evidence_span", span.id) for span in spans],
             area_ids=[area_id] if area_id is not None else None,
+            include_selected_areas=include_selected,
         )
         spans = [span for span in spans if ("evidence_span", span.id) in visible_spans]
         visible_document_ids = {span.document_id for span in spans}
@@ -942,6 +959,8 @@ async def _inspect_evidence(
         if not spans:
             return {"error": "No evidence is visible in the active Life Area."}
     return {
+        "scope_coverage": scope_coverage(
+            None if include_selected else [area_id] if area_id else []),
         "documents": [
             {
                 "id": str(document.id),
@@ -1281,8 +1300,15 @@ async def execute_tool(
     area_id: uuid.UUID | None,
     name: str,
     arguments: dict,
+    whole_life: bool = False,
 ) -> dict:
-    """Validate arguments and run one deterministic tool; never raises for tool errors."""
+    """Validate arguments and run one deterministic tool; never raises for tool errors.
+
+    ``whole_life`` marks an owner surface or ``scope_all_areas`` grant:
+    with no single ``area_id`` it covers global plus selected-area
+    records (private/excluded still hidden). Callers with a narrower
+    scope (area grant, reader batch) must leave it False.
+    """
     from app.core import disclosure  # noqa: F401 -- registers the shared ORM read guard
     from app.core.lifecycle_lock import lock_memory
 
@@ -1301,9 +1327,17 @@ async def execute_tool(
         key: naive_utc(value) for key, value in args.__dict__.items() if isinstance(value, datetime)
     })
     prior_scope = session.info.get("assistant_disclosure")
-    session.info["assistant_disclosure"] = (user_id, area_id)
+    session.info["assistant_disclosure"] = (
+        user_id, area_id, bool(whole_life and area_id is None))
     try:
-        return await handler(session, args, user_id=user_id, area_id=area_id)
+        import inspect as _inspect
+
+        params = _inspect.signature(handler).parameters
+        extra = {"whole_life": whole_life} if (
+            "whole_life" in params
+            or any(p.kind is _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        ) else {}
+        return await handler(session, args, user_id=user_id, area_id=area_id, **extra)
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
     finally:

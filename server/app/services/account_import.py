@@ -31,12 +31,15 @@ from sqlmodel import select
 
 from app.core.files import UPLOAD_DIR
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
-from app.models.auth import User
+from app.models.auth import Device, User
 from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact
 from app.models.claims import MemoryClaim
+from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
+from app.models.ingest import Event
+from app.models.kernel import Entity
 from app.models.planning import WorkBreakdownItem
 from app.services.audit import record_audit
 
@@ -179,6 +182,40 @@ def _scrub_foreign_refs(data: dict, id_map: dict[str, str]) -> dict:
 
 
 async def _assert_fresh(session: AsyncSession, user: User) -> None:
+    # Credentials that can still authenticate count as content: a
+    # grant-only (or paired-device-only) account is not fresh, because
+    # that pre-existing token would immediately read the restored life
+    # even though restore is documented as not restoring connected
+    # apps. Revoked/expired grants and inactive devices are inert
+    # history and do not block.
+    now = datetime.now(UTC).replace(tzinfo=None)
+    live_grant = (await session.execute(
+        select(ClientAccessGrant.id).where(
+            ClientAccessGrant.owner_user_id == user.id,
+            ClientAccessGrant.is_active == True,
+            ClientAccessGrant.revoked_at.is_(None),
+            (ClientAccessGrant.expires_at.is_(None))
+            | (ClientAccessGrant.expires_at > now),
+        ).limit(1)
+    )).scalars().first()
+    if live_grant is not None:
+        raise ImportConflict(
+            "Restore requires a fresh account: this account already has "
+            "client_access_grants that can still authenticate and would "
+            "read the restored data. Revoke connected-app grants first, "
+            "or restore into a new account."
+        )
+    live_device = (await session.execute(
+        select(Device.id).where(
+            Device.user_id == user.id, Device.is_active == True,
+        ).limit(1)
+    )).scalars().first()
+    if live_device is not None:
+        raise ImportConflict(
+            "Restore requires a fresh account: this account already has "
+            "devices that can still authenticate. Unpair devices first, "
+            "or restore into a new account."
+        )
     checks = [
         (Capture, Capture.user_id),
         (Commitment, Commitment.owner_user_id),
@@ -189,6 +226,9 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (SuppressedTopic, SuppressedTopic.owner_user_id),
         (MemoryPolicy, MemoryPolicy.user_id),
         (ReviewItem, ReviewItem.user_id),
+        (FileAttachment, FileAttachment.owner_user_id),
+        (Event, Event.owner_user_id),
+        (Entity, Entity.owner_user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(

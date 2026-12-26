@@ -159,7 +159,8 @@ async def test_list_deadlines_blocks_private_and_out_of_area_commitments(
     # advisory xact lock) before driving the same tools via the API client.
     await session.commit()
 
-    # Whole-life MCP token never leaks private or selected_areas commitments via lifelog_commitments or brief
+    # c2: whole-life MCP token sees global + selected_areas commitments
+    # (all areas), but never private ones, via lifelog_commitments/brief.
     issued = await async_client.post(
         "/api/v1/clients/grants",
         json={"name": "Audit Client", "scope_all_areas": True, "capabilities": ["read"]},
@@ -178,13 +179,13 @@ async def test_list_deadlines_blocks_private_and_out_of_area_commitments(
         },
     )
     titles = [d["title"] for d in mcp_res.json()["result"]["structuredContent"]["deadlines"]]
-    assert titles == ["Buy groceries"]
+    assert set(titles) == {"Buy groceries", "Confidential salary review", "Book family dinner"}
 
     brief_res = await async_client.get("/api/v1/clients/brief?moment=wake", headers=headers)
     brief_text = json.dumps(brief_res.json())
     assert "Buy groceries" in brief_text
     assert "Private medical" not in brief_text
-    assert "Confidential salary" not in brief_text
+    assert "Confidential salary" in brief_text
 
 
 @pytest.mark.asyncio
@@ -245,7 +246,9 @@ async def test_compile_context_brief_shows_all_today_items_calendar_overflow_pri
             location=f"Room {idx + 1}",
         )
 
-    # Cancelled, superseded, private, and work-only calendar events must NEVER appear in whole-life brief!
+    # Cancelled, superseded, and private events must NEVER appear in the
+    # whole-life brief; work-only (selected_areas) events DO (c2: whole
+    # life = all areas).
     ev_start = (local_now + timedelta(hours=2)).astimezone(UTC).replace(tzinfo=None)
     ev_end = (local_now + timedelta(hours=3)).astimezone(UTC).replace(tzinfo=None)
     await _make_calendar_event(
@@ -272,7 +275,7 @@ async def test_compile_context_brief_shows_all_today_items_calendar_overflow_pri
     )
 
     # 2 pending global Inbox review items + 1 private-capture Inbox item + 1 area-scoped Inbox item
-    # (only the 2 global visible items may count in whole-life pending_inbox_count!)
+    # (c2 whole-life counts global + area-scoped = 3; private stays out)
     from app.models.captures import Capture
 
     private_cap = Capture(
@@ -341,21 +344,21 @@ async def test_compile_context_brief_shows_all_today_items_calendar_overflow_pri
     assert brief["summary"] == {
         "overdue_count": 2,
         "due_today_count": 3,
-        "calendar_today_count": 4,
+        "calendar_today_count": 5,
         "upcoming_count": 2,
         "total_open_commitments": 7,
         "answered_questions_count": 0,
-        "pending_inbox_count": 2,
+        "pending_inbox_count": 3,
     }
-    assert len(brief["calendar_today"]) == 4
+    assert len(brief["calendar_today"]) == 5
     brief_text = json.dumps(brief)
     for title in ("Overdue task 1", "Overdue task 2", "Due today task 1", "Due today task 2", "Due today task 3"):
         assert any(title in line for line in brief["highlights"]), f"Missing {title} in {brief['highlights']}"
-    assert "+ 1 more scheduled or due today" in brief["highlights"]
-    assert "2 items waiting for confirmation in Inbox" in brief["highlights"]
+    assert "+ 2 more scheduled or due today" in brief["highlights"]
+    assert "3 items waiting for confirmation in Inbox" in brief["highlights"]
     assert "+ 2 more upcoming" in brief["highlights"]
     # Privacy & cancellation checks
-    for forbidden in ("Cancelled standup", "Superseded call", "Secret therapy session", "Restricted board meeting"):
+    for forbidden in ("Cancelled standup", "Superseded call", "Secret therapy session"):
         assert forbidden not in brief_text
 
     # Solace wake renders all returned highlights cleanly
@@ -363,8 +366,8 @@ async def test_compile_context_brief_shows_all_today_items_calendar_overflow_pri
     assert rendered is not None
     assert "Overdue task 1" in rendered
     assert "Due today task 3" in rendered
-    assert "+ 1 more scheduled or due today" in rendered
-    assert "2 items waiting for confirmation in Inbox" in rendered
+    assert "+ 2 more scheduled or due today" in rendered
+    assert "3 items waiting for confirmation in Inbox" in rendered
 
     # Tight max_chars budget marks truncated=True if commitments/calendar must be trimmed
     from app.models.client_grants import ClientAccessGrant
@@ -512,8 +515,11 @@ async def test_current_workload_reports_due_today_counts_and_scoped_calendar_tod
     assert whole["overdue_count"] == 1
     assert whole["due_today_count"] == 2
     assert whole["total_items"] == 4
-    assert [ev["title"] for ev in whole["calendar_today"]] == ["Dentist checkup"]
-    assert whole["calendar_today"][0]["location"] == "Main St Dental"
+    # c2 whole-life calendar includes the selected-area work event.
+    assert {ev["title"] for ev in whole["calendar_today"]} == {
+        "Dentist checkup", "Work quarterly review"}
+    dentist = next(ev for ev in whole["calendar_today"] if ev["title"] == "Dentist checkup")
+    assert dentist["location"] == "Main St Dental"
 
     # Scoped workload sees ONLY work's calendar event (never Dentist checkup or Private counseling)
     scoped = await current_workload(session, owner_user_id=mock_user.id, area_id=work.id, now=now_utc)

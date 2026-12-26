@@ -277,12 +277,31 @@ async def rescope_privacy(
                 session.add(row)
 
     # Cancel stale-scope interpretation scopes; remember what to re-read.
+    # Running scopes count: a rescope that lands while the reader model is
+    # in flight must cancel the scope itself, not only its job. Cancelling
+    # only the job left the scope "running" forever, and the requeue below
+    # then deduped onto that dead scope (record_evidence_change returns the
+    # prior non-cancelled scope), so the obligation was silently lost and
+    # reading stayed pending with no worker pass able to recover it.
     replay_refs: list[dict] = []
     scope_ids = [identifier for kind, identifier in targets if kind == "dirty_scope"]
     pending_scopes = list((await session.execute(select(DirtyScope).where(
-        DirtyScope.owner_user_id == owner, DirtyScope.status.in_(["pending", "queued"]),
+        DirtyScope.owner_user_id == owner,
+        DirtyScope.status.in_(["pending", "queued", "running"]),
     ))).scalars()) if target_type == "capture" else []
+    if scope_ids:
+        # Descendant scopes of a non-capture rescope target are stale too,
+        # including one already running.
+        known = {scope.id for scope in pending_scopes}
+        pending_scopes.extend(
+            scope for scope in (await session.execute(select(DirtyScope).where(
+                DirtyScope.owner_user_id == owner,
+                DirtyScope.id.in_(scope_ids),
+                DirtyScope.status.in_(["pending", "queued", "running"]),
+            ))).scalars() if scope.id not in known
+        )
     root_ref_ids = {str(identifier) for _kind, identifier in roots}
+    cancelled_scope_ids: list[uuid.UUID] = []
     for scope in pending_scopes:
         refs = scope.source_refs or []
         if scope.id in scope_ids or any(
@@ -291,7 +310,8 @@ async def rescope_privacy(
                 replay_refs.extend(ref for ref in refs if isinstance(ref, dict))
             scope.status = "cancelled"
             session.add(scope)
-            scope_ids.append(scope.id)
+            cancelled_scope_ids.append(scope.id)
+    scope_ids = list(dict.fromkeys([*scope_ids, *cancelled_scope_ids]))
     if scope_ids:
         await session.execute(
             update(ProcessingJob).where(
@@ -338,6 +358,18 @@ async def rescope_privacy(
     # Re-queue interpretation in the new scope when work was pending or
     # the capture was never read; private captures are never processed.
     requeued = 0
+    if capture is not None and visibility == "private":
+        # Preservation only: say so in the stored reading state instead of
+        # leaving a cancelled job's "pending" behind forever. A completed
+        # reading (obligations already surfaced) is preserved as-is.
+        reading_state = (capture.classification or {}).get("reading") or {}
+        if reading_state.get("status") in {None, "pending", "running", "deferred"}:
+            capture.classification = {
+                **(capture.classification or {}),
+                "reading": {"status": "disabled", "reason": "private"},
+                "actions": {"status": "disabled"},
+            }
+            session.add(capture)
     if capture is not None and visibility != "private":
         from app.services.context import capture_processable
         from app.services.incremental import record_evidence_change
@@ -347,7 +379,8 @@ async def rescope_privacy(
             refs = []
             for ref in replay_refs:
                 key = (str(ref.get("type")), str(ref.get("id")))
-                if key not in seen_refs and key[0] in {"capture", "evidence_document"}:
+                if key not in seen_refs and key[0] in {
+                        "capture", "evidence_document", "evidence_span", "event"}:
                     seen_refs.add(key)
                     refs.append(ref)
             if not refs:
@@ -360,21 +393,25 @@ async def rescope_privacy(
                         kind == "evidence_document" for kind, _id in roots)):
                     refs = [{"type": "capture", "id": str(capture.id),
                              "occurred_at": capture.captured_at.isoformat()}]
+            own_ref_ids = {str(capture.id)} | {
+                str(identifier) for kind, identifier in roots
+                if kind in {"evidence_document", "evidence_span"}}
             for ref in refs:
                 scope = await record_evidence_change(
                     session, owner=owner, kind=ref["type"],
                     identifier=uuid.UUID(ref["id"]),
                     occurred_at=datetime.fromisoformat(ref["occurred_at"]),
-                    immediate=True,
+                    immediate=True, requeue=True,
                 )
-                if scope is not None and scope.status != "cancelled":
+                if scope is not None and scope.status in {"pending", "queued"}:
                     requeued += 1
-                    capture.classification = {
-                        **(capture.classification or {}),
-                        "reading": {"status": "pending", "scope_id": str(scope.id)},
-                        "actions": {"status": "waiting_for_understanding"},
-                    }
-                    session.add(capture)
+                    if str(ref.get("id")) in own_ref_ids:
+                        capture.classification = {
+                            **(capture.classification or {}),
+                            "reading": {"status": "pending", "scope_id": str(scope.id)},
+                            "actions": {"status": "waiting_for_understanding"},
+                        }
+                        session.add(capture)
     if capture is not None and tightening:
         # A DayStory built from the wider scope must rebuild, not leak.
         from app.services.summarizer import _capture_logical_date

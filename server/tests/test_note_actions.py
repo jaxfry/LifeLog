@@ -572,7 +572,7 @@ async def test_concurrent_action_jobs_share_identity_on_postgresql(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_restricted_review_quotes_do_not_escape_through_whole_life_workload(
+async def test_selected_area_review_visible_in_whole_life_and_scoped_workload(
     session: AsyncSession,
     mock_user: User,
     monkeypatch: pytest.MonkeyPatch,
@@ -623,7 +623,8 @@ async def test_restricted_review_quotes_do_not_escape_through_whole_life_workloa
     await run_artifact_workflow_job(session, job)
     whole = await current_workload(session, owner_user_id=mock_user.id)
     scoped = await current_workload(session, owner_user_id=mock_user.id, area_id=area.id)
-    assert whole["pending_decisions"] == 0 and whole["decisions"] == []
+    # c2: owner whole-life covers every area, selected-area included.
+    assert whole["pending_decisions"] == 1
     assert scoped["pending_decisions"] == 1
     assert "scholarship" in scoped["decisions"][0]["summary"].casefold()
 
