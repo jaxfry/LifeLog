@@ -30,6 +30,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.core.files import UPLOAD_DIR
+from app.models.ask_ledger import (
+    ASK_CLASSES,
+    ASK_SURFACES,
+    ASK_VERDICTS,
+    BUDGET_PHASES,
+    AskLedgerEntry,
+)
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import Device, User
 from app.models.brief import SuppressedTopic
@@ -302,6 +309,7 @@ async def import_account_export(
     open_loops_payload = _json(payloads, "open_loops.json", [])
     inferred_payload = _json(payloads, "inferred_structures.json", {})
     tombstones_payload = _json(payloads, "forget_tombstones.json", [])
+    ask_ledger_payload = _json(payloads, "ask_ledger.json", [])
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
         ("captures/index.json", captures_payload, list),
@@ -315,6 +323,7 @@ async def import_account_export(
         ("open_loops.json", open_loops_payload, list),
         ("inferred_structures.json", inferred_payload, dict),
         ("forget_tombstones.json", tombstones_payload, list),
+        ("ask_ledger.json", ask_ledger_payload, list),
     ):
         if not isinstance(value, kind):
             raise ImportRejected(f"{label} has the wrong shape")
@@ -853,6 +862,46 @@ async def import_account_export(
         restored_constraints += 1
     await session.flush()
 
+    # Ask ledger (H): content-free budget/verdict history merges in, so a
+    # restore cannot reset the decaying ask budget or resurrect answered
+    # asks. Subject ids remap through id_map; unknown subjects keep their
+    # exported id as an opaque reference (no content rides along).
+    restored_ask_ledger = 0
+    for row in ask_ledger_payload:
+        if row.get("ask_class") not in ASK_CLASSES \
+                or row.get("surface") not in ASK_SURFACES \
+                or row.get("budget_phase") not in BUDGET_PHASES \
+                or (row.get("verdict") is not None
+                    and row.get("verdict") not in ASK_VERDICTS) \
+                or not row.get("subject_type") or not row.get("subject_id") \
+                or _dt(row.get("surfaced_at")) is None:
+            skipped.append("ask ledger entry not restored: malformed row")
+            continue
+        subject_raw = str(row["subject_id"])
+        try:
+            subject_id = uuid.UUID(id_map.get(subject_raw, subject_raw))
+            batch_id = (uuid.UUID(str(row["batch_id"]))
+                        if row.get("batch_id") else None)
+        except ValueError:
+            skipped.append("ask ledger entry not restored: malformed id")
+            continue
+        entry = AskLedgerEntry(
+            owner_user_id=user.id, ask_class=row["ask_class"],
+            subject_type=str(row["subject_type"])[:100],
+            subject_id=subject_id, surface=row["surface"],
+            batch_id=batch_id, budget_phase=row["budget_phase"],
+            value_score=float(row.get("value_score") or 0.0),
+            surfaced_at=_dt(row["surfaced_at"]),
+            verdict=row.get("verdict"), verdict_at=_dt(row.get("verdict_at")),
+            deliberation_ms=row.get("deliberation_ms"),
+            surface_privacy_tier=int(row.get("surface_privacy_tier") or 1),
+        )
+        if _dt(row.get("created_at")):
+            entry.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        session.add(entry)
+        restored_ask_ledger += 1
+    await session.flush()
+
     restored_about = 0
     for row in about_payload:
         source_capture = capture_ids.get(str(row.get("source_capture_id")))
@@ -1014,6 +1063,7 @@ async def import_account_export(
         "memberships": restored_memberships,
         "user_constraints": restored_constraints,
         "forget_tombstones": restored_tombstones,
+        "ask_ledger_entries": restored_ask_ledger,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,

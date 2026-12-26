@@ -12,6 +12,7 @@ large media vaults never OOM the API worker):
 - inferred_structures.json (structures + evidence + soft memberships +
   user constraints: the learned structure, not just raw originals)
 - forget_tombstones.json (content-free hashes; a forget survives restore)
+- ask_ledger.json (content-free ask history; budget/verdicts survive restore)
 - review_items.json (pending Inbox decisions; unaccepted obligations
   must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
@@ -37,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.core.files import UPLOAD_DIR
+from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import User
 from app.models.brief import SuppressedTopic
@@ -161,6 +163,7 @@ def _write_export_zip_sync(
     open_loops_payload: list[dict],
     inferred_payload: dict,
     tombstones_payload: list[dict],
+    ask_ledger_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -238,6 +241,7 @@ def _write_export_zip_sync(
         write_json(archive, "open_loops.json", open_loops_payload)
         write_json(archive, "inferred_structures.json", inferred_payload)
         write_json(archive, "forget_tombstones.json", tombstones_payload)
+        write_json(archive, "ask_ledger.json", ask_ledger_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -262,6 +266,7 @@ def _write_export_zip_sync(
                 "memberships": len(inferred_payload["memberships"]),
                 "user_constraints": len(inferred_payload["constraints"]),
                 "forget_tombstones": len(tombstones_payload),
+                "ask_ledger_entries": len(ask_ledger_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -723,6 +728,31 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
          "created_at": row.created_at.isoformat()}
         for row in tombstone_rows
     ]
+    # Ask ledger (H): content-free ids/classes/verdicts only. Restoring it
+    # keeps the decaying ask budget and reject/defer history honest after
+    # exit; without it a restore would reset the nagging budget to zero.
+    ask_rows = list((await session.execute(
+        select(AskLedgerEntry)
+        .where(AskLedgerEntry.owner_user_id == user.id)
+        .order_by(col(AskLedgerEntry.surfaced_at))
+    )).scalars())
+    ask_ledger_payload = [
+        {
+            "id": str(row.id), "ask_class": row.ask_class,
+            "subject_type": row.subject_type,
+            "subject_id": str(row.subject_id), "surface": row.surface,
+            "batch_id": str(row.batch_id) if row.batch_id else None,
+            "budget_phase": row.budget_phase,
+            "value_score": row.value_score,
+            "surfaced_at": row.surfaced_at.isoformat(),
+            "verdict": row.verdict,
+            "verdict_at": row.verdict_at.isoformat() if row.verdict_at else None,
+            "deliberation_ms": row.deliberation_ms,
+            "surface_privacy_tier": row.surface_privacy_tier,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in ask_rows
+    ]
 
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
@@ -906,6 +936,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             open_loops_payload=open_loops_payload,
             inferred_payload=inferred_payload,
             tombstones_payload=tombstones_payload,
+            ask_ledger_payload=ask_ledger_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:
