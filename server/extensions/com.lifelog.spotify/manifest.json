@@ -13,7 +13,8 @@
   "event_types": [
     "media.play.observed.v1",
     "media.playlist.observed.v1",
-    "media.top_snapshot.observed.v1"
+    "media.top_snapshot.observed.v1",
+    "media.episode.observed.v1"
   ],
   "provenance_required": true,
   "sim": false,

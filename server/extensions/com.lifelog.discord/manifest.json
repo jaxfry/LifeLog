@@ -10,7 +10,8 @@
   "permissions": [],
   "event_types": [
     "comms.message.observed.v1",
-    "comms.voice_session.observed.v1"
+    "comms.voice_session.observed.v1",
+    "comms.reaction.observed.v1"
   ],
   "provenance_required": true,
   "sim": true,

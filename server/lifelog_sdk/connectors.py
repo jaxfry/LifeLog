@@ -44,17 +44,20 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
             "media.play.observed.v1",
             "media.playlist.observed.v1",
             "media.top_snapshot.observed.v1",
+            "media.episode.observed.v1",
         ],
         "real_poller": True,  # broker token -> oauth_pollers.spotify_poll (mock-verified)
     },
     "teams": {
         "extension_id": "com.lifelog.teams",
-        "event_types": ["comms.message.observed.v1", "comms.conversation.observed.v1"],
+        "event_types": ["comms.message.observed.v1", "comms.conversation.observed.v1",
+                        "comms.transcript.observed.v1"],
         "real_poller": False,  # admin-consent blocked for most tenants (§4.3)
     },
     "discord": {
         "extension_id": "com.lifelog.discord",
-        "event_types": ["comms.message.observed.v1", "comms.voice_session.observed.v1"],
+        "event_types": ["comms.message.observed.v1", "comms.voice_session.observed.v1",
+                        "comms.reaction.observed.v1"],
         "real_poller": False,  # bot-in-own-guilds only; never a user token (§4.5)
     },
     "banking": {
@@ -68,7 +71,8 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
     },
     "transit": {
         "extension_id": "com.lifelog.transit",
-        "event_types": ["mobility.trip.observed.v1", "mobility.pass.observed.v1"],
+        "event_types": ["mobility.trip.observed.v1", "mobility.pass.observed.v1",
+                        "mobility.fare_adjustment.observed.v1"],
         "real_poller": False,  # Compass CSV import is the API (§4.8)
     },
     "health": {
@@ -264,6 +268,14 @@ def normalize_spotify(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 time_range=rec.get("time_range"), top_artists=rec.get("top_artists"),
                 top_tracks=rec.get("top_tracks"),
             ))
+        elif kind == "episode":
+            events.append(_event(
+                "media.episode.observed.v1", source=source, external_id=rec["external_id"],
+                occurred_at=rec["played_at"], observed_at=rec["observed_at"],
+                authorship="system", observation_kind="direct", sensitivity="S1",
+                episode_id=rec.get("episode_id"), episode_name=rec.get("episode_name"),
+                show_name=rec.get("show_name"),
+            ))
         else:
             raise ValueError(f"unknown spotify record kind: {kind!r}")
     return events
@@ -284,6 +296,19 @@ def normalize_teams(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict
                 deleted=bool(rec.get("deleted")), name=rec.get("name"),
                 container_kind=rec.get("container_kind"), parent_name=rec.get("parent_name"),
                 participant_count=rec.get("participant_count"),
+            ))
+        elif rec.get("kind") == "transcript":
+            authorship = str(rec.get("authorship") or "unknown")
+            events.append(_event(
+                "comms.transcript.observed.v1", source=source, external_id=rec["external_id"],
+                occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
+                authorship=authorship,
+                observation_kind="user_authored" if authorship == "self" else "reported",
+                sensitivity="S3",
+                identity_keys=_keys(("display_name", rec.get("organizer_name"))),
+                deleted=bool(rec.get("deleted")), text=rec.get("text"),
+                container={"kind": "meeting", "id": rec.get("container_id"),
+                           "name": rec.get("container_name")},
             ))
         else:
             raise ValueError(f"unknown teams record kind: {rec.get('kind')!r}")
@@ -306,6 +331,21 @@ def normalize_discord(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 container={"kind": "voice_channel", "id": rec.get("container_id"),
                            "name": rec.get("container_name"), "parent_name": rec.get("parent_name")},
                 participant_count=rec.get("participant_count"),
+            ))
+        elif rec.get("kind") == "reaction":
+            authorship = str(rec.get("authorship") or "unknown")
+            events.append(_event(
+                "comms.reaction.observed.v1", source=source, external_id=rec["external_id"],
+                occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
+                authorship=authorship,
+                observation_kind="user_authored" if authorship == "self" else "reported",
+                sensitivity="S2",
+                identity_keys=_keys(("discord_id", rec.get("author_id")),
+                                    ("handle", rec.get("author_name"))),
+                deleted=bool(rec.get("deleted")), emoji=rec.get("emoji"),
+                target_external_id=rec.get("target_external_id"),
+                container={"kind": rec.get("container_kind") or "channel",
+                           "id": rec.get("container_id")},
             ))
         else:
             raise ValueError(f"unknown discord record kind: {rec.get('kind')!r}")
@@ -372,13 +412,19 @@ def normalize_transit(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 # Missing tap-out: destination unknown, said plainly (§4.8).
                 destination_known=bool(rec.get("destination_stop")),
                 route=rec.get("route"), mode=rec.get("mode"), fare_minor=rec.get("fare_minor"),
-                currency=rec.get("currency"),
+                currency=rec.get("currency"), time_ambiguous=rec.get("time_ambiguous"),
             ))
         elif rec.get("kind") == "pass":
             events.append(_event(
                 "mobility.pass.observed.v1", **common, product=rec.get("product"),
                 expires_at=rec.get("expires_at"), balance_minor=rec.get("balance_minor"),
                 currency=rec.get("currency"),
+            ))
+        elif rec.get("kind") == "fare_adjustment":
+            events.append(_event(
+                "mobility.fare_adjustment.observed.v1", **common,
+                amount_minor=rec.get("amount_minor"), currency=rec.get("currency"),
+                reason=rec.get("reason"),
             ))
         else:
             raise ValueError(f"unknown transit record kind: {rec.get('kind')!r}")
@@ -434,14 +480,15 @@ def normalize_anilist(payload: dict[str, Any] | list[dict[str, Any]]) -> list[di
                 "media.list_entry.observed.v1", source=source, external_id=rec["external_id"],
                 occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
                 authorship="self", observation_kind="direct",
-                # Public list is S0; free-text notes are the user's words, S1.
-                sensitivity="S1" if notes else "S0",
+                # Public list is S0; free-text notes or a private entry are S1.
+                sensitivity="S1" if notes or rec.get("private") else "S0",
                 identity_keys=_keys(("anilist_id", rec.get("user_id")),
                                     ("handle", rec.get("username"))),
                 deleted=bool(rec.get("deleted")), media_id=rec.get("media_id"),
                 media_title=rec.get("media_title"), media_type=rec.get("media_type"),
                 status=rec.get("status"), progress=rec.get("progress"),
                 progress_volumes=rec.get("progress_volumes"), score=rec.get("score"),
+                score_format=rec.get("score_format"), private=bool(rec.get("private")) or None,
                 repeat=rec.get("repeat"), notes=notes,
                 started_at=rec.get("started_at"), completed_at=rec.get("completed_at"),
             ))
