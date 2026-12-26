@@ -139,7 +139,16 @@ async def seed_and_verify(url: str, phase: str, ids: dict) -> None:
             check(f"{phase} new device server_default []",
                   json.loads(new_dev) == [], new_dev)
             ver = await conn.fetchval("SELECT version_num FROM alembic_version")
-            check(f"{phase} alembic head is 058", ver == "058", ver)
+            # Head moved to 059 (AY derived tagging) at integration-11;
+            # the 058 assertions above still run against the 059 head.
+            check(f"{phase} alembic head is 059", ver == "059", ver)
+            tag_cols = {r["column_name"] for r in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns WHERE"
+                " table_name IN ('memory_claims','memory_readings',"
+                "'open_loops','search_documents')")}
+            check(f"{phase} 059 derived-tag columns present",
+                  {"subject_id", "subject_kind"} <= tag_cols,
+                  str(sorted(tag_cols)))
 
         elif phase == "verify057":
             cols = {r["column_name"] for r in await conn.fetch(
