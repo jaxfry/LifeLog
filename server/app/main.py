@@ -176,6 +176,34 @@ async def _run_consolidation() -> None:
             logger.info("Consolidated %d dirty memory scope(s)", count)
 
 
+async def _run_inference_triggers() -> None:
+    """Consume mature inference:* dirty scopes (corrections, claims)."""
+    if not settings.INFERENCE_ENABLED:
+        return
+    async with async_session_factory() as session:
+        from app.services.inference_wiring import consume_inference_dirty_scopes
+
+        result = await consume_inference_dirty_scopes(session)
+        await session.commit()
+        if result["owners_run"] or result["owners_failed"]:
+            logger.info("Inference dirty-scope triggers: %s", result)
+
+
+async def _run_nightly_inference() -> None:
+    """Nightly structure inference; real reference time drives dormancy."""
+    if not settings.INFERENCE_ENABLED:
+        return
+    async with async_session_factory() as session:
+        from app.services.inference_wiring import run_nightly_inference
+
+        result = await run_nightly_inference(session)
+        if result["owners"]:
+            logger.info(
+                "Nightly inference: %d owner(s), %d failed",
+                result["owners"], result["failed"],
+            )
+
+
 async def _run_school_notifications() -> None:
     async with async_session_factory() as session:
         from app.services.notifications import schedule_school_notifications
@@ -293,6 +321,25 @@ async def lifespan(app: FastAPI):
             "interval",
             minutes=15,
             id="memory_consolidation",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_inference_triggers,
+            "interval",
+            minutes=settings.INFERENCE_TRIGGER_INTERVAL_MINUTES,
+            id="inference_triggers",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_nightly_inference,
+            "cron",
+            hour=settings.INFERENCE_CRON_HOUR,
+            minute=settings.INFERENCE_CRON_MINUTE,
+            id="inference_nightly",
             replace_existing=True,
             max_instances=1,
             coalesce=True,

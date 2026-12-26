@@ -235,6 +235,7 @@ _TRIM_ORDER = (
     "pull_tools",
     "recent_captures",
     "active_threads",
+    "structures",
     "open_loops",
     "answered_questions",
     "user_context",

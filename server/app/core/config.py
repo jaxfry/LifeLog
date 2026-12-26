@@ -158,6 +158,12 @@ class Settings(BaseSettings):
     SESSIONIZER_INTERVAL_MINUTES: int = 30
     SUMMARY_CRON_HOUR: int = 1
     SUMMARY_CRON_MINUTE: int = 0
+    # Structure inference (impl J): nightly detector pass + dirty-scope
+    # trigger consumption. Deterministic, no model cost.
+    INFERENCE_ENABLED: bool = True
+    INFERENCE_CRON_HOUR: int = 3
+    INFERENCE_CRON_MINUTE: int = 15
+    INFERENCE_TRIGGER_INTERVAL_MINUTES: int = 15
 
     # LLM Caching
     LLM_CACHE_ENABLED: bool = True

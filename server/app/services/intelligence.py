@@ -540,6 +540,26 @@ async def inspect_declared_context(
 
 
 @assistant_agent.tool
+async def structure_hours(
+    ctx: RunContext[IntelligenceDeps],
+    occurred_from: datetime,
+    occurred_until: datetime,
+    kind: str | None = None,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Exact hours in an inferred life structure (job/school/client/project).
+
+    Deterministic certain + ambiguous split with coverage; never estimate
+    work/school hours from search results. Omit kind/label for job hours.
+    Ambiguous matches are returned as candidates — ask, do not guess.
+    """
+    return await _run_read_tool(ctx, "job_hours", {
+        "occurred_from": occurred_from, "occurred_until": occurred_until,
+        "kind": kind, "label": label,
+    })
+
+
+@assistant_agent.tool
 async def inspect_current_work(
     ctx: RunContext[IntelligenceDeps], available_minutes: int = 15, now: datetime | None = None,
 ) -> dict[str, Any]:

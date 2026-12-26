@@ -55,6 +55,19 @@ async def task_poll_extension(ctx, extension_id: str):
     return await poll_extension(extension_id)
 
 
+async def task_infer_structures(ctx, owner_id_str: str):
+    """Deterministic structure inference for one owner (impl J)."""
+    from app.services.inference import run_inference
+
+    owner_id = UUID(owner_id_str)
+    logger.info("Worker: Inferring structures for owner %s", owner_id)
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with async_session() as session:
+        result = await run_inference(session, owner_user_id=owner_id)
+        await session.commit()
+        return result
+
+
 class WorkerSettings:
     # A full page OCR plus its memory pass can legitimately exceed ARQ's 300s
     # default. The durable ProcessingJob row still records retries and leases.
@@ -68,6 +81,7 @@ class WorkerSettings:
         task_normalize_log,
         task_poll_source,
         task_poll_extension,
+        task_infer_structures,
         task_process_file,
         task_process_file_batch,
         task_dispatch_workflow_outbox,

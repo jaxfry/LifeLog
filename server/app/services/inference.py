@@ -176,6 +176,10 @@ class Candidate:
     pattern_extra: dict = field(default_factory=dict)
     auto_ratify: bool = False
     contradiction: float = 0.0
+    # Claim-derived evidence fed into the "claims" signal group (impl J):
+    # [{claim_id, role, weight, occurred_at, detail}] — never the structure's
+    # own inferred claim (that would be the engine citing itself).
+    claim_evidence: list[dict] = field(default_factory=list)
 
     @property
     def derivation_key(self) -> str:
@@ -974,6 +978,17 @@ async def _mark_dirty(
         source_refs=[{"type": "inferred_structure", "id": str(structure.id)}],
         materiality=1.0,
     )
+    # Impl J dirty-scope trigger: a correction/ratification also queues a
+    # coalesced re-inference (consumed by inference_wiring), so pins and
+    # constraints propagate without waiting for the nightly pass. The
+    # inference run itself never marks this scope, so there is no loop.
+    await mark_dirty_scope(
+        session,
+        owner_user_id=owner_user_id,
+        reason="inference:structure",
+        materiality=1.0,
+        quiet_period=timedelta(minutes=5),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1072,6 +1087,233 @@ async def _upsert_structure_claim(
 
 
 # --------------------------------------------------------------------------
+# Claims signal group (impl J): extracted works_at/attends/... claims feed
+# existence + label confidence. Claims never create a structure on their
+# own and the engine's own inferred structure claim is excluded — a
+# detector citing itself would manufacture corroboration.
+# --------------------------------------------------------------------------
+
+PREDICATE_KINDS: dict[str, set[str]] = {
+    "works_at": {"employment"},
+    "attends": {"education"},
+    "enrolled_in": {"education", "course"},
+    "client_of": {"client"},
+    "participates_in": {"project", "recurring_context", "routine"},
+    "member_of": {"person_circle", "recurring_context", "project"},
+    "has_routine": {"routine"},
+    "lives_at": {"household", "place"},
+    "located_at": {"place", "household"},
+    "teaches": {"employment", "education"},
+    "cares_for": {"household", "recurring_context"},
+    "relates_to": {"person", "person_circle"},
+}
+_CLAIM_AUTHORITY_WEIGHT = {
+    "direct_user": 1.0, "authoritative_record": 1.0,
+    "reported_third_party": 0.7, "model_inference": 0.45,
+}
+_CLAIM_STATUS_WEIGHT = {
+    "accepted": 1.0, "corroborating": 0.9, "pending": 0.6, "review": 0.6,
+}
+
+
+def _norm_tokens(text: object) -> set[str]:
+    return {
+        token for token in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", str(text or "").casefold())
+        if token not in GENERIC_TOKENS
+    }
+
+
+@dataclass
+class _ClaimSignal:
+    claim: MemoryClaim
+    text_tokens: set[str]
+    object_tokens: set[str]
+    weight: float
+
+
+async def _load_claim_signals(
+    session: AsyncSession, owner_user_id: uuid.UUID
+) -> list[_ClaimSignal]:
+    claims = list((
+        await session.execute(
+            select(MemoryClaim).where(
+                MemoryClaim.owner_user_id == owner_user_id,
+                col(MemoryClaim.predicate).in_(tuple(PREDICATE_KINDS)),
+                col(MemoryClaim.reconciliation_status).in_(
+                    tuple(_CLAIM_STATUS_WEIGHT)),
+                col(MemoryClaim.invalidated_at).is_(None),
+                col(MemoryClaim.extractor).notin_(
+                    ("inference", "inference_correction")),
+            )
+        )
+    ).scalars().all())
+    entity_ids = {
+        claim.object_entity_id for claim in claims if claim.object_entity_id
+    } | {claim.subject_entity_id for claim in claims if claim.subject_entity_id}
+    names: dict[uuid.UUID, str] = {}
+    if entity_ids:
+        names = {
+            entity.id: entity.name
+            for entity in (
+                await session.execute(
+                    select(Entity).where(col(Entity.id).in_(entity_ids))
+                )
+            ).scalars().all()
+        }
+    signals = []
+    for claim in claims:
+        value = claim.value or {}
+        data = claim.data or {}
+        if data.get("structure_id"):
+            continue  # a structure claim under another extractor name
+        object_text = " ".join(str(part) for part in (
+            names.get(claim.object_entity_id or uuid.UUID(int=0), ""),
+            value.get("label"), value.get("name"), value.get("organization"),
+            value.get("employer"), value.get("school"), value.get("text"),
+        ) if part)
+        text = " ".join(str(part) for part in (
+            object_text, names.get(claim.subject_entity_id or uuid.UUID(int=0), ""),
+            data.get("statement"), data.get("quote"),
+        ) if part)
+        weight = (
+            _CLAIM_AUTHORITY_WEIGHT.get(claim.authority_class or "", 0.6)
+            * _CLAIM_STATUS_WEIGHT.get(claim.reconciliation_status, 0.6)
+            * (claim.conclusion_confidence
+               if claim.conclusion_confidence is not None else 0.7)
+        )
+        signals.append(_ClaimSignal(
+            claim=claim, text_tokens=_norm_tokens(text),
+            object_tokens=_norm_tokens(object_text), weight=round(weight, 4),
+        ))
+    return signals
+
+
+def _candidate_anchor_tokens(candidate: Candidate) -> set[str]:
+    pattern = candidate.pattern_extra or {}
+    anchors = [candidate.label]
+    if pattern.get("anchor_domain"):
+        anchors.append(_org_label(str(pattern["anchor_domain"])))
+    if pattern.get("anchor_token"):
+        anchors.append(str(pattern["anchor_token"]))
+    if pattern.get("person"):
+        anchors.append(str(pattern["person"]).split("@")[0])
+    place_key = pattern.get("place_key")
+    if place_key and str(place_key).startswith("place:"):
+        anchors.append(str(place_key)[6:])
+    tokens: set[str] = set()
+    for anchor in anchors:
+        tokens |= _norm_tokens(anchor)
+    return tokens
+
+
+def apply_claim_signals(
+    candidate: Candidate, signals: list[_ClaimSignal]
+) -> bool:
+    """Feed matching claims into ``candidate``; True if any positive matched.
+
+    Match = predicate kind compatible with the candidate (or its org-role
+    kind distribution) AND the claim object names the anchor (object
+    tokens inside the anchor, e.g. claim "Acme" vs label "Acme Office")
+    or every anchor token appears in the claim text. Per-day cap: only
+    the strongest claim per learned day counts, so one chatty document
+    cannot manufacture weight.
+    """
+    anchor_tokens = _candidate_anchor_tokens(candidate)
+    if not anchor_tokens or not signals:
+        return False
+    distribution = (candidate.pattern_extra or {}).get("kind_distribution") or {}
+    compatible_kinds = {candidate.kind} | set(distribution)
+    positive: list[_ClaimSignal] = []
+    negative: list[_ClaimSignal] = []
+    for signal in signals:
+        kinds = PREDICATE_KINDS.get(signal.claim.predicate, set())
+        if not kinds & compatible_kinds:
+            continue
+        distinctive = signal.object_tokens - {
+            "office", "school", "hospital", "home", "work", "university",
+            "college", "center", "centre", "building"}
+        object_match = bool(distinctive) and (
+            signal.object_tokens <= anchor_tokens)
+        if not object_match and not anchor_tokens <= signal.text_tokens:
+            continue
+        (positive if signal.claim.polarity == "positive" else negative).append(signal)
+
+    def _per_day_total(rows: list[_ClaimSignal]) -> float:
+        best_by_day: dict[str, float] = {}
+        for row in rows:
+            day = row.claim.learned_at.date().isoformat()
+            best_by_day[day] = max(best_by_day.get(day, 0.0), row.weight)
+        return sum(best_by_day.values())
+
+    evidence: list[dict] = []
+    if positive:
+        total = _per_day_total(positive)
+        strength = 1.0 - math.exp(-total / 1.2)
+        candidate.group_strengths["claims"] = round(
+            max(candidate.group_strengths.get("claims", 0.0), strength), 4)
+        # Label: a grounded works_at/attends claim is the strongest label
+        # evidence there is. For org-role anchors it also reweights the
+        # kind distribution and may flip the proposed kind.
+        kind_weight: Counter = Counter()
+        for signal in positive:
+            for kind in PREDICATE_KINDS[signal.claim.predicate] & compatible_kinds:
+                kind_weight[kind] += signal.weight
+        if distribution and kind_weight:
+            reweighted = {
+                kind: prob * (1.0 + 2.0 * strength * kind_weight.get(kind, 0.0)
+                              / max(kind_weight.values()))
+                for kind, prob in distribution.items()
+            }
+            norm = sum(reweighted.values()) or 1.0
+            distribution = {
+                kind: round(prob / norm, 4)
+                for kind, prob in sorted(
+                    reweighted.items(), key=lambda item: -item[1])
+            }
+            candidate.pattern_extra["kind_distribution"] = distribution
+            candidate.pattern_extra["runner_up_kind"] = (
+                list(distribution)[1] if len(distribution) > 1 else None)
+            candidate.kind = next(iter(distribution))
+            candidate.label_confidence = distribution[candidate.kind]
+        elif kind_weight.get(candidate.kind):
+            candidate.label_confidence = max(
+                candidate.label_confidence, min(0.95, 0.5 + 0.5 * strength))
+        for signal in positive:
+            evidence.append({
+                "claim_id": signal.claim.id, "role": "support",
+                "weight": round(
+                    GROUP_CAPS["claims"] * strength
+                    * signal.weight / max(total, 1e-9), 4),
+                "occurred_at": signal.claim.valid_from or signal.claim.learned_at,
+                "detail": {
+                    "predicate": signal.claim.predicate,
+                    "authority_class": signal.claim.authority_class,
+                    "reconciliation_status": signal.claim.reconciliation_status,
+                    "statement": str(
+                        (signal.claim.data or {}).get("statement") or "")[:200],
+                },
+            })
+        candidate.pattern_extra["claims"] = {
+            "count": len(positive),
+            "predicates": sorted({s.claim.predicate for s in positive}),
+            "claim_ids": [str(s.claim.id) for s in positive],
+        }
+    if negative:
+        penalty = min(1.5, _per_day_total(negative))
+        candidate.contradiction = round(candidate.contradiction + penalty, 4)
+        for signal in negative:
+            evidence.append({
+                "claim_id": signal.claim.id, "role": "contradict",
+                "weight": -round(signal.weight, 4),
+                "occurred_at": signal.claim.valid_from or signal.claim.learned_at,
+                "detail": {"predicate": signal.claim.predicate,
+                           "polarity": "negative"},
+            })
+    candidate.claim_evidence = evidence
+    return bool(positive)
+
+
+# --------------------------------------------------------------------------
 # Proposal surfacing: Inbox cap 3, ranked, silence is not ratification
 # --------------------------------------------------------------------------
 
@@ -1128,9 +1370,24 @@ async def surface_proposals(
         )
     ).scalars().all())
     proposed_ids = {s.id for s in proposed}
+    # Dormant "still at X?" cards share this ask budget (impl J): a pending
+    # dormant ask for a still-dormant structure is live, not stale.
+    dormant_ids = {
+        s.id for s in (
+            await session.execute(
+                select(InferredStructure).where(
+                    InferredStructure.owner_user_id == owner_user_id,
+                    InferredStructure.state == "dormant",
+                )
+            )
+        ).scalars().all()
+    }
     live_pending = []
     for item in pending:
-        if item.source_id in proposed_ids:
+        if item.source_id in proposed_ids or (
+            (item.payload or {}).get("ask_class") == "dormant_reask"
+            and item.source_id in dormant_ids
+        ):
             live_pending.append(item)
         else:
             item.status = "dismissed"
@@ -1168,7 +1425,7 @@ async def surface_proposals(
             {"id": "not_real", "label": "Not a thing"},
             {"id": "defer", "label": "Not now"},
         ]
-        await upsert_review_item(
+        item = await upsert_review_item(
             session,
             user_id=owner_user_id,
             kind="inferred_structure",
@@ -1177,6 +1434,7 @@ async def surface_proposals(
             title=_proposal_title(structure),
             summary=_evidence_summary(structure),
             payload={
+                "ask_class": "structure_proposal",
                 "structure_id": str(structure.id),
                 "kind": structure.kind,
                 "label": structure.label,
@@ -1192,8 +1450,159 @@ async def surface_proposals(
             priority="normal",
             choices=choices,
         )
+        # upsert reuses a decided row (e.g. deferred, snooze now expired);
+        # surfacing deliberately means it is pending again.
+        if item.status != "pending":
+            item.status = "pending"
+            item.decided_at = None
+            item.updated_at = _now()
+            session.add(item)
     await session.flush()
     return len(live_pending) + min(slots, len(waiting))
+
+
+# --------------------------------------------------------------------------
+# Dormant "still at X?" asks (impl J), through the same ask budget
+# --------------------------------------------------------------------------
+
+DORMANT_ASK_KINDS = {
+    "employment", "education", "client", "course", "project", "routine",
+    "recurring_context",
+}
+DORMANT_ASK_COOLDOWN_DAYS = 30   # per structure
+DORMANT_ASK_ROLLING_DAYS = 7     # at most one dormant ask per owner per week
+
+
+def _pattern_time(pattern: dict, key: str) -> datetime | None:
+    raw = pattern.get(key)
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
+
+
+async def surface_dormant_asks(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    reference_time: datetime | None = None,
+) -> int:
+    """Ask "Still at X?" for a ratified structure gone quiet (>45d).
+
+    Ask budget: shares the <=3 outstanding inferred-structure cap with
+    proposals, at most one dormant ask per owner per rolling 7 days, at
+    most one per structure per 30 days, defer snoozes and a second defer
+    suppresses to list-only. Silence never ends a structure: no answer
+    leaves it dormant, excluded from present-tense brief payloads.
+    Returns the number of dormant asks newly surfaced (0 or 1).
+    """
+    from app.services.inbox import upsert_review_item
+
+    now = reference_time or _now()
+    pending_count = len(list((
+        await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "inferred_structure",
+                ReviewItem.status == "pending",
+            )
+        )
+    ).scalars().all()))
+    if pending_count >= INBOX_PROPOSAL_CAP:
+        return 0
+    structures = list((
+        await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == owner_user_id,
+            )
+        )
+    ).scalars().all())
+    # Rolling budget: any dormant ask surfaced in the last week spends it.
+    for structure in structures:
+        asked_at = _pattern_time(structure.pattern or {}, "dormant_asked_at")
+        if asked_at and now - asked_at < timedelta(days=DORMANT_ASK_ROLLING_DAYS):
+            return 0
+    candidates = []
+    for structure in structures:
+        if structure.state != "dormant" or structure.kind not in DORMANT_ASK_KINDS:
+            continue
+        pattern = structure.pattern or {}
+        # Only structures the user actually ratified get a re-ask; an
+        # unratified ended-likely candidate quietly stays history.
+        was_ratified = bool(
+            structure.entity_id or pattern.get("auto_ratified"))
+        if not was_ratified or pattern.get("ended_likely"):
+            continue
+        if int(pattern.get("defer_count") or 0) >= 2:
+            continue
+        snooze_until = _pattern_time(pattern, "snooze_until")
+        if snooze_until and snooze_until > now:
+            continue
+        asked_at = _pattern_time(pattern, "dormant_asked_at")
+        if asked_at and now - asked_at < timedelta(days=DORMANT_ASK_COOLDOWN_DAYS):
+            continue
+        confirmed_at = _pattern_time(pattern, "dormant_confirmed_at")
+        if confirmed_at and now - confirmed_at < timedelta(
+                days=DORMANT_ASK_COOLDOWN_DAYS):
+            continue
+        candidates.append(structure)
+    if not candidates:
+        return 0
+    candidates.sort(key=lambda s: (
+        s.kind not in CONSEQUENTIAL_KINDS,
+        s.last_evidence_at or now,
+    ))
+    structure = candidates[0]
+    last_seen = (
+        structure.last_evidence_at.strftime("%b %-d, %Y")
+        if structure.last_evidence_at else "a while"
+    )
+    pattern = dict(structure.pattern or {})
+    pattern["dormant_asked_at"] = now.isoformat()
+    pattern["dormant_ask_count"] = int(pattern.get("dormant_ask_count") or 0) + 1
+    structure.pattern = pattern
+    structure.updated_at = _now()
+    session.add(structure)
+    item = await upsert_review_item(
+        session,
+        user_id=owner_user_id,
+        kind="inferred_structure",
+        source_type="inferred_structure",
+        source_id=structure.id,
+        title=f"Still at {structure.label}? No sign since {last_seen}",
+        summary=(
+            f"{_descriptive(pattern)} · {_evidence_summary(structure)} · "
+            "silence keeps it dormant, it does not end it"
+        ),
+        payload={
+            "ask_class": "dormant_reask",
+            "structure_id": str(structure.id),
+            "kind": structure.kind,
+            "label": structure.label,
+            "last_evidence_at": (
+                structure.last_evidence_at.isoformat()
+                if structure.last_evidence_at else None),
+            "evidence_summary": _evidence_summary(structure),
+        },
+        consequential=structure.kind in CONSEQUENTIAL_KINDS,
+        confidence=structure.existence_confidence,
+        priority="normal",
+        choices=[
+            {"id": "still_there", "label": "Still there"},
+            {"id": "end", "label": "It ended"},
+            {"id": "defer", "label": "Not now"},
+        ],
+    )
+    if item.status != "pending":
+        item.status = "pending"
+        item.decided_at = None
+        item.updated_at = _now()
+        session.add(item)
+    await session.flush()
+    return 1
 
 
 # --------------------------------------------------------------------------
@@ -1230,6 +1639,7 @@ async def run_inference(
     )
     constraints = await _active_constraints(session, owner_user_id)
     candidates = detect_all(units) if units else []
+    claim_signals = await _load_claim_signals(session, owner_user_id)
 
     existing = {
         s.derivation_key: s
@@ -1266,6 +1676,8 @@ async def run_inference(
     touched: list[tuple[InferredStructure, Candidate]] = []
     for candidate in candidates:
         source_kinds = {kind for u in candidate.units for kind in u.source_kinds}
+        if apply_claim_signals(candidate, claim_signals):
+            source_kinds.add("claims")
         structure = existing.get(candidate.derivation_key)
         suppression = _suppression_for(candidate, constraints)
         previously_rejected = False
@@ -1312,7 +1724,9 @@ async def run_inference(
 
         # Preserve user-owned fields forever: label, kind, terminal states.
         prior_pattern = structure.pattern or {}
-        for key in ("defer_count", "snooze_until"):
+        for key in ("defer_count", "snooze_until", "dormant_asked_at",
+                    "dormant_ask_count", "dormant_confirmed_at",
+                    "auto_ratified", "dormant_since"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         structure.pattern = pattern
@@ -1339,13 +1753,24 @@ async def run_inference(
         ended = ended_overrides.get(structure.id)
         if ended:
             structure.valid_until = datetime.fromisoformat(ended)
-        elif structure.state in {"candidate", "proposed", "dormant"} and stale_days > STALE_DAYS:
+        elif stale_days > STALE_DAYS and (
+            structure.state in {"candidate", "proposed"}
+            or (structure.state == "dormant" and not structure.entity_id)
+        ):
+            # Unratified stale history closes; a ratified structure gone
+            # quiet is dormant, not ended — valid_until waits for the user.
             structure.valid_until = last_evidence
         elif structure.state not in {"ended"}:
             structure.valid_until = None
 
         if structure.state in {"ratified", "ended", "merged", "split"}:
-            if structure.state == "ratified" and stale_days > STALE_DAYS:
+            confirmed_at = _pattern_time(pattern, "dormant_confirmed_at")
+            recently_confirmed = bool(
+                confirmed_at
+                and reference - confirmed_at < timedelta(
+                    days=DORMANT_ASK_COOLDOWN_DAYS))
+            if (structure.state == "ratified" and stale_days > STALE_DAYS
+                    and not recently_confirmed):
                 structure.state = "dormant"
                 pattern["dormant_since"] = last_evidence.isoformat()
                 structure.pattern = pattern
@@ -1353,7 +1778,15 @@ async def run_inference(
             if previously_rejected and existence >= PROPOSE_THRESHOLD:
                 structure.state = "proposed"
         elif structure.state == "dormant" and stale_days <= STALE_DAYS:
-            structure.state = "proposed" if existence >= PROPOSE_THRESHOLD else "candidate"
+            # Evidence returned: a ratified structure revives as ratified,
+            # never demoted to a fresh proposal the user must re-answer.
+            if structure.entity_id or pattern.get("auto_ratified"):
+                structure.state = "ratified"
+                pattern.pop("dormant_since", None)
+                structure.pattern = pattern
+            else:
+                structure.state = (
+                    "proposed" if existence >= PROPOSE_THRESHOLD else "candidate")
             structure.valid_until = None
         elif candidate.auto_ratify:
             structure.state = "ratified"
@@ -1388,8 +1821,30 @@ async def run_inference(
             await session.flush()
         await _write_evidence(session, structure, candidate)
 
+    # Sweep: a ratified structure whose candidate no longer forms (or with
+    # no units at all in this pass) still goes dormant on schedule; the
+    # nightly reference_time is what makes staleness real.
+    for structure in list(existing.values()):
+        if structure.state != "ratified" or not structure.last_evidence_at:
+            continue
+        if (reference - structure.last_evidence_at).days <= STALE_DAYS:
+            continue
+        pattern = dict(structure.pattern or {})
+        confirmed_at = _pattern_time(pattern, "dormant_confirmed_at")
+        if confirmed_at and reference - confirmed_at < timedelta(
+                days=DORMANT_ASK_COOLDOWN_DAYS):
+            continue
+        structure.state = "dormant"
+        pattern["dormant_since"] = structure.last_evidence_at.isoformat()
+        structure.pattern = pattern
+        structure.updated_at = _now()
+        session.add(structure)
+    await session.flush()
+
     await _assign_memberships(session, owner_user_id, units, constraints)
     pending_cards = await surface_proposals(session, owner_user_id)
+    dormant_asks = await surface_dormant_asks(
+        session, owner_user_id, reference_time=reference)
     await session.flush()
     all_structures = list((
         await session.execute(
@@ -1407,7 +1862,9 @@ async def run_inference(
         "structures": len(all_structures),
         "by_state": dict(by_state),
         "by_kind": dict(by_kind),
-        "inbox_pending": pending_cards,
+        "inbox_pending": pending_cards + dormant_asks,
+        "dormant_asks_surfaced": dormant_asks,
+        "claim_signals": len(claim_signals),
         "reference_time": reference.isoformat(),
         "detector_version": DETECTOR_VERSION,
     }
@@ -1469,6 +1926,32 @@ async def _write_evidence(
             row.detail = detail
             row.occurred_at = unit.start
         session.add(row)
+    # Claims signal group rows; stale ones (claim rejected/superseded since
+    # the last run) are removed so evidence never cites a dead claim.
+    live_claim_keys = set()
+    for claim_row in candidate.claim_evidence:
+        key = ("claim", claim_row["claim_id"], claim_row["role"], "claims")
+        live_claim_keys.add(key)
+        row = existing.get(key)
+        if row is None:
+            row = StructureEvidence(
+                structure_id=structure.id,
+                target_type="claim",
+                target_id=claim_row["claim_id"],
+                role=claim_row["role"],
+                signal_group="claims",
+                weight=claim_row["weight"],
+                detail=claim_row["detail"],
+                occurred_at=claim_row["occurred_at"],
+            )
+        else:
+            row.weight = claim_row["weight"]
+            row.detail = claim_row["detail"]
+            row.occurred_at = claim_row["occurred_at"]
+        session.add(row)
+    for key, row in existing.items():
+        if key[3] == "claims" and key not in live_claim_keys:
+            await session.delete(row)
     await session.flush()
 
 
@@ -1605,6 +2088,7 @@ DECISION_ALIASES = {
     "defer": "defer", "not_now": "defer", "dismiss": "defer",
     "rename": "rename", "wrong_kind": "wrong_kind",
     "merge": "merge", "split": "split", "end": "end", "ended": "end",
+    "still_there": "still_there", "still_at": "still_there",
 }
 
 
@@ -1620,8 +2104,11 @@ async def get_structure(
 async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     """Project a ratified structure into Entity/Relation/LifeArea/ContextLink."""
     structure.state = "ratified"
-    pattern = structure.pattern or {}
+    pattern = dict(structure.pattern or {})
     pattern.pop("previously_rejected", None)
+    # Proposal deferrals must not suppress a future dormant re-ask.
+    pattern["defer_count"] = 0
+    pattern.pop("snooze_until", None)
     structure.pattern = pattern
     if structure.entity_id is None:
         entity = Entity(
@@ -2036,6 +2523,30 @@ async def decide_structure(
                 session.add(membership)
         structure.state = "split"
         structure.superseded_by = halves[0].id if halves else None
+    elif normalized == "still_there":
+        # Answer to the dormant re-ask: back to ratified, and the
+        # confirmation itself is evidence — no re-ask / re-dormant for
+        # the cooldown window even if streams stay quiet.
+        confirmed_at = _now()
+        await _write_constraint(
+            session, owner_user_id=owner_user_id,
+            constraint_type="still_there", structure=structure,
+            payload={"confirmed_at": confirmed_at.isoformat(),
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        pattern["dormant_confirmed_at"] = confirmed_at.isoformat()
+        pattern.pop("dormant_since", None)
+        pattern["defer_count"] = 0
+        pattern.pop("snooze_until", None)
+        structure.pattern = pattern
+        structure.state = "ratified"
+        structure.valid_until = None
+        if structure.claim_id:
+            claim = await session.get(MemoryClaim, structure.claim_id)
+            if claim is not None:
+                claim.valid_until = None
+                session.add(claim)
     elif normalized == "end":
         ended_raw = value.get("ended_on") or value.get("date")
         ended_on = (
@@ -2106,6 +2617,7 @@ async def resolve_structure_review_item(
             review_item_id=item.id, decision=decision, value=value or {}))
         await session.flush()
     await surface_proposals(session, structure.owner_user_id)
+    await surface_dormant_asks(session, structure.owner_user_id)
 
 
 async def pin_membership(

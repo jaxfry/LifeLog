@@ -159,6 +159,15 @@ async def reconcile_claim(
         source_refs=[{"type": "memory_claim", "id": str(claim.id)}],
         materiality=conclusion,
     )
+    # Impl J: a reconciled structure-bearing claim (works_at/attends/...)
+    # feeds the inference claims signal group on the next trigger pass.
+    from app.services.inference import PREDICATE_KINDS
+
+    if claim.predicate in PREDICATE_KINDS:
+        from app.services.inference_wiring import request_inference
+
+        await request_inference(
+            session, owner_user_id=owner_user_id, reason="inference:claims")
     await session.flush()
     from app.services.claims import index_claim
 

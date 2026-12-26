@@ -32,6 +32,7 @@ from app.services.inference import (
     serialize_structure,
 )
 from app.services.inference_calc import all_structures_time, structure_time
+from app.services.inference_wiring import life_map
 
 router = APIRouter()
 
@@ -48,6 +49,19 @@ class PinRequest(BaseModel):
 
     p: Literal[0, 1]
     target_type: str | None = None
+
+
+@router.get("/inference/life-map")
+async def get_life_map(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Draft life map: grouped sentences, coverage line, evidence refs.
+
+    Owner-only review surface — proposed structures appear hedged here;
+    they never appear in briefs or scoped client payloads unratified.
+    """
+    return await life_map(session, user.id)
 
 
 @router.get("/inference/structures")
