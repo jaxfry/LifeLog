@@ -38,7 +38,8 @@ async def test_phone_reconciles_retime_clear_and_rename(
 
     async def confirm(identifier: str) -> None:
         if ack:
-            assert (await async_client.post(f"{alerts}/{identifier}/delivered")).status_code == 200
+            assert (await async_client.post(f"{alerts}/{identifier}/delivered",
+                json={"client_id": "ios-test", "client_kind": "phone"})).status_code == 200
             assert (await async_client.get(alerts)).json() == []
             assert (await schedule())[0]["id"] == identifier
 
@@ -84,7 +85,9 @@ async def test_standing_schedule_without_model_timing_and_personal_memory_stays_
     await note(async_client, second)
     await read_batch(session, obligation(second, "Print concert posters", str(day)))
     assert len((await session.scalars(select(Commitment))).all()) == 2
-    assert len((await session.scalars(select(Notification))).all()) == 1
+    # Under the standard default the auto-tracked note obligation gets a
+    # reminder too (cycle-1 lane B: it previously got none, silently).
+    assert len((await session.scalars(select(Notification))).all()) == 2
 
 
 async def test_exact_deadline_window_even_with_large_archive(session: AsyncSession, mock_user: User) -> None:

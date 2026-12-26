@@ -27,7 +27,8 @@ async def test_task_edits_preserve_reminder_receipts_and_shared_identity(
     assert response.status_code == 200, response.text
     assert len((await session.execute(select(Notification))).scalars().all()) == 1
     endpoint = "delivered" if receipt_status == "delivered" else "dismiss"
-    response = await async_client.post(f"/api/v1/notifications/{notification.id}/{endpoint}")
+    response = await async_client.post(f"/api/v1/notifications/{notification.id}/{endpoint}",
+        json={"client_id": "ios-test", "client_kind": "phone"})
     assert response.status_code == 200, response.text
     response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={"title": "Renew my passport"})
     assert response.status_code == 200, response.text
@@ -40,7 +41,8 @@ async def test_task_edits_preserve_reminder_receipts_and_shared_identity(
         state = (await async_client.get(f"/api/v1/commitments/{record.id}/reminder")).json()
         assert state["state"] == "awaiting_phone_sync"
         assert (await async_client.post(
-            f"/api/v1/notifications/{notification.id}/delivered")).status_code == 200
+            f"/api/v1/notifications/{notification.id}/delivered",
+                json={"client_id": "ios-test", "client_kind": "phone"})).status_code == 200
         await session.refresh(notification)
         assert notification.status == "delivered"
     else:

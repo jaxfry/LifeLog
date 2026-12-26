@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -506,7 +506,8 @@ async def get_commitment_reminder(
         ledger_entry,
     )
 
-    if await _owned_commitment(db_session, commitment_id, current_user.id) is None:
+    commitment = await _owned_commitment(db_session, commitment_id, current_user.id)
+    if commitment is None:
         raise HTTPException(status_code=404, detail="Commitment not found")
     rows = list((await db_session.execute(select(Notification).where(
         Notification.owner_user_id == current_user.id,
@@ -514,8 +515,26 @@ async def get_commitment_reminder(
         Notification.kind.in_(REMINDER_KINDS),
     ).order_by(col(Notification.created_at).asc()))).scalars())
     summary = commitment_reminder_summary(rows)
+    data = commitment.data or {}
+    tracked_without_reminder = bool(
+        summary["state"] == "none" and data.get("auto_activated")
+        and (commitment.due_at or data.get("due_date"))
+        and not data.get("reminder_disabled")
+        and commitment.status in {"planned", "in_progress"}
+    )
+    if tracked_without_reminder:
+        # Auto-tracked work with no reminder must say so, not read as a
+        # plain "none" the user has to infer from a missing row.
+        decision = data.get("reminder_decision") or {}
+        summary["message"] = (
+            "Tracked automatically, but no reminder is set for it"
+            + (f" ({decision['reason']})." if decision.get("reason") else ".")
+            + " Set a reminder if you want an alert."
+        )
     sync = await client_sync_state(db_session, current_user.id)
     return {"commitment_id": str(commitment_id), **summary,
+            "tracked_without_reminder": tracked_without_reminder,
+            "reminder_decision": data.get("reminder_decision"),
             "last_phone_sync_at": sync["last_phone_sync_at"],
             "last_schedule_fetch_at": sync["last_schedule_fetch_at"],
             "clients": sync["clients"],
@@ -671,16 +690,28 @@ async def list_notifications(
 
 @router.get("/notifications/schedule", response_model=list[Notification])
 async def device_schedule(
+    response: Response,
     client_id: str | None = None,
+    client_kind: str | None = None,
+    limit: int = Query(default=48, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db_session: AsyncSession = Depends(get_session), current_user: User = Depends(get_current_user),
 ) -> list[Notification]:
     """The next device queue, including future alerts previously handed to a phone.
 
     A fetch is recorded per client, but fetching is not syncing: an alert only
-    counts as on the phone when the client acks it after scheduling it
+    counts as on the phone when a phone client acks it after scheduling it
     locally (``POST /notifications/{id}/delivered`` or ``/synced``).
+
+    Ordering makes the window slide and keeps a past-due backlog from
+    blocking future alerts: unacked future alerts first, then unacked
+    past-due (late-fire catch-up), then already-acked future alerts (kept
+    so a reinstall/re-sync can rebuild the local queue). Acking a page
+    therefore surfaces the next unacked page on the following fetch.
+    ``X-Total-Count`` / ``X-Truncated`` / ``X-Next-Offset`` headers say
+    when more pages exist — truncation is never silent.
     """
-    from sqlalchemy import or_
+    from sqlalchemy import case, func, or_
 
     from app.services.notifications import cancel_suppressed_class_reminders
     from app.services.reminder_reliability import record_client_sync
@@ -689,12 +720,30 @@ async def device_schedule(
     active = select(Commitment.id).where(
         Commitment.owner_user_id == current_user.id, Commitment.status.in_(["planned", "in_progress"]),
     )
-    rows = list(await db_session.scalars(select(Notification).where(
+    now = _utcnow()
+    conditions = [
         Notification.owner_user_id == current_user.id, outstanding_notifications(),
         or_(Notification.commitment_id.is_(None), Notification.commitment_id.in_(active)),
-    ).order_by(Notification.scheduled_for, Notification.id).limit(48)))
+    ]
+    total = int(await db_session.scalar(
+        select(func.count()).select_from(Notification).where(*conditions)
+    ) or 0)
+    bucket = case(
+        (Notification.status == "delivered", 2),
+        (Notification.scheduled_for > now, 0),
+        else_=1,
+    )
+    rows = list(await db_session.scalars(select(Notification).where(*conditions)
+        .order_by(bucket, Notification.scheduled_for, Notification.id)
+        .offset(offset).limit(limit)))
+    truncated = offset + len(rows) < total
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Truncated"] = "true" if truncated else "false"
+    if truncated:
+        response.headers["X-Next-Offset"] = str(offset + len(rows))
     await record_client_sync(db_session, current_user.id, client_id=client_id,
-                             fetched=True, pending_count=len(rows))
+                             client_kind=client_kind,
+                             fetched=True, pending_count=total)
     await db_session.commit()
     return rows
 
@@ -703,6 +752,9 @@ class NotificationAck(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     client_id: str | None = Field(default=None, max_length=120)
+    # Provenance: only a phone/device client ack proves phone sync. A web
+    # ack is recorded distinctly and never falsifies the ledger.
+    client_kind: str | None = Field(default=None, max_length=40)
     fired_at: datetime | None = None
 
 
@@ -710,39 +762,70 @@ class NotificationAck(BaseModel):
 async def notification_ledger(
     commitment_id: uuid.UUID | None = None,
     state: str | None = None,
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """Queryable per-reminder lifecycle: scheduled -> synced -> fired/missed.
 
     Includes cancelled and dismissed reminders — nothing disappears silently.
+    The state filter and every count are computed in SQL before the page
+    limit, and ``total``/``truncated`` say when the page is not the whole
+    ledger.
     """
+    from sqlalchemy import func
+
     from app.services.reminder_reliability import (
         REMINDER_KINDS,
+        REMINDER_STATES,
         client_sync_state,
         ledger_entry,
+        reminder_state_counts,
+        state_condition,
     )
 
-    statement = select(Notification).where(
-        Notification.owner_user_id == current_user.id,
-        Notification.kind.in_(REMINDER_KINDS),
-    )
+    if state is not None and state not in REMINDER_STATES:
+        raise HTTPException(status_code=400, detail=f"Unknown reminder state: {state}")
+    base = [Notification.owner_user_id == current_user.id,
+            Notification.kind.in_(REMINDER_KINDS)]
     if commitment_id is not None:
-        statement = statement.where(Notification.commitment_id == commitment_id)
+        base.append(Notification.commitment_id == commitment_id)
+    now = _utcnow()
+    filtered = [*base, state_condition(state, now=now)] if state else base
+    total = int(await db_session.scalar(
+        select(func.count()).select_from(Notification).where(*filtered)
+    ) or 0)
     rows = list((await db_session.execute(
-        statement.order_by(col(Notification.created_at).desc())
-        .limit(max(1, min(limit, 500)))
+        select(Notification).where(*filtered)
+        .order_by(col(Notification.created_at).desc(), col(Notification.id).desc())
+        .offset(offset).limit(limit)
     )).scalars())
     entries = [ledger_entry(row) for row in reversed(rows)]
-    if state:
-        entries = [entry for entry in entries if entry["state"] == state]
+    counts = await reminder_state_counts(
+        db_session, current_user.id, now=now, commitment_id=commitment_id,
+    )
+
+    async def _state_page(name: str) -> list[dict]:
+        page = list((await db_session.execute(
+            select(Notification).where(*base, state_condition(name, now=now))
+            .order_by(col(Notification.scheduled_for).asc(), col(Notification.id).asc())
+            .limit(limit)
+        )).scalars())
+        return [ledger_entry(row) for row in page]
+
+    missed = await _state_page("missed")
+    awaiting = await _state_page("awaiting_phone_sync")
     sync = await client_sync_state(db_session, current_user.id)
     return {**sync, "reminders": entries,
-            "missed": [entry for entry in entries if entry["state"] == "missed"],
-            "awaiting_phone_sync": [
-                entry for entry in entries if entry["state"] == "awaiting_phone_sync"
-            ]}
+            "total": total, "limit": limit, "offset": offset,
+            "truncated": offset + len(entries) < total,
+            "counts": counts,
+            "missed": missed, "missed_count": counts["missed"],
+            "missed_truncated": len(missed) < counts["missed"],
+            "awaiting_phone_sync": awaiting,
+            "awaiting_phone_sync_count": counts["awaiting_phone_sync"],
+            "awaiting_phone_sync_truncated": len(awaiting) < counts["awaiting_phone_sync"]}
 
 
 async def _owned_notification(
@@ -777,24 +860,47 @@ async def dismiss_notification(
 
 async def _ack_synced(
     session: AsyncSession, notification: Notification, owner: uuid.UUID,
-    client_id: str | None,
+    client_id: str | None, client_kind: str | None = None,
 ) -> Notification:
-    """Client scheduled this alert locally: the phone provably has it now."""
-    from app.services.reminder_reliability import record_client_sync, record_event, synced_at
+    """Record an ack with provenance.
+
+    Only a phone/device client ack proves the phone scheduled the alert:
+    it sets delivered/synced and moves last_phone_sync_at. A web or
+    unidentified ack is recorded distinctly (``client_ack``) and leaves
+    the reminder pending/awaiting, so the phone can still fetch it —
+    including late, after its time, where it then reads missed instead
+    of a falsified presumed_fired.
+    """
+    from app.services.reminder_reliability import (
+        classify_client,
+        record_client_sync,
+        record_event,
+        synced_at,
+    )
 
     if notification.status in {"cancelled", "dismissed", "failed"}:
         # Acking a dead reminder must not record a phone sync that never
         # happened (it would falsify last_phone_sync_at in the brief).
         raise HTTPException(status_code=409, detail="Reminder is no longer active")
+    kind = classify_client(client_id, client_kind)
+    if kind != "phone":
+        record_event(notification, "client_ack", client_id=client_id, client_kind=kind)
+        session.add(notification)
+        await record_client_sync(session, owner, client_id=client_id,
+                                 client_kind=kind, client_acked=True)
+        await session.commit()
+        await session.refresh(notification)
+        return notification
     if notification.status == "pending":
         notification.status = "delivered"
         notification.delivered_at = _utcnow()
-        record_event(notification, "synced", client_id=client_id)
+        record_event(notification, "synced", client_id=client_id, client_kind="phone")
         session.add(notification)
     elif notification.status == "delivered" and synced_at(notification) is None:
-        record_event(notification, "synced", client_id=client_id)
+        record_event(notification, "synced", client_id=client_id, client_kind="phone")
         session.add(notification)
-    await record_client_sync(session, owner, client_id=client_id, acked=True)
+    await record_client_sync(session, owner, client_id=client_id,
+                             client_kind="phone", acked=True)
     await session.commit()
     await session.refresh(notification)
     return notification
@@ -814,7 +920,8 @@ async def mark_notification_delivered(
     """
     notification = await _owned_notification(db_session, notification_id, current_user.id)
     return await _ack_synced(db_session, notification, current_user.id,
-                             body.client_id if body else None)
+                             body.client_id if body else None,
+                             body.client_kind if body else None)
 
 
 @router.post("/notifications/{notification_id}/synced", response_model=Notification)
@@ -826,7 +933,8 @@ async def mark_notification_synced(
 ) -> Notification:
     notification = await _owned_notification(db_session, notification_id, current_user.id)
     return await _ack_synced(db_session, notification, current_user.id,
-                             body.client_id if body else None)
+                             body.client_id if body else None,
+                             body.client_kind if body else None)
 
 
 @router.post("/notifications/{notification_id}/fired", response_model=Notification)
@@ -836,24 +944,58 @@ async def mark_notification_fired(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Notification:
-    """Client reports the local alert actually fired (closes the ledger)."""
-    from app.services.reminder_reliability import record_client_sync, record_event
+    """Client reports the local alert actually fired (closes the ledger).
+
+    Clock skew is recorded, not rejected: a phone whose clock runs ahead
+    fires early and reports a future ``fired_at`` — dropping that report
+    (422) erased the only evidence the alert showed early. The claimed
+    time, server receipt time and their divergence all land in the
+    ledger, flagged when they differ by more than five minutes. Only a
+    phone client's report closes the ledger; a web/unknown claim is
+    recorded distinctly, like a web ack.
+    """
+    from app.services.reminder_reliability import (
+        CLOCK_SKEW_FLAG,
+        classify_client,
+        record_client_sync,
+        record_event,
+    )
+    from app.services.reminder_reliability import fired_at as recorded_fired_at
 
     notification = await _owned_notification(db_session, notification_id, current_user.id)
     if notification.status in {"cancelled", "dismissed"}:
         raise HTTPException(status_code=409, detail="Reminder is no longer active")
-    fired_at = _normalize_dt(body.fired_at) if body and body.fired_at else _utcnow()
-    if fired_at > _utcnow() + timedelta(minutes=5):
-        raise HTTPException(status_code=422, detail="fired_at is in the future")
+    received_at = _utcnow()
+    claimed = _normalize_dt(body.fired_at) if body and body.fired_at else received_at
+    client_id = body.client_id if body else None
+    kind = classify_client(client_id, body.client_kind if body else None)
+    skew_seconds = int((claimed - received_at).total_seconds())
+    if kind != "phone":
+        record_event(notification, "client_fired_claim", at=claimed,
+                     client_id=client_id, client_kind=kind,
+                     fired_received_at=received_at.isoformat(),
+                     fired_clock_skew_seconds=skew_seconds,
+                     clock_skew=abs(skew_seconds) > CLOCK_SKEW_FLAG.total_seconds() or None)
+        db_session.add(notification)
+        await record_client_sync(db_session, current_user.id, client_id=client_id,
+                                 client_kind=kind, client_acked=True)
+        await db_session.commit()
+        await db_session.refresh(notification)
+        return notification
     if notification.status == "pending":
         notification.status = "delivered"
-        notification.delivered_at = notification.delivered_at or fired_at
-    if not (notification.payload or {}).get("delivery", {}).get("fired_at"):
-        record_event(notification, "fired", at=fired_at,
-                     client_id=body.client_id if body else None)
+        # delivered_at is a server-side receipt stamp; a skewed claimed
+        # fire time must not backdate/forward-date it.
+        notification.delivered_at = notification.delivered_at or received_at
+    if recorded_fired_at(notification) is None:
+        record_event(notification, "fired", at=claimed,
+                     client_id=client_id, client_kind="phone",
+                     fired_received_at=received_at.isoformat(),
+                     fired_clock_skew_seconds=skew_seconds,
+                     clock_skew=abs(skew_seconds) > CLOCK_SKEW_FLAG.total_seconds() or None)
     db_session.add(notification)
-    await record_client_sync(db_session, current_user.id,
-                             client_id=body.client_id if body else None, acked=True)
+    await record_client_sync(db_session, current_user.id, client_id=client_id,
+                             client_kind="phone", acked=True)
     await db_session.commit()
     await db_session.refresh(notification)
     return notification
