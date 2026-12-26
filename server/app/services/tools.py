@@ -437,6 +437,16 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         best = max(lines, key=lambda line: len(terms & set(_re.findall(r"[\w'-]+", line.casefold()))))
         return best[:300]
 
+    # AS: sealed/unknown subject partitions are out of recall evidence
+    # on every ask surface (voice already required this; chat search did
+    # not). Filtered hits are indistinguishable from absent ones, so
+    # abstention wording cannot become an oracle for sealed content.
+    from app.services.recall_gate import partition_visible
+
+    hits = [
+        hit for hit in hits
+        if await partition_visible(session, user_id, hit.source_type, hit.source_id)
+    ]
     return {
         "scope_coverage": scope_coverage(None if whole_life and area_id is None
                                          else [area_id] if area_id else []),
