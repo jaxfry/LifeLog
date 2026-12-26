@@ -149,17 +149,20 @@ def _candidate(detector, kind, label, units, extra):
     )
 
 
-def test_org_echo_with_numeric_suffix_dropped():
+def test_org_echo_with_numeric_suffix_becomes_candidate_pair():
+    # BO/BJ: similarity marks a pair for adjudication, never drops.
     units = _repeat("Northgate 2027 cohort", "capture", range(6))
     org = _candidate("org_role", "education", "Northgate Secondary",
                      units, {"place_key": "place:northgate secondary"})
     project = _candidate("project", "project", "Northgate 2027",
                          units, {"anchor_phrase": "northgate 2027"})
     kept = dedupe_candidates([org, project])
-    assert [c.detector for c in kept] == ["org_role"]
+    assert [c.detector for c in kept] == ["org_role", "project"]
+    assert kept[1].pattern_extra["merge_candidate"]["reason"] == \
+        "org_name_echo"
 
 
-def test_project_containment_generic_suffix_merges():
+def test_project_containment_generic_suffix_becomes_candidate_pair():
     strong = _repeat("Community Garden rota", "capture", range(10))
     weak = _repeat("Community Garden Association rota", "capture",
                    range(4), hour=15)
@@ -168,10 +171,15 @@ def test_project_containment_generic_suffix_merges():
     b = _candidate("project", "project", "Community Garden Association",
                    weak, {"anchor_phrase": "community garden association"})
     kept = dedupe_candidates([a, b])
-    assert [c.label for c in kept] == ["Community Garden"]
+    assert [c.label for c in kept] == [
+        "Community Garden", "Community Garden Association"]
+    assert kept[1].pattern_extra["merge_candidate"]["reason"] == \
+        "project_containment"
 
 
-def test_routine_same_semantic_phrase_dedupes_across_buckets():
+def test_routine_same_semantic_phrase_becomes_candidate_pair():
+    # BJ: Sunday-09:00 vs Wednesday-19:00 same phrase may be two
+    # groups; both survive, weaker marked for adjudication.
     morning = _repeat("Choir Practice", "calendar", range(0, 10, 2), hour=9)
     evening = _repeat("Choir Practice", "calendar", range(1, 11, 2),
                       hour=19)
@@ -182,10 +190,11 @@ def test_routine_same_semantic_phrase_dedupes_across_buckets():
                     evening, {"semantic_phrase": "choir practice",
                               "routine_signature": "calendar|mixed|18"})
     kept = dedupe_candidates([r1, r2])
-    assert len(kept) == 1
+    assert len(kept) == 2
+    assert any(c.pattern_extra.get("merge_candidate") for c in kept)
 
 
-def test_routine_echoing_project_phrase_dropped_at_lower_containment():
+def test_routine_echoing_project_phrase_becomes_candidate_pair():
     project_units = _repeat("Portfolio Site Rebuild", "activitywatch",
                             range(10), hour=20)
     routine_units = project_units[:7] + _repeat(
@@ -198,7 +207,8 @@ def test_routine_echoing_project_phrase_dropped_at_lower_containment():
         routine_units, {"semantic_phrase": "portfolio site rebuild",
                         "routine_signature": "figma|mixed|18"})
     kept = dedupe_candidates([project, routine])
-    assert [c.detector for c in kept] == ["project"]
+    assert [c.detector for c in kept] == ["project", "routine"]
+    assert kept[1].pattern_extra.get("merge_candidate")
 
 
 # ----------------------------------------------------------------------
@@ -222,14 +232,16 @@ def test_person_name_forms_merge_without_merging_namesakes():
                                hour=9 + i % 5))
     people = [c for c in detect_people(units) if c.detector == "person"]
     labels = sorted(c.label for c in people)
+    # BO/BJ: token-subset ("leo nova" in "leo park (nova)") no
+    # longer merges; both survive as a candidate pair.
     assert labels == [
         "Chris Delaney", "Chris Novak", "Fatima Hassan",
-        "J. Whitfield", "Jordan Lee", "Leo Park (Nova)",
+        "J. Whitfield", "Jordan Lee", "Leo Nova", "Leo Park (Nova)",
     ], labels
 
 
-def test_circle_permutations_collapse_to_one():
-    names = ["ana ruiz", "ben okafor", "cyd lam", "dee park"]
+def test_circle_permutations_become_candidate_pairs():
+    names = ["ana ruiz", "ben okafor", "cyd lam", "dee larsen"]  # not place-like
     units = []
     combos = [names[:3], [names[0], names[1], names[3]],
               [names[0], names[2], names[3]]]
@@ -239,11 +251,17 @@ def test_circle_permutations_collapse_to_one():
                                people=combo, hour=18))
     circles = [c for c in detect_people(units)
                if c.detector == "person_circle"]
-    assert len(circles) == 1, [c.label for c in circles]
+    # BO: permutations survive; weaker ones are marked merge
+    # candidates (capped tentative) for nightly adjudication.
+    assert len(circles) == 3, [c.label for c in circles]
+    marked = [c for c in circles if c.pattern_extra.get("merge_candidate")]
+    assert len(marked) == 2
 
 
 @pytest.mark.asyncio
-async def test_reconcile_merges_persisted_near_duplicates(session, mock_user):
+async def test_reconcile_marks_persisted_near_duplicates(session, mock_user):
+    # BO/BJ: persisted similarity marks candidate pairs; only exact
+    # identity reconciles/merges.
     owner = mock_user.id
 
     def row(kind, label, detector, state, days, pattern):
@@ -277,10 +295,14 @@ async def test_reconcile_merges_persisted_near_duplicates(session, mock_user):
     await _reconcile_duplicate_structures(session, rows)
     states = {r.label: r.state for r in rows}
     assert states["Community Garden"] == "proposed"
-    assert states["Community Garden Association"] == "merged"
+    assert states["Community Garden Association"] == "candidate"
     assert states["Choir Practice · Mons"] == "proposed"
-    assert states["Choir Practice · Tues"] == "merged"
+    assert states["Choir Practice · Tues"] == "candidate"
     assert states["Community Garden Committee"] == "ratified"
+    marked = {r.label for r in rows
+              if (r.pattern or {}).get("merge_candidate")}
+    assert marked == {"Community Garden Association",
+                      "Choir Practice · Tues"}
 
 
 # ----------------------------------------------------------------------

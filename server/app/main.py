@@ -208,6 +208,28 @@ async def _run_nightly_inference() -> None:
             )
 
 
+async def _run_model_nightly() -> None:
+    """Nightly LLM adjudication (BO): L2 seed + merge pairs -> cards.
+
+    Runs after deterministic inference so the seed is fresh. Gated by
+    MODEL_NIGHTLY_ENABLED inside the service; model-down queues
+    durably and T0 surfaces are untouched.
+    """
+    if not settings.MODEL_NIGHTLY_ENABLED:
+        return
+    async with async_session_factory() as session:
+        from app.services.nightly_adjudication import (
+            run_model_nightly_all_owners,
+        )
+
+        result = await run_model_nightly_all_owners(session)
+        if result["owners"]:
+            logger.info(
+                "Nightly adjudication: %d owner(s), %d failed",
+                result["owners"], result["failed"],
+            )
+
+
 async def _run_school_notifications() -> None:
     async with async_session_factory() as session:
         from app.services.notifications import schedule_school_notifications
@@ -344,6 +366,16 @@ async def lifespan(app: FastAPI):
             hour=settings.INFERENCE_CRON_HOUR,
             minute=settings.INFERENCE_CRON_MINUTE,
             id="inference_nightly",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_model_nightly,
+            "cron",
+            hour=settings.MODEL_NIGHTLY_CRON_HOUR,
+            minute=settings.MODEL_NIGHTLY_CRON_MINUTE,
+            id="model_nightly_adjudication",
             replace_existing=True,
             max_instances=1,
             coalesce=True,

@@ -180,7 +180,11 @@ async def link_reading_claims_to_commitment(
             or claim.data.get("statement")
             or ""
         )
-        if not _same_commitment_hint(hint, commitment.title):
+        # BO: exact title only — similarity linking is a merge.
+        from app.services.commitments import commitment_identity_tokens
+
+        if commitment_identity_tokens(hint) != \
+                commitment_identity_tokens(commitment.title):
             continue
         await _link_claim_to_commitment(session, claim, commitment)
         linked += 1
@@ -606,13 +610,16 @@ async def _find_commitment(
             .limit(100)
         )
     ).scalars().all()
-    best: Commitment | None = None
-    best_score = 0.0
-    for candidate in candidates:
-        score = _commitment_similarity(hint, candidate.title)
-        if score > best_score:
-            best, best_score = candidate, score
-    return best if best_score >= 0.6 else None
+    # BO/BJ: similarity never links a claim to a commitment (that is
+    # a merge by another name). Exact normalized title only; a
+    # similar-but-non-exact hint stays unlinked and surfaces as a
+    # possible-duplicate candidate pair for nightly adjudication.
+    from app.services.commitments import commitment_identity_tokens
+
+    wanted = commitment_identity_tokens(hint)
+    exact = [c for c in candidates
+             if commitment_identity_tokens(c.title) == wanted]
+    return exact[0] if len(exact) == 1 else None
 
 
 async def _link_claim_to_commitment(

@@ -204,3 +204,42 @@ def apply_calibration(
     # Sparse bin: shrink toward the overall measured rate rather than
     # trusting either the raw constant or a two-verdict bin.
     return round(0.5 * p + 0.5 * fit.overall[target], 4)
+
+
+# --------------------------------------------------------------------------
+# Confidence-word calibration per model/prompt (BO, LLM-AUDIT row 21)
+#
+# Model proposals carry words, never floats. The ask snapshot records
+# provider/model/prompt_version/confidence_word at ask time; the user
+# verdict closes the row. Fitting words per (model, prompt) is how
+# "certain" from one cheap model earns a measured rate instead of a
+# trusted one (BD: certain 11/11 + 7/7 for one worker, 0.81/0.91 for
+# another; possible 0/3). Below MIN_WORD_FIT_N verdicts for a word the
+# rate is None: no fake precision.
+# --------------------------------------------------------------------------
+
+MIN_WORD_FIT_N = 10
+_WORD_YES = {"ratified", "accepted"}
+_WORD_NO = {"rejected"}
+
+
+def fit_confidence_words(entries: object) -> dict[tuple[str, str, str], dict]:
+    """{(model, prompt_version, word): {n, yes, rate|None}} from ledger rows."""
+    buckets: dict[tuple[str, str, str], _Bin] = {}
+    for entry in entries or []:
+        verdict, snapshot = _entry_parts(entry)
+        if verdict not in _WORD_YES | _WORD_NO:
+            continue
+        word = str(snapshot.get("confidence_word") or "")
+        if word not in {"certain", "likely", "possible", "guessing"}:
+            continue
+        key = (str(snapshot.get("model") or "unknown"),
+               str(snapshot.get("prompt_version") or "unknown"), word)
+        bucket = buckets.setdefault(key, _Bin())
+        bucket.n += 1
+        bucket.yes += int(verdict in _WORD_YES)
+    return {
+        key: {"n": b.n, "yes": b.yes,
+              "rate": round(b.rate, 4) if b.n >= MIN_WORD_FIT_N else None}
+        for key, b in sorted(buckets.items())
+    }

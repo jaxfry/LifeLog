@@ -250,9 +250,14 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
         )
 
     from app.services.inference_wiring import life_map_groups
+    from app.services.model_layer import interpretation_status
 
     grouped = await life_map_groups(session, owner_user_id, visible)
+    # BO: model-down queue/stale banner rides the map surface so a
+    # paused nightly adjudication is visible, never silent staleness.
+    interpretation = await interpretation_status(session, owner_user_id)
     return {
+        "interpretation": interpretation,
         "title": grouped["title"],
         "draft": True,
         "thin": not claims,

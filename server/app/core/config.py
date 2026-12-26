@@ -100,6 +100,13 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str | None = None
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
+    # Nightly LLM adjudication (BO wiring of BF): off-peak, after the
+    # deterministic inference pass seeds L2 candidates. Default off
+    # until a model is configured and egress terms are verified;
+    # enabled with no key = stub abstains, never invented structure.
+    MODEL_NIGHTLY_ENABLED: bool = False
+    MODEL_NIGHTLY_CRON_HOUR: int = 3
+    MODEL_NIGHTLY_CRON_MINUTE: int = 45
     ASSISTANT_MAX_REQUESTS: int = 12
     ASSISTANT_MAX_TOOL_CALLS: int = 8
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048

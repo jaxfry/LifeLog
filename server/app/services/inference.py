@@ -900,13 +900,19 @@ def _project_containment_dup(a: set[str], b: set[str]) -> bool:
 
 
 def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
-    """Merge/drop duplicate proposals within one detector pass.
+    """Exact-identity dedupe; similarity only marks candidate pairs (BO).
 
-    Identity duplicates keep the best-supported copy; same-detector
-    near-duplicates (unit Jaccard) collapse; a routine contained in
-    an org/project is that structure's schedule, not a second
-    proposal; a project token derived from the org's own name
-    ("Willow" inside Willow Creek Elementary) is not a project.
+    BJ verdict: every similarity merge (unit Jaccard, containment,
+    same-phrase, project containment, org echo) is a wrong-merge
+    generator at gate 0 — same-phrase morning/evening routines and
+    chain-branch places are the reproduced failures. So the only
+    collapse left here is exact identity_key (same anchor). A
+    similarity hit keeps BOTH candidates and marks the weaker
+    ``pattern_extra["merge_candidate"]``; run_inference caps it
+    tentative (never proposed/asked) and the nightly model
+    adjudicates the pair (same/different/conflict/abstain), with
+    merges still user-decided. Distinct anchored identities (two
+    coworkers in the same units, two places) are not even pairs.
     """
     by_identity: dict[str, Candidate] = {}
     for candidate in candidates:
@@ -922,59 +928,77 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
         token for org in orgs
         for token in re.split(r"[^a-z0-9]+", org.label.casefold()) if token
     }
+
+    def mark(candidate: Candidate, other: Candidate, reason: str,
+             similarity: float) -> None:
+        if candidate.pattern_extra.get("merge_candidate"):
+            return
+        candidate.pattern_extra = {
+            **candidate.pattern_extra,
+            "merge_candidate": {
+                "with_identity_key": other.identity_key,
+                "with_label": other.label,
+                "with_detector": other.detector,
+                "reason": reason,
+                "similarity": round(similarity, 3),
+            },
+        }
+
     kept: list[Candidate] = []
-    # Strongest first so overlap collapse keeps the best-supported copy.
+    # Strongest first so the pair's keeper side is the best-supported.
     pool.sort(
         key=lambda c: (-_distinct_days(c.units), -len(c.units), c.identity_key)
     )
     for candidate in pool:
         ids = _unit_ids(candidate)
-        drop = False
         for other in kept:
+            if candidate.pattern_extra.get("merge_candidate"):
+                break
             other_ids = _unit_ids(other)
             if not ids or not other_ids:
                 continue
             jaccard = len(ids & other_ids) / len(ids | other_ids)
             containment = len(ids & other_ids) / len(ids)
-            if other.detector == candidate.detector:
-                # Distinct anchored identities (two coworkers in the
-                # same units, two employers sharing context, two
-                # places) are not duplicates however much their
-                # evidence overlaps; identity dedupe above already
-                # collapsed true copies.
-                if candidate.detector in {
-                    "person", "person_circle", "org_role", "place",
-                }:
-                    pass
-                else:
-                    threshold = (
-                        0.5 if candidate.detector == "routine" else 0.6)
-                    if jaccard >= threshold:
-                        drop = True
-                        break
-                    # Same semantic phrase, different time bucket:
-                    # one routine whose signature drifted, not two
-                    # (c5: Choir Practice x4, Bus Ride x4).
-                    if candidate.detector == "routine" and (
-                        candidate.pattern_extra.get("semantic_phrase")
-                        and candidate.pattern_extra.get("semantic_phrase")
-                        == other.pattern_extra.get("semantic_phrase")
-                    ):
-                        drop = True
-                        break
-                    if candidate.detector == "project" and (
-                        _project_containment_dup(
-                            _anchor_words(candidate), _anchor_words(other))
-                    ):
-                        drop = True
-                        break
+            # Anchor-switch twins (org by domain vs org by place,
+            # same label, same units): distinct anchored identities
+            # are not duplicates on overlap alone, but identical
+            # label + majority-shared evidence is a candidate pair.
+            # Marking the weaker also keeps it out of membership
+            # margin competition with its own keeper.
+            if other.detector == candidate.detector and jaccard >= 0.5 \
+                    and _normalized_label(candidate.label) == \
+                    _normalized_label(other.label):
+                mark(candidate, other, "same_label_overlap", jaccard)
+                break
+            if other.detector == candidate.detector and candidate.detector not in {
+                "person", "person_circle", "org_role", "place",
+            }:
+                threshold = 0.5 if candidate.detector == "routine" else 0.6
+                if jaccard >= threshold:
+                    mark(candidate, other, "unit_jaccard", jaccard)
+                    break
+                # Same semantic phrase, different time bucket: maybe
+                # one drifted routine (c5 Choir x4), maybe morning
+                # vs evening groups (BJ). Pair, never collapse.
+                if candidate.detector == "routine" and (
+                    candidate.pattern_extra.get("semantic_phrase")
+                    and candidate.pattern_extra.get("semantic_phrase")
+                    == other.pattern_extra.get("semantic_phrase")
+                ):
+                    mark(candidate, other, "same_routine_phrase", jaccard)
+                    break
+                if candidate.detector == "project" and (
+                    _project_containment_dup(
+                        _anchor_words(candidate), _anchor_words(other))
+                ):
+                    mark(candidate, other, "project_containment", jaccard)
+                    break
             if candidate.detector == "routine" and other.detector in {
                 "org_role", "project",
             } and containment >= 0.8:
-                drop = True
+                mark(candidate, other, "routine_contained_in_structure",
+                     containment)
                 break
-            # Routine named by the project's own phrase is that
-            # project's schedule even at lower unit containment.
             if (
                 candidate.detector == "routine"
                 and other.detector == "project"
@@ -983,26 +1007,25 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                 and candidate.pattern_extra.get("semantic_phrase")
                 == other.pattern_extra.get("anchor_phrase")
             ):
-                drop = True
+                mark(candidate, other, "routine_phrase_echoes_project",
+                     containment)
                 break
             if (
                 candidate.detector == "project"
                 and other.detector == "org_role"
                 and containment >= 0.85
-                and _is_org_echo(
-                    _anchor_words(candidate), org_label_tokens)
+                and _is_org_echo(_anchor_words(candidate), org_label_tokens)
             ):
-                drop = True
+                mark(candidate, other, "org_name_echo", containment)
                 break
-        if not drop:
-            kept.append(candidate)
+        kept.append(candidate)
     # Routines/projects sorted after orgs by support may have been
     # checked before their container was kept; second pass for those.
     containers = [c for c in kept if c.detector in {"org_role", "project"}]
-    final: list[Candidate] = []
     for candidate in kept:
+        if candidate.pattern_extra.get("merge_candidate"):
+            continue
         ids = _unit_ids(candidate)
-        drop = False
         if candidate.detector == "routine" and ids:
             for other in containers:
                 if other is candidate:
@@ -1018,10 +1041,12 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                     == other.pattern_extra.get("anchor_phrase")
                 )
                 if containment >= 0.8 or (phrase_echo and containment >= 0.6):
-                    drop = True
+                    mark(candidate, other,
+                         "routine_contained_in_structure", containment)
                     break
         if (
             candidate.detector == "project" and ids
+            and not candidate.pattern_extra.get("merge_candidate")
             and _is_org_echo(_anchor_words(candidate), org_label_tokens)
         ):
             for other in containers:
@@ -1029,11 +1054,10 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                     continue
                 other_ids = _unit_ids(other)
                 if other_ids and len(ids & other_ids) / len(ids) >= 0.85:
-                    drop = True
+                    mark(candidate, other, "org_name_echo",
+                         len(ids & other_ids) / len(ids))
                     break
-        if not drop:
-            final.append(candidate)
-    return final
+    return kept
 
 
 # Semantic phrase mining (school / volunteer / retiree lives)
@@ -1637,11 +1661,16 @@ def _person_identities(qualifying: set[str]) -> dict[str, str]:
             )
     # Name-form variants of one person (c5: "F. Hassan" + "Fatima
     # Hassan" + "fatima_h" as three people; "C. Delaney" beside
-    # "Chris Delaney"; "Leo Nova" beside "Leo Park (Nova)"). An
-    # abbreviated or token-subset form joins a full form only when
-    # exactly one full form matches — ambiguous initials stay
-    # separate, so namesakes (Chris Delaney / Chris Novak, two
-    # Mayas) never merge. Wrong merges must stay 0.
+    # "Chris Delaney"). An abbreviated (initial) form joins a full
+    # form only when exactly one full form matches — ambiguous
+    # initials stay separate, so namesakes (Chris Delaney / Chris
+    # Novak, two Mayas) never merge. Wrong merges must stay 0.
+    # BO/BJ: the token-subset rule ("Leo Nova" inside "Leo Park
+    # (Nova)") is DELETED — it merged Elena Brooks with her cousin
+    # Elena Brooks-Smith in the BJ trap pack, a demonstrated
+    # wrong-merge source. Subset/nickname/handle variants are now
+    # candidate pairs for nightly LLM adjudication
+    # (merge_adjudication.person_candidate_pairs), never a rule.
     honorifics = {"ms", "mr", "mrs", "miss", "dr"}
 
     def _tokens(person: str) -> list[str]:
@@ -1678,16 +1707,6 @@ def _person_identities(qualifying: set[str]) -> dict[str, str]:
             continue
         if len(matches) == 1:
             identities[person] = identities[matches[0]]
-    # Token-subset full forms ("leo nova" inside "leo park nova"):
-    # join the unique superset sharing the first token.
-    for person, tokens in full_forms.items():
-        supersets = [
-            p for p, t in full_forms.items()
-            if p != person and len(t) > len(tokens)
-            and t[0] == tokens[0] and set(tokens) < set(t)
-        ]
-        if len(supersets) == 1:
-            identities[person] = identities[supersets[0]]
     return identities
 
 
@@ -1765,17 +1784,25 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
     ]
     circles.sort(key=lambda item: (-_distinct_days(item[2]), -item[0]))
     # Permutations of one circle (members differing by one ambient
-    # handle) are one circle, not four proposals (c5: 4/persona).
+    # handle) may be one circle (c5: 4/persona) or two genuinely
+    # overlapping circles. BO: member-set Jaccard >= 0.5 marks a
+    # candidate pair (weaker capped tentative) for nightly
+    # adjudication; it no longer drops the permutation.
     kept_circles: list[tuple] = []
+    circle_pair_marks: dict[frozenset, dict] = {}
     for circle in circles:
         members = circle[1]
-        if any(
-            len(members & kept[1]) / len(members | kept[1]) >= 0.5
-            for kept in kept_circles
-        ):
-            continue
+        for kept in kept_circles:
+            jaccard = len(members & kept[1]) / len(members | kept[1])
+            if jaccard >= 0.5:
+                circle_pair_marks[members] = {
+                    "with_people": sorted(kept[1]),
+                    "reason": "circle_member_jaccard",
+                    "similarity": round(jaccard, 3),
+                }
+                break
         kept_circles.append(circle)
-        if len(kept_circles) >= 3:
+        if len(kept_circles) >= 6:
             break
     for _count, people, group in kept_circles:
         names = sorted(
@@ -1789,7 +1816,11 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
             seed_features=_seed(group, "detector:person_circle",
                                 *[f"person:{p}" for p in sorted(people)]),
             group_strengths=_group_strengths(group),
-            pattern_extra={"people": sorted(people)},
+            pattern_extra={
+                "people": sorted(people),
+                **({"merge_candidate": circle_pair_marks[people]}
+                   if people in circle_pair_marks else {}),
+            },
         ))
     return candidates
 
@@ -3678,16 +3709,12 @@ def _structure_identity_keys(structure: InferredStructure) -> set[str]:
             )
             signature = f"{anchor}|{dow_bucket}|{hour_bucket}"
         keys.add(f"routine:routine:{signature}")
-    if detector == "routine":
-        keys.add(f"routine:label:{_normalized_label(structure.label)}")
-        # Semantic phrase is the routine's stable name across time-
-        # bucket signature drift (c5 routine variants x4).
-        if pattern.get("semantic_phrase"):
-            keys.add(f"routine:phrase:{pattern['semantic_phrase']}")
-    if detector not in {"routine", "place"}:
-        # Label fallback catches anchor switches (domain <-> place)
-        # and legacy rows whose pattern lacks anchor fields.
-        keys.add(f"{detector}:label:{_normalized_label(structure.label)}")
+    # BO/BJ: no label/phrase identity keys. Same label is not same
+    # structure (two "Budget Review" projects, same full name two
+    # people, Sunday-09:00 vs Wednesday-19:00 "Choir practice"):
+    # label/phrase matches are candidate pairs for nightly LLM
+    # adjudication (merge_adjudication), never a reconcile merge.
+    # Identity keys above are exact anchors/identifiers only.
     return keys
 
 
@@ -3698,15 +3725,11 @@ def _candidate_identity_keys(candidate: Candidate) -> set[str]:
         for anchor in (extra.get("anchor_domain"), extra.get("place_key")):
             if anchor:
                 keys.add(f"org_role:org:{anchor}")
-    if candidate.detector == "routine" and extra.get("semantic_phrase"):
-        keys.add(f"routine:phrase:{extra['semantic_phrase']}")
     if candidate.detector == "person":
         for form in extra.get("person_forms") or []:
             keys.add(f"person:form:{_canonical_person(str(form))}")
-    if candidate.detector != "place":
-        keys.add(
-            f"{candidate.detector}:label:{_normalized_label(candidate.label)}"
-        )
+    # No routine-phrase or label keys (BO/BJ, see
+    # _structure_identity_keys): similarity generates pairs.
     return keys
 
 
@@ -3781,18 +3804,20 @@ async def _reconcile_duplicate_structures(
             merged += 1
     # Near-duplicates minted in different nightly runs share no exact
     # identity key: project anchor containment with a generic suffix
-    # ("Community Garden" / "... Association") and circle member
-    # permutations. Merge the weaker non-terminal row into the
-    # stronger; ratified/ended/rejected/dormant rows are the user's
-    # verdict or history and are never merged away.
+    # ("Community Garden" / "... Association"), circle member
+    # permutations, same-label rows, same-phrase routines at
+    # different times. BO/BJ: similarity never merges here either.
+    # The weaker row is marked a merge candidate (capped tentative
+    # by run_inference) and the nightly model adjudicates the pair;
+    # ratified/ended/rejected/dormant rows are never marked away.
     def _strength(s: InferredStructure) -> tuple:
         return (state_rank.get(s.state, 0), s.evidence_day_count)
 
-    def _near_duplicate(
+    def _near_duplicate_reason(
         a: InferredStructure, b: InferredStructure,
-    ) -> bool:
+    ) -> str | None:
         if a.detector != b.detector:
-            return False
+            return None
         pa, pb = a.pattern or {}, b.pattern or {}
         if a.detector == "project":
             words_a = set(str(
@@ -3801,43 +3826,52 @@ async def _reconcile_duplicate_structures(
             words_b = set(str(
                 pb.get("anchor_phrase") or pb.get("anchor_token")
                 or "").split())
-            return _project_containment_dup(words_a, words_b)
+            if _project_containment_dup(words_a, words_b):
+                return "project_containment"
         if a.detector == "person_circle":
             members_a = {str(p) for p in pa.get("people") or []}
             members_b = {str(p) for p in pb.get("people") or []}
-            return bool(members_a and members_b) and (
+            if members_a and members_b and (
                 len(members_a & members_b) / len(members_a | members_b)
                 >= 0.5
-            )
-        return False
+            ):
+                return "circle_member_jaccard"
+        if a.detector == "routine" and pa.get("semantic_phrase") and (
+            pa.get("semantic_phrase") == pb.get("semantic_phrase")
+        ):
+            return "same_routine_phrase"
+        if _normalized_label(a.label) == _normalized_label(b.label):
+            return "same_label"
+        return None
 
     live = [
         s for s in structures
         if s.state in {"candidate", "proposed", "withdrawn"}
     ]
+    marked = 0
     for i, a in enumerate(live):
-        if a.state == "merged":
-            continue
         for b in live[i + 1:]:
-            if b.state == "merged" or not _near_duplicate(a, b):
+            reason = _near_duplicate_reason(a, b)
+            if reason is None:
                 continue
             keeper, weaker = (
                 (a, b) if _strength(a) >= _strength(b) else (b, a))
-            weaker.state = "merged"
-            weaker.superseded_by = keeper.id
+            if (weaker.pattern or {}).get("merge_candidate"):
+                continue
             weaker.pattern = {
                 **(weaker.pattern or {}),
-                "merged_into": str(keeper.id),
-                "duplicate_merged": True,
+                "merge_candidate": {
+                    "with_structure_id": str(keeper.id),
+                    "with_label": keeper.label,
+                    "with_detector": keeper.detector,
+                    "reason": reason,
+                },
             }
             weaker.updated_at = _now()
             session.add(weaker)
-            await _invalidate_unratified_claim(session, weaker)
-            for key in keys_by_id.get(weaker.id, set()):
-                index[key] = keeper
-            merged += 1
-            if weaker is a:
-                break
+            marked += 1
+    if marked:
+        await session.flush()
     if merged:
         await session.flush()
     return index, merged
@@ -4115,6 +4149,22 @@ async def run_inference(
         ):
             existence = LABEL_QUALITY_CEILING
             components["label_quality_ceiling"] = LABEL_QUALITY_CEILING
+        # BO merge-candidate ceiling: a similarity-flagged weaker
+        # twin stays tentative (never proposed/asked as its own
+        # structure) until nightly adjudication says different (or
+        # the user merges/keeps both). An adjudicated-different
+        # verdict on record lifts the ceiling permanently.
+        prior_adjudication = (
+            (structure.pattern or {}).get("merge_adjudication")
+            if structure is not None else None)
+        if prior_adjudication:
+            pattern["merge_adjudication"] = prior_adjudication
+        if candidate.pattern_extra.get("merge_candidate") and not (
+            prior_adjudication
+            and prior_adjudication.get("verdict") in {"different", "conflict"}
+        ) and existence > LABEL_QUALITY_CEILING:
+            existence = LABEL_QUALITY_CEILING
+            components["merge_candidate_ceiling"] = LABEL_QUALITY_CEILING
         components["band"] = confidence_band(existence)
         pattern["propose_threshold"] = propose_threshold_for(candidate.kind)
         if structure is None:
@@ -4298,9 +4348,20 @@ async def run_inference(
                     _is_org_echo(anchor_words, org_tokens)
                     for org_tokens in org_label_token_sets
                 ):
-                    structure.state = "withdrawn"
+                    # BO: org-echo is similarity, not identity. Mark
+                    # a merge candidate and cap tentative; nightly
+                    # adjudication decides, never a silent withdraw.
+                    structure.state = "candidate"
+                    structure.existence_confidence = min(
+                        structure.existence_confidence,
+                        LABEL_QUALITY_CEILING)
                     structure.pattern = {
-                        **pattern, "superseded_by_org": True}
+                        **pattern,
+                        "merge_candidate": {
+                            "reason": "org_name_echo",
+                            "with_detector": "org_role",
+                        },
+                    }
                     structure.updated_at = _now()
                     session.add(structure)
                     continue
@@ -4552,7 +4613,17 @@ async def _assign_memberships(
                     and structure.state == "ended":
                 p = 0.0
             scored[(structure.id, unit.target_id)] = (p, components, unit)
-            if structure.kind in COMPETING_KINDS and p >= 0.35:
+            # BO: a merge-candidate weaker twin does not compete with
+            # its keeper in the margin rule — it is the same evidence
+            # pending adjudication, and capping both at ambiguous
+            # would zero the keeper's certain time. It re-enters
+            # competition only if adjudicated different.
+            if structure.kind in COMPETING_KINDS and p >= 0.35 and not (
+                (structure.pattern or {}).get("merge_candidate")
+                and not ((structure.pattern or {})
+                         .get("merge_adjudication") or {})
+                .get("verdict") == "different"
+            ):
                 per_unit[unit.target_id].append((p, structure))
     for target_id, entries in per_unit.items():
         if len(entries) < 2:
