@@ -20,6 +20,7 @@ from app.models.auth import User
 from app.services.anylife_surface import (
     accept_shape_proposal,
     anylife_surface,
+    dismiss_shape_proposal,
     scan_shape_proposals,
 )
 
@@ -59,7 +60,12 @@ async def scan_proposals(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Propose shapes from capture text. Creates nothing."""
+    """Propose shapes from capture text. Creates nothing.
+
+    Capture processing already surfaces these as Inbox cards
+    (megaloop AA); scan remains the on-demand view and hides
+    accepted/dismissed proposals.
+    """
     response.headers.update(NO_STORE)
     proposals = await scan_shape_proposals(
         session, user.id, body.capture_id if body else None)
@@ -91,4 +97,32 @@ async def accept_proposal(
         "status": commitment.status,
         "shape": (commitment.data or {}).get("shape"),
         "created": created,
+    }
+
+
+@router.post("/anylife/shape-proposals/dismiss")
+@limiter.limit("30/minute")
+async def dismiss_proposal(
+    request: Request,
+    response: Response,
+    body: AcceptRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Dismiss one proposal; the tombstone stops it reappearing."""
+    response.headers.update(NO_STORE)
+    try:
+        item = await dismiss_shape_proposal(
+            session, user.id, capture_id=body.capture_id,
+            proposal_key_value=body.proposal_key)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Capture not found") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    await session.commit()
+    return {
+        "review_item_id": str(item.id),
+        "status": item.status,
+        "proposal_key": body.proposal_key,
+        "tombstone": True,
     }

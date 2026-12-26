@@ -739,6 +739,7 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
     "commitment_revision": "commitment",
     "commitment_update": "commitment",
     "commitment_acceptance": "commitment",
+    "shape_proposal": "commitment",
     "entity_merge": "merge_split",
     "entity_resolution": "merge_split",
 }

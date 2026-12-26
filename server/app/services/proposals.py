@@ -38,6 +38,7 @@ RATIFIABLE_KINDS: tuple[str, ...] = (
     "commitment_acceptance",
     "commitment_update",
     "progress_inference",
+    "shape_proposal",
 )
 ANSWERS: tuple[str, ...] = (
     "yes", "no", "correct", "later", "never", "skip", "should_have_stayed_silent",
@@ -58,6 +59,7 @@ _KIND_VIEW = {
     "commitment_acceptance": "obligation",
     "commitment_update": "obligation",
     "progress_inference": "inference",
+    "shape_proposal": "obligation",
 }
 WAKE_WINDOW = timedelta(hours=3)
 MAX_QUESTIONS_PER_DAY = 1  # AMENDMENTS-1 §1.3, supersedes three/day
@@ -184,7 +186,7 @@ def _ask_class_for(item: ReviewItem) -> str:
     if item.kind in {
         "source_obligation", "commitment_acceptance", "commitment_update",
         "claim_conflict", "claim_confirmation", "commitment_revision",
-        "note_actions",
+        "note_actions", "shape_proposal",
     }:
         return "commitment"
     if item.kind in {"entity_merge", "entity_resolution"}:
@@ -234,7 +236,8 @@ async def _candidates(
         # model's job. Obligations are exempt — acceptance gates commitment
         # creation at any confidence, so the question is the product.
         if (
-            item.kind not in {"source_obligation", "commitment_acceptance"}
+            item.kind not in {"source_obligation", "commitment_acceptance",
+                              "shape_proposal"}
             and item.confidence is not None
             and item.confidence < 0.6
         ):

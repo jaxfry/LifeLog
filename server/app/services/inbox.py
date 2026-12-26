@@ -1612,6 +1612,35 @@ async def decide_review_item(
         await session.flush()
         await surface_proposals(session, item.user_id)
         await surface_dormant_asks(session, item.user_id)
+    elif item.kind == "shape_proposal":
+        # Extracted commitment shape (megaloop AA): accept ratifies via
+        # the same re-extraction path as the any-life scan UI (client
+        # payload shape is never trusted); dismiss/reject leaves this
+        # item as the tombstone so reprocessing never resurrects it.
+        from app.services.anylife_surface import accept_shape_proposal
+
+        payload = item.payload or {}
+        if decision == "accept":
+            if value:
+                raise ValueError(
+                    "Corrections do not apply to a shape proposal; "
+                    "accept it as extracted or dismiss it")
+            commitment, _created = await accept_shape_proposal(
+                session, item.user_id,
+                capture_id=uuid.UUID(str(payload["capture_id"])),
+                proposal_key_value=str(payload["proposal_key"]),
+                commit=False,
+            )
+            item.payload = {**payload,
+                            "commitment_id": str(commitment.id)}
+            item.status = "accepted"
+        elif decision == "reject":
+            item.status = "rejected"
+        elif decision == "dismiss":
+            item.status = "dismissed"
+        else:
+            raise ValueError(
+                "Shape proposals must be accepted, rejected, or dismissed")
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")

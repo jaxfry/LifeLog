@@ -213,6 +213,11 @@ async def start_oauth(
         "client_mode": client.mode,
         "scopes": list(granted_scopes),
         "expires_at": expires_at.isoformat(),
+        # Register this path (on your LifeLog origin) as the provider
+        # redirect URI to use the browser GET callback; the POST
+        # callback remains for clients that capture code+state.
+        "browser_callback_path": (
+            f"/api/v1/sources/{connection.id}/oauth/callback"),
     }
 
 
@@ -267,6 +272,45 @@ async def complete_oauth(
     await session.flush()
     return await oauth_status(session, connection)
 
+
+
+async def fail_oauth(
+    session: AsyncSession,
+    connection: SourceConnection,
+    *,
+    state: str,
+    provider_error: str,
+) -> dict[str, Any]:
+    """Record a provider-side denial from the browser redirect.
+
+    The pending flow is consumed only when ``state`` verifies, so a
+    guessed connection id cannot cancel someone else's in-flight flow.
+    The denial becomes a visible reconnect state, never silent limbo.
+    Caller commits.
+    """
+    secrets = await get_source_secrets(session, connection.id)
+    raw_pending = secrets.get(PENDING_SECRET_KEY)
+    if not raw_pending:
+        raise ConnectorAuthError(
+            "no pending OAuth flow for this connection; start again")
+    try:
+        pending = json.loads(raw_pending)
+    except ValueError as exc:
+        raise ConnectorAuthError(
+            "pending OAuth flow is corrupt; start again") from exc
+    if pending.get("user_id") != str(connection.user_id) or not state or \
+            not state_matches(state, str(pending.get("state_hash") or "")):
+        raise ConnectorAuthError("OAuth state mismatch; start again")
+    await _delete_secret_keys(session, connection.id, (PENDING_SECRET_KEY,))
+    safe_error = " ".join(str(provider_error or "access_denied").split())[:80]
+    connection.status = "error"
+    connection.last_sync_error = (
+        f"OAuth connection was not completed ({safe_error}); "
+        "start again when ready")
+    connection.updated_at = _naive(_now())
+    session.add(connection)
+    await session.flush()
+    return await oauth_status(session, connection)
 
 async def refresh_oauth(
     session: AsyncSession,
