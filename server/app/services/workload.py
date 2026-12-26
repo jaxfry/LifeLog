@@ -98,7 +98,8 @@ async def calendar_events_for_day(
     statement = select(Event).where(
         Event.owner_user_id == owner_user_id,
         Event.is_superseded == False,
-        Event.event_type.in_(["calendar", "calendar_event"]),
+        Event.event_type.in_(["calendar", "calendar_event",
+                              "time.event.observed.v1"]),
         Event.start_time < query_end,
         or_(
             and_(Event.end_time.is_not(None), Event.end_time > query_start),
@@ -133,8 +134,10 @@ async def calendar_events_for_day(
         if (
             data.get("cancelled")
             or data.get("canceled")
+            or data.get("deleted")
             or str(data.get("status") or "").casefold() in {"canceled", "cancelled"}
         ):
+            # Cancellation tombstones (connector sync) never brief as plans.
             continue
         is_all_day = bool(data.get("all_day") or data.get("allDay"))
         if is_all_day and ev.start_time.time() == time.min and (ev.end_time is None or ev.end_time.time() == time.min):
@@ -153,7 +156,11 @@ async def calendar_events_for_day(
                 continue
         if ev.id not in visible_events:
             continue
-        title = str(data.get("title") or data.get("summary") or "Calendar event").strip() or "Calendar event"
+        # Free/busy-only connector events carry no title by design; "Busy"
+        # is the honest label, never an invented summary.
+        title = ("Busy" if data.get("free_busy_only") else
+                 str(data.get("title") or data.get("summary") or "Calendar event").strip()
+                 or "Calendar event")
         raw_location = data.get("location")
         location = str(raw_location).strip() if raw_location else None
         events.append(

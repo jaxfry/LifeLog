@@ -45,7 +45,7 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
             "media.playlist.observed.v1",
             "media.top_snapshot.observed.v1",
         ],
-        "real_poller": False,  # OAuth broker exists; real Spotify poller does not yet
+        "real_poller": True,  # broker token -> oauth_pollers.spotify_poll (mock-verified)
     },
     "teams": {
         "extension_id": "com.lifelog.teams",
@@ -98,14 +98,12 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
     "gmail": {
         "extension_id": "com.lifelog.gmail",
         "event_types": ["comms.email.observed.v1", "comms.email_thread.observed.v1"],
-        # OAuth broker skeleton exists (lifelog_sdk.oauth); no real Gmail
-        # poller yet, so the fake must never pass for a live mailbox.
-        "real_poller": False,
+        "real_poller": True,  # broker token -> oauth_pollers.gmail_poll (mock-verified)
     },
     "calendar": {
         "extension_id": "com.lifelog.calendar",
         "event_types": ["time.event.observed.v1"],
-        "real_poller": False,  # EventKit/Google poller not in this lane (§4.11)
+        "real_poller": True,  # broker token -> oauth_pollers.calendar_poll (mock-verified)
     },
 }
 

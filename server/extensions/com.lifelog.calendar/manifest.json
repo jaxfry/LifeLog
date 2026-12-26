@@ -17,9 +17,12 @@
       "https://www.googleapis.com/auth/calendar.readonly"
     ]
   },
-  "permissions": [],
+  "permissions": [
+    "network"
+  ],
   "provenance_required": true,
-  "real_poller": false,
-  "sim": true,
-  "version": "0.1.0"
+  "real_poller": true,
+  "sim": false,
+  "version": "0.2.0",
+  "poll_cadence_hint": "*/15 * * * *"
 }

@@ -30,6 +30,7 @@ from lifelog_sdk.oauth import (
     provider_for_extension,
     resolve_client,
 )
+from lifelog_sdk.oauth_pollers import calendar_poll, gmail_poll, spotify_poll
 from lifelog_sdk.provenance import (
     Provenance,
     ProvenanceError,
@@ -78,11 +79,14 @@ __all__ = [
     "SubmissionObservation",
     "TokenSet",
     "authority_for",
+    "calendar_poll",
+    "gmail_poll",
     "normalize_connector",
     "preaggregate",
     "provider_for_extension",
     "resolve_client",
     "sessionize",
+    "spotify_poll",
     "stable_revision",
     "validate_connector_event",
     "validate_provenance",

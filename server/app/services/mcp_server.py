@@ -573,6 +573,9 @@ async def compile_context_brief(
             "structure_count": 0,
             "recent_captures": [],
             "activity_recent": None,
+            "connector_activity": None,
+            "connector_headlines": [],
+            "connector_digests": [],
             "pending_inbox_count": 0,
             "unaccepted_due": [],
             "unaccepted_due_count": 0,
@@ -1073,6 +1076,53 @@ async def compile_context_brief(
                 "top_apps": top_apps,
             }
 
+    # 6b. Connector activity, flood-selected (megaloop W): the brief
+    # must not read a newsletter/Discord/Spotify flood raw. Reuses
+    # select_reader_events via connector_activity -- digests are counts
+    # only (no bodies/subjects), passthrough signal (self, direct mail,
+    # tombstones) headlines with event ids. Explicit search/recall
+    # stays raw; this is ambient selection only.
+    connector_summary: dict[str, Any] | None = None
+    connector_headlines: list[dict[str, Any]] = []
+    connector_digests: list[dict[str, Any]] = []
+    if mode != "compact":
+        from app.models.ingest import Event as _Event
+        from app.services.flood_reader import connector_activity, event_headline
+        from lifelog_sdk.connectors import CONNECTOR_EVENT_TYPES
+
+        connector_cap = 2000
+        connector_rows = list((await session.execute(
+            select(_Event).where(
+                _Event.owner_user_id == owner,
+                _Event.is_superseded == False,
+                _Event.event_type.in_(sorted(CONNECTOR_EVENT_TYPES)),
+                _Event.start_time >= now - timedelta(hours=24),
+                _Event.start_time <= now,
+            ).order_by(col(_Event.start_time).desc()).limit(connector_cap)
+        )).scalars())
+        if connector_rows:
+            visible_connector = await visible_targets(
+                session, user_id=owner,
+                targets=[("event", row.id) for row in connector_rows],
+                area_ids=areas, include_selected_areas=whole_life,
+            )
+            scoped_rows = [
+                row for row in connector_rows
+                if ("event", row.id) in visible_connector
+                and not matches_suppression(event_headline(row), patterns)
+            ]
+            activity = connector_activity(scoped_rows)
+            if activity is not None:
+                connector_headlines = activity.pop("headlines")
+                connector_digests = [
+                    digest for digest in activity.pop("digests")
+                    if not matches_suppression(
+                        str(digest.get("container") or ""), patterns)
+                ]
+                activity["window_hours"] = 24
+                activity["truncated"] = len(connector_rows) >= connector_cap
+                connector_summary = activity
+
     # 7. Pending Inbox + unreadable-capture counts, exact and scoped.
     # An item's anchor (its capture, else its source record) decides scope
     # under the same visibility rules as commitments — a School grant
@@ -1519,6 +1569,9 @@ async def compile_context_brief(
         "structure_count": len(structure_items),
         "recent_captures": recent_captures,
         "activity_recent": activity_recent,
+        "connector_activity": connector_summary,
+        "connector_headlines": connector_headlines,
+        "connector_digests": connector_digests,
         "pending_inbox_count": pending_inbox_count,
         "abstention_count": abstention_count,
         "unaccepted_due": unaccepted_shown,

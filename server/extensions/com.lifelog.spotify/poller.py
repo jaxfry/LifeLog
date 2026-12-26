@@ -1,20 +1,22 @@
-"""Fake-only for now: refuses to emit synthetic data unless config.sim_mode=true is explicit.
+"""Real Spotify poller over the OAuth broker token (read-only).
 
-The OAuth broker (app.services.oauth_broker) can obtain/store a read-only
-Spotify token via BYO client id, but no real Spotify poller exists yet.
+``config.sim_mode=true`` selects the sim fake explicitly; otherwise the
+broker-stored ``secrets.access_token`` (refreshed by the runtime before
+polling) drives ``lifelog_sdk.oauth_pollers.spotify_poll`` -- 50-play
+recently-played window with after-cursor, playlist snapshot revisions.
+Poll at least every ~20 minutes or plays can age out of the window
+(the poller flags possible loss in its checkpoint). No token is a
+visible reconnect error, never synthetic plays.
 """
 
 from typing import Any
 
-from lifelog_sdk.connectors import ConnectorConfigError
 from lifelog_sdk.fakes import fake_poll
+from lifelog_sdk.oauth_pollers import spotify_poll
 
 
 async def poll(context: dict[str, Any]) -> dict[str, Any]:
     config = context.get("config") or {}
-    if not config.get("sim_mode"):
-        raise ConnectorConfigError(
-            "spotify has no real poller yet (see connectors-design); "
-            "set config.sim_mode=true to run the sim fake explicitly"
-        )
-    return fake_poll("spotify", context)
+    if config.get("sim_mode"):
+        return fake_poll("spotify", context)
+    return spotify_poll(context)
