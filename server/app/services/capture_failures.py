@@ -23,7 +23,6 @@ weakened: items go only to the capture owner, non-processable captures
 and manually entered obligations inherit the capture's context and policy.
 """
 
-import re
 import shutil
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -38,6 +37,7 @@ from app.models.context import ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.services.failures import redact_sensitive
 from app.services.model_router import ModelConfigurationError, ModelRole, model_router
+from app.services.textnorm import canonical_key
 
 FAILURE_KIND = "capture_processing_failure"
 FAILURE_SOURCE_TYPE = "capture_failure"
@@ -650,7 +650,7 @@ async def processing_health(
 
 
 def _canonical_title(title: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", title.casefold()))
+    return canonical_key(title)
 
 
 async def find_duplicate_commitment(

@@ -9,6 +9,7 @@ from sqlmodel import select
 from app.models.assistant_context import UserContext
 from app.services.experience import selected_original
 from app.services.retrieval import retrieve
+from app.services.textnorm import tokens as text_tokens
 
 # Only a ranking aid. Normal multilingual search remains available to the agent.
 _COMMON = set("""
@@ -19,8 +20,8 @@ into out our they their get still need needs back help find any all again last m
 
 
 def _words(text: str) -> list[str]:
-    return list(dict.fromkeys(word.casefold() for word in re.findall(r"[^\W_]{3,}", text)
-                              if word.casefold() not in _COMMON))
+    return list(dict.fromkeys(word for word in text_tokens(text)
+                              if len(word) >= 3 and word not in _COMMON))
 
 
 async def starting_evidence(

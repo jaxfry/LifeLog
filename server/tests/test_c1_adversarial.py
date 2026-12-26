@@ -291,11 +291,12 @@ async def test_duplicate_accept_merge_into_auto_activated_ensures_reminder(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_bulk_poison_far_future_instruction_and_redate_skipped(
+async def test_bulk_poison_instruction_and_redate_skipped_far_future_flagged(
     session: AsyncSession, async_client: AsyncClient, mock_user: User,
 ) -> None:
-    """A10: far-year typo, instruction-shaped title, and confident
-    moved-deadline redate are skipped with reasons in bulk."""
+    """A10 + audit D7: instruction-shaped title and confident
+    moved-deadline redate are skipped with reasons in bulk; a far-future
+    date is flag-only and bulk-accepts (visa/lease-shaped lives)."""
     from tests.test_inbox_trust import seed_obligation
 
     session.add(mock_user)
@@ -324,9 +325,10 @@ async def test_bulk_poison_far_future_instruction_and_redate_skipped(
     bulk = await async_client.post("/api/v1/inbox/bulk-accept", json={})
     assert bulk.status_code == 200, bulk.text
     body = bulk.json()
-    assert [row["item_id"] for row in body["accepted"]] == [str(good.id)], body
+    assert {row["item_id"] for row in body["accepted"]} == {
+        str(good.id), str(far.id)}, body
     skipped = {row["item_id"]: row["reasons"] for row in body["skipped"]}
-    assert "far_future_date" in skipped[str(far.id)], skipped
+    assert str(far.id) not in skipped, skipped
     assert "instruction_shaped_title" in skipped[str(instruction.id)], skipped
     assert "moved_deadline_redate" in skipped[str(redate.id)], skipped
     await session.refresh(existing)

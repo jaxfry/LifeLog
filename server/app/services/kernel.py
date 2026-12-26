@@ -1,4 +1,3 @@
-import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -13,6 +12,7 @@ from app.models.ingest import Event
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Relation
 from app.models.retrieval import SearchDocument
 from app.services.context import copy_context, copy_policies
+from app.services.textnorm import canonical_key, legacy_ascii_key
 
 logger = get_logger(__name__)
 
@@ -210,12 +210,23 @@ async def get_current_entity_by_name(
             return None
         return await resolve_current_entity(session, identity_match.id)
 
+    # Rows written before the Unicode tokenizer carry fragmented ASCII
+    # keys ('février' -> 'f vrier'); match those too so an accented name
+    # does not fork into a second entity. An empty legacy key (pure
+    # non-ASCII name) is never a lookup key — it matched everything.
+    key = _normalized_key(name)
+    keys = [key] if key else []
+    legacy = legacy_ascii_key(name)
+    if legacy and legacy != key:
+        keys.append(legacy)
+    if not keys:
+        return None
     exact = (
         await session.execute(
             select(Entity)
             .where(Entity.entity_type == entity_type)
             .where(Entity.owner_user_id == owner_user_id)
-            .where(Entity.canonical_key == _normalized_key(name))
+            .where(Entity.canonical_key.in_(keys))
             .where(Entity.is_superseded == False)
             .limit(1)
         )
@@ -223,7 +234,6 @@ async def get_current_entity_by_name(
     if exact is not None:
         return exact
 
-    key = _normalized_key(name)
     alias_match = (
         await session.execute(
             select(Entity)
@@ -231,7 +241,7 @@ async def get_current_entity_by_name(
             .where(Entity.entity_type == entity_type)
             .where(Entity.owner_user_id == owner_user_id)
             .where(Entity.is_superseded == False)
-            .where(EntityAlias.canonical_key == key)
+            .where(EntityAlias.canonical_key.in_(keys))
             .limit(1)
         )
     ).scalars().first()
@@ -240,7 +250,7 @@ async def get_current_entity_by_name(
 
 def _normalized_key(value: str) -> str:
     """Separator-insensitive lowercase token key, e.g. 'VS-Code' == 'vs code'."""
-    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+    return canonical_key(value)
 
 
 async def add_entity_alias(

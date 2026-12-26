@@ -292,10 +292,10 @@ async def test_semester_far_date_with_siblings_flag_not_block(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_lone_far_date_and_beyond_semester_still_blocked(
+async def test_lone_far_date_and_beyond_semester_flagged_not_blocked(
     session: AsyncSession, mock_user: User,
 ) -> None:
-    # Lone 150d photo date: no sequence context, still blocked.
+    # Lone 150d photo date: flagged, not blocked (audit D7).
     capture = await _capture(session, mock_user)
     quote = f"Final project due {_phrase(150)}"
     claim = await _claim(session, mock_user, capture, quote=quote,
@@ -303,9 +303,10 @@ async def test_lone_far_date_and_beyond_semester_still_blocked(
     item = await _surface(session, mock_user, capture, claim)
     assert item is not None
     preview = await _preview(session, item)
-    assert preview["confident"] is False
-    assert "far_future" in preview["blockers"]
-    # 250d even with a nearer sibling: beyond a semester, still blocked.
+    assert "far_future" in preview["flags"]
+    assert "far_future" not in preview["blockers"]
+    assert preview["confident"] is True, preview
+    # 250d even with a nearer sibling: flagged, not blocked.
     capture = await _capture(session, mock_user)
     near_quote = f"Midterm {_phrase(42)}"
     near = await _claim(session, mock_user, capture, quote=near_quote,
@@ -317,8 +318,9 @@ async def test_lone_far_date_and_beyond_semester_still_blocked(
     item = await _surface(session, mock_user, capture, far)
     assert item is not None
     preview = await _preview(session, item)
-    assert preview["confident"] is False
-    assert "far_future" in preview["blockers"]
+    assert "far_future" in preview["flags"]
+    assert "far_future" not in preview["blockers"]
+    assert preview["confident"] is True, preview
 
 
 # --- confidence gate ------------------------------------------------------------

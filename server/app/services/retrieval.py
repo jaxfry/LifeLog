@@ -774,7 +774,11 @@ async def _lexical_documents(
         logical_until=logical_until,
     )
     if session.bind is not None and session.bind.dialect.name == "postgresql":
-        vector = func.to_tsvector("english", SearchDocument.content)
+        # 'simple', not 'english' (audit B2): English stemming/stopwords
+        # mangled French-immersion and other non-English content. The
+        # semantic path covers stemming loss; exact tokens survive in
+        # every language.
+        vector = func.to_tsvector("simple", SearchDocument.content)
         # For similarity proposals a changed word should not eliminate a
         # candidate before scoring. SQLite already uses any-term retrieval.
         # Leave ordinary searches and the semantic query unchanged.
@@ -782,7 +786,7 @@ async def _lexical_documents(
             tokens = re.findall(r"\w{3,}", query)[:12]
             if len(tokens) > 1:
                 query = " OR ".join(tokens)
-        parsed_query = func.websearch_to_tsquery("english", query)
+        parsed_query = func.websearch_to_tsquery("simple", query)
         rank = func.ts_rank_cd(vector, parsed_query)
         ranked_statement = (
             statement.add_columns(rank.label("rank"))

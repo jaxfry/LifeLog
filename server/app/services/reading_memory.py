@@ -22,6 +22,8 @@ from app.models.intelligence import MemoryReading
 from app.services.context import copy_context, copy_policy
 from app.services.evidence_authority import claim_conclusion_confidence
 from app.services.ontology import ontology_registry
+from app.services.textnorm import canonical_key, slugify
+from app.services.textnorm import tokens as text_tokens
 
 READING_EXTRACTOR = "core.note_reader"
 READING_EXTRACTION_VERSION = 6
@@ -334,10 +336,11 @@ async def _claim_for_observation(
             owner_user_id=reading.owner_user_id,
             span_id=subject_span.id,
             surface_text=subject["name"],
-            normalized_text=" ".join(re.findall(r"\w+", subject["name"].casefold())),
+            normalized_text=canonical_key(subject["name"]),
             entity_type=entity_type,
             attributes={"context": subject.get("context"), "quote": subject["quote"],
                         "reading_id": str(reading.id), "ontology_type_known": known_type,
+                        "raw_entity_type": subject["type"],
                         "proposed_entity_type": subject["type"]},
             confidence=_interpretation_confidence(observation),
             extractor=READING_EXTRACTOR,
@@ -838,11 +841,11 @@ def _infer_gap_subjects(observations: list[dict[str, Any]]) -> None:
 
 
 def _tokens(value: str) -> set[str]:
-    return set(re.findall(r"\w+", value.casefold()))
+    return set(text_tokens(value))
 
 
 def _slug(value: str) -> str:
-    normalized = re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_")
+    normalized = slugify(value, separator="_")
     return normalized or "observation"
 
 

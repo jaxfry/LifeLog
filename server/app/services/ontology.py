@@ -22,6 +22,11 @@ class OntologyRegistry:
 
     def __init__(self) -> None:
         self.version = CORE_ONTOLOGY_VERSION
+        # Additive only: canonical types are a query vocabulary, never a
+        # ceiling on a life (audit E1). Unknown types coerce to
+        # "concept" for querying but the raw type is preserved by
+        # callers (see normalize_*_detailed) — pet/medication/vehicle/
+        # subscription/routine were the audit's missing-life examples.
         self.entity_types = {
             "activity",
             "application",
@@ -33,13 +38,17 @@ class OntologyRegistry:
             "domain",
             "event",
             "media",
+            "medication",
             "organization",
             "person",
+            "pet",
             "place",
             "household",
             "project",
             "routine",
+            "subscription",
             "topic",
+            "vehicle",
         }
         definitions = [
             PredicateDefinition("assigned_by"),
@@ -121,6 +130,21 @@ class OntologyRegistry:
             return canonical, True
         UNKNOWN_PREDICATE_COUNTS[normalized] += 1
         return "relates_to", False
+
+    def normalize_entity_type_detailed(self, value: str) -> dict:
+        """Canonical type for querying + the raw claim, preserved.
+
+        Silent coercion (unknown -> "concept") destroyed the model's
+        actual claim; callers store this dict so the raw type survives
+        alongside the canonical one and a future ontology version can
+        re-map without re-extraction.
+        """
+        canonical, known = self.normalize_entity_type(value)
+        return {"canonical": canonical, "raw": value, "known": known}
+
+    def normalize_predicate_detailed(self, value: str) -> dict:
+        canonical, known = self.normalize_predicate(value)
+        return {"canonical": canonical, "raw": value, "known": known}
 
     def validate_relation(
         self,
