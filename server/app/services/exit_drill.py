@@ -1,0 +1,158 @@
+"""Exit proof drill: export -> restore -> continue + forget + revoke.
+
+The anti-lock-in claim is only real if it is exercised end to end. This
+drill seeds a throwaway life (area, capture, commitment, scoped grant),
+exports it, restores it into a fresh account, proves the restored life
+*continues* (originals readable, commitments listed over MCP under a
+freshly issued grant, new capture accepted), then proves forget erases
+the restored commitment and revocation kills the original grant
+immediately. Any failed step raises AssertionError naming the step --
+a drill that cannot fail proves nothing.
+
+Run it standalone (ephemeral SQLite, no production data):
+    uv run python scripts/exit_drill.py
+or from tests via run_exit_drill(session).
+"""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
+
+from app.models.auth import User
+from app.models.captures import Capture
+from app.models.context import LifeArea
+from app.models.files import Commitment
+from app.services.account_export import build_account_export_zip
+from app.services.account_import import import_account_export
+from app.services.client_grants import authenticate_grant, issue_grant, revoke_grant
+from app.services.commitment_forget import forget_commitment
+from app.services.mcp_server import handle_mcp_rpc
+
+
+def _check(step: str, condition: bool, detail: str = "") -> None:
+    if not condition:
+        raise AssertionError(f"exit drill failed at {step}: {detail}")
+
+
+async def _mcp_call(session: AsyncSession, grant: Any, name: str,
+                    arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    body, code = await handle_mcp_rpc(session, grant, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+    _check("mcp_rpc", code == 200 and body is not None, f"code={code}")
+    result = (body or {}).get("result") or {}
+    return result.get("structuredContent") or {}, bool(result.get("isError"))
+
+
+async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
+    """Execute the full drill in ``session``; returns a step verdict."""
+    suffix = uuid.uuid4().hex[:8]
+    marker = f"exit-drill-{suffix}"
+    now = datetime.now(UTC).replace(tzinfo=None)
+    steps: dict[str, Any] = {}
+
+    # 1. Seed a small life + a scoped grant.
+    owner = User(username=f"drill-owner-{suffix}", hashed_password="x", is_active=True)
+    session.add(owner)
+    await session.flush()
+    area = LifeArea(user_id=owner.id, slug=f"drill-{suffix}", name="Drill Area")
+    session.add(area)
+    await session.flush()
+    capture = Capture(
+        user_id=owner.id, kind="note", status="ready", captured_at=now,
+        timezone="UTC", intent=marker,
+        text_content=f"{marker}: borrowed the blue recorder, return Friday.",
+    )
+    commitment = Commitment(
+        owner_user_id=owner.id, title=f"{marker} return recorder",
+        status="planned", due_at=now + timedelta(days=3), data={},
+    )
+    session.add_all([capture, commitment])
+    await session.commit()
+    grant, token = await issue_grant(
+        session, owner_user_id=owner.id, name="drill-client",
+        scope_all_areas=True, capabilities=["read", "propose"],
+        stream_types=["brief", "commitments", "evidence"],
+        purpose="exit-drill", mode="propose", expires_in_days=7,
+    )
+    steps["seed"] = {"owner": str(owner.id), "grant_id": str(grant.id)}
+
+    # Grant works before exit, purpose-bound.
+    data, is_error = await _mcp_call(
+        session, grant, "lifelog_commitments", {"purpose": "exit-drill"})
+    _check("pre_exit_mcp", not is_error and any(
+        marker in row["title"] for row in data.get("deadlines", [])), str(data)[:300])
+    steps["pre_exit_mcp"] = True
+
+    # 2. Export.
+    archive = await build_account_export_zip(session, owner)
+    _check("export", len(archive) > 0 and token.encode() not in archive,
+           "archive empty or leaked grant token")
+    steps["export_bytes"] = len(archive)
+
+    # 3. Restore into a fresh account. Grants must NOT come back.
+    restored = User(username=f"drill-restored-{suffix}", hashed_password="x",
+                    is_active=True)
+    session.add(restored)
+    await session.commit()
+    summary = await import_account_export(session, restored, archive)
+    await session.commit()
+    _check("restore", summary["captures"] >= 1 and summary["commitments"] >= 1,
+           str(summary))
+    _check("grants_not_restored", summary["grants_not_restored"] >= 1, str(summary))
+    steps["restore"] = {k: v for k, v in summary.items() if isinstance(v, int)}
+
+    # 4. Continue: originals + commitments present; life goes on under a
+    #    freshly issued grant (re-grant is the documented exit path).
+    restored_capture = await session.scalar(select(Capture).where(
+        Capture.user_id == restored.id, Capture.intent == marker))
+    _check("continue_capture", restored_capture is not None
+           and marker in (restored_capture.text_content or ""))
+    restored_commitment = await session.scalar(select(Commitment).where(
+        Commitment.owner_user_id == restored.id,
+        Commitment.title == f"{marker} return recorder"))
+    _check("continue_commitment", restored_commitment is not None)
+    new_grant, _ = await issue_grant(
+        session, owner_user_id=restored.id, name="drill-restored-client",
+        scope_all_areas=True, capabilities=["read", "capture"], mode="act",
+        expires_in_days=7,
+    )
+    data, is_error = await _mcp_call(session, new_grant, "lifelog_commitments", {})
+    _check("continue_mcp", not is_error and any(
+        marker in row["title"] for row in data.get("deadlines", [])), str(data)[:300])
+    data, is_error = await _mcp_call(
+        session, new_grant, "lifelog_remember",
+        {"text": f"{marker}: life continues after restore."})
+    _check("continue_capture_write", not is_error and bool(data.get("capture_id")),
+           str(data)[:300])
+    steps["continue"] = True
+
+    # 5. Forget the restored commitment; capture/sibling survive.
+    assert restored_commitment is not None
+    forgotten = await forget_commitment(session, restored.id, restored_commitment.id)
+    await session.commit()
+    _check("forget", bool(forgotten and forgotten.get("forgotten")), str(forgotten))
+    still_there = await session.scalar(select(Commitment).where(
+        Commitment.id == restored_commitment.id))
+    _check("forget_gone", still_there is None)
+    data, is_error = await _mcp_call(session, new_grant, "lifelog_commitments", {})
+    _check("forget_not_in_mcp", not is_error and not any(
+        marker in row["title"] for row in data.get("deadlines", [])), str(data)[:300])
+    steps["forget"] = True
+
+    # 6. Revoke the original grant: auth and in-flight MCP both die now.
+    await revoke_grant(session, owner.id, grant.id)
+    _check("revoke_auth", await authenticate_grant(session, token) is None)
+    body, _code = await handle_mcp_rpc(session, grant, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "lifelog_commitments",
+                   "arguments": {"purpose": "exit-drill"}},
+    })
+    _check("revoke_mcp", bool(body and body.get("error")), str(body)[:300])
+    steps["revoke"] = True
+
+    return {"ok": True, "marker": marker, "steps": steps}

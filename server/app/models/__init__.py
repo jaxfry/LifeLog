@@ -12,6 +12,7 @@ from app.models.claims import (
     MemoryClaim,
 )
 from app.models.client_grants import ClientAccessGrant
+from app.models.inference_rules import InferenceRule
 from app.models.config import Extension, Prompt, SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewDecision, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
@@ -88,6 +89,7 @@ __all__ = [
     "InferredStructure",
     "FactEvidence",
     "FileAttachment",
+    "InferenceRule",
     "LifeArea",
     "Measurement",
     "MemoryClaim",
