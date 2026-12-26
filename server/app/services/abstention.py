@@ -188,8 +188,11 @@ async def _model_second_pass(
 
     if not settings.ABSTENTION_SECOND_PASS_ENABLED:
         return None
-    if not model_router.deployments_for(ModelRole.EXTRACTION):
+    deployments = model_router.deployments_for(ModelRole.EXTRACTION)
+    if not deployments:
         return None
+    # Calibration: which model population produced this verdict.
+    model_name = deployments[0].model
     from app.services.ai import call_llm
 
     try:
@@ -211,16 +214,28 @@ async def _model_second_pass(
         verdict = json.loads(raw.strip().removeprefix("```json").removesuffix("```"))
     except Exception:
         log_gate_outcome("abstention_second_pass", "unavailable",
-                         item_kind=ABSTENTION_KIND, via="model")
+                         item_kind=ABSTENTION_KIND, via="model",
+                         model=model_name,
+                         prompt_version="abstention-second-pass-v1",
+                         subject_type="capture",
+                         subject_id=str(capture.id))
         return None
     if not isinstance(verdict, dict) or verdict.get("owed") is not True:
         log_gate_outcome("abstention_second_pass", "nothing_owed",
-                         item_kind=ABSTENTION_KIND, via="model")
+                         item_kind=ABSTENTION_KIND, via="model",
+                         model=model_name,
+                         prompt_version="abstention-second-pass-v1",
+                         subject_type="capture",
+                         subject_id=str(capture.id))
         return None
     quote = str(verdict.get("quote") or "")
     if not quote or canonical_key(quote) not in canonical_key(text):
         log_gate_outcome("abstention_second_pass", "ungrounded_quote",
-                         item_kind=ABSTENTION_KIND, via="model")
+                         item_kind=ABSTENTION_KIND, via="model",
+                         model=model_name,
+                         prompt_version="abstention-second-pass-v1",
+                         subject_type="capture",
+                         subject_id=str(capture.id))
         return None
     return {"owed": True, "quote": quote}
 
@@ -339,7 +354,8 @@ async def maybe_surface_abstention(
     item.updated_at = _now()
     stamp_gate_outcome(item, log_gate_outcome(
         "abstention_hint", "surfaced", item_kind=ABSTENTION_KIND,
-        via=hint_source))
+        via=hint_source, subject_type="capture",
+        subject_id=str(capture.id)))
     session.add(item)
     await session.flush()
     return item

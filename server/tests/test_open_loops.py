@@ -50,14 +50,17 @@ async def _loops(session, owner) -> list[OpenLoop]:
 
 @pytest.mark.asyncio
 @pytest.mark.unit
-async def test_waiting_on_them_aged_ask_auto_ratified(session):
+async def test_waiting_on_them_aged_ask_proposed_not_auto_ratified(session):
     user = await _user(session)
     mail = [msg("outbound", days_ago=4, subject="Contract",
                 text="Could you review the contract redlines?")]
     result = await svc.sync_open_loops(session, user.id, mail, now=NOW)
     assert len(result.created) == 1
     loop = result.created[0]
-    assert (loop.kind, loop.state, loop.origin) == ("waiting_on_them", "ratified", "deterministic")
+    # Ask-regex semantics (REAUDIT-c3 N4): proposed at band confidence,
+    # never auto-ratified.
+    assert (loop.kind, loop.state, loop.origin) == ("waiting_on_them", "proposed", "deterministic")
+    assert loop.confidence == svc.THREAD_LOOP_CONFIDENCE_ASK < svc.PUSH_MIN_CONFIDENCE
     assert "no reply in any stream" in loop.why_now
     assert loop.evidence[0]["quote"]
 
@@ -233,7 +236,7 @@ async def test_unrelated_message_does_not_close_loop(session):
                     text="lunch tomorrow sounds great")
     result = await svc.sync_open_loops(session, user.id, [email, unrelated], now=NOW)
     assert result.closed == []
-    assert (await _loops(session, user.id))[0].state == "ratified"
+    assert (await _loops(session, user.id))[0].state == "proposed"
 
 
 @pytest.mark.asyncio
@@ -294,7 +297,12 @@ async def test_surface_ladder_precision_bars_and_dedupe(session):
     user = await _user(session)
     mail = [msg("outbound", days_ago=7, text="Could you review the contract?")]
     loop = (await svc.sync_open_loops(session, user.id, mail, now=NOW)).created[0]
-    # Aged 7d >= 3x48h threshold, confidence .92: push-eligible with budget.
+    # Proposed (N4 demotion): brief only, however aged/budgeted.
+    assert svc.eligible_surface(loop, now=NOW, push_budget_remaining=1) == "brief"
+    assert svc.eligible_surface(loop, now=NOW, in_user_session=True) == "brief"
+    # User ratification supersedes band confidence: aged 7d >= 3x48h
+    # threshold is now push-eligible with budget.
+    loop = await svc.ratify(session, user.id, loop.id)
     assert svc.eligible_surface(loop, now=NOW, push_budget_remaining=1) == "push"
     assert svc.eligible_surface(loop, now=NOW, push_budget_remaining=0) == "brief"
     assert svc.eligible_surface(

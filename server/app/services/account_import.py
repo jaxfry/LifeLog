@@ -895,6 +895,7 @@ async def import_account_export(
             verdict=row.get("verdict"), verdict_at=_dt(row.get("verdict_at")),
             deliberation_ms=row.get("deliberation_ms"),
             surface_privacy_tier=int(row.get("surface_privacy_tier") or 1),
+            snapshot=row.get("snapshot") if isinstance(row.get("snapshot"), dict) else {},
         )
         if _dt(row.get("created_at")):
             entry.created_at = _dt(row["created_at"])  # type: ignore[assignment]

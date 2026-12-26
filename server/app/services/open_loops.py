@@ -2,10 +2,14 @@
 
 Design law (megaloop steal/google.md §2/§3/§7 + vision/PRINCIPLES.md):
 
-- Deterministic kinds (waiting_on_them, owe_reply, confirmed_watch) are
-  thread/state queries. They may auto-ratify above strict thresholds and
-  auto-close on deterministic closure evidence from *any* stream — the
-  cross-stream closure Gmail Nudges structurally cannot do.
+- Thread kinds (waiting_on_them, owe_reply) are thread-state queries
+  gated by an English ask regex — semantic, not deterministic — so they
+  land *proposed* (brief-visible, one-tap ratify), never auto-ratified
+  (REAUDIT-c3 N4; AMENDMENTS §3.4 auto-apply whitelist does not include
+  them). Only confirmed_watch (structured state for a commitment the
+  user already confirmed) auto-ratifies. Auto-close on deterministic
+  closure evidence from *any* stream remains — the cross-stream closure
+  Gmail Nudges structurally cannot do.
 - Extracted kinds (owe_deliverable, owed_to_me, inferred_gap) come from
   model/heuristic extraction over message text. Extraction output is a
   proposal, never a fact (commitment extraction tops out ~86% precision):
@@ -43,6 +47,7 @@ from sqlmodel import col, select
 
 from app.models.open_loops import OpenLoop
 from app.services.attention import AttentionLevel, get_attention_settings
+from app.services.textnorm import tokens as _unicode_tokens
 
 Kind = Literal[
     "waiting_on_them",
@@ -72,6 +77,13 @@ MAX_ACTIVE_WATCHES = 5
 PUSH_MIN_CONFIDENCE = 0.85
 PUSH_DEADLINE_LEAD = timedelta(hours=24)
 PROPOSAL_BRIEF_MIN_CONFIDENCE = 0.40
+# Uncalibrated proposal bands, not probabilities (N4/N5): an ask-regex
+# hit is worth a brief card, nothing more, until precision data exists.
+# Both sit above the brief floor and below the push bar by construction;
+# age no longer inflates confidence (+0.03 deleted).
+THREAD_LOOP_CONFIDENCE_ASK = 0.65
+THREAD_LOOP_CONFIDENCE_TWO_WAY = 0.55
+HEURISTIC_EXTRACTOR_CONFIDENCE_CAP = 0.60
 SECOND_SNOOZE_SUPPRESS_DAYS = 30
 
 _MACHINE_KEY = re.compile(
@@ -96,7 +108,6 @@ _STOPWORDS = frozenset(
         'which', 'while', 'been', 'being',
     ]
 )
-_TOKEN = re.compile(r"[a-z0-9][a-z0-9\-]{3,}")
 
 
 def _utcnow() -> datetime:
@@ -199,8 +210,12 @@ class SyncResult:
 def topic_tokens(*texts: str) -> list[str]:
     seen: list[str] = []
     for text in texts:
-        for token in _TOKEN.findall(text.casefold()):
-            if token not in _STOPWORDS and token not in seen:
+        # Unicode tokens (N1): a French/CJK topic survives whole instead
+        # of fragmenting to ASCII pieces. Min length 3 as before; a
+        # spaceless CJK phrase is one token, which still matches itself
+        # for closure overlap.
+        for token in _unicode_tokens(text):
+            if len(token) >= 3 and token not in _STOPWORDS and token not in seen:
                 seen.append(token)
     return seen[:16]
 
@@ -275,9 +290,9 @@ def _fmt_days(hours: float) -> str:
 def detect_thread_loops(messages: list[MessageEvent], *, now: datetime) -> list[LoopCandidate]:
     """waiting_on_them / owe_reply from last-message direction + age + ask.
 
-    No semantics beyond a deterministic ask pattern: that is what makes
-    these query-grade and safe to auto-ratify. Machine/list/cc-only/muted
-    mail is filtered before detection (cost and precision).
+    The ask pattern is an English semantic regex, so candidates are
+    proposals at band confidence — the user ratifies, or not.
+    Machine/list/cc-only/muted mail is filtered before detection.
     """
     now = _naive(now)
     threads: dict[tuple[str, str], list[MessageEvent]] = {}
@@ -324,9 +339,10 @@ def detect_thread_loops(messages: list[MessageEvent], *, now: datetime) -> list[
             why = f"{label} wrote {_fmt_days(age_hours)} ago; you haven't replied."
             title = f"Reply to {label}"
 
-        confidence = 0.92 if has_ask else 0.8
-        if age_hours >= 2 * threshold:
-            confidence = min(0.97, confidence + 0.03)
+        confidence = (
+            THREAD_LOOP_CONFIDENCE_ASK if has_ask
+            else THREAD_LOOP_CONFIDENCE_TWO_WAY
+        )
         candidates.append(
             LoopCandidate(
                 kind=kind,
@@ -342,10 +358,13 @@ def detect_thread_loops(messages: list[MessageEvent], *, now: datetime) -> list[
                 cadence_baseline_hours=cadence,
                 why_now=why,
                 data={"thread_key": thread, "stream": last.stream,
-                      "threshold_hours": threshold, "age_hours": round(age_hours, 1)},
-                # Deterministic + ask + aged past a cadence-relative bar:
-                # auto-ratified, visibly, one-tap droppable (P4.3 narrow rule).
-                initial_state="ratified",
+                      "threshold_hours": threshold,
+                      "age_hours": round(age_hours, 1),
+                      "has_ask": has_ask,
+                      "confidence_band": "uncalibrated_proposal"},
+                # Ask-regex semantics: proposed, brief-visible, one-tap
+                # ratify. Never auto-ratified, never push-eligible.
+                initial_state="proposed",
             )
         )
     return candidates
@@ -417,7 +436,9 @@ def extract_commitment_proposals(messages: list[MessageEvent]) -> list[Extractio
                     source=msg,
                     due_at=due,
                     extractor="heuristic-regex-v1",
-                    extraction_confidence=0.75 if due else 0.65,
+                    # Band, not a probability (N5): brief-visible,
+                    # nowhere near the push bar.
+                    extraction_confidence=0.55 if due else 0.50,
                 )
             )
     return proposals
@@ -471,11 +492,32 @@ async def _upsert(
             # resurrect a closed loop from the same evidence.
             result.suppressed_skipped += 1
             return None
-        # Refresh mutable facts; never downgrade ratified -> proposed and
-        # never move opened_at (age honesty).
+        # Refresh mutable facts; never move opened_at (age honesty).
+        # A user-ratified loop is never downgraded. A legacy
+        # auto-ratified thread/extraction loop (ratified by the old
+        # regex rule, no user verdict on record) demotes to proposed
+        # on refresh — the demotion must reach rows already minted,
+        # not just new candidates (N4).
+        if (
+            existing.state == "ratified"
+            and candidate.initial_state == "proposed"
+            and (existing.data or {}).get("ratified_by") != "user"
+        ):
+            existing.state = "proposed"
+            existing.data = {
+                **(existing.data or {}),
+                "demoted_from_auto_ratified": True,
+            }
         existing.evidence = candidate.evidence
         existing.topic_tokens = candidate.topic_tokens
-        existing.confidence = max(existing.confidence, candidate.confidence)
+        # Band confidence replaces, never maxes: max() would preserve
+        # the old invented 0.92 forever. User-ratified loops keep the
+        # higher of the two (their verdict is the evidence).
+        existing.confidence = (
+            max(existing.confidence, candidate.confidence)
+            if (existing.data or {}).get("ratified_by") == "user"
+            else candidate.confidence
+        )
         existing.why_now = candidate.why_now
         existing.cadence_baseline_hours = candidate.cadence_baseline_hours
         if candidate.due_at is not None:
@@ -505,6 +547,26 @@ async def _upsert(
     )
     session.add(loop)
     result.created.append(loop)
+    # Calibration gate record (REAUDIT-c3 §6): every loop creation with
+    # its band confidence and state, joinable by dedupe subject.
+    from app.services.gate_log import log_gate_outcome
+
+    log_gate_outcome(
+        "open_loop_create", candidate.initial_state,
+        score=candidate.confidence,
+        threshold=PROPOSAL_BRIEF_MIN_CONFIDENCE,
+        item_kind=candidate.kind, via=candidate.origin,
+        subject_type="open_loop_dedupe",
+        subject_id=candidate.dedupe_key,
+        snapshot={
+            "kind": candidate.kind, "origin": candidate.origin,
+            "confidence": candidate.confidence,
+            "initial_state": candidate.initial_state,
+            "confidence_band": (candidate.data or {}).get(
+                "confidence_band"),
+            "extractor": (candidate.data or {}).get("extractor"),
+        },
+    )
     return loop
 
 
@@ -630,8 +692,15 @@ async def sync_open_loops(
                 evidence=[{**_evidence(proposal.source), "quote": proposal.quote[:500]}],
                 topic_tokens=topic_tokens(proposal.title, proposal.quote),
                 # Extraction confidence can lower a claim, never raise it
-                # to ratified (P4.2): cap below the auto-apply band.
-                confidence=min(proposal.extraction_confidence, 0.86),
+                # to ratified (P4.2): cap below the auto-apply band. The
+                # heuristic regex extractor is capped harder (N5) — its
+                # confidence is invented until calibrated.
+                confidence=min(
+                    proposal.extraction_confidence,
+                    HEURISTIC_EXTRACTOR_CONFIDENCE_CAP
+                    if proposal.extractor.startswith("heuristic")
+                    else 0.86,
+                ),
                 opened_at=_naive(proposal.source.occurred_at),
                 due_at=_naive(proposal.due_at) if proposal.due_at else None,
                 why_now=(
@@ -736,6 +805,7 @@ async def ratify(session: AsyncSession, owner: uuid.UUID, loop_id: uuid.UUID) ->
         raise ValueError(f"cannot ratify a {loop.state} loop")
     loop.state = "ratified"
     loop.snoozed_until = None
+    loop.data = {**(loop.data or {}), "ratified_by": "user"}
     loop.updated_at = _utcnow()
     session.add(loop)
     await session.commit()
@@ -825,13 +895,14 @@ def eligible_surface(
     """Highest rung this loop may use right now, or None for silence.
 
     Precision bars per rung:
-    - brief (pull): proposed extracted loops allowed above 0.40 — the user
+    - brief (pull): proposed loops allowed above 0.40 — the user
       came to triage, errors are cheap, and ratification happens here.
     - cue: ratified only, and only when the counterparty is in context.
     - push: ratified, budget remains, not already brief/push-surfaced
       today, and a trigger (deadline within lead, watch state change, or
-      age >= 3x threshold). Deterministic/structured kinds need
-      confidence >= 0.85; extracted kinds push only inside deadline lead.
+      age >= 3x threshold). Structured kinds need confidence >= 0.85;
+      a user-ratified thread loop's verdict supersedes its band
+      confidence; extracted kinds push only inside deadline lead.
     - voice: ratified only, inside a user-started session. Never a
       voice push by default.
     """
@@ -858,6 +929,7 @@ def eligible_surface(
     )
     precision_ok = (
         loop.confidence >= PUSH_MIN_CONFIDENCE
+        or (loop.data or {}).get("ratified_by") == "user"
         if loop.kind in DETERMINISTIC_KINDS
         else deadline_lead
     )

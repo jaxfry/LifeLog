@@ -32,7 +32,7 @@ from app.services.capture_hooks import NoteContext
 from app.services.context import copy_context, copy_policy, link_target, scoped_targets_query
 from app.services.jobs import complete_job, skip_job, start_job
 from app.services.planning_inputs import PlanningInputs
-from app.services.school import create_academic_work, ensure_school_area, owned_course
+from app.services.school import create_academic_work, owned_course
 from app.services.textnorm import canonical_key
 
 
@@ -40,11 +40,22 @@ def _key(value: str) -> str:
     return canonical_key(value)
 
 
-async def school_active(session: AsyncSession, user_id: uuid.UUID) -> bool:
-    area = (await session.execute(select(LifeArea).where(
+async def _school_area(session: AsyncSession, user_id: uuid.UUID) -> LifeArea | None:
+    return (await session.execute(select(LifeArea).where(
         LifeArea.user_id == user_id, LifeArea.slug == "school",
     ))).scalars().first()
-    return area is None or area.is_active
+
+
+async def school_active(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    """School is opt-in by evidence, not default-on (REAUDIT-c3 A7/C1).
+
+    No school area => not active: a brand-new non-school life is not
+    school-active until the user creates a term/area (create_term
+    ensures the area) or ratifies a school link proposal. An existing
+    area the user deactivated stays off.
+    """
+    area = await _school_area(session, user_id)
+    return area is not None and area.is_active
 
 
 async def school_planning_inputs(
@@ -131,15 +142,32 @@ class SchoolCaptureObserver:
         session.add(meeting)
 
     async def note_context(self, session: AsyncSession, capture: Capture, text: str) -> NoteContext | None:
-        if not await school_active(session, capture.user_id):
-            return None
         course = await infer_capture_course(session, capture, text)
-        school_text = bool(re.search(
+        school_match = re.search(
             r"\b(school|homework|hw|worksheet|assignment|quiz|exam|study|scholarship)\b", text, re.I,
-        ))
-        if course is None and not school_text:
+        )
+        if course is None and not school_match:
             return None
-        area = await ensure_school_area(session, capture.user_id)
+        area = await _school_area(session, capture.user_id)
+        if area is None or not area.is_active:
+            # Keyword/course evidence alone never creates or reactivates
+            # the School area and never links the capture (A7): "medical
+            # exam" and a parent researching "scholarship" must not file
+            # into School. Record a ratifiable proposal on the capture
+            # instead; linking waits for the user to have a school area.
+            capture.classification = {
+                **(capture.classification or {}),
+                "school_link_proposal": {
+                    "status": "proposed",
+                    "source": "course_match" if course else "keyword",
+                    "matched_term": school_match.group(1).casefold() if school_match else None,
+                    "course_section_id": str(course.id) if course else None,
+                },
+            }
+            session.add(capture)
+            return None
+        # Area exists and is active: the user has ratified school as
+        # part of their life, so recognition may link into it.
         await link_target(session, area.id, "capture", capture.id, source="recognition_rule")
         term = await session.get(AcademicTerm, course.term_id) if course else None
         return NoteContext(

@@ -130,7 +130,7 @@ async def test_owned_artifact_dual_writes_grounded_claims(
             ExtractedCommitment(
                 title="Submit the lab report",
                 due_at=due_at,
-                confidence=0.97,
+                confidence=0.97, owner_obligation=True,
                 evidence_quote=f"Submit the lab report by {due_at}",
             )
         ],

@@ -34,8 +34,25 @@ def log_gate_outcome(
     flags: list[str] | tuple[str, ...] = (),
     item_kind: str | None = None,
     via: str | None = None,
+    model: str | None = None,
+    prompt_version: str | None = None,
+    reader_confidence_raw: float | None = None,
+    subject_type: str | None = None,
+    subject_id: str | None = None,
+    ask_entry_id: str | None = None,
+    snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Emit one structured calibration record; returns it for stamping."""
+    """Emit one structured calibration record; returns it for stamping.
+
+    Calibration joinability (REAUDIT-c3 §6 Step 0): ``model`` /
+    ``prompt_version`` / ``reader_confidence_raw`` name the population a
+    score came from (a 0.8 from one reader model is not a 0.8 from
+    another), and ``subject_type``/``subject_id``/``ask_entry_id`` join
+    this record to the ask-ledger row whose verdict labels it.
+    ``snapshot`` is the decision-time score/components dict, copied so
+    later mutation of the live structure cannot rewrite history.
+    Content-free: scores, kinds, versions, ids only.
+    """
     record: dict[str, Any] = {
         "gate": gate,
         "outcome": outcome,
@@ -45,6 +62,13 @@ def log_gate_outcome(
         "flags": list(flags),
         "item_kind": item_kind,
         "via": via,
+        "model": model,
+        "prompt_version": prompt_version,
+        "reader_confidence_raw": reader_confidence_raw,
+        "subject_type": subject_type,
+        "subject_id": subject_id,
+        "ask_entry_id": ask_entry_id,
+        "snapshot": json.loads(json.dumps(snapshot)) if snapshot else None,
         "at": _now_iso(),
     }
     logger.info("gate_outcome %s", json.dumps(record, sort_keys=True))

@@ -360,7 +360,7 @@ def _parse_timeline_output(content: str) -> dict[str, Any]:
         "health", "leisure", "travel", "mixed", "other",
     }
     school_markers = {"calculus", "physics", "essay", "assignment", "derivative", "study"}
-    leisure_markers = {"gaming", "music", "reddit", "hades", "voice chat", "friends"}
+    leisure_markers = {"gaming", "music", "reddit", "voice chat", "friends"}
     tag_text = " ".join(tags).casefold()
     if any(marker in tag_text for marker in school_markers) and any(
         marker in tag_text for marker in leisure_markers

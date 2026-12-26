@@ -49,7 +49,9 @@ from app.services.textnorm import tokens as text_tokens
 logger = get_logger(__name__)
 
 ARTIFACT_PROCESSING_VERSION = 1
-MEMORY_EXTRACTION_VERSION = 1
+# v2: commitments carry the model's owner_obligation classification
+# (antihardcode A6); heuristic-only durability is proposal-only.
+MEMORY_EXTRACTION_VERSION = 2
 
 
 class ExtractedEntity(BaseModel):
@@ -70,6 +72,15 @@ class ExtractedRelation(BaseModel):
 
 class ExtractedCommitment(BaseModel):
     title: str = Field(min_length=1, max_length=500)
+    # Model classification (A6): is this the document owner's own
+    # obligation, vs instructions/other people's work printed in the
+    # document? The model decides meaning in any language; code only
+    # gates on it. None = extractor did not classify (legacy/other
+    # extractors) -> heuristic fallback, proposal-only, never
+    # auto-accepted.
+    owner_obligation: bool | None = None
+    # Set by _sanitize_memory: "model" | "heuristic_fallback".
+    classification_source: str | None = None
     description: str | None = None
     due_at: str | None = None
     not_before: str | None = None
@@ -96,17 +107,18 @@ class ExtractedMemory(BaseModel):
         return self
 
 
-# Table and page furniture is not durable memory. These words only reject an
-# entity when *every* token is furniture, so "reaction rate lab" still survives
-# while "Reaction Rate" and "Table 1" do not.
+# Format furniture only (A6): generic document-layout words, no domain
+# vocabulary. The old list carried one user's chemistry worksheet
+# (reaction/rate/temperature/concentration/trial...) deciding what is a
+# durable entity; domain meaning is the model's + ratification's call.
+# These words only reject an entity when *every* token is furniture,
+# so "Table 1" dies as format while "Reaction Rate" survives to be
+# judged on confidence/grounding like anything else.
 _LAYOUT_TOKENS = {
     "a", "an", "and", "of", "the", "with", "for", "in", "on", "to", "at", "by",
     "table", "tables", "data", "note", "notes", "page", "pages", "pg", "p",
     "figure", "fig", "graph", "chart", "header", "title", "column", "columns",
     "row", "rows", "value", "values", "result", "results", "heading", "label",
-    "reaction", "rate", "rates", "time", "times", "temperature", "temp",
-    "concentration", "shape", "mass", "volume", "unit", "units", "trial",
-    "trials", "c", "mg", "ml", "kg", "cm", "mm", "g", "l", "s", "min",
 }
 
 
@@ -115,7 +127,11 @@ def _canonical_name(value: str) -> str:
 
 
 def _meaningful_entity(name: str) -> bool:
-    """Reject layout text, table cells, page numbers, and unit fragments."""
+    """Format checks only: layout text, table cells, page numbers,
+    unit fragments. No semantic/English-grammar judgement (the old
+    verb regex and a/an rule are deleted) — meaning is the model's
+    classification plus confidence/grounding/ratification downstream.
+    """
     normalized = " ".join(name.split()).strip(" .,:;-")
     lowered = normalized.casefold()
     if len(lowered) < 3 or len(lowered) > 200:
@@ -130,10 +146,6 @@ def _meaningful_entity(name: str) -> bool:
     if not tokens:
         return False
     if len(tokens) > 12:
-        return False
-    if re.match(r"^(?:a|an)\s+", lowered) and len(tokens) >= 3:
-        return False
-    if re.search(r"\b(?:is|are|was|were|be|been|has|have|had|contain|contains|show|shows)\b", lowered):
         return False
     if all(token in _LAYOUT_TOKENS or token.isdigit() for token in tokens):
         return False
@@ -160,17 +172,26 @@ _OBLIGATION_MARKERS = re.compile(
 def _durable_commitment(commitment: ExtractedCommitment) -> bool:
     """Only the user's own obligation survives; document steps are not tasks.
 
-    A photographed worksheet is full of imperatives ("label 3 tubes", "wash and
-    clean up"), but those are instructions printed in the document, not work
-    the owner committed to. A dated item or a first-person obligation is a
-    task; anything else stays ordinary extracted text.
+    The model classification decides (A6): owner_obligation=False drops
+    the item even when dated (a worksheet's printed due date for
+    someone else's section is not the owner's task), True keeps it in
+    any language. Only when the extractor did not classify does the
+    English pronoun/obligation regex run, as a recall fallback whose
+    survivors are proposal-only (classification_source marks them;
+    auto-accept requires "model").
     """
+    if commitment.owner_obligation is not None:
+        return commitment.owner_obligation
     if commitment.due_at or commitment.original_due_phrase:
         return True
     text = f"{commitment.title} {commitment.evidence_quote}"
     return bool(
         _PERSONAL_MARKERS.search(text) and _OBLIGATION_MARKERS.search(text)
     )
+
+
+def _classification_source(commitment: ExtractedCommitment) -> str:
+    return "model" if commitment.owner_obligation is not None else "heuristic_fallback"
 
 
 def _sanitize_memory(memory: ExtractedMemory) -> ExtractedMemory:
@@ -220,6 +241,9 @@ def _sanitize_memory(memory: ExtractedMemory) -> ExtractedMemory:
     for commitment in memory.commitments:
         if not _durable_commitment(commitment):
             continue
+        commitment = commitment.model_copy(update={
+            "classification_source": _classification_source(commitment),
+        })
         key = _canonical_name(commitment.title)
         current = best.get(key)
         if current is None:
@@ -1007,10 +1031,13 @@ async def extract_memory(
             "projects, organizations, documents, and durable concepts. Do NOT extract table cells, "
             "column headers, page numbers, section labels, layout descriptions, sentences, quantities, "
             "or markdown table rows as entities. Relations connect two extracted entities; never emit "
-            "one relation per table row or cell. Commitments are only work the document's owner "
-            "personally committed to, stated in the first person (for example 'I need to...', "
-            "'my paper is due...'). Never turn worksheet or lab instructions, numbered procedures, "
-            "questions, or generic imperatives into commitments. Every item must contain a short "
+            "one relation per table row or cell. For every commitment candidate set "
+            "owner_obligation: true only when the document's owner personally owes the work "
+            "(in any language, first person or clearly theirs), false for worksheet/lab "
+            "instructions, numbered procedures, questions, generic imperatives, or other "
+            "people's work printed in the document. Prefer emitting a candidate with "
+            "owner_obligation=false over silently dropping a borderline one. "
+            "Every item must contain a short "
             "verbatim evidence_quote copied from the text. Do not invent facts. Use lowercase "
             "snake_case types and predicates. Dates must be ISO 8601 when present. Prefer fewer, "
             "higher-value items over exhaustive transcription. Return complete, compact JSON "
@@ -1264,7 +1291,12 @@ async def _persist_and_promote_memory(
             continue
         claim = claim_bundle.commitment_claims.get(item_index) if claim_bundle else None
         if (
-            item.confidence >= threshold
+            # A6 ratification: heuristic-fallback durability (English
+            # regex, no model classification) stays a proposal for the
+            # user to ratify; only model-classified owner obligations
+            # may auto-accept.
+            item.classification_source == "model"
+            and item.confidence >= threshold
             and safe_dates[item_index]
             and (
                 claim_bundle is None

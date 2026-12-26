@@ -42,15 +42,6 @@ PROPOSAL_THRESHOLD = 0.70
 PAIRING_TTL = timedelta(minutes=5)
 MAX_PAIRING_ATTEMPTS = 5
 
-# Deterministic sensitive-category gate (spec 6.1). Models may tag; only
-# this code decides admission to the map/proposal payload.
-_SENSITIVE_TERMS = (
-    "health", "diagnosis", "diagnosed", "medication", "pregnancy",
-    "pregnant", "fertility", "sexuality", "religion", "religious",
-    "political", "union", "ethnicity", "immigration", "mental_health",
-    "therapy", "addiction", "debt", "infidelity",
-)
-
 _SCOPE_COPY = {
     "phone": "This phone sees everything you can see.",
     "browser": "This browser sees everything; sign out revokes it.",
@@ -90,18 +81,17 @@ def sensitive_category(structure: InferredStructure) -> str | None:
 
 def is_sensitive(structure: InferredStructure,
                  consent: dict | None = None) -> bool:
-    """Withhold unless the H category is explicitly consented.
+    """Withhold unless the category is explicitly consented.
 
-    K's term list stays as an extra floor for categories H does not
-    name (e.g. ethnicity); consent only releases H categories.
+    Single source (REAUDIT-c3 N7): the amendments lexicon is the only
+    sensitive screen. Onboarding's former substring copy diverged from
+    it (and matched "debt"/"union" inside other words); its extra
+    categories (ethnicity, infidelity, ...) now live in amendments.
     """
     category = sensitive_category(structure)
     if category:
         return not (consent or {}).get(str(category))
-    haystack = " ".join([
-        structure.kind or "", structure.label or "",
-    ]).casefold()
-    return any(term in haystack for term in _SENSITIVE_TERMS)
+    return False
 
 
 def structure_sentence(structure: InferredStructure) -> str:

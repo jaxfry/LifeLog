@@ -63,6 +63,9 @@ from app.services.amendments import (
     validate_proposal_card,
 )
 from app.services.inference_signals import GENERIC_TOKENS, UnitFeatures, build_units
+from app.services.textnorm import canonical_key as _canonical_key
+from app.services.textnorm import slugify as _slugify
+from app.services.textnorm import tokens as _unicode_tokens
 
 DETECTOR_VERSION = 2
 # AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
@@ -123,7 +126,13 @@ KIND_ENTITY_TYPES = {
     "person_circle": "concept",
     "recurring_context": "concept",
 }
-# Weak label priors only (capped in scoring); never membership rules.
+# Weak label priors only; never membership rules. The total keyword /
+# domain-hint contribution to any one kind is capped at
+# KEYWORD_LOGIT_CAP (REAUDIT-c3 N3): hints are one weak signal, and
+# stacking LMS + .edu + course-code + "class" must not mint a confident
+# label no model ever saw. Structural evidence (schedule, duration,
+# people, place, anchor) is scored separately and uncapped by this.
+KEYWORD_LOGIT_CAP = 1.0
 LMS_DOMAIN_HINTS = ("canvas", "classroom", "moodle", "blackboard", "schoology",
                     "instructure", "brightspace")
 EDUCATION_DOMAIN_HINTS = ("school", "university", "college", "academy", ".edu")
@@ -622,12 +631,17 @@ def _kind_distribution(
     place_key: str | None,
     is_home_place: bool,
     org_anchor_count: int,
-) -> dict[str, float]:
-    """Job / school / client / recurring-context distribution for one anchor.
+) -> tuple[dict[str, float], dict]:
+    """Job / school / client / recurring-context prior for one anchor.
 
-    The system does not need to know what a job is in general; it notices a
-    recurring anchored context and asks the one question data cannot settle.
-    Runner-up kinds ship as one-tap corrections.
+    Returns (distribution, components). This is a *prior*, not a label
+    verdict: keyword/domain hints per kind are capped at
+    KEYWORD_LOGIT_CAP total so English/LMS/Slack vocabulary alone cannot
+    cross the label gate; structural evidence (schedule, duration,
+    people, place) carries the rest. Runner-up kinds ship as one-tap
+    corrections, and the components snapshot into the ask ledger so the
+    cap's effect is calibratable. Model labelling for value-gate passers
+    (AMENDMENTS §10.4) remains the cycle-4 replacement.
     """
     pattern = pattern_for(units)
     titles = " ".join(t for u in units for t in u.titles)
@@ -637,58 +651,91 @@ def _kind_distribution(
     people = {p for u in units for p in u.people}
     logits = {"employment": 0.0, "education": -0.5, "client": -0.8,
               "recurring_context": -1.5}
+    components: dict[str, dict[str, float]] = {}
 
-    education = 0.0
+    def apply(kind: str, *, keyword: float, structural: float) -> float:
+        capped = min(KEYWORD_LOGIT_CAP, keyword)
+        components[kind] = {
+            "keyword_raw": round(keyword, 4),
+            "keyword_capped": round(capped, 4),
+            "structural": round(structural, 4),
+        }
+        total = capped + structural
+        logits[kind] += total
+        return total
+
+    edu_keyword = 0.0
     if any(hint in domain for domain in domains for hint in LMS_DOMAIN_HINTS):
-        education += 2.2
+        edu_keyword += 2.2
     if anchor_domain and any(hint in anchor_domain for hint in EDUCATION_DOMAIN_HINTS):
-        education += 2.0
+        edu_keyword += 2.0
     if COURSE_CODE_RE.search(titles):
-        education += 1.5
+        edu_keyword += 1.5
     if re.search(r"\b(class|lecture|seminar|tutorial|lab|homeroom)\b", titles, re.I):
-        education += 1.2
+        edu_keyword += 1.2
+    edu_structural = 0.0
     if len(people) >= 8:
-        education += 0.8
+        edu_structural += 0.8
     if pattern["weekday_fraction"] >= 0.8 and 6 <= pattern["median_start_hour"] <= 10:
-        education += 0.5
-    logits["education"] += education
-
-    employment = 0.0
+        edu_structural += 0.5
+    # Shared-role structure: a weekday, long-duration, anchored context
+    # is evidence for *a* structured role, not specifically a job — a
+    # school day has the same shape as a work day. Counting it only
+    # for employment was the bias that let the keyword stack be the
+    # only thing standing between a student and an invented job; with
+    # keywords capped, the shared terms must count for both and the
+    # capped hints tip the balance.
     if pattern["weekday_fraction"] >= 0.7 and pattern["days_per_week"] >= 3:
-        employment += 1.2
+        edu_structural += 1.2
     if pattern["median_duration_hours"] >= 6:
-        employment += 1.2
+        edu_structural += 1.2
     elif pattern["median_duration_hours"] >= 4:
-        employment += 0.6
-    if anchor_domain:
-        employment += 0.8
+        edu_structural += 0.6
+    if place_key and not is_home_place and pattern["days_per_week"] >= 3:
+        edu_structural += 0.7
+    apply("education", keyword=edu_keyword, structural=edu_structural)
+
+    emp_keyword = 0.0
     if any(hint in app for app in apps for hint in WORK_APP_HINTS):
-        employment += 0.6  # weak prior, capped by construction
+        emp_keyword += 0.6
     if re.search(r"\b(standup|stand-up|sprint|shift|handover|huddle|retro)\b",
                  titles, re.I):
-        employment += 1.0
+        emp_keyword += 1.0
+    emp_structural = 0.0
+    if pattern["weekday_fraction"] >= 0.7 and pattern["days_per_week"] >= 3:
+        emp_structural += 1.2
+    if pattern["median_duration_hours"] >= 6:
+        emp_structural += 1.2
+    elif pattern["median_duration_hours"] >= 4:
+        emp_structural += 0.6
+    if anchor_domain:
+        emp_structural += 0.8
     if place_key and not is_home_place and pattern["days_per_week"] >= 3:
-        employment += 0.7
-    logits["employment"] += employment
+        emp_structural += 0.7
+    apply("employment", keyword=emp_keyword, structural=emp_structural)
 
-    client = 0.0
-    if pattern["days_per_week"] < 3:
-        client += 1.2
-    if is_home_place or place_key is None:
-        client += 1.0
-    if org_anchor_count >= 2:
-        client += 0.8
-    if pattern["median_duration_hours"] < 5:
-        client += 0.5
+    client_keyword = 0.0
     if tokens & {"invoice", "invoices", "billing", "contract", "proposal", "quote"}:
-        client += 1.0
+        client_keyword += 1.0
+    client_structural = 0.0
+    if pattern["days_per_week"] < 3:
+        client_structural += 1.2
+    if is_home_place or place_key is None:
+        client_structural += 1.0
+    if org_anchor_count >= 2:
+        client_structural += 0.8
+    if pattern["median_duration_hours"] < 5:
+        client_structural += 0.5
     if anchor_domain and len(people) <= 6:
-        client += 0.4
-    logits["client"] += client
+        client_structural += 0.4
+    client = apply("client", keyword=client_keyword, structural=client_structural)
 
     # Strong education/client evidence is evidence *against* employment:
     # this is what stops the engine inventing a job for a student/freelancer.
-    if education >= 2.0:
+    # The education trigger reads raw hint presence (multiple
+    # education-specific signals), not the capped total: shared-role
+    # structure alone (any weekday worker) must not penalize employment.
+    if edu_keyword >= 2.0:
         logits["employment"] -= 1.8
     if client >= 2.5 and org_anchor_count >= 2:
         logits["employment"] -= 1.2
@@ -699,8 +746,9 @@ def _kind_distribution(
     peak = max(logits.values())
     weights = {k: math.exp(v - peak) for k, v in logits.items()}
     total = sum(weights.values())
-    return {k: round(v / total, 4) for k, v in sorted(
+    distribution = {k: round(v / total, 4) for k, v in sorted(
         weights.items(), key=lambda item: -item[1])}
+    return distribution, components
 
 
 def detect_org_roles(
@@ -767,7 +815,7 @@ def detect_org_roles(
     for domain, place_key, support in anchors:
         if _distinct_days(support) < 3:
             continue
-        distribution = _kind_distribution(
+        distribution, keyword_components = _kind_distribution(
             support,
             anchor_domain=domain,
             place_key=place_key,
@@ -797,6 +845,7 @@ def detect_org_roles(
                 "anchor_domain": domain,
                 "place_key": place_key,
                 "kind_distribution": distribution,
+                "keyword_logits_capped": keyword_components,
                 "runner_up_kind": runner_up,
             },
         ))
@@ -1220,9 +1269,10 @@ _CLAIM_STATUS_WEIGHT = {
 
 
 def _norm_tokens(text: object) -> set[str]:
+    # Unicode tokens (N1), min length 3 as the old ASCII regex required.
     return {
-        token for token in re.findall(r"[a-z0-9][a-z0-9_-]{2,}", str(text or "").casefold())
-        if token not in GENERIC_TOKENS
+        token for token in _unicode_tokens(str(text or ""))
+        if len(token) >= 3 and token not in GENERIC_TOKENS
     }
 
 
@@ -1650,15 +1700,78 @@ def _evidence_summary(
     )
 
 
-def _value_score(structure: InferredStructure) -> float:
-    """§1.4 ranking value: P_exist x P_label x unlocks (deterministic)."""
+def _unlocks(structure: InferredStructure) -> int:
     unlocks = 3 if structure.kind in LIFE_AREA_KINDS else 2
     if is_consequential_kind(structure.kind):
         unlocks = max(unlocks, 2)
+    return unlocks
+
+
+def _value_score(structure: InferredStructure) -> float:
+    """§1.4 ranking value: P_exist x P_label x unlocks (deterministic)."""
     return round(
-        structure.existence_confidence * structure.label_confidence * unlocks,
+        structure.existence_confidence * structure.label_confidence
+        * _unlocks(structure),
         4,
     )
+
+
+def calibration_snapshot(
+    structure: InferredStructure, *, card: dict | None = None,
+    backfilled: bool = False,
+) -> dict:
+    """Decision-time scores for the ask ledger (REAUDIT-c3 §6 Step 0).
+
+    Everything a later calibration fit needs to join a verdict to the
+    numbers that produced the ask: existence/label confidence separately
+    (different claims, fit separately), kind, detector + version,
+    components, ceilings applied, kind distribution + runner-up, value
+    inputs, thresholds, and the band words actually shown. The live
+    structure mutates every run; this dict is copied into the ledger row
+    and never updated. Content-free: no label text.
+    """
+    pattern = structure.pattern or {}
+    components = dict(structure.confidence_components or {})
+    distribution = dict(pattern.get("kind_distribution") or {})
+    runner_up_kind = pattern.get("runner_up_kind") or next(
+        (k for k in distribution if k != structure.kind), None)
+    return {
+        "snapshot_version": 1,
+        "backfilled": backfilled,
+        "existence_confidence": structure.existence_confidence,
+        "label_confidence": structure.label_confidence,
+        "kind": structure.kind,
+        "detector": structure.detector,
+        "detector_version": structure.detector_version,
+        "label_source": structure.label_source,
+        "components": components,
+        "ceilings": {
+            k: v for k, v in components.items()
+            if "ceiling" in k
+        },
+        "kind_distribution": distribution,
+        "runner_up_kind": runner_up_kind,
+        "runner_up_confidence": (
+            distribution.get(runner_up_kind) if runner_up_kind else None),
+        "keyword_logits_capped": pattern.get("keyword_logits_capped"),
+        "value_inputs": {
+            "unlocks": _unlocks(structure),
+            "value_score": _value_score(structure),
+        },
+        "thresholds": {
+            "propose": propose_threshold_for(structure.kind),
+            "label_gate_min": LABEL_GATE_MIN,
+        },
+        "bands_shown": {
+            "existence_band": (card or {}).get(
+                "existence_band", confidence_band(structure.existence_confidence)),
+            "label_band": (card or {}).get("label_band"),
+        },
+        "evidence_day_count": structure.evidence_day_count,
+        "source_kinds": list(structure.source_kinds or []),
+        "consequential": is_consequential_kind(structure.kind),
+        "sensitive_category": pattern.get("sensitive_category"),
+    }
 
 
 async def surface_proposals(
@@ -1734,6 +1847,9 @@ async def surface_proposals(
             subject_type="inferred_structure", subject_id=structure.id,
             surface="inbox", surfaced_at=item.created_at or now,
             value_score=_value_score(structure),
+            # Honest backfill: scores as of now, flagged as such, not
+            # presented as decision-time.
+            snapshot=calibration_snapshot(structure, backfilled=True),
         )
     await session.flush()
     slots = INBOX_PROPOSAL_CAP - len(live_pending)
@@ -1767,11 +1883,26 @@ async def surface_proposals(
         ):
             continue  # incomplete card: refused, not rendered degraded
         # Ledger row BEFORE the card becomes visible, same transaction.
+        snapshot = calibration_snapshot(structure, card=card)
         entry, _reason = await check_and_record_ask(
             session, owner_user_id, ask_class="structure",
             subject_type="inferred_structure", subject_id=structure.id,
             surface="inbox", value_score=_value_score(structure),
-            surface_privacy_tier=1, now=now,
+            surface_privacy_tier=1, now=now, snapshot=snapshot,
+        )
+        from app.services.gate_log import log_gate_outcome
+
+        log_gate_outcome(
+            "inference_proposal",
+            "surfaced" if entry is not None else "budget_denied",
+            score=structure.existence_confidence,
+            threshold=propose_threshold_for(structure.kind),
+            blockers=[_reason] if _reason else [],
+            item_kind=structure.kind, via="inbox",
+            subject_type="inferred_structure",
+            subject_id=str(structure.id),
+            ask_entry_id=str(entry.id) if entry is not None else None,
+            snapshot=snapshot,
         )
         if entry is None:
             # Over budget: stays proposed silently, no queued nagging.
@@ -1914,11 +2045,24 @@ async def surface_dormant_asks(
     structure = candidates[0]
     # Ledger row BEFORE the card becomes visible, same transaction (H §1).
     # Over budget: no card, no dormant_asked_at stamp, retry when it frees.
+    snapshot = calibration_snapshot(structure)
     entry, _reason = await check_and_record_ask(
         session, owner_user_id, ask_class="dormant_reask",
         subject_type="inferred_structure", subject_id=structure.id,
         surface="inbox", value_score=_value_score(structure),
-        surface_privacy_tier=1, now=now,
+        surface_privacy_tier=1, now=now, snapshot=snapshot,
+    )
+    from app.services.gate_log import log_gate_outcome
+
+    log_gate_outcome(
+        "dormant_reask",
+        "surfaced" if entry is not None else "budget_denied",
+        score=structure.existence_confidence,
+        blockers=[_reason] if _reason else [],
+        item_kind=structure.kind, via="inbox",
+        subject_type="inferred_structure", subject_id=str(structure.id),
+        ask_entry_id=str(entry.id) if entry is not None else None,
+        snapshot=snapshot,
     )
     if entry is None:
         return 0
@@ -2584,7 +2728,7 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
             owner_user_id=structure.owner_user_id,
             entity_type=KIND_ENTITY_TYPES.get(structure.kind, "concept"),
             name=structure.label,
-            canonical_key=re.sub(r"[^a-z0-9]+", "-", structure.label.casefold()).strip("-"),
+            canonical_key=_canonical_key(structure.label) or None,
             data={"source": "inferred_ratified", "structure_id": str(structure.id),
                   "kind": structure.kind},
             confidence=structure.existence_confidence,
@@ -2598,7 +2742,7 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
             entity.name = structure.label
             session.add(entity)
     if structure.life_area_id is None and structure.kind in LIFE_AREA_KINDS:
-        slug_base = re.sub(r"[^a-z0-9]+", "-", structure.label.casefold()).strip("-")
+        slug_base = _slugify(structure.label)
         slug = f"{slug_base or 'structure'}-{str(structure.id)[:8]}"
         area = LifeArea(
             user_id=structure.owner_user_id,
@@ -2937,7 +3081,7 @@ async def decide_structure(
         structure.label_source = "user"  # never overwritten by re-inference
         structure.label_confidence = 1.0
         if structure.entity_id:
-            alias_key = re.sub(r"[^a-z0-9]+", "-", old_label.casefold()).strip("-")
+            alias_key = _canonical_key(old_label)
             existing_alias = (
                 await session.execute(
                     select(EntityAlias).where(

@@ -281,7 +281,8 @@ async def test_screenshot_and_connector_corroborate_one_task_and_disabling_schoo
     monkeypatch.setattr("app.services.artifacts.UPLOAD_DIR", tmp_path)
     (tmp_path / "worksheet.jpg").write_bytes(b"image")
     generic = ExtractedMemory(commitments=[ExtractedCommitment(title="Lab worksheet", due_at=due.isoformat(),
-        original_due_phrase=due.isoformat(), evidence_quote=text, confidence=0.99)])
+        original_due_phrase=due.isoformat(), evidence_quote=text, confidence=0.99,
+        owner_obligation=True)])
     academic = json.dumps({"schoolwork": [{"title": "Lab worksheet", "kind": "assignment", "confidence": 0.99,
         "original_due_phrase": due.isoformat(), "evidence_quote": text, "date_precision": "exact"}]})
     with patch("app.services.artifacts.extract_content", AsyncMock(return_value=[(text, "ocr", {"page": 1})])), \
