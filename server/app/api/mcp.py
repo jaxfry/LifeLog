@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_session
-from app.core.dependencies import get_current_user
+from app.core.dependencies import STEP_UP_PASSWORD_HEADER, get_current_user, require_step_up
 from app.core.rate_limit import limiter
 from app.models.auth import User
 from app.models.client_grants import ClientAccessGrant
@@ -43,7 +43,8 @@ class ClientGrantCreate(BaseModel):
     scope_all_areas: bool = False
     area_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
     capabilities: list[Literal["read", "capture", "propose"]] = Field(default_factory=lambda: ["read"])
-    expires_in_days: int | None = Field(default=30, ge=1, le=3650)
+    # Grants always expire, at most 90 days out (see client_grants cap).
+    expires_in_days: int = Field(default=30, ge=1, le=90)
 
 
 class ClientGrantView(BaseModel):
@@ -120,7 +121,13 @@ async def create_client_grant(
     body: ClientGrantCreate,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
+    step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
 ) -> ClientGrantIssued:
+    if body.scope_all_areas:
+        # Whole-life access is the highest-blast-radius grant: a stolen
+        # session token alone must not mint one.
+        require_step_up(current_user, step_up_password,
+                        action="create a whole-life access grant")
     try:
         grant, token = await issue_grant(
             session,

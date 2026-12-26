@@ -1775,6 +1775,7 @@ async def decide_review_item(
         action_type = action.get("type")
         if decision == "accept" and (item.payload or {}).get("grant_id"):
             from app.models.client_grants import ClientAccessGrant
+            from app.services.client_grants import grant_is_expired, resolve_grant_areas
 
             try:
                 grant = await session.get(
@@ -1786,6 +1787,61 @@ async def decide_review_item(
                 raise ValueError(
                     "This proposal came from an agent whose access was "
                     "revoked; it was invalidated and will not run.")
+            # Re-check the grant as it stands NOW, not as it stood when
+            # the proposal was staged: expiry (incl. the lifetime cap),
+            # propose capability, and current area scope.
+            if grant_is_expired(grant):
+                raise ValueError(
+                    "This proposal came from an agent whose access has "
+                    "expired; it was invalidated and will not run.")
+            if "propose" not in (grant.capabilities or []):
+                raise ValueError(
+                    "This proposal came from an agent that no longer has "
+                    "propose access; it was invalidated and will not run.")
+            areas, area_error = await resolve_grant_areas(session, grant, None)
+            if area_error:
+                raise ValueError(
+                    "This proposal came from an agent whose area access "
+                    "is no longer valid; it was invalidated and will not run.")
+            if areas is not None:
+                action_area = action.get("life_area_id")
+                if item.life_area_id is not None and item.life_area_id not in areas:
+                    raise ValueError(
+                        "This proposal is outside its agent's current "
+                        "authorized areas; it will not run.")
+                if action_area is not None:
+                    try:
+                        parsed_area = uuid.UUID(str(action_area))
+                    except (ValueError, TypeError):
+                        parsed_area = None
+                    if parsed_area not in areas:
+                        raise ValueError(
+                            "This proposal targets an area outside its "
+                            "agent's current authorized areas; it will not run.")
+                if item.life_area_id is None and action_area is None \
+                        and action_type in {"create_commitment", "save_user_context",
+                                            "create_schoolwork"}:
+                    raise ValueError(
+                        "This proposal has no area within its agent's "
+                        "current authorized areas; it will not run.")
+                if action.get("commitment_id"):
+                    from app.services.context import target_visible
+
+                    try:
+                        target_id = uuid.UUID(str(action["commitment_id"]))
+                    except (ValueError, TypeError):
+                        target_id = None
+                    visible = target_id is not None and any([
+                        await target_visible(
+                            session, user_id=item.user_id,
+                            target_type="commitment", target_id=target_id,
+                            area_id=aid)
+                        for aid in areas
+                    ])
+                    if not visible:
+                        raise ValueError(
+                            "This proposal targets work outside its agent's "
+                            "current authorized areas; it will not run.")
         if decision == "accept":
             if item.source_type == "quick_intake":
                 from app.services.intake import resolve_intake_review

@@ -218,11 +218,21 @@ async def async_client():
     # Override the database session
     app.dependency_overrides[get_session] = get_test_session
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+    # Step-up gated routes (whole-life grants, account export) need the
+    # owner's password; the mock owner password is "test-password".
+    # Tests for the gate itself remove/override this header explicitly.
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://localhost",
+        headers={"X-LifeLog-Step-Up-Password": "test-password"},
+    ) as client:
         yield client
 
     # Clean up override
     app.dependency_overrides.pop(get_session, None)
+
+# bcrypt hash of "test-password" (step-up gated routes).
+MOCK_PASSWORD_HASH = "$2b$04$OofOcIFt3Kw/T.u0GMmITuWytJO8FdrsYa/Ppwr44Mj6g/TzCACcm"
+
 
 @pytest_asyncio.fixture
 async def mock_user(session):
@@ -231,7 +241,8 @@ async def mock_user(session):
     from app.main import app
     from app.models.auth import User
 
-    user = User(id=uuid.uuid4(), username="regular", is_superuser=False, is_active=True, hashed_password="xxx")
+    user = User(id=uuid.uuid4(), username="regular", is_superuser=False,
+                is_active=True, hashed_password=MOCK_PASSWORD_HASH)
     session.add(user)
     await session.commit()
     app.dependency_overrides[get_current_user] = lambda: user
@@ -248,7 +259,8 @@ async def mock_superuser(session):
     from app.main import app
     from app.models.auth import User
 
-    user = User(id=uuid.uuid4(), username="admin", is_superuser=True, is_active=True, hashed_password="xxx")
+    user = User(id=uuid.uuid4(), username="admin", is_superuser=True,
+                is_active=True, hashed_password=MOCK_PASSWORD_HASH)
     session.add(user)
     await session.commit()
     app.dependency_overrides[get_current_superuser] = lambda: user
@@ -262,7 +274,7 @@ async def mock_device_auth(session):
     from app.main import app
     from app.models.auth import Device, User
 
-    owner = User(username="device-owner", hashed_password="x")
+    owner = User(username="device-owner", hashed_password=MOCK_PASSWORD_HASH)
     session.add(owner)
     await session.flush()
     device = Device(

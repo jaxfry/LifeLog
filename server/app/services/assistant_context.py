@@ -27,7 +27,23 @@ async def current_user_context(
     include_history: bool = False, limit: int = 50,
     kind: str | None = None, key: str | None = None,
     enforce_policy: bool = False,
+    include_unassigned_global: bool | None = None,
 ) -> list[UserContext]:
+    """Current declarations, optionally scoped to Life Areas.
+
+    Scope contract (``scope_coverage``): an area-scoped disclosure
+    includes global declarations *linked to the listed areas only*.
+    Unassigned global declarations (background/goals/instructions/
+    preferences with ``area_id IS NULL``) are whole-life material and
+    must not leak to every area grant. So when ``enforce_policy`` is
+    on (grant/tool disclosure) and areas are given, unassigned globals
+    are excluded unless the caller explicitly opts in — the internal
+    reader does, because standing instructions govern interpretation
+    and are not disclosed to a grant. Owner surfaces
+    (``enforce_policy=False``) keep seeing everything.
+    """
+    if include_unassigned_global is None:
+        include_unassigned_global = not enforce_policy
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
     effective_areas: list[uuid.UUID] | None = None
@@ -52,9 +68,12 @@ async def current_user_context(
         for aid in effective_areas:
             if await get_owned_area(session, aid, owner_user_id) is None:
                 raise ValueError("Unknown Life Area")
+        area_match = UserContext.area_id.in_(effective_areas)
+        if include_unassigned_global:
+            area_match = or_(area_match, UserContext.area_id.is_(None))
         statement = statement.where(
             UserContext.visibility == "global",
-            or_(UserContext.area_id.in_(effective_areas), UserContext.area_id.is_(None)),
+            area_match,
         )
         area_clauses = [
             cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{aid}"')
@@ -112,6 +131,7 @@ async def render_life_markdown(
     area_ids: list[uuid.UUID] | None = None,
     enforce_policy: bool = False,
     apply_suppressions: bool = False,
+    include_unassigned_global: bool | None = None,
 ) -> str:
     """Render active owner-declared context as clean, portable Markdown."""
     from app.models.context import LifeArea
@@ -123,6 +143,7 @@ async def render_life_markdown(
         area_ids=area_ids,
         limit=100,
         enforce_policy=enforce_policy,
+        include_unassigned_global=include_unassigned_global,
     )
     if apply_suppressions:
         from app.services.brief_quality import load_suppression_patterns, matches_suppression

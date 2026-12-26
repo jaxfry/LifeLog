@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.core.database import get_session
-from app.core.security import decode_access_token, hash_api_key
+from app.core.security import decode_access_token, hash_api_key, verify_password
 from app.models.auth import Device, User
 
 oauth2_scheme = OAuth2PasswordBearer(
@@ -18,8 +18,33 @@ api_key_header_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 @dataclass(frozen=True)
 class CaptureActor:
+    """Who is acting on captures, and with what capability.
+
+    A device API key is a capture-only credential: it may create/ingest/
+    upload new captures for its owner, but it is never owner-equivalent.
+    Reading, listing, exporting, privacy changes (including widening),
+    and deletion require the owner's own JWT. Routes that need the owner
+    depend on :func:`get_owner_capture_actor`, not this actor directly.
+    """
+
     user: User
     device: Device | None = None
+
+    @property
+    def is_device(self) -> bool:
+        return self.device is not None
+
+    def require_owner(self) -> User:
+        if self.device is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Device keys are capture-only: they can save new captures "
+                    "but cannot list, read, export, change privacy, or delete. "
+                    "Sign in as the owner for that."
+                ),
+            )
+        return self.user
 
 
 async def get_current_user(
@@ -114,3 +139,38 @@ class Pagination:
     ):
         self.limit = limit
         self.offset = offset
+
+
+async def get_owner_capture_actor(
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> CaptureActor:
+    """Capture actor restricted to the owner JWT (device keys rejected)."""
+    actor.require_owner()
+    return actor
+
+
+STEP_UP_PASSWORD_HEADER = "X-LifeLog-Step-Up-Password"
+
+
+def require_step_up(user: User, password: str | None, *, action: str) -> None:
+    """Password re-authentication for high-blast-radius owner actions.
+
+    A stolen access/refresh token alone must not convert into a
+    whole-life grant or a full account export. The owner confirms their
+    password in the ``X-LifeLog-Step-Up-Password`` header for those
+    actions; ordinary owner routes are unaffected.
+    """
+    verified = False
+    if password:
+        try:
+            verified = verify_password(password, user.hashed_password)
+        except (ValueError, TypeError):
+            verified = False
+    if not verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"step_up_required: confirm your password to {action}. "
+                f"Send it in the {STEP_UP_PASSWORD_HEADER} header."
+            ),
+        )

@@ -108,22 +108,31 @@ async def list_source_secret_keys(
 
 
 _SENSITIVE_KEYS = {
-    "api_key",
-    "authorization",
-    "client_secret",
-    "credential",
-    "credentials",
-    "password",
-    "refresh_token",
-    "secret",
-    "token",
-    "access_token",
+    "api_key", "apikey", "auth", "authorization", "bearer", "client_secret",
+    "cookie", "credential", "credentials", "dsn", "password", "private_key",
+    "refresh_token", "secret", "session", "session_id", "token",
+    "access_token", "webhook_url",
 }
 
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+# scheme://user:password@host embedded in an otherwise innocent value
+_URL_PASSWORD = re.compile(r"://[^/@:\s]+:[^/@\s]+@")
 
-def _is_sensitive_key(key: object) -> bool:
-    normalized = str(key).strip().casefold().replace("-", "_")
-    return normalized in _SENSITIVE_KEYS or normalized.endswith(("_password", "_secret", "_token"))
+
+def _normalize_config_key(key: object) -> str:
+    """apiKey / API-Key / api_key all normalize to api_key."""
+    spaced = _CAMEL_BOUNDARY.sub("_", str(key).strip())
+    return re.sub(r"[^a-z0-9]+", "_", spaced.casefold()).strip("_")
+
+
+def is_sensitive_config_key(key: object) -> bool:
+    normalized = _normalize_config_key(key)
+    return normalized in _SENSITIVE_KEYS or normalized.endswith(
+        ("_password", "_secret", "_token", "_api_key", "_private_key"))
+
+
+def value_looks_sensitive(value: object) -> bool:
+    return isinstance(value, str) and bool(_URL_PASSWORD.search(value))
 
 
 def redact_config(config: dict) -> dict:
@@ -131,13 +140,46 @@ def redact_config(config: dict) -> dict:
 
     def _walk(value: object) -> object:
         if isinstance(value, dict):
-            return {key: "[REDACTED]" if _is_sensitive_key(key) else _walk(nested) for key, nested in value.items()}
+            return {
+                key: "[REDACTED]"
+                if is_sensitive_config_key(key) or value_looks_sensitive(nested)
+                else _walk(nested)
+                for key, nested in value.items()
+            }
         if isinstance(value, list):
             return [_walk(item) for item in value]
         return value
 
     return _walk(config)  # type: ignore[return-value]
 
+
+def scrub_sensitive_config(config: dict) -> dict:
+    """Drop sensitive-looking entries entirely (disconnect erasure)."""
+
+    def _walk(value: object) -> object:
+        if isinstance(value, dict):
+            return {
+                key: _walk(nested)
+                for key, nested in value.items()
+                if not is_sensitive_config_key(key)
+                and not value_looks_sensitive(nested)
+            }
+        if isinstance(value, list):
+            return [_walk(item) for item in value]
+        return value
+
+    return _walk(config or {})  # type: ignore[return-value]
+
+
+async def erase_source_secrets(session: AsyncSession, connection_id: uuid.UUID) -> int:
+    """Delete every stored secret for a connection. Returns the count."""
+    records = list((await session.execute(
+        select(SourceSecret).where(SourceSecret.connection_id == connection_id)
+    )).scalars())
+    for record in records:
+        await session.delete(record)
+    await session.flush()
+    return len(records)
 
 async def reencrypt_source_secrets(
     session: AsyncSession,

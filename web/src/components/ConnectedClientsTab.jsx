@@ -36,6 +36,7 @@ export default function ConnectedClientsTab() {
   const [selectedAreas, setSelectedAreas] = useState([]);
   const [capabilities, setCapabilities] = useState(['read']);
   const [expiresInDays, setExpiresInDays] = useState('30');
+  const [stepUpPassword, setStepUpPassword] = useState('');
   const [issued, setIssued] = useState(null);
   const [copiedKey, setCopiedKey] = useState('');
 
@@ -53,6 +54,7 @@ export default function ConnectedClientsTab() {
     onSuccess: (data) => {
       setIssued(data);
       setName('');
+      setStepUpPassword('');
       queryClient.invalidateQueries({ queryKey: ['client-grants'] });
     },
   });
@@ -106,13 +108,15 @@ export default function ConnectedClientsTab() {
     if (!name.trim()) return;
     if (!scopeAll && selectedAreas.length === 0) return;
     if (capabilities.length === 0) return;
+    if (scopeAll && !stepUpPassword) return;
     createGrant.mutate({
       name: name.trim(),
       client_type: 'mcp',
       scope_all_areas: scopeAll,
       area_ids: scopeAll ? [] : selectedAreas,
       capabilities,
-      expires_in_days: expiresInDays === 'never' ? null : Number(expiresInDays),
+      expires_in_days: Number(expiresInDays),
+      ...(scopeAll ? { stepUpPassword } : {}),
     });
   };
 
@@ -268,9 +272,7 @@ export default function ConnectedClientsTab() {
             >
               <option value="7">7 days</option>
               <option value="30">30 days</option>
-              <option value="90">90 days</option>
-              <option value="365">1 year</option>
-              <option value="never">Until I revoke it</option>
+              <option value="90">90 days (maximum)</option>
             </select>
           </div>
         </div>
@@ -341,6 +343,25 @@ export default function ConnectedClientsTab() {
           </div>
         </div>
 
+        {scopeAll && (
+          <div>
+            <label className="block text-xs font-medium text-stone-700 mb-1" htmlFor="mcp-step-up-password">
+              Confirm your password for whole-life access
+            </label>
+            <input
+              id="mcp-step-up-password"
+              type="password"
+              autoComplete="current-password"
+              value={stepUpPassword}
+              onChange={(e) => setStepUpPassword(e.target.value)}
+              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
+            />
+            <p className="text-[11px] text-stone-500 mt-1">
+              Whole-life access is powerful, so LifeLog asks for your password again. Access always expires within 90 days.
+            </p>
+          </div>
+        )}
+
         {createGrant.isError && (
           <p role="alert" className="text-xs text-rose-700">
             {createGrant.error?.response?.data?.detail || 'Could not create access right now.'}
@@ -353,7 +374,8 @@ export default function ConnectedClientsTab() {
             createGrant.isPending ||
             !name.trim() ||
             capabilities.length === 0 ||
-            (!scopeAll && selectedAreas.length === 0)
+            (!scopeAll && selectedAreas.length === 0) ||
+            (scopeAll && !stepUpPassword)
           }
           className="inline-flex items-center gap-2 rounded-xl bg-teal-800 px-4 py-2 text-sm font-medium text-white hover:bg-teal-900 disabled:opacity-50"
         >

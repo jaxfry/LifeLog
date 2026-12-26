@@ -34,11 +34,20 @@ def capture_text_provenance(capture: Capture) -> tuple[str, str]:
     capture route, never inferred from wording.
     """
     hints = capture.context_hints or {}
-    if hints.get("source") == "clip":
+    source = str(hints.get("source") or "").strip().casefold()
+    if source == "clip":
         return "source", "clip_text"
-    if (capture.intent or "").strip().casefold() == "calendar" \
-            or hints.get("source") == "calendar":
+    if (capture.intent or "").strip().casefold() == "calendar" or source == "calendar":
         return "source", "calendar_text"
+    # Agent/MCP captures are never the user's own words, however
+    # first-person the text is. A capture-capability grant must not
+    # launder third-party instructions into direct_user authority
+    # (auto-commitments/declarations); its obligations reach the owner
+    # through the Inbox like any other source evidence. Provenance is
+    # stamped server-side by the route (reserved hints), never client-set.
+    if source in {"mcp_client", "agent", "external_agent"} or hints.get("grant_id") \
+            or str(hints.get("captured_via") or "").casefold() in {"agent", "mcp", "mcp_client"}:
+        return "source", "agent_text"
     return "user", "user_text"
 
 

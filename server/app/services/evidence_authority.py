@@ -43,13 +43,25 @@ class EvidenceAuthority:
     reasons: tuple[str, ...]
 
 
-def assess_reading_authority(observation: dict[str, Any]) -> EvidenceAuthority:
-    """Rate evidence authority without asking the interpreting model."""
+def assess_reading_authority(
+    observation: dict[str, Any], *, source_authorship: str = "user",
+) -> EvidenceAuthority:
+    """Rate evidence authority without asking the interpreting model.
+
+    ``source_authorship`` is route-determined provenance (see
+    ``capture_text_provenance``): text an agent/source saved is never
+    ``direct_user``, even when written in the first person.
+    """
     modality = str(observation.get("modality") or "asserted").casefold()
     attribution = str(observation.get("attribution") or "").strip()
     reasons: list[str] = []
 
-    if modality == "inferred":
+    if source_authorship != "user" and modality != "inferred":
+        authority_class = REPORTED_THIRD_PARTY
+        reasons.append(
+            "The text was saved by an agent or external source, not "
+            "authored directly by the user; it is source evidence.")
+    elif modality == "inferred":
         authority_class = MODEL_INFERENCE
         reasons.append("The reader inferred this rather than quoting a direct claim.")
     elif modality == "reported" or attribution.casefold() not in _SELF_ATTRIBUTIONS:

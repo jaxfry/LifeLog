@@ -455,7 +455,7 @@ async def test_restore_into_grant_only_account_refused_until_revoked(
     exported = await async_client.get("/api/v1/account/export")
     assert exported.status_code == 200, exported.text
 
-    fresh = User(username="grant-only", hashed_password="x")
+    fresh = User(username="grant-only", hashed_password=mock_user.hashed_password)
     session.add(fresh)
     await session.commit()
     from app.core.dependencies import CaptureActor, get_capture_actor, get_current_user

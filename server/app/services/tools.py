@@ -1132,6 +1132,74 @@ async def _inspect_coverage(
     }
 
 
+# Actions that destroy/move work or write standing instructions are
+# always consequential, whatever the proposer claims.
+_ALWAYS_CONSEQUENTIAL = frozenset({
+    "cancel_commitment", "reschedule_commitment", "save_user_context",
+})
+
+
+async def _render_proposed_action(
+    session, action: dict, *, user_id,
+) -> tuple[str, str, bool]:
+    """Server-rendered confirmation text bound to the validated action.
+
+    The proposer's ``summary`` is untrusted (a prompt-injected agent can
+    label a cancellation "add homework reminder"), so the Inbox title
+    and summary are generated here from the action itself — type,
+    resolved target title, and new values. The proposer's wording is
+    kept in the payload, clearly labelled as their claim.
+    """
+    action_type = str(action.get("type") or "")
+    consequential = action_type in _ALWAYS_CONSEQUENTIAL
+
+    async def target_title() -> str:
+        commitment_id = action.get("commitment_id")
+        if commitment_id:
+            try:
+                record = await session.get(Commitment, uuid.UUID(str(commitment_id)))
+            except (ValueError, TypeError):
+                record = None
+            if record is not None and record.owner_user_id == user_id:
+                return record.title
+            return f"commitment {commitment_id}"
+        return str(action.get("commitment_title") or "an unnamed commitment")
+
+    def when(*keys: str) -> str:
+        for key in keys:
+            if action.get(key):
+                return f" ({key.replace('_', ' ')}: {action[key]})"
+        return ""
+
+    if action_type == "create_commitment":
+        title = f"Create commitment: {str(action.get('title') or 'Untitled').strip()}"
+        detail = title + when("due_at", "due_date")
+    elif action_type == "create_schoolwork":
+        title = f"Create schoolwork: {str(action.get('title') or 'Untitled').strip()}"
+        detail = title + when("due_at", "due_date")
+    elif action_type == "set_reminder":
+        title = f"Set reminder for: {await target_title()}"
+        detail = title + when(
+            "reminder_phrase", "reminder_at", "reminder_lead_days",
+            "reminder_lead_minutes", "reminder_local_hour")
+    elif action_type == "reschedule_commitment":
+        title = f"Reschedule commitment: {await target_title()}"
+        detail = title + when("new_due_at", "new_due_date")
+    elif action_type == "cancel_commitment":
+        title = f"Cancel commitment: {await target_title()}"
+        detail = title + " — this removes it from your open work."
+    elif action_type == "save_user_context":
+        kind = str(action.get("kind") or "preference").strip()
+        key = str(action.get("key") or "").strip()
+        content = str(action.get("content") or "").strip()
+        title = f"Save {kind} declaration" + (f" ({key})" if key else "")
+        detail = f"{title}: {content[:500]}"
+    else:
+        title = f"Proposed action: {action_type or 'unknown'}"
+        detail = title
+    return title[:500], detail[:2000], consequential
+
+
 async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=None, **_kwargs) -> dict:
     from app.services.inbox import SUPPORTED_PROPOSED_ACTIONS
 
@@ -1144,12 +1212,28 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
         # Never allow a scoped caller to override its authorized Life Area.
         action["life_area_id"] = str(area_id)
     proposer = (args.proposed_by or "").strip()
+    # Confirmation is bound to the action, not the proposer's summary.
+    title, detail, forced_consequential = await _render_proposed_action(
+        session, action, user_id=user_id)
+    consequential = bool(args.consequential or forced_consequential)
     summary = (
-        f"Suggested by {proposer}. Nothing changes until you confirm it."
+        f"{detail} Suggested by {proposer}. Nothing changes until you confirm it."
         if proposer
-        else "Suggested by LifeLog. Nothing changes until you confirm it."
+        else f"{detail} Suggested by LifeLog. Nothing changes until you confirm it."
     )
-    payload: dict = {"action": action}
+    payload: dict = {
+        "action": action,
+        # Untrusted proposer wording, retained for audit only; the
+        # confirmation title/summary above are server-rendered.
+        "proposer_summary": args.summary,
+        "confirmation": {
+            "action_type": action_type,
+            "title": title,
+            "detail": detail,
+            "consequential": consequential,
+            "server_rendered": True,
+        },
+    }
     if proposer:
         payload["proposed_by"] = proposer
     if args.grant_id:
@@ -1162,12 +1246,12 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
         kind="proposed_action",
         source_type="proposed_action",
         source_id=uuid.uuid4(),
-        title=args.summary,
+        title=title,
         summary=summary,
         payload=payload,
-        consequential=args.consequential,
+        consequential=consequential,
         confidence=0.9,
-        priority="high" if args.consequential else "normal",
+        priority="high" if consequential else "normal",
         life_area_id=area_id,
         choices=[
             {"id": "accept", "label": "Confirm"},
@@ -1179,13 +1263,13 @@ async def _propose_action(session, args: ProposeActionArgs, *, user_id, area_id=
         "review_item_id": str(item.id),
         "status": item.status,
         "title": item.title,
+        "confirmation_detail": detail,
         "action_type": action_type,
         "action": action,
         "proposed_by": proposer or None,
-        "consequential": args.consequential,
+        "consequential": consequential,
         "explanation": "Staged for your confirmation. Nothing has changed until you confirm it.",
     }
-
 
 async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area_id) -> dict:
     from app.services.assistant_context import current_user_context

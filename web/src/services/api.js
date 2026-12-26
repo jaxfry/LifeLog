@@ -503,7 +503,15 @@ export const historyAPI = {
 
 export const clientGrantsAPI = {
   list: async () => (await api.get('/clients/grants')).data,
-  create: async (payload) => (await api.post('/clients/grants', payload)).data,
+  // Whole-life grants require step-up password confirmation; it travels
+  // in a header, never in the grant payload.
+  create: async ({ stepUpPassword, ...payload }) => (await api.post(
+    '/clients/grants',
+    payload,
+    stepUpPassword
+      ? { headers: { 'X-LifeLog-Step-Up-Password': stepUpPassword } }
+      : undefined,
+  )).data,
   revoke: async (id) => {
     await api.delete(`/clients/grants/${id}`);
   },
@@ -524,7 +532,13 @@ export const userContextAPI = {
 };
 
 export const accountAPI = {
-  exportZip: async () => (await api.get('/account/export', { responseType: 'blob' })).data,
+  // Full export requires step-up password confirmation (header only).
+  exportZip: async (stepUpPassword) => (await api.get('/account/export', {
+    responseType: 'blob',
+    headers: stepUpPassword
+      ? { 'X-LifeLog-Step-Up-Password': stepUpPassword }
+      : undefined,
+  })).data,
 };
 
 export const experienceAPI = {

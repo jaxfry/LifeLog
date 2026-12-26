@@ -333,6 +333,8 @@ def _grounded_observation(
     known_refs: dict[tuple[str, int], dict[str, Any]],
     *,
     chunk_offset: int = 0,
+    source_authorship: str = "user",
+    source_label: str | None = None,
 ) -> dict[str, Any] | None:
     match = align_evidence_quote(text, observation.quote, allow_fuzzy=True, fuzzy_threshold=0.95)
     if match is None:
@@ -344,8 +346,12 @@ def _grounded_observation(
     quote_start = match.char_start + leading
     quote_end = quote_start + len(quote)
     payload = observation.model_dump()
+    if source_authorship != "user" and not str(payload.get("attribution") or "").strip():
+        # Stamp who actually saved this text so no downstream gate can
+        # mistake agent/source wording for a direct user declaration.
+        payload["attribution"] = source_label or "external source"
     interpretation_confidence = round(min(observation.confidence, match.score), 4)
-    authority = assess_reading_authority(payload)
+    authority = assess_reading_authority(payload, source_authorship=source_authorship)
     factual_confidence = conclusion_confidence(
         interpretation_confidence,
         authority,
@@ -667,8 +673,13 @@ async def _read_observations(
     known_refs: dict[tuple[str, int], dict[str, Any]],
     source_label: str,
     system_prompt: str | None = None,
+    source_authorship: str = "user",
 ) -> tuple[list[dict[str, Any]], str | None, int, dict[str, Any]]:
-    """Run the shared grounded reader over text from any user-authored source."""
+    """Run the shared grounded reader over preserved text.
+
+    ``source_authorship`` is route-determined provenance; non-user text
+    (agent/clip/calendar) is read as source evidence, never direct_user.
+    """
     chunks = _chunk_text_with_offsets(text)
     observations: list[dict[str, Any]] = []
     summaries: list[str] = []
@@ -711,6 +722,8 @@ async def _read_observations(
                     observation,
                     known_refs,
                     chunk_offset=chunk_offset,
+                    source_authorship=source_authorship,
+                    source_label=source_label,
                 )
                 if grounded is None:
                     dropped += 1
@@ -951,8 +964,9 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
     """Read a preserved note into a versioned, grounded interpretation."""
     from app.core.lifecycle_lock import lock_memory
     from app.services.context import capture_processable, lineage_permits
-    from app.services.intake import ensure_capture_text_evidence
+    from app.services.intake import capture_text_provenance, ensure_capture_text_evidence
 
+    authorship, _parser = capture_text_provenance(capture)
     await lock_memory(session, capture.user_id)
     await session.refresh(capture)
     if not capture_processable(capture) or (capture.user_id is not None and not await lineage_permits(
@@ -1006,7 +1020,7 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
         provider=deployment.provider if deployment else None,
         model=deployment.model if deployment else None,
         policy_snapshot={
-            "authorship": "user",
+            "authorship": authorship,
             "preserve_original": True,
             "auto_accept": False,
         },
@@ -1038,6 +1052,7 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
         known_context=known_context,
         known_refs=known_refs,
         source_label=f"capture:{capture.id}",
+        source_authorship=authorship,
     )
     coverage["note"] = "The original capture remains the authoritative record."
     reading = MemoryReading(

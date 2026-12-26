@@ -33,7 +33,7 @@ async def test_note_capture_is_immediately_searchable(async_client, session, moc
     assert response.status_code == 201
     detail = response.json()
     assert detail["capture"]["status"] == "ready"
-    assert detail["capture"]["context_hints"] == {"course": "Calculus 12"}
+    assert detail["capture"]["context_hints"] == {"course": "Calculus 12", "captured_via": "owner"}
     assert detail["jobs"][0]["status"] == "completed"
     document = (await session.execute(select(SearchDocument))).scalars().one()
     assert "chain rule" in document.content

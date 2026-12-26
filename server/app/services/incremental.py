@@ -1028,6 +1028,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
 
     declared_rows = await current_user_context(
         session, scope.owner_user_id, area_id=area, limit=50, enforce_policy=True,
+        # Internal interpretation only: global standing instructions
+        # govern reading; they are not disclosed to an area grant here.
+        include_unassigned_global=True,
     )
     # Keep standing instructions available even after unrelated profile edits.
     declared_rows.sort(key=lambda row: row.kind != "instruction")
