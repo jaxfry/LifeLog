@@ -1613,10 +1613,18 @@ async def run_inference(
     }
 
     consent = await sensitive_consent(session, owner_user_id)
+    from app.services.forget_tombstones import tombstone_hash, tombstoned_hashes
+
+    forgotten = await tombstoned_hashes(
+        session, owner_user_id, "structure_derivation")
     suppressed = 0
     suppressed_sensitive = 0
     touched: list[tuple[InferredStructure, Candidate]] = []
     for candidate in candidates:
+        if tombstone_hash("structure_derivation", candidate.derivation_key) in forgotten:
+            # Forgotten structure: same pattern must never re-derive.
+            suppressed += 1
+            continue
         source_kinds = {kind for u in candidate.units for kind in u.source_kinds}
         structure = existing.get(candidate.derivation_key)
         # §9: reject/don't-infer is permanent. No material-new-evidence

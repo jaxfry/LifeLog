@@ -43,7 +43,7 @@ from app.models.intelligence import (
 )
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
 from app.models.open_loops import OpenLoop
-from app.models.ownership import AgentAuditEvent
+from app.models.ownership import AgentAuditEvent, ForgetTombstone
 from app.models.planning import (
     AvailabilityWindow,
     PlannerRun,
@@ -53,10 +53,27 @@ from app.models.planning import (
 )
 from app.models.processing import DailySummary, Session, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, ProcessingFailure, SearchDocument
+from app.models.school import (
+    AcademicSourceLink,
+    AcademicSubmission,
+    AcademicSubmissionState,
+    AcademicTerm,
+    AcademicWork,
+    ClassMeeting,
+    CourseMeetingPattern,
+    CourseSection,
+    LearningObjective,
+    MasteryObservation,
+)
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord, SourceSecret
 
 __all__ = [
     "AIUsage",
+    "AcademicSourceLink",
+    "AcademicSubmission",
+    "AcademicSubmissionState",
+    "AcademicTerm",
+    "AcademicWork",
     "AgentAuditEvent",
     "AskLedgerEntry",
     "AttentionPolicy",
@@ -66,6 +83,7 @@ __all__ = [
     "CaptureArtifact",
     "CaptureTombstone",
     "ClaimEvidence",
+    "ClassMeeting",
     "ClientAccessGrant",
     "Commitment",
     "CommitmentProgress",
@@ -73,6 +91,8 @@ __all__ = [
     "ContextLink",
     "Conversation",
     "ConversationTurn",
+    "CourseMeetingPattern",
+    "CourseSection",
     "DailySummary",
     "DerivationAttempt",
     "DerivationRun",
@@ -90,9 +110,12 @@ __all__ = [
     "Extension",
     "FactEvidence",
     "FileAttachment",
+    "ForgetTombstone",
     "InferenceRule",
     "InferredStructure",
+    "LearningObjective",
     "LifeArea",
+    "MasteryObservation",
     "Measurement",
     "MembershipAssignment",
     "MemoryClaim",

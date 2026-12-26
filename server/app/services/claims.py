@@ -421,7 +421,7 @@ async def _claim_by_key(
     owner_user_id: uuid.UUID,
     derivation_key: str,
 ) -> MemoryClaim | None:
-    return (
+    claim = (
         await session.execute(
             select(MemoryClaim).where(
                 MemoryClaim.owner_user_id == owner_user_id,
@@ -429,6 +429,27 @@ async def _claim_by_key(
             )
         )
     ).scalars().first()
+    if claim is None:
+        from datetime import UTC, datetime
+
+        from app.services.forget_tombstones import is_tombstoned
+
+        if await is_tombstoned(
+                session, owner_user_id, "claim_derivation", derivation_key):
+            # Forgotten claim: persist only a scrubbed, invalidated shell
+            # so re-derivation can never resurrect the content.
+            claim = MemoryClaim(
+                owner_user_id=owner_user_id, kind="attribute",
+                predicate="forgotten", value=None,
+                reconciliation_status="rejected",
+                extractor="forget-tombstone", extraction_version=1,
+                ontology_version="1", derivation_key=derivation_key,
+                data={"forgotten": True},
+                invalidated_at=datetime.now(UTC).replace(tzinfo=None),
+            )
+            session.add(claim)
+            await session.flush()
+    return claim
 
 
 def _quality_score(

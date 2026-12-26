@@ -497,6 +497,28 @@ async def erase_capture(
         delete(EntityResolutionDecision).where(EntityResolutionDecision.review_item_id.in_(review_ids))
     ) if review_ids else None
     await session.execute(delete(ReviewItem).where(ReviewItem.id.in_(review_ids))) if review_ids else None
+    # Derived-layer forget: tombstone erased claim derivations and collect
+    # entities whose only lineage is in the erased graph, before deletion.
+    from app.services.forget_tombstones import record_tombstones
+
+    candidate_entity_ids: set[uuid.UUID] = set()
+    if claim_id_list:
+        erased_claims = list((await session.execute(
+            select(MemoryClaim).where(MemoryClaim.id.in_(claim_id_list))
+        )).scalars())
+        await record_tombstones(
+            session, owner_user_id, "claim_derivation",
+            [claim.derivation_key for claim in erased_claims])
+        for claim in erased_claims:
+            for entity_id in (claim.subject_entity_id, claim.object_entity_id):
+                if entity_id is not None:
+                    candidate_entity_ids.add(entity_id)
+    if mention_ids:
+        candidate_entity_ids.update(
+            value for value in (await session.execute(
+                select(EntityMention.resolved_entity_id).where(
+                    EntityMention.id.in_(mention_ids))
+            )).scalars() if value is not None)
     if claim_id_list:
         await session.execute(delete(FactEvidence).where(FactEvidence.claim_id.in_(claim_id_list)))
         await session.execute(delete(ClaimEvidence).where(ClaimEvidence.claim_id.in_(claim_id_list)))
@@ -607,6 +629,18 @@ async def erase_capture(
             MemoryDependency.target_id.in_(list(preserved_ids)),
             MemoryDependency.source_id.in_(list(all_source_ids)),
         ))
+    # Cascade into inferred structures / memberships / open-loop quotes /
+    # orphan entities, inside this same transaction.
+    from app.services.forget_cascade import cascade_forget_derived
+
+    cascade_counts = await cascade_forget_derived(
+        session, owner_user_id,
+        erased_ids=set(all_source_ids) | set(commitment_ids) | domain_ids,
+        needles={capture.text_content or "", capture.intent or "",
+                 *deleted_titles},
+        candidate_entity_ids=candidate_entity_ids,
+    )
+    report["derived_forget"] = cascade_counts
     await session.delete(capture)
     await session.flush()
     report["commitments_preserved"] = len(preserved_ids)

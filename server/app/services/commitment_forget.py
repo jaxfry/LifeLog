@@ -191,6 +191,26 @@ async def forget_commitment(
         session, owner_user_id, needles=needles,
     ))
 
+    # Derived-layer forget: tombstone the invalidated claims' derivations
+    # and cascade into structures / open-loop quotes / orphan entities.
+    from app.services.forget_cascade import cascade_forget_derived
+    from app.services.forget_tombstones import record_tombstones
+
+    counts["tombstones_recorded"] = await record_tombstones(
+        session, owner_user_id, "claim_derivation",
+        [claim.derivation_key for claim in claims])
+    cascade_counts = await cascade_forget_derived(
+        session, owner_user_id,
+        erased_ids={commitment_id, *(claim.id for claim in claims)},
+        needles={commitment.title or "", commitment.description or ""},
+        candidate_entity_ids={
+            entity_id for claim in claims
+            for entity_id in (claim.subject_entity_id, claim.object_entity_id)
+            if entity_id is not None
+        },
+    )
+    counts.update({f"derived_{k}": v for k, v in cascade_counts.items()})
+
     await session.delete(commitment)
     await session.flush()
     await record_audit(

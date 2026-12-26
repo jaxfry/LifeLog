@@ -310,6 +310,48 @@ async def disconnect_source_connection(
     _apply_schedule(request, connection)
 
 
+@router.post("/sources/{connection_id}/disconnect-erase")
+async def disconnect_and_erase_source_connection(
+    connection_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Disconnect & erase: secrets/records/derivations gone, verified receipt.
+
+    Distinct from pause (PATCH is_active=false, data kept) and from
+    DELETE (credentials erased, ingested memory kept). This erases the
+    ingested memory too and returns per-class counts plus a post-erase
+    verification recount. Exports/backups already taken are unchanged.
+    """
+    from pathlib import Path
+
+    from app.core.files import UPLOAD_DIR
+
+    UPLOAD_SESSION_DIR = Path("storage/upload_sessions")
+    from app.core.lifecycle_lock import lock_memory
+    from app.services.source_erase import disconnect_and_erase_source
+    from app.services.workflows import cleanup_file, queue_file_cleanup
+
+    await lock_memory(session, user.id)
+    connection = await _owned_connection(session, connection_id, user)
+    receipt, stored_paths = await disconnect_and_erase_source(
+        session, owner_user_id=user.id, connection=connection)
+    events = [
+        await queue_file_cleanup(session, path, UPLOAD_DIR, UPLOAD_SESSION_DIR)
+        for path in stored_paths
+    ]
+    await session.commit()
+    for event in events:
+        try:
+            await cleanup_file(session, event)
+            await session.commit()
+        except OSError:
+            await session.rollback()
+    _apply_schedule(request, connection)
+    return receipt
+
+
 @router.post(
     "/sources/{connection_id}/sync",
     response_model=SourceSyncResponse,

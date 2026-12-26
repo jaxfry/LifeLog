@@ -38,9 +38,16 @@ from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
+from app.models.inference import (
+    InferredStructure,
+    MembershipAssignment,
+    StructureEvidence,
+    UserConstraint,
+)
 from app.models.ingest import Event
 from app.models.kernel import Entity
 from app.models.open_loops import OpenLoop
+from app.models.ownership import ForgetTombstone
 from app.models.planning import WorkBreakdownItem
 from app.services.audit import record_audit
 
@@ -235,6 +242,9 @@ async def _assert_fresh(session: AsyncSession, user: User) -> None:
         (Event, Event.owner_user_id),
         (Entity, Entity.owner_user_id),
         (OpenLoop, OpenLoop.owner_user_id),
+        (InferredStructure, InferredStructure.owner_user_id),
+        (MembershipAssignment, MembershipAssignment.owner_user_id),
+        (UserConstraint, UserConstraint.owner_user_id),
     ]
     for model, owner_col in checks:
         existing = (await session.execute(
@@ -290,6 +300,8 @@ async def import_account_export(
     policies_payload = _json(payloads, "memory_policies.json", [])
     review_items_payload = _json(payloads, "review_items.json", None)
     open_loops_payload = _json(payloads, "open_loops.json", [])
+    inferred_payload = _json(payloads, "inferred_structures.json", {})
+    tombstones_payload = _json(payloads, "forget_tombstones.json", [])
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
         ("captures/index.json", captures_payload, list),
@@ -301,6 +313,8 @@ async def import_account_export(
         ("context_links.json", links_payload, list),
         ("memory_policies.json", policies_payload, list),
         ("open_loops.json", open_loops_payload, list),
+        ("inferred_structures.json", inferred_payload, dict),
+        ("forget_tombstones.json", tombstones_payload, list),
     ):
         if not isinstance(value, kind):
             raise ImportRejected(f"{label} has the wrong shape")
@@ -596,6 +610,37 @@ async def import_account_export(
                              uuid.UUID(source_id), "review_item", item.id)
             restored_review_items += 1
 
+    # Forget tombstones merge first and win over everything else in the
+    # archive (and over tombstones already on the target account): a
+    # restore must never resurrect what was forgotten.
+    from app.services.forget_tombstones import KINDS as _TOMBSTONE_KINDS
+    from app.services.forget_tombstones import tombstone_hash
+
+    existing_tombstones = {
+        (row.kind, row.key_hash) for row in (await session.execute(
+            select(ForgetTombstone).where(
+                ForgetTombstone.owner_user_id == user.id))).scalars()
+    }
+    restored_tombstones = 0
+    for row in tombstones_payload:
+        kind, key_hash = str(row.get("kind") or ""), str(row.get("key_hash") or "")
+        if kind not in _TOMBSTONE_KINDS or len(key_hash) != 64:
+            skipped.append("forget tombstone not restored: malformed row")
+            continue
+        if (kind, key_hash) in existing_tombstones:
+            continue
+        existing_tombstones.add((kind, key_hash))
+        tombstone = ForgetTombstone(
+            owner_user_id=user.id, kind=kind, key_hash=key_hash)
+        if _dt(row.get("created_at")):
+            tombstone.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        session.add(tombstone)
+        restored_tombstones += 1
+    await session.flush()
+
+    def _tombstoned(kind: str, key: str) -> bool:
+        return (kind, tombstone_hash(kind, key)) in existing_tombstones
+
     # Open loops incl. dropped tombstones: the learned follow-up state
     # (and what must never be re-proposed) survives restore (P9).
     restored_open_loops = 0
@@ -603,6 +648,10 @@ async def import_account_export(
         if row.get("kind") not in _LOOP_KINDS or row.get("state") not in _LOOP_STATES \
                 or row.get("origin") not in _LOOP_ORIGINS or not row.get("dedupe_key"):
             skipped.append(f"open loop not restored: {row.get('title')}")
+            continue
+        if _tombstoned("open_loop_dedupe", str(row["dedupe_key"])) \
+                and row.get("state") not in {"dropped", "suppressed"}:
+            skipped.append(f"open loop not restored (forgotten): {row.get('title')}")
             continue
         loop = OpenLoop(
             owner_user_id=user.id, kind=row["kind"], state=row["state"],
@@ -631,6 +680,7 @@ async def import_account_export(
                          if row.get("draft_state") in {"none", "staged", "approved", "discarded"}
                          else "none"),
             data=row.get("data") or {},
+            draft_staged_at=_dt(row.get("draft_staged_at")),
         )
         if _dt(row.get("created_at")):
             loop.created_at = _dt(row["created_at"])  # type: ignore[assignment]
@@ -641,6 +691,167 @@ async def import_account_export(
         if row.get("id"):
             id_map[str(row["id"])] = str(loop.id)
         restored_open_loops += 1
+
+    # Inferred structures + evidence + memberships + constraints: the
+    # learned structure survives restore, ids remapped. Evidence and
+    # membership targets that are not in the archive (events/sessions
+    # are not exported) keep their exported id as an opaque stable
+    # reference -- memberships carry their own interval, so deterministic
+    # time math does not need the event row. Tombstoned derivations are
+    # skipped: forget wins over restore.
+    _STRUCTURE_STATES = {
+        "candidate", "proposed", "ratified", "rejected", "dormant",
+        "ended", "merged", "split", "withdrawn",
+    }
+    structure_ids: dict[str, uuid.UUID] = {}
+    restored_structures = 0
+    seen_structure_keys: set[str] = set()
+    for row in inferred_payload.get("structures") or []:
+        derivation = str(row.get("derivation_key") or "")
+        if row.get("state") not in _STRUCTURE_STATES or not derivation \
+                or not row.get("kind") or not row.get("label"):
+            skipped.append(f"inferred structure not restored: {row.get('label')}")
+            continue
+        if _tombstoned("structure_derivation", derivation):
+            skipped.append(
+                f"inferred structure not restored (forgotten): {row.get('label')}")
+            continue
+        if derivation in seen_structure_keys:
+            derivation = f"{derivation}:import:{uuid.uuid4().hex[:8]}"
+        seen_structure_keys.add(derivation)
+        claim_raw = str(row.get("claim_id") or "")
+        structure = InferredStructure(
+            owner_user_id=user.id, kind=str(row["kind"])[:100],
+            label=str(row["label"])[:500],
+            label_source=(row.get("label_source")
+                          if row.get("label_source") in {"mechanical", "llm", "user"}
+                          else "mechanical"),
+            state=row["state"],
+            existence_confidence=min(1.0, max(0.0, float(
+                row.get("existence_confidence") or 0.0))),
+            label_confidence=min(1.0, max(0.0, float(
+                row.get("label_confidence") or 0.0))),
+            confidence_components=_remap(row.get("confidence_components") or {}, id_map),
+            pattern=_remap(row.get("pattern") or {}, id_map),
+            entity_id=(uuid.UUID(id_map[str(row["entity_id"])])
+                       if row.get("entity_id") and str(row["entity_id"]) in id_map
+                       else None),
+            life_area_id=(uuid.UUID(id_map[str(row["life_area_id"])])
+                          if row.get("life_area_id")
+                          and str(row["life_area_id"]) in id_map else None),
+            claim_id=uuid.UUID(id_map[claim_raw]) if claim_raw in id_map else None,
+            valid_from=_dt(row.get("valid_from")),
+            valid_until=_dt(row.get("valid_until")),
+            last_evidence_at=_dt(row.get("last_evidence_at")),
+            evidence_day_count=int(row.get("evidence_day_count") or 0),
+            source_kinds=list(row.get("source_kinds") or []),
+            derivation_key=derivation,
+            detector=str(row.get("detector") or "imported-export"),
+            detector_version=int(row.get("detector_version") or 1),
+        )
+        if _dt(row.get("created_at")):
+            structure.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        if _dt(row.get("updated_at")):
+            structure.updated_at = _dt(row["updated_at"])  # type: ignore[assignment]
+        session.add(structure)
+        await session.flush()
+        structure_ids[str(row["id"])] = structure.id
+        id_map[str(row["id"])] = str(structure.id)
+        restored_structures += 1
+    for row in inferred_payload.get("structures") or []:
+        # superseded_by second pass (self-reference within the set).
+        child = structure_ids.get(str(row.get("id")))
+        parent = structure_ids.get(str(row.get("superseded_by")))
+        if child is not None and parent is not None and child != parent:
+            restored_row = await session.get(InferredStructure, child)
+            if restored_row is not None:
+                restored_row.superseded_by = parent
+                session.add(restored_row)
+
+    restored_evidence = 0
+    for row in inferred_payload.get("evidence") or []:
+        structure_id = structure_ids.get(str(row.get("structure_id")))
+        if structure_id is None or row.get("role") not in {
+                "support", "contradict", "label"} or not row.get("target_id"):
+            continue
+        target_raw = str(row["target_id"])
+        try:
+            target_id = uuid.UUID(id_map.get(target_raw, target_raw))
+        except ValueError:
+            continue
+        session.add(StructureEvidence(
+            structure_id=structure_id,
+            target_type=str(row.get("target_type") or "event")[:50],
+            target_id=target_id, role=row["role"],
+            signal_group=str(row.get("signal_group") or "imported")[:100],
+            weight=float(row.get("weight") or 0.0),
+            detail=_remap(row.get("detail") or {}, id_map),
+            occurred_at=_dt(row.get("occurred_at"))
+            or datetime.now(UTC).replace(tzinfo=None),
+        ))
+        restored_evidence += 1
+
+    restored_memberships = 0
+    for row in inferred_payload.get("memberships") or []:
+        structure_id = structure_ids.get(str(row.get("structure_id")))
+        if structure_id is None or row.get("band") not in {
+                "certain", "ambiguous", "excluded"} or not row.get("target_id"):
+            continue
+        target_raw = str(row["target_id"])
+        try:
+            target_id = uuid.UUID(id_map.get(target_raw, target_raw))
+        except ValueError:
+            continue
+        start = _dt(row.get("start_time"))
+        end = _dt(row.get("end_time"))
+        if start is None or end is None:
+            continue
+        session.add(MembershipAssignment(
+            owner_user_id=user.id, structure_id=structure_id,
+            target_type=str(row.get("target_type") or "event")[:50],
+            target_id=target_id, start_time=start, end_time=end,
+            p=min(1.0, max(0.0, float(row.get("p") or 0.0))),
+            band=row["band"],
+            origin=str(row.get("origin") or "inferred")[:50],
+            method=str(row.get("method") or "inference")[:50],
+            method_version=int(row.get("method_version") or 1),
+            components=_remap(row.get("components") or {}, id_map),
+            derivation_key=str(row.get("derivation_key")
+                               or f"import:{row.get('id')}"),
+        ))
+        restored_memberships += 1
+
+    restored_constraints = 0
+    for row in inferred_payload.get("constraints") or []:
+        if not row.get("constraint_type"):
+            continue
+        structure_raw = str(row.get("structure_id") or "")
+        if structure_raw and structure_raw not in structure_ids:
+            # Constraint on a structure that did not restore (e.g.
+            # forgotten): its payload may quote the forgotten pattern.
+            skipped.append(
+                f"user constraint not restored: {row.get('constraint_type')}")
+            continue
+        target_raw = str(row.get("target_id") or "")
+        try:
+            target_id = (uuid.UUID(id_map.get(target_raw, target_raw))
+                         if target_raw else None)
+        except ValueError:
+            target_id = None
+        review_raw = str(row.get("source_review_item_id") or "")
+        session.add(UserConstraint(
+            owner_user_id=user.id,
+            constraint_type=str(row["constraint_type"])[:100],
+            structure_id=structure_ids.get(structure_raw),
+            target_type=row.get("target_type"), target_id=target_id,
+            payload=_remap(row.get("payload") or {}, id_map),
+            fingerprint=str(row.get("fingerprint") or ""),
+            source_review_item_id=(uuid.UUID(id_map[review_raw])
+                                   if review_raw in id_map else None),
+            active=bool(row.get("active", True)),
+        ))
+        restored_constraints += 1
+    await session.flush()
 
     restored_about = 0
     for row in about_payload:
@@ -798,6 +1009,11 @@ async def import_account_export(
         "memory_policies": restored_policies,
         "pending_review_items": restored_review_items,
         "open_loops": restored_open_loops,
+        "inferred_structures": restored_structures,
+        "structure_evidence": restored_evidence,
+        "memberships": restored_memberships,
+        "user_constraints": restored_constraints,
+        "forget_tombstones": restored_tombstones,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,
