@@ -41,7 +41,11 @@ NOTIFICATION_KIND = "inbox_escalation"
 # change to already-tracked work -- silence must never ratify those),
 # and note_actions (a bundle with no single title/due to hedge safely).
 PROVISIONAL_KINDS = frozenset(
-    {"source_obligation", "claim_confirmation", "commitment_acceptance"})
+    {"source_obligation", "claim_confirmation", "commitment_acceptance",
+     # Coverage-rescue hints only (payload rescue_obligations): a verbatim
+     # dated line the reader missed. Plain abstention hints carry no
+     # rescue payload and never surface provisionally.
+     "reader_abstention"})
 PROVISIONAL_MIN_CONFIDENCE = 0.70
 _TITLE_PREFIXES = (
     "Track this obligation? ", "Check the photo before tracking: ",
@@ -312,8 +316,66 @@ async def provisional_entries_for_items(
     entries = escalation_entries(
         candidates, previews, now=now, today=today, due_label=due_label,
     )
+    # Coverage rescue (AR): each verbatim dated line the reader missed is
+    # a hedged provisional obligation, same safety screen as a pending
+    # source card. No rescue payload -> no entry (plain hint stays quiet).
+    for item in candidates:
+        if item.kind != "reader_abstention" or item.status != "pending":
+            continue
+        for rescue in (item.payload or {}).get("rescue_obligations") or []:
+            title = str(rescue.get("title") or "").strip()
+            try:
+                due_date = date.fromisoformat(str(rescue.get("due_date")))
+            except (TypeError, ValueError):
+                continue
+            if not _provisionally_safe(item, {}, title):
+                continue
+            bucket = escalation_bucket(due_date, today)
+            if bucket is None:
+                continue
+            entries.append({
+                "review_item_id": str(item.id),
+                "title": title,
+                "due_date": due_date.isoformat(),
+                "due_at": None,
+                "bucket": bucket,
+                "days_until_due": (due_date - today).days,
+                "priority": "high",
+                "unaccepted": True,
+                "provisional": True,
+                "hedge": (
+                    f"Possible deadline (not confirmed): {title} "
+                    f"due {due_date.isoformat()}"),
+                "kind": item.kind,
+                "capture_id": (str(item.capture_id)
+                               if item.capture_id else None),
+                "date_status": "resolved",
+                "flags": ["coverage_rescue"],
+            })
+    rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
+            "due_within_48h": 3}
+    entries.sort(key=lambda e: (
+        rank[e["bucket"]], e["due_date"], e["title"].casefold(),
+        e["review_item_id"]))
     await _annotate_partitions(session, candidates, entries)
-    return entries
+    # One obligation, one provisional line: a pending source card and a
+    # coverage-rescue card for the same title+due (email reader missed,
+    # chat source carded) must not name it twice in brief/digest.
+    seen: set[tuple[str, str, str]] = set()
+    deduped = []
+    for entry in sorted(
+            entries,
+            key=lambda e: e.get("kind") == "reader_abstention"):
+        key = (entry["title"].casefold(), entry["due_date"],
+               str(entry.get("subject_id")))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    deduped.sort(key=lambda e: (
+        rank[e["bucket"]], e["due_date"], e["title"].casefold(),
+        e["review_item_id"]))
+    return deduped
 
 
 async def _annotate_partitions(session, items, entries) -> None:
@@ -600,10 +662,12 @@ async def sweep_inbox_escalations(
     if len(entries) > 5:
         body += f"; +{len(entries) - 5} more possible deadlines"
     payload = escalation_payload(entries, now=moment)
-    title = (
-        f"{len(entries)} possible deadline{'s' if len(entries) != 1 else ''} "
-        "coming up (not confirmed)"
-    )
+    # The push title names the deadline itself (hedged in the body):
+    # a generic "N possible deadlines" title is the one line the owner
+    # actually reads on a lock screen, and it must carry the obligation
+    # or the alert cannot be acted on without opening the app.
+    title = f"Possible deadline: {entries[0]['title']} (not confirmed)" + (
+        f" +{len(entries) - 1} more" if len(entries) > 1 else "")
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
