@@ -927,7 +927,7 @@ def band_for(p: float) -> str:
 
 
 def _feature_weight(feature: str) -> float:
-    return 3.0 if feature.startswith(("anchor:", "place:", "person:", "project-token:")) else 1.0
+    return 3.0 if feature.startswith(("anchor:", "place:", "person:", "project-token:", "domain:")) else 1.0
 
 
 def seed_similarity(a: set[str], b: set[str]) -> float:
@@ -973,7 +973,7 @@ def _suppression_for(
     candidate_category = _candidate_sensitive_category(candidate)
     anchors = {
         f for f in candidate.seed_features
-        if f.startswith(("anchor:", "place:", "person:", "project-token:"))
+        if f.startswith(("anchor:", "place:", "person:", "project-token:", "domain:"))
     }
     for constraint in constraints:
         if constraint.constraint_type not in {
@@ -1001,6 +1001,19 @@ def _suppression_for(
         } & seed
         if shared_anchor and shared_detector:
             return constraint
+        # Resurrection in new clothes (RT-14): same kind + same detector
+        # + a shared distinctive label token ("Helios Office" rejected,
+        # "Helios Office Annex" reclustered at a split place cell) is
+        # the same structure, however the seed features perturbed.
+        # Generic label words never count; user can revoke the rule.
+        if payload.get("kind") == candidate.kind and shared_detector:
+            def _label_tokens(text, generic=frozenset({
+                    "office", "school", "hospital", "place", "the",
+                    "work", "home", "centre", "center", "annex"})):
+                return {t for t in re.split(r"[^a-z0-9]+", str(text).casefold())
+                        if len(t) >= 4 and t not in generic}
+            if _label_tokens(payload.get("label")) & _label_tokens(candidate.label):
+                return constraint
         # Sensitive rejects suppress the pattern class (place + cadence)
         # permanently: same place anchor, any detector, same category.
         if (
@@ -1622,7 +1635,8 @@ def proposal_card(structure: InferredStructure) -> dict:
         ),
         "choices": choices,
         "kind_distribution": pattern.get("kind_distribution"),
-        "sensitive_category": pattern.get("sensitive_category"),
+        "sensitive_category": pattern.get("sensitive_category")
+            or sensitive_category_for(structure.kind, structure.label),
     }
     card["evidence_summary"] = _evidence_summary(structure, card)
     return card
@@ -1719,7 +1733,9 @@ async def surface_proposals(
             item.updated_at = now
             session.add(item)
             continue
-        category = (structure.pattern or {}).get("sensitive_category")
+        category = (structure.pattern or {}).get(
+            "sensitive_category") or sensitive_category_for(
+            structure.kind, structure.label)
         if category and not consent.get(category):
             item.status = "dismissed"
             item.decided_at = now
@@ -1751,8 +1767,11 @@ async def surface_proposals(
             and str(s.pattern["snooze_until"]) > now.isoformat()
         )
         and not (
-            (s.pattern or {}).get("sensitive_category")
-            and not consent.get(str(s.pattern["sensitive_category"]))
+            ((s.pattern or {}).get("sensitive_category")
+             or sensitive_category_for(s.kind, s.label))
+            and not consent.get(str(
+                (s.pattern or {}).get("sensitive_category")
+                or sensitive_category_for(s.kind, s.label)))
         )
     ]
     # Value desc, then oldest candidate first (§1.4 ranking).
@@ -1887,7 +1906,9 @@ async def surface_dormant_asks(
             structure.entity_id and not pattern.get("auto_ratified"))
         if not was_ratified or pattern.get("ended_likely"):
             continue
-        category = pattern.get("sensitive_category")
+        category = pattern.get(
+            "sensitive_category") or sensitive_category_for(
+            structure.kind, structure.label)
         if category:
             consent = await sensitive_consent(session, owner_user_id)
             if not consent.get(str(category)):
@@ -3300,7 +3321,8 @@ def serialize_structure(structure: InferredStructure) -> dict:
         ),
         "consequential": is_consequential_kind(structure.kind),
         "propose_threshold": propose_threshold_for(structure.kind),
-        "sensitive_category": pattern.get("sensitive_category"),
+        "sensitive_category": pattern.get("sensitive_category")
+            or sensitive_category_for(structure.kind, structure.label),
         "provenance": pattern.get("provenance"),
         "proposal_card": (
             proposal_card(structure) if structure.state == "proposed" else None
