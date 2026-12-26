@@ -10,7 +10,8 @@
   "permissions": [],
   "event_types": [
     "comms.message.observed.v1",
-    "comms.conversation.observed.v1"
+    "comms.conversation.observed.v1",
+    "comms.transcript.observed.v1"
   ],
   "provenance_required": true,
   "sim": true,

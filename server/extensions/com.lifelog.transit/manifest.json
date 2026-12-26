@@ -10,7 +10,8 @@
   "permissions": [],
   "event_types": [
     "mobility.trip.observed.v1",
-    "mobility.pass.observed.v1"
+    "mobility.pass.observed.v1",
+    "mobility.fare_adjustment.observed.v1"
   ],
   "provenance_required": true,
   "sim": true,
