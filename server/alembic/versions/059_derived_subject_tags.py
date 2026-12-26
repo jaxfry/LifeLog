@@ -36,9 +36,12 @@ _TABLES = ("memory_claims", "memory_readings", "open_loops")
 def upgrade() -> None:
     # SQLite cannot ALTER-add an FK constraint; PG (the deployment
     # target) gets the real FK, SQLite gets the column+index.
-    fk = [sa.ForeignKey("subjects.id")] \
-        if op.get_bind().dialect.name == "postgresql" else []
+    is_pg = op.get_bind().dialect.name == "postgresql"
     for table in _TABLES:
+        # Fresh ForeignKey per column: reusing one object across tables
+        # raises "This ForeignKey already has a parent" on PG
+        # (integration-11 AW-script re-run caught it; SQLite hid it).
+        fk = [sa.ForeignKey("subjects.id")] if is_pg else []
         op.add_column(table, sa.Column(
             "subject_id", sa.Uuid(), *fk, nullable=True))
         op.add_column(table, sa.Column(
