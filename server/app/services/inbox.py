@@ -155,7 +155,8 @@ def _grounding_tokens(text: str | None, *, keep_numbers: bool = True) -> list[st
     tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
     return [
         token for token in tokens
-        if token not in _GROUNDING_STOPWORDS and (keep_numbers or not token.isdigit())
+        if token not in _GROUNDING_STOPWORDS
+        and (keep_numbers or token.isalpha())
     ]
 
 
