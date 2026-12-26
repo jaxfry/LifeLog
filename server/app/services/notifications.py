@@ -121,6 +121,11 @@ async def schedule_school_notifications(
             )
         ).scalars().all()
     )
+    from app.models.context import LifeArea
+    paused = set((await session.execute(select(LifeArea.user_id).where(
+        LifeArea.slug == "school", LifeArea.is_active == False,
+    ))).scalars().all())
+    owner_ids = [o for o in owner_ids if o not in paused]
     created = 0
     for owner_id in owner_ids:
         profile = (

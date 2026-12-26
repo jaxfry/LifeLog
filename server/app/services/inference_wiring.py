@@ -174,6 +174,18 @@ async def run_nightly_inference(
         try:
             results[str(owner_user_id)] = await run_inference(
                 session, owner_user_id=owner_user_id, reference_time=moment)
+            # School is a structure too (AU): migrate legacy owners,
+            # propose from evidence, infer timetable proposals nightly.
+            from app.core.config import school_module_composed
+            if school_module_composed():
+                from app.services.school_activation import (
+                    infer_timetable_proposals,
+                    migrate_legacy_school,
+                    propose_school_from_evidence,
+                )
+                await migrate_legacy_school(session, owner_user_id)
+                await propose_school_from_evidence(session, owner_user_id)
+                await infer_timetable_proposals(session, owner_user_id)
             await session.commit()
         except Exception:
             logger.exception(

@@ -156,7 +156,33 @@ _registered = False
 async def _prepare_school_tool(
     ctx: RunContext[IntelligenceDeps], tool: ToolDefinition,
 ) -> ToolDefinition | None:
-    return tool if settings.SCHOOL_ENABLED else None
+    """Offer school tools only to owners whose school is active.
+
+    Force-on keeps legacy behaviour; hard-off and auto-off (non-school
+    life) never see them.
+    """
+    if settings.SCHOOL_ENABLED is False:
+        return None
+    if settings.SCHOOL_ENABLED is True:
+        return tool
+    deps = getattr(ctx, "deps", None)
+    if deps is None:
+        return None
+    # prepare runs once per tool per run: cache the verdict on deps, and
+    # fail closed -- a status lookup must never crash the assistant.
+    cached = getattr(deps, "_school_visible", None)
+    if cached is None:
+        try:
+            from app.services.school_activation import school_visible
+
+            cached = await school_visible(deps.session, deps.user_id)
+        except Exception:
+            cached = False
+        try:
+            deps._school_visible = cached
+        except Exception:
+            pass
+    return tool if cached else None
 
 
 def register_tools(agent: Agent) -> None:

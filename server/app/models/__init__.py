@@ -1,7 +1,7 @@
 # School is an optional domain (composition.py): registering its tables
 # must not make the core import school. I registered them for
 # create_all/drill completeness; keep that only when school is enabled.
-from app.core.config import settings as _settings
+from app.core.config import school_module_composed as _school_composed
 from app.models.accounting import AIBudgetReservation, AIUsage
 from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
@@ -59,7 +59,7 @@ from app.models.planning import (
 from app.models.processing import DailySummary, Session, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, ProcessingFailure, SearchDocument
 
-if _settings.SCHOOL_ENABLED:
+if _school_composed():
     from app.models.school import (
         AcademicSourceLink,
         AcademicSubmission,
@@ -159,7 +159,7 @@ __all__ = [
     "WorkflowOutbox",
 ]
 
-if _settings.SCHOOL_ENABLED:
+if _school_composed():
     __all__ += [
         "AcademicSourceLink",
         "AcademicSubmission",

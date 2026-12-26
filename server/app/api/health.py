@@ -110,8 +110,22 @@ async def intelligence_meter(
 
 
 @router.get("/features")
-async def ui_features(user: User = Depends(get_current_user)) -> dict:
-    return {"school": settings.SCHOOL_ENABLED}
+async def ui_features(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Per-owner: School nav only for ratified/legacy/force-enabled owners.
+
+    Default (auto) mode is off for a non-school life; a merely proposed
+    school does not earn nav until ratified.
+    """
+    if settings.SCHOOL_ENABLED is False:
+        return {"school": False}
+    if settings.SCHOOL_ENABLED is True:
+        return {"school": True}
+    from app.services.school_activation import school_visible
+
+    return {"school": await school_visible(session, user.id)}
 
 
 @router.get("/readiness")

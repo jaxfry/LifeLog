@@ -165,6 +165,11 @@ class SchoolCaptureObserver:
                 },
             }
             session.add(capture)
+            await session.flush()
+            # Aggregate into a ratifiable proposal only past the evidence
+            # bar (AU); a single keyword proposes nothing visible.
+            from app.services.school_activation import propose_school_from_evidence
+            await propose_school_from_evidence(session, capture.user_id)
             return None
         # Area exists and is active: the user has ratified school as
         # part of their life, so recognition may link into it.

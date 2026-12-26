@@ -1,6 +1,6 @@
 """Application composition for the optional first-party School module."""
 
-from app.core.config import settings
+from app.core.config import school_module_composed
 from app.services import capture_hooks, planning_inputs
 
 
@@ -16,7 +16,7 @@ def configure_life_areas() -> None:
     planning_inputs.contributors = ()
     tools._HANDLERS.clear()
     tools._HANDLERS.update(tools.BASE_HANDLERS)
-    if settings.SCHOOL_ENABLED:
+    if school_module_composed():
         from app.services.intelligence import assistant_agent
         from app.services.school_intelligence import register_tools
         from app.services.school_support import SchoolCaptureObserver, school_planning_inputs
