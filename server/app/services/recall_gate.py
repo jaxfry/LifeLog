@@ -53,6 +53,7 @@ say said says remind remember recall know think last first next
 see saw seen meet met meeting talk talked speak spoke get got go
 went going come came happen happened please lifelog hey hi hello
 much many long often ever still already just really thing things whether among
+take took taken
 """.split())  # noqa: SIM905
 
 _WEEKDAYS = frozenset(
@@ -143,7 +144,81 @@ def is_recall_question(question: str) -> bool:
     return bool(anchor_terms(text)) and bool(_PAST_OR_POSSESSIVE_RE.search(text))
 
 
-def _term_supported(term: str, corpus_tokens: set[str], corpus_text: str) -> bool:
+# BS (C12-8): paraphrase support. BD proved verbatim lookup; AS's lexical
+# threshold false-abstained on synonym-only evidence ("dental clinic" for
+# "dentist appointment", 10/11 paraphrase cases in the BS pack). Curated
+# equivalence classes support salient-term coverage ONLY: anchors (names,
+# dates, numbers) stay literal, so near-miss abstention is unchanged, and
+# antonyms (buy/sell) are never class-mates. Converses (lend/borrow) are
+# separate: they support only when the evidence subject is not the owner
+# performing the converse act ("Marcus borrowed my drill" answers "who did
+# I lend my drill to"; "I borrowed a drill" does not).
+_SYNONYM_CLASSES = (
+    frozenset({"dentist", "dental"}),
+    frozenset({"appointment", "visit", "booking"}),
+    frozenset({"doctor", "physician"}),
+    frozenset({"buy", "bought", "purchase", "purchased"}),
+    frozenset({"car", "vehicle"}),
+    frozenset({"trip", "travel", "vacation", "holiday", "journey"}),
+    frozenset({"move", "moved", "relocate", "relocated"}),
+    frozenset({"photo", "picture", "image"}),
+    frozenset({"email", "emailed", "message", "messaged", "mail", "mailed"}),
+    frozenset({"rent", "lease"}),
+    frozenset({"salary", "pay", "wage", "wages"}),
+    frozenset({"house", "home"}),
+    frozenset({"flight", "flew", "fly", "flying"}),
+    frozenset({"promise", "promised", "commit", "committed", "agree",
+               "agreed", "pledge", "pledged", "assure", "assured"}),
+    frozenset({"lend", "lent", "loan", "loaned"}),
+    frozenset({"borrow", "borrowed"}),
+    frozenset({"send", "sent"}),
+    frozenset({"name", "named", "called"}),
+    frozenset({"job", "work", "employment"}),
+    frozenset({"wedding", "married", "marriage"}),
+    frozenset({"park", "parked", "parking"}),
+)
+_CONVERSES = {"lend": "borrow", "lent": "borrow", "loan": "borrow",
+              "borrow": "lend", "give": "receive", "send": "receive"}
+# "I told Maya I would send…" is a promise with no promise-word in it —
+# the BD open question ("what did I promise X?") in its natural record
+# shape. First-person future after a speech verb only; "Maya told me she
+# would" does not match, so direction is preserved by construction.
+_PROMISE_CONSTRUCTION_RE = re.compile(
+    r"\b(?:told|said)\b[^.!?]{0,60}\b(?:i would|i'll|i will)\b")
+
+
+def _stem_match(left: str, right: str) -> bool:
+    return left == right or (
+        len(left) >= 6 and len(right) >= 6 and left[:5] == right[:5])
+
+
+def _class_members(term: str) -> frozenset[str]:
+    for members in _SYNONYM_CLASSES:
+        if any(_stem_match(term, member) for member in members):
+            return members
+    return frozenset()
+
+
+def expanded_query(question: str) -> str:
+    """Retrieval query widened with paraphrase alternates (BS).
+
+    The gate can only judge the retrieved subset; a lexical retriever
+    searching "dentist appointment" never surfaces the "dental clinic"
+    record for the gate to pass. Alternates are appended, original terms
+    kept first, so ranking still prefers verbatim hits.
+    """
+    alternates: list[str] = []
+    for term in salient_terms(question):
+        for member in sorted(_class_members(term)):
+            if member not in alternates and not _stem_match(term, member):
+                alternates.append(member)
+        converse = _CONVERSES.get(term)
+        if converse and converse not in alternates:
+            alternates.append(converse)
+    return question if not alternates else f"{question} {' '.join(alternates[:24])}"
+
+
+def _literal_supported(term: str, corpus_tokens: set[str], corpus_text: str) -> bool:
     if term in corpus_tokens:
         return True
     if not term.isalnum() and term in corpus_text:  # hyphenated date/number
@@ -153,6 +228,74 @@ def _term_supported(term: str, corpus_tokens: set[str], corpus_text: str) -> boo
     return len(term) >= 6 and any(
         len(other) >= 6 and other[:5] == term[:5] for other in corpus_tokens
     )
+
+
+def _direction_reversed(term: str, corpus_text: str, anchors: tuple[str, ...]) -> bool:
+    """Evidence states the act with the other party as actor (BS).
+
+    "Maya promised me…" / "the landlord emailed me…" must not support
+    "what did I promise Maya" / "did I email the landlord": anchor as
+    subject of the term (or a class-mate) with the owner as object.
+    """
+    forms = _class_members(term) | {term}
+    verb = "|".join(sorted(re.escape(form) for form in forms))
+    # Owner-as-actor anywhere settles direction the right way, even if
+    # the other party also acted ("I emailed him; he emailed me back").
+    if re.search(rf"\bi\s+(?:{verb})\w*\b", corpus_text):
+        return False
+    # "<someone> emailed/promised me" with no owner-as-actor statement is
+    # the reversed fact, named anchor or not ("the landlord emailed me").
+    if re.search(rf"\b(?!i\b)\w+\s+(?:{verb})\w*\s+(?:me|us)\b", corpus_text):
+        return True
+    for anchor in anchors:
+        if re.search(rf"\b{re.escape(anchor)}\b[^.!?]{{0,30}}\b(?:{verb})\w*\b"
+                     rf"[^.!?]{{0,20}}\b(?:me|us)\b", corpus_text):
+            return True
+    return False
+
+
+def _term_supported(term: str, corpus_tokens: set[str], corpus_text: str,
+                    anchors: tuple[str, ...] = ()) -> bool:
+    """Salient-term support: literal, synonym class, converse, construction.
+
+    Direction-reversed evidence vetoes support even when the term is
+    literally present. Anchors never come through here — they use
+    _literal_supported, so a synonym can never stand in for a name/date.
+    """
+    if _direction_reversed(term, corpus_text, anchors):
+        return False
+    if _literal_supported(term, corpus_tokens, corpus_text):
+        return True
+    if any(_literal_supported(member, corpus_tokens, corpus_text)
+           for member in _class_members(term)):
+        return True
+    converse = _CONVERSES.get(term)
+    if converse and any(_stem_match(converse, token) for token in corpus_tokens):
+        # Owner performing the converse act is the opposite fact.
+        if not re.search(rf"\bi\s+(?:{converse}\w*)\b", corpus_text):
+            return True
+    if term in {"promise", "commit", "agree", "pledge"} and \
+            _PROMISE_CONSTRUCTION_RE.search(corpus_text):
+        return True
+    return False
+
+
+def sentence_coverage(question: str, sentence: str) -> float:
+    """Fraction of the question's salient terms a sentence supports.
+
+    Shared by voice quoting and the cited-quote fallback so a paraphrase
+    that clears the gate is not then dropped by a stricter lexical
+    sentence check (the AS voice/fallback coverage was literal-only).
+    """
+    terms = salient_terms(question)
+    if not terms:
+        return 0.0
+    text = sentence.casefold()
+    tokens = set(text_tokens(text))
+    anchors = tuple(anchor_terms(question))
+    matched = sum(1 for term in terms
+                  if _term_supported(term, tokens, text, anchors))
+    return matched / len(terms)
 
 
 @dataclass(frozen=True)
@@ -179,10 +322,12 @@ def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
     corpus_tokens = set(text_tokens(corpus_text))
     matched = tuple(
         term for term in terms
-        if _term_supported(term, corpus_tokens, corpus_text))
+        if _term_supported(term, corpus_tokens, corpus_text, tuple(anchors)))
+    # Anchors stay literal (BS): synonyms widen salient coverage, never
+    # stand in for the named person/place/date the question asks about.
     missing_anchors = tuple(
         anchor for anchor in anchors
-        if not _term_supported(anchor, corpus_tokens, corpus_text))
+        if not _literal_supported(anchor, corpus_tokens, corpus_text))
     coverage = len(matched) / len(terms) if terms else 0.0
     passed = bool(
         terms and corpus_text and not missing_anchors

@@ -36,6 +36,8 @@ from app.services.query_planning import QueryIntent, plan_query
 from app.services.recall_gate import (
     ABSTENTION_PHRASE,
     assess_evidence,
+    expanded_query,
+    sentence_coverage,
     canonical_abstention,
     is_recall_question,
     partition_visible,
@@ -985,7 +987,7 @@ def _cited_quote_or_abstain(ledger: EvidenceLedger, question: str) -> str:
             sentence = " ".join(chunk.split()).strip(" -*#")
             if len(sentence) < 8 or not terms:
                 continue
-            coverage = len(terms & set(text_tokens(sentence))) / len(terms)
+            coverage = sentence_coverage(question, sentence)
             if best is None or coverage > best[0]:
                 best = (coverage, sentence, citation["id"])
     if best is not None and best[0] > 0.5:
@@ -1439,7 +1441,7 @@ async def run_interactive_assistant(
             searched = await execute_tool(
                 session, user_id=user_id, area_id=area_id,
                 whole_life=area_id is None, name="search_memories",
-                arguments={"query": message, "limit": 8},
+                arguments={"query": expanded_query(message), "limit": 8},
             )
             hits = list(searched.get("hits") or [])
             decision = assess_evidence(

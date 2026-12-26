@@ -31,8 +31,9 @@ from app.services.brief_quality import load_suppression_patterns, matches_suppre
 from app.services.recall_gate import (
     assess_evidence,
     canonical_abstention,
+    expanded_query,
     partition_visible,
-    salient_terms,
+    sentence_coverage,
 )
 from app.services.retrieval import retrieve
 
@@ -80,14 +81,19 @@ def _terms(text: str) -> set[str]:
     }
 
 
-def _best_sentence(content: str, terms: set[str]) -> tuple[str, float]:
-    """Sentence with the highest question-term coverage, verbatim."""
+def _best_sentence(content: str, question: str) -> tuple[str, float]:
+    """Sentence with the highest question-term coverage, verbatim.
+
+    Coverage is the gate's synonym/direction-aware sentence_coverage
+    (BS), so a paraphrase that clears assess_evidence can actually be
+    quoted instead of dying on a literal-only sentence check.
+    """
     best, best_coverage = "", 0.0
     for chunk in _SENTENCE_SPLIT.split(content or ""):
         sentence = " ".join(chunk.split()).strip(" -*#")
         if len(sentence) < 8:
             continue
-        coverage = len(_terms(sentence) & terms) / max(len(terms), 1)
+        coverage = sentence_coverage(question, sentence)
         if coverage > best_coverage:
             best, best_coverage = sentence, coverage
     return best, best_coverage
@@ -120,7 +126,7 @@ async def voice_ask(
     hits = []
     if normalized and terms:
         hits = await retrieve(
-            session, normalized, limit=6, user_id=owner_user_id,
+            session, expanded_query(normalized), limit=6, user_id=owner_user_id,
             area_id=area_id,
             # Owner explicit whole-life ask mirrors owner search: their
             # selected-area records are findable; private/excluded stay
@@ -157,7 +163,7 @@ async def voice_ask(
         if matches_suppression(hit.content, patterns) or (
                 hit.title and matches_suppression(hit.title, patterns)):
             continue  # suppressed topic: never spoken, never cited
-        sentence, coverage = _best_sentence(hit.content, set(salient_terms(normalized)))
+        sentence, coverage = _best_sentence(hit.content, normalized)
         if not sentence or coverage <= 0.5:
             continue
         seen_sources.add(key)
