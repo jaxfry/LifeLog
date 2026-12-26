@@ -6,7 +6,10 @@ only partition-tagged captures/commitments through
 ``partition_condition`` -- never claims, threads, user context, or
 connector sections, none of which are subject-tagged yet. Reading less
 is the wall; the shape mirrors the whole-life brief's core keys so
-clients do not need a second parser.
+clients do not need a second parser. Generated text renders in the
+owner's language and slow cadences carry their cadence block +
+highlight, exactly as the whole-life brief does (megaloop Z): putting
+up a wall must not silently drop the owner's language or rhythms.
 """
 
 import json
@@ -20,6 +23,7 @@ from app.models.captures import Capture
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ContextLink
 from app.models.files import Commitment
+from app.models.planning import PlanningProfile
 from app.services.subjects import SubjectScope, partition_condition
 
 
@@ -39,6 +43,12 @@ async def compile_subject_brief(
 ) -> dict:
     moment_now = now or _utcnow()
     owner = grant.owner_user_id
+
+    from app.services.language import msg, resolve_language
+
+    profile_data = await session.scalar(select(PlanningProfile.data).where(
+        PlanningProfile.owner_user_id == owner))
+    language, language_source = resolve_language(profile_data)
 
     async def area_ok(target_type: str, target_id: uuid.UUID) -> bool:
         if areas is None:
@@ -66,11 +76,18 @@ async def compile_subject_brief(
             continue
         if not await area_ok("commitment", row.id):
             continue
-        open_commitments.append({
+        entry = {
             "id": str(row.id), "title": row.title, "status": row.status,
             "due_at": row.due_at.replace(tzinfo=UTC).isoformat() if row.due_at else None,
             "subject_id": str(row.subject_id) if row.subject_id else None,
-        })
+        }
+        from app.services.commitment_shapes import shape_state
+
+        shaped = shape_state(row.data, due_at=row.due_at,
+                             not_before=row.not_before, now=moment_now)
+        if shaped is not None and shaped.get("cadence"):
+            entry["cadence"] = shaped["cadence"]
+        open_commitments.append(entry)
 
     captures = list((await session.execute(
         select(Capture).where(
@@ -100,14 +117,35 @@ async def compile_subject_brief(
 
     overdue = sum(1 for c in open_commitments
                   if c["due_at"] and datetime.fromisoformat(c["due_at"]).replace(tzinfo=None) < moment_now)
+    # Slow cadences approaching their next occurrence surface by name
+    # (max 2, dormant ones silent), in the owner's language; titles are
+    # the owner's own words and pass through verbatim.
+    highlights: list[str] = []
+    for entry in open_commitments:
+        cadence = entry.get("cadence") or {}
+        if cadence.get("phase") not in {"approaching", "due"}:
+            continue
+        days = max(0, round(float(cadence.get("days_until_next") or 0)))
+        cadence_name = msg(language, f"cadence_{cadence.get('kind')}")
+        highlights.append(
+            msg(language, "cadence_today", title=entry["title"],
+                cadence=cadence_name)
+            if days == 0 else
+            msg(language, "cadence_coming", n=days, title=entry["title"],
+                cadence=cadence_name))
+        if len(highlights) >= 2:
+            break
+
     result: dict = {
         "moment": moment,
+        "language": language,
+        "language_source": language_source,
         "scope": "all_subjects" if scope.all_subjects else "subject_partition",
         "subject_ids": sorted(str(v) for v in scope.allowed_ids),
         "include_self": scope.include_self_null,
         "silent": False,
         "headline": None,
-        "highlights": [],
+        "highlights": highlights,
         "summary": {
             "overdue_count": overdue,
             "total_open_commitments": len(open_commitments),

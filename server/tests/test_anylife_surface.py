@@ -191,10 +191,14 @@ async def test_surface_aggregates_honestly(
     assert len(queue) == 1 and queue[0]["actor_label"] == "Partner"
 
     walls = body["subject_walls"]
-    assert walls["state"] == "groundwork_only"
-    assert any("consent" in item for item in walls["not_built"])
+    # Megaloop Y built the walls; the surface reports them as enforced,
+    # with only untagged derived types + subject UI still not built.
+    assert walls["state"] == "enforced"
+    assert any("consent" in item for item in walls["enforced_today"])
+    assert any("claims" in item for item in walls["not_built"])
+    assert walls["partitions"] == []
     baby = next(s for s in walls["subjects"] if s["label"] == "Baby")
-    assert baby["wall"] == "label_only"
+    assert baby["wall"] == "label"
     assert baby["quarantined_captures"] == 1
     assert baby["commitments"] == 1
 

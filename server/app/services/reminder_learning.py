@@ -260,7 +260,17 @@ async def gather_signals(
     them would teach silence.
     """
     from app.models.files import Commitment, Notification
+    from app.models.subjects import Subject
     from app.services.commitments import commitment_local_due_date
+    from app.services.subjects import subject_is_open
+
+    # Sealed partitions (megaloop Y) teach nothing: behaviour recorded
+    # about a revoked/ended subject must not keep shaping reminders.
+    sealed_subject_ids = {
+        row.id for row in (await session.execute(
+            select(Subject).where(Subject.owner_user_id == owner_user_id)
+        )).scalars() if not subject_is_open(row)
+    }
 
     now = now or datetime.now(UTC).replace(tzinfo=None)
     zone = _zone(timezone_name)
@@ -300,7 +310,7 @@ async def gather_signals(
         }
     for row in notices:
         commitment = commitments.get(row.commitment_id) if row.commitment_id else None
-        if commitment is None:
+        if commitment is None or commitment.subject_id in sealed_subject_ids:
             continue
         due_text = commitment_local_due_date(commitment)
         if not due_text:
@@ -339,7 +349,7 @@ async def gather_signals(
         ).order_by(col(Commitment.completed_at).desc()).limit(300)
     )).scalars())
     for row in completed:
-        if row.completed_at is None:
+        if row.completed_at is None or row.subject_id in sealed_subject_ids:
             continue
         due_text = commitment_local_due_date(row)
         if not due_text:

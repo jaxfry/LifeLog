@@ -8,10 +8,10 @@ through the original endpoints (personal-day PUT, attribution PATCH,
 open-loop ratify/drop/..., shape-proposal accept below), so there is no
 second decision path.
 
-Subject "walls" are reported as what they are: groundwork. Attribution
-labels + brief/personal-day quarantine exist; subject-scoped grants,
-briefs, consent and cross-partition enforcement do not, and the payload
-says so instead of implying a wall that is not built.
+Subject walls (megaloop Y) are real partitions with recorded consent;
+the payload reports the partitions and consent states as they are, plus
+what is still not subject-tagged (claims/threads), instead of implying
+more wall than exists.
 """
 
 from __future__ import annotations
@@ -174,8 +174,8 @@ async def _subjects_and_queue(
         return subjects.setdefault(key, {
             "kind": kind, "label": key[1], "captures": 0,
             "commitments": 0, "quarantined_captures": 0,
-            # Honest wall state: a label + quarantine, not a partition.
-            "wall": "label_only",
+            # Attribution label bucket; partitions are listed separately.
+            "wall": "label",
         })
 
     queue: list[dict[str, Any]] = []
@@ -203,19 +203,35 @@ async def _subjects_and_queue(
         if subject.get("kind") and subject["kind"] != "self":
             bucket(str(subject["kind"]), subject.get("label"))["commitments"] += 1
 
+    from app.models.subjects import Subject
+    from app.services.subjects import subject_is_open
+
+    partitions = list((await session.execute(
+        select(Subject).where(Subject.owner_user_id == user_id)
+        .order_by(col(Subject.created_at))
+    )).scalars())
     walls = {
-        "state": "groundwork_only",
+        "state": "enforced",
         "enforced_today": [
+            "subject partitions with recorded consent; legacy grants "
+            "stay self-only when a proxy partition appears",
+            "subject-scoped grants, per-subject briefs and wake briefs; "
+            "revoking consent seals a partition immediately",
             "other/unknown-actor captures are quarantined from the brief "
             "and from personal-day activity inference",
             "owner attribution corrections are explicit and stick",
         ],
         "not_built": [
-            "subject-scoped grants or briefs",
-            "household/proxy consent model",
-            "cross-partition leak enforcement for claims/entities",
-            "end-of-subject (bereavement/exit) path",
+            "subject tagging for derived claims/threads/open-loops "
+            "(they fail closed behind walls instead)",
+            "web/iOS subject management UI (the API is the surface)",
         ],
+        "partitions": [{
+            "id": str(row.id), "slug": row.slug,
+            "display_name": row.display_name, "kind": row.kind,
+            "consent_status": row.consent_status,
+            "open": subject_is_open(row),
+        } for row in partitions],
         "subjects": sorted(subjects.values(),
                            key=lambda s: (-s["captures"], s["kind"],
                                           s["label"] or "")),
@@ -328,6 +344,23 @@ async def anylife_surface(
     }
 
 
+async def _capture_partition_open(
+    session: AsyncSession, capture: Capture,
+) -> bool:
+    """Shape cards/commitments inherit the capture's partition (Y x AA).
+
+    Unknown-attribution rows belong to no partition, and a sealed
+    (revoked/ended/pending) partition must not gain new cards or
+    commitments. Self (NULL) and open partitions pass.
+    """
+    if capture.subject_id is None:
+        return capture.subject_kind == "self"
+    from app.services.subjects import get_subject, subject_is_open
+
+    subject = await get_subject(session, capture.user_id, capture.subject_id)
+    return subject is not None and subject_is_open(subject)
+
+
 async def scan_shape_proposals(
     session: AsyncSession, user_id: uuid.UUID,
     capture_id: uuid.UUID | None = None,
@@ -373,6 +406,8 @@ async def scan_shape_proposals(
 
     proposals: list[dict[str, Any]] = []
     for capture in captures:
+        if not await _capture_partition_open(session, capture):
+            continue  # sealed/unknown partition: no new obligations
         for proposal in extract_shape_proposals(capture.text_content):
             key = proposal_key(capture.id, proposal["shape"],
                                proposal["evidence"])
@@ -384,6 +419,8 @@ async def scan_shape_proposals(
                 "captured_at": _iso(capture.captured_at),
                 "subject": {"kind": capture.subject_kind,
                             "label": capture.subject_label},
+                "subject_id": (str(capture.subject_id)
+                               if capture.subject_id else None),
                 "proposal_key": key,
             })
     return proposals
@@ -407,6 +444,19 @@ async def accept_shape_proposal(
         raise ValueError(
             "This capture is attributed to someone else; correct its "
             "attribution before turning it into your commitment.")
+    # Partition is re-checked at ratification, not proposal time (Y x AA):
+    # a subject sealed in between must not gain commitments, and a proxy
+    # capture must never mint a self-partition commitment.
+    subject_id: uuid.UUID | None = None
+    if capture.subject_id is not None:
+        from app.services.subjects import require_open_subject
+
+        subject_id = (await require_open_subject(
+            session, user_id, capture.subject_id)).id
+    elif capture.subject_kind != "self":
+        raise ValueError(
+            "This capture's subject is unknown; correct its attribution "
+            "before turning it into a commitment.")
     match = next(
         (p for p in extract_shape_proposals(capture.text_content)
          if proposal_key(capture.id, p["shape"], p["evidence"])
@@ -441,6 +491,7 @@ async def accept_shape_proposal(
         shape, due_at=None, not_before=None, now=_now())
     commitment = Commitment(
         owner_user_id=user_id,
+        subject_id=subject_id,
         title=match["title"],
         description=f"From your capture: “{match['evidence']}”",
         status="planned",
@@ -496,6 +547,8 @@ async def surface_shape_proposals(
     """
     if capture.actor_kind != "owner" or not capture.text_content:
         return []
+    if not await _capture_partition_open(session, capture):
+        return []  # sealed/unknown partition: no evidence card surfaces
     from app.services.inbox import upsert_review_item
 
     accepted_keys = {
@@ -535,6 +588,8 @@ async def surface_shape_proposals(
                 "proposal_title": proposal["title"],
                 "subject": {"kind": capture.subject_kind,
                             "label": capture.subject_label},
+                "subject_id": (str(capture.subject_id)
+                               if capture.subject_id else None),
             },
             confidence=proposal["confidence"],
             choices=[

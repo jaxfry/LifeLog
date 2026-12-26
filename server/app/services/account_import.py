@@ -56,6 +56,7 @@ from app.models.kernel import Entity
 from app.models.open_loops import OpenLoop
 from app.models.ownership import ForgetTombstone
 from app.models.planning import WorkBreakdownItem
+from app.models.subjects import Subject
 from app.services.audit import record_audit
 
 MAX_ENTRIES = 20_000
@@ -71,6 +72,10 @@ _LOOP_KINDS = {"waiting_on_them", "owe_reply", "owe_deliverable",
                "owed_to_me", "confirmed_watch", "inferred_gap"}
 _LOOP_STATES = {"proposed", "ratified", "snoozed", "closed", "dropped", "suppressed"}
 _LOOP_ORIGINS = {"deterministic", "extraction", "structured", "user"}
+_SUBJECT_KINDS = {"self", "household", "proxy", "client"}
+_CONSENT_STATUSES = {"pending", "granted", "revoked", "ended"}
+_CONSENT_BASES = {"self", "subject_direct", "guardian", "legal_proxy", "contract"}
+_SUBJECT_KIND_VALUES = {"self", "other", "unknown"}
 
 
 class ImportRejected(ValueError):
@@ -310,6 +315,7 @@ async def import_account_export(
     inferred_payload = _json(payloads, "inferred_structures.json", {})
     tombstones_payload = _json(payloads, "forget_tombstones.json", [])
     ask_ledger_payload = _json(payloads, "ask_ledger.json", [])
+    subjects_payload = _json(payloads, "subjects.json", [])
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
         ("captures/index.json", captures_payload, list),
@@ -324,6 +330,7 @@ async def import_account_export(
         ("inferred_structures.json", inferred_payload, dict),
         ("forget_tombstones.json", tombstones_payload, list),
         ("ask_ledger.json", ask_ledger_payload, list),
+        ("subjects.json", subjects_payload, list),
     ):
         if not isinstance(value, kind):
             raise ImportRejected(f"{label} has the wrong shape")
@@ -353,6 +360,49 @@ async def import_account_export(
         id_map[str(row["id"])] = str(area.id)
         area_by_name[area.name] = area
 
+    # Subject partitions restore before content so capture/commitment
+    # subject_id remaps onto them; a proxy record must never come back
+    # as self. Consent state restores as recorded (sealed stays sealed).
+    subject_ids: dict[str, uuid.UUID] = {}
+    for row in subjects_payload:
+        if row.get("kind") not in _SUBJECT_KINDS:
+            raise ImportRejected(f"Unknown subject kind: {row.get('kind')!r}")
+        if row.get("consent_status") not in _CONSENT_STATUSES:
+            raise ImportRejected(
+                f"Unknown consent status: {row.get('consent_status')!r}")
+        basis = row.get("consent_basis")
+        if basis is not None and basis not in _CONSENT_BASES:
+            raise ImportRejected(f"Unknown consent basis: {basis!r}")
+        subject = Subject(
+            owner_user_id=user.id, slug=str(row["slug"])[:80],
+            display_name=str(row["display_name"])[:200], kind=row["kind"],
+            consent_status=row["consent_status"], consent_basis=basis,
+            consent_note=(str(row["consent_note"])[:1000]
+                          if row.get("consent_note") else None),
+            consent_recorded_at=_dt(row.get("consent_recorded_at")),
+            ended_at=_dt(row.get("ended_at")),
+            end_reason=(str(row["end_reason"])[:500]
+                        if row.get("end_reason") else None),
+        )
+        if _dt(row.get("created_at")):
+            subject.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        session.add(subject)
+        await session.flush()
+        subject_ids[str(row["id"])] = subject.id
+        id_map[str(row["id"])] = str(subject.id)
+
+    def _partition_id(row: dict) -> uuid.UUID | None:
+        raw = row.get("subject_id")
+        if not raw:
+            return None
+        mapped = subject_ids.get(str(raw))
+        if mapped is None:
+            # Partition named but not in the archive: refuse rather than
+            # silently un-partitioning proxy content into self.
+            raise ImportRejected(
+                "Record names a subject partition missing from subjects.json")
+        return mapped
+
     capture_ids: dict[str, uuid.UUID] = {}
     for row in captures_payload:
         if row.get("kind") not in _CAPTURE_KINDS:
@@ -372,6 +422,15 @@ async def import_account_export(
             privacy=_remap_capture_privacy(row.get("privacy") or {}, id_map, skipped),
             classification=_scrub_classification(row.get("classification") or {}),
             status=status,
+            actor_kind=(row.get("actor_kind") if row.get("actor_kind") in _SUBJECT_KIND_VALUES else "owner"),
+            actor_label=row.get("actor_label"),
+            subject_kind=(row.get("subject_kind")
+                          if row.get("subject_kind") in _SUBJECT_KIND_VALUES
+                          else "self"),
+            subject_label=row.get("subject_label"),
+            subject_id=_partition_id(row),
+            attribution_confidence=row.get("attribution_confidence"),
+            attribution_source=row.get("attribution_source"),
         )
         if _dt(row.get("created_at")):
             capture.created_at = _dt(row["created_at"])  # type: ignore[assignment]
@@ -432,7 +491,8 @@ async def import_account_export(
         if row.get("status") not in _COMMITMENT_STATUSES:
             raise ImportRejected(f"Unknown commitment status: {row.get('status')!r}")
         commitment = Commitment(
-            owner_user_id=user.id, title=row["title"],
+            owner_user_id=user.id, subject_id=_partition_id(row),
+            title=row["title"],
             description=row.get("description"), status=row["status"],
             due_at=_dt(row.get("due_at")), not_before=_dt(row.get("not_before")),
             completed_at=_dt(row.get("completed_at")),
@@ -1065,6 +1125,7 @@ async def import_account_export(
         "user_constraints": restored_constraints,
         "forget_tombstones": restored_tombstones,
         "ask_ledger_entries": restored_ask_ledger,
+        "subjects": len(subject_ids),
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,

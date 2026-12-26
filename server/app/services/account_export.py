@@ -13,6 +13,9 @@ large media vaults never OOM the API worker):
   user constraints: the learned structure, not just raw originals)
 - forget_tombstones.json (content-free hashes; a forget survives restore)
 - ask_ledger.json (content-free ask history; budget/verdicts survive restore)
+- subjects.json (subject partitions + consent records; capture/commitment
+  subject_id rides their payloads so restore never un-partitions a proxy
+  record into the self partition)
 - review_items.json (pending Inbox decisions; unaccepted obligations
   must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
@@ -56,6 +59,7 @@ from app.models.inference import (
 from app.models.open_loops import OpenLoop
 from app.models.ownership import ForgetTombstone
 from app.models.planning import WorkBreakdownItem
+from app.models.subjects import Subject
 from app.services.assistant_context import render_life_markdown
 
 _CLAIMS_LIMIT = 5000
@@ -164,6 +168,7 @@ def _write_export_zip_sync(
     inferred_payload: dict,
     tombstones_payload: list[dict],
     ask_ledger_payload: list[dict],
+    subjects_payload: list[dict],
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -242,6 +247,7 @@ def _write_export_zip_sync(
         write_json(archive, "inferred_structures.json", inferred_payload)
         write_json(archive, "forget_tombstones.json", tombstones_payload)
         write_json(archive, "ask_ledger.json", ask_ledger_payload)
+        write_json(archive, "subjects.json", subjects_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -267,6 +273,7 @@ def _write_export_zip_sync(
                 "user_constraints": len(inferred_payload["constraints"]),
                 "forget_tombstones": len(tombstones_payload),
                 "ask_ledger_entries": len(ask_ledger_payload),
+                "subjects": len(subjects_payload),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -793,6 +800,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         "commitments": [
             {
                 "id": str(c.id),
+                "subject_id": str(c.subject_id) if c.subject_id else None,
                 "title": c.title,
                 "description": c.description,
                 "status": c.status,
@@ -908,6 +916,28 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for grant in grants
     ]
 
+    subject_rows = list((await session.execute(
+        select(Subject).where(Subject.owner_user_id == user.id)
+        .order_by(col(Subject.created_at))
+    )).scalars())
+    subjects_payload = [
+        {
+            "id": str(row.id), "slug": row.slug,
+            "display_name": row.display_name, "kind": row.kind,
+            "consent_status": row.consent_status,
+            "consent_basis": row.consent_basis,
+            "consent_note": row.consent_note,
+            "consent_recorded_at": (
+                row.consent_recorded_at.isoformat()
+                if row.consent_recorded_at else None),
+            "ended_at": row.ended_at.isoformat() if row.ended_at else None,
+            "end_reason": row.end_reason,
+            "created_at": row.created_at.isoformat(),
+            "updated_at": row.updated_at.isoformat(),
+        }
+        for row in subject_rows
+    ]
+
     fd, tmp_name = tempfile.mkstemp(prefix="lifelog-export-", suffix=".zip")
     os.close(fd)
     zip_path = Path(tmp_name)
@@ -939,6 +969,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             inferred_payload=inferred_payload,
             tombstones_payload=tombstones_payload,
             ask_ledger_payload=ask_ledger_payload,
+            subjects_payload=subjects_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:

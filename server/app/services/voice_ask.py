@@ -12,7 +12,10 @@ a quote, never paraphrased into a claim the evidence does not make), so
 it works with no LLM configured and cannot hallucinate an answer.
 Suppressed topics are filtered before anything is spoken — voice is a
 broadcast medium (shared room), and "stop mentioning X" must hold here
-exactly as it holds in the brief.
+exactly as it holds in the brief. Subject partitions (megaloop Y) hold
+here too: a sealed (revoked/ended) partition and unknown-attribution
+rows are never spoken, even to the owner who asked; an open partition
+the owner operates may answer.
 """
 
 from __future__ import annotations
@@ -91,6 +94,33 @@ def _spoken_cap(text: str) -> str:
     return f"{cut}…"
 
 
+async def _partition_speakable(
+    session: AsyncSession, owner_user_id: uuid.UUID, hit: Any,
+) -> bool:
+    """Sealed partitions and unknown rows stay unspoken (Y x AA).
+
+    Only partition-tagged source types can be checked row-wise; derived
+    types (claims/readings/summaries) carry no subject tag yet, so while
+    any wall holds content they fail closed like the walled brief does.
+    """
+    from app.models.captures import Capture
+    from app.models.files import Commitment
+    from app.models.ingest import Event
+    from app.services.subjects import get_subject, subject_is_open, walls_active
+
+    model = {"capture": Capture, "event": Event,
+             "commitment": Commitment}.get(hit.source_type)
+    if model is None:
+        return not await walls_active(session, owner_user_id)
+    row = await session.get(model, hit.source_id)
+    if row is None:
+        return False
+    if row.subject_id is not None:
+        subject = await get_subject(session, owner_user_id, row.subject_id)
+        return subject is not None and subject_is_open(subject)
+    return getattr(row, "subject_kind", "self") == "self"
+
+
 async def voice_ask(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -119,6 +149,8 @@ async def voice_ask(
             include_selected_areas=area_id is None,
         )
     patterns = await load_suppression_patterns(session, owner_user_id)
+    hits = [hit for hit in hits
+            if await _partition_speakable(session, owner_user_id, hit)]
     citations: list[dict[str, Any]] = []
     seen_sources: set[tuple[str, str]] = set()
     for hit in hits:

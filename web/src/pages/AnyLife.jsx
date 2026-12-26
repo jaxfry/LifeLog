@@ -10,8 +10,8 @@ import {
 // existed behind APIs with no owner-visible surface. This page shows
 // each proposal with its evidence and lets the owner ratify or correct
 // in one tap. Nothing here applies itself: a proposal changes nothing
-// until the owner says yes, and subject "walls" are labelled as the
-// groundwork they are, not a partition that does not exist yet.
+// until the owner says yes. Subject walls (megaloop Y) are enforced
+// partitions; the page reports consent state and what is not built.
 
 const LOOP_KINDS = {
   waiting_on_them: 'Waiting on them',
@@ -423,13 +423,13 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
           </ul>}
       <div className="rounded-xl bg-stone-50 border border-stone-200 p-3 space-y-1">
         <p className="text-sm font-medium text-stone-800">
-          Honest state: subject walls are groundwork, not built yet.</p>
+          Honest state: subject walls are enforced partitions with
+          recorded consent.</p>
         <p className="text-xs text-stone-600">
           Enforced today: {walls.enforced_today.join('; ')}.</p>
         <p className="text-xs text-stone-600">
-          Not built: {walls.not_built.join('; ')}. Until those exist,
-          another person here is a label with quarantine — not a separate
-          partition with its own grants or brief.</p>
+          Not built yet: {walls.not_built.join('; ')}. Derived claims and
+          threads fail closed behind a wall rather than crossing it.</p>
       </div>
     </section>
   </>;

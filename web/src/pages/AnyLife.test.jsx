@@ -56,12 +56,13 @@ const SURFACE = {
     attribution_confidence: 0.5,
   }],
   subject_walls: {
-    state: 'groundwork_only',
-    enforced_today: ['other/unknown-actor captures are quarantined'],
-    not_built: ['household/proxy consent model'],
+    state: 'enforced',
+    enforced_today: ['subject partitions with recorded consent'],
+    not_built: ['subject tagging for derived claims/threads/open-loops'],
+    partitions: [],
     subjects: [{
       kind: 'other', label: 'Baby', captures: 3, commitments: 1,
-      quarantined_captures: 1, wall: 'label_only',
+      quarantined_captures: 1, wall: 'label',
     }],
   },
   voice_ratify: {
@@ -198,13 +199,13 @@ describe('AnyLife surface', () => {
     expect(screen.getByText('Renouveler le passeport')).toBeTruthy();
   });
 
-  it('states voice status and that subject walls are only groundwork', async () => {
+  it('states voice status and that subject walls are enforced', async () => {
     mount();
     expect(await screen.findByText(/Solace clock — active/)).toBeTruthy();
     expect(screen.getByText(/at most 1 question a day/)).toBeTruthy();
     expect(screen.getByText(/never ratified by voice/)).toBeTruthy();
-    expect(screen.getByText(/subject walls are groundwork, not built yet/))
+    expect(screen.getByText(/subject walls are enforced partitions/))
       .toBeTruthy();
-    expect(screen.getByText(/household\/proxy consent model/)).toBeTruthy();
+    expect(screen.getByText(/subject tagging for derived claims/)).toBeTruthy();
   });
 });
