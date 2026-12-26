@@ -307,3 +307,6 @@ server/evaluations/conversation/live/
 server/evaluations/note_reading/live/
 server/evaluations/situations/live/
 server/evaluations/situations/continuity_live/
+
+# Local proving-run state (scripts/proving.py up --mode local)
+.proving-local/
