@@ -14,6 +14,21 @@ from app.models.context import LifeArea
 
 VALID_CAPABILITIES: tuple[str, ...] = ("read", "capture", "propose")
 VALID_CLIENT_TYPES: tuple[str, ...] = ("mcp", "assistant", "device", "custom")
+# Finer grant algebra: areas x streams x window x purpose x mode x expiry.
+VALID_STREAMS: tuple[str, ...] = (
+    "brief", "captures", "commitments", "evidence", "timeline", "user_context",
+)
+VALID_MODES: tuple[str, ...] = ("read", "propose", "act")
+VALID_TIERS: tuple[str, ...] = ("foreground", "background")
+# Mode is a ceiling over capabilities, checked per request server-side:
+# read = observe only; propose = + stage confirmable actions;
+# act = + capture new notes. No mode ever ratifies, forgets, exports,
+# revokes, or widens a grant -- those are owner-only (tier 3).
+MODE_CAPABILITIES: dict[str, frozenset[str]] = {
+    "read": frozenset({"read"}),
+    "propose": frozenset({"read", "propose"}),
+    "act": frozenset({"read", "propose", "capture"}),
+}
 TOKEN_PREFIX = "llg_"
 
 
@@ -31,6 +46,13 @@ async def issue_grant(
     area_ids: list[uuid.UUID] | None = None,
     capabilities: list[str] | None = None,
     expires_in_days: int | None = 30,
+    stream_types: list[str] | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    purpose: str | None = None,
+    mode: str | None = None,
+    tier: str = "foreground",
+    max_response_chars: int | None = None,
 ) -> tuple[ClientAccessGrant, str]:
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 120:
@@ -42,6 +64,28 @@ async def issue_grant(
         raise ValueError(f"capabilities must be a non-empty subset of {VALID_CAPABILITIES}.")
     if expires_in_days is not None and not (1 <= expires_in_days <= 3650):
         raise ValueError("expires_in_days must be between 1 and 3650, or null.")
+    streams = list(dict.fromkeys(stream_types or []))
+    if any(stream not in VALID_STREAMS for stream in streams):
+        raise ValueError(f"stream_types must be a subset of {VALID_STREAMS}.")
+    if window_start is not None and window_end is not None and window_start >= window_end:
+        raise ValueError("window_start must be before window_end.")
+    clean_purpose = purpose.strip()[:200] if purpose and purpose.strip() else None
+    if tier not in VALID_TIERS:
+        raise ValueError(f"tier must be one of {VALID_TIERS}.")
+    if max_response_chars is not None and not (400 <= max_response_chars <= 200_000):
+        raise ValueError("max_response_chars must be between 400 and 200000, or null.")
+    # Background tier is read-only in code (dots steal): it can never be
+    # issued write capabilities, whatever the caller asks for.
+    if tier == "background" and set(caps) != {"read"}:
+        raise ValueError("Background-tier grants are read-only; capabilities must be ['read'].")
+    if mode is None:
+        mode = "act" if "capture" in caps else "propose" if "propose" in caps else "read"
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode must be one of {VALID_MODES}.")
+    if not set(caps) <= MODE_CAPABILITIES[mode]:
+        raise ValueError(f"capabilities {caps} exceed mode {mode!r} ceiling.")
+    if tier == "background" and mode != "read":
+        raise ValueError("Background-tier grants must use mode 'read'.")
 
     normalized_area_ids: list[str] = []
     if not scope_all_areas:
@@ -74,6 +118,13 @@ async def issue_grant(
         scope_all_areas=scope_all_areas,
         area_ids=normalized_area_ids,
         capabilities=caps,
+        stream_types=streams,
+        window_start=window_start,
+        window_end=window_end,
+        purpose=clean_purpose,
+        mode=mode,
+        tier=tier,
+        max_response_chars=max_response_chars,
         is_active=True,
         expires_at=now + timedelta(days=expires_in_days) if expires_in_days is not None else None,
         created_at=now,
@@ -215,3 +266,79 @@ async def resolve_grant_areas(
             return None, "Requested Life Area is outside this token's grant."
         return [requested_area_id], None
     return active_allowed, None
+
+
+def grant_is_live(grant: ClientAccessGrant, *, now: datetime | None = None) -> bool:
+    """Live = active, unrevoked, unexpired. Checked on *every* request,
+    not only at token-auth time, so revocation/expiry bite mid-session."""
+    moment = now or _utcnow()
+    return bool(
+        grant.is_active
+        and grant.revoked_at is None
+        and (grant.expires_at is None or grant.expires_at > moment)
+    )
+
+
+def authorize_grant_request(
+    grant: ClientAccessGrant,
+    *,
+    capability: str,
+    stream: str | None = None,
+    purpose: str | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """Per-request grant-broker check. Returns an error string or None.
+
+    Enforces, server-side and in one place: liveness (revoke/expiry),
+    capability, mode ceiling, background read-only tier, stream scope,
+    and declared purpose. Area scope stays in resolve_grant_areas and
+    the data window in clamp_to_grant_window; all are applied by the
+    MCP layer before any tool body runs.
+    """
+    if not grant_is_live(grant, now=now):
+        return "Grant is revoked or expired."
+    if capability not in (grant.capabilities or []):
+        return f"Grant does not include the {capability!r} capability."
+    mode = grant.mode or "act"
+    if capability not in MODE_CAPABILITIES.get(mode, frozenset()):
+        return f"Grant mode {mode!r} does not allow {capability!r}."
+    if (grant.tier or "foreground") == "background" and capability != "read":
+        return "Background-tier grants are read-only."
+    streams = list(grant.stream_types or [])
+    if stream is not None and streams and stream not in streams:
+        return f"Stream {stream!r} is outside this grant's stream scope {streams}."
+    if grant.purpose:
+        declared = (purpose or "").strip()
+        if declared != grant.purpose:
+            return (
+                "This grant is purpose-bound; declare purpose="
+                f"{grant.purpose!r} exactly to use it."
+            )
+    return None
+
+
+def clamp_to_grant_window(
+    grant: ClientAccessGrant,
+    start: datetime | None,
+    end: datetime | None,
+) -> tuple[datetime | None, datetime | None, str | None]:
+    """Intersect a requested [start, end] with the grant data window.
+
+    Returns (start, end, error). A request wholly outside the window is
+    denied rather than silently widened or emptied."""
+    lo, hi = grant.window_start, grant.window_end
+    if lo is None and hi is None:
+        return start, end, None
+    new_start = max([d for d in (start, lo) if d is not None], default=None)
+    new_end = min([d for d in (end, hi) if d is not None], default=None)
+    if new_start is not None and new_end is not None and new_start >= new_end:
+        return None, None, "Requested time window is outside this grant's data window."
+    return new_start, new_end, None
+
+
+def moment_in_grant_window(grant: ClientAccessGrant, moment: datetime | None) -> bool:
+    if moment is None:
+        return True
+    if grant.window_start is not None and moment < grant.window_start:
+        return False
+    return not (grant.window_end is not None and moment >= grant.window_end)

@@ -16,6 +16,7 @@ from app.models.auth import User
 from app.models.client_grants import ClientAccessGrant
 from app.services.client_grants import (
     authenticate_grant,
+    authorize_grant_request,
     issue_grant,
     list_grants,
     record_grant_usage,
@@ -44,6 +45,15 @@ class ClientGrantCreate(BaseModel):
     area_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
     capabilities: list[Literal["read", "capture", "propose"]] = Field(default_factory=lambda: ["read"])
     expires_in_days: int | None = Field(default=30, ge=1, le=3650)
+    stream_types: list[Literal[
+        "brief", "captures", "commitments", "evidence", "timeline", "user_context",
+    ]] = Field(default_factory=list)
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+    purpose: str | None = Field(default=None, max_length=200)
+    mode: Literal["read", "propose", "act"] | None = None
+    tier: Literal["foreground", "background"] = "foreground"
+    max_response_chars: int | None = Field(default=None, ge=400, le=200000)
 
 
 class ClientGrantView(BaseModel):
@@ -54,6 +64,13 @@ class ClientGrantView(BaseModel):
     scope_all_areas: bool
     area_ids: list[str]
     capabilities: list[str]
+    stream_types: list[str]
+    window_start: datetime | None
+    window_end: datetime | None
+    purpose: str | None
+    mode: str
+    tier: str
+    max_response_chars: int | None
     is_active: bool
     expires_at: datetime | None
     revoked_at: datetime | None
@@ -77,6 +94,13 @@ def _view(grant: ClientAccessGrant) -> ClientGrantView:
         scope_all_areas=grant.scope_all_areas,
         area_ids=list(grant.area_ids or []),
         capabilities=list(grant.capabilities or []),
+        stream_types=list(grant.stream_types or []),
+        window_start=grant.window_start,
+        window_end=grant.window_end,
+        purpose=grant.purpose,
+        mode=grant.mode,
+        tier=grant.tier,
+        max_response_chars=grant.max_response_chars,
         is_active=grant.is_active,
         expires_at=grant.expires_at,
         revoked_at=grant.revoked_at,
@@ -131,6 +155,13 @@ async def create_client_grant(
             area_ids=body.area_ids,
             capabilities=list(body.capabilities),
             expires_in_days=body.expires_in_days,
+            stream_types=list(body.stream_types),
+            window_start=body.window_start.replace(tzinfo=None) if body.window_start else None,
+            window_end=body.window_end.replace(tzinfo=None) if body.window_end else None,
+            purpose=body.purpose,
+            mode=body.mode,
+            tier=body.tier,
+            max_response_chars=body.max_response_chars,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -161,6 +192,7 @@ async def get_client_brief(
     # No mode = wake/morning speaks compact, other moments full
     # (default_brief_mode); explicit mode always wins.
     mode: str | None = Query(default=None, pattern="^(full|compact)$"),
+    purpose: str | None = Query(default=None, max_length=200),
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
@@ -171,11 +203,11 @@ async def get_client_brief(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid, expired, or revoked LifeLog token",
         )
-    if "read" not in (grant.capabilities or []):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Grant does not include read capability",
-        )
+    denied = authorize_grant_request(
+        grant, capability="read", stream="brief", purpose=purpose,
+    )
+    if denied:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=denied)
     resolved_mode = default_brief_mode(moment, mode, max_chars)
     brief = await compile_context_brief(
         session, grant, area_id=area_id, moment=moment,
@@ -211,6 +243,13 @@ async def mcp_metadata(
                 "scope_all_areas": grant.scope_all_areas,
                 "area_ids": list(grant.area_ids or []),
                 "capabilities": list(grant.capabilities or []),
+                "stream_types": list(grant.stream_types or []),
+                "purpose": grant.purpose,
+                "mode": grant.mode,
+                "tier": grant.tier,
+                "window_start": grant.window_start.isoformat() if grant.window_start else None,
+                "window_end": grant.window_end.isoformat() if grant.window_end else None,
+                "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
             },
             "tools": [tool["name"] for tool in mcp_tools_for_grant(grant)],
             "resources": [res["uri"] for res in mcp_resources_for_grant(grant)],
@@ -238,3 +277,130 @@ async def mcp_rpc_endpoint(
     if body is None:
         return Response(status_code=code, headers=headers)
     return JSONResponse(content=body, status_code=code, headers=headers)
+
+
+# --- Inference rules: owner-only ratification surface -------------------
+# These endpoints require the owner's session (get_current_user). They are
+# deliberately NOT MCP tools: a client grant / model can propose actions,
+# but can never ratify a rule, enable automation, forget, or export.
+
+
+class InferenceRuleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    evidence: str = Field(min_length=1, max_length=4000)
+    condition: dict[str, Any] = Field(default_factory=dict)
+    effect: dict[str, Any] = Field(default_factory=dict)
+    expires_in_days: int | None = Field(default=90, ge=1, le=3650)
+
+
+class InferenceRuleView(BaseModel):
+    id: uuid.UUID
+    name: str
+    evidence: str
+    condition: dict[str, Any]
+    effect: dict[str, Any]
+    state: str
+    dry_run_evaluations: int
+    dry_run_hits: int
+    dry_run_log: list[dict[str, Any]]
+    ratified_at: datetime | None
+    expires_at: datetime | None
+    created_at: datetime
+
+
+def _rule_view(rule: Any) -> InferenceRuleView:
+    return InferenceRuleView(
+        id=rule.id, name=rule.name, evidence=rule.evidence,
+        condition=rule.condition or {}, effect=rule.effect or {},
+        state=rule.state, dry_run_evaluations=rule.dry_run_evaluations,
+        dry_run_hits=rule.dry_run_hits, dry_run_log=list(rule.dry_run_log or []),
+        ratified_at=rule.ratified_at, expires_at=rule.expires_at,
+        created_at=rule.created_at,
+    )
+
+
+@router.get("/inference-rules", response_model=list[InferenceRuleView])
+async def get_inference_rules(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> list[InferenceRuleView]:
+    from app.services.inference_rules import list_rules
+
+    return [_rule_view(rule) for rule in await list_rules(session, current_user.id)]
+
+
+@router.post("/inference-rules", response_model=InferenceRuleView, status_code=status.HTTP_201_CREATED)
+async def create_inference_rule(
+    body: InferenceRuleCreate,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> InferenceRuleView:
+    """Record an inferred rule proposal. It starts disabled, always."""
+    from app.services.inference_rules import propose_rule
+
+    try:
+        rule = await propose_rule(
+            session, owner_user_id=current_user.id, name=body.name,
+            evidence=body.evidence, condition=body.condition, effect=body.effect,
+            expires_in_days=body.expires_in_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return _rule_view(rule)
+
+
+async def _rule_transition(
+    action: str, rule_id: uuid.UUID, session: AsyncSession, current_user: User
+) -> InferenceRuleView:
+    from app.services import inference_rules as rules
+
+    fn = {
+        "dry-run": rules.start_dry_run,
+        "ratify-enable": rules.ratify_enable,
+        "disable": rules.disable_rule,
+        "reject": rules.reject_rule,
+    }[action]
+    try:
+        rule = await fn(session, owner_user_id=current_user.id, rule_id=rule_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return _rule_view(rule)
+
+
+@router.post("/inference-rules/{rule_id}/dry-run", response_model=InferenceRuleView)
+async def dry_run_inference_rule(
+    rule_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> InferenceRuleView:
+    return await _rule_transition("dry-run", rule_id, session, current_user)
+
+
+@router.post("/inference-rules/{rule_id}/ratify-enable", response_model=InferenceRuleView)
+async def ratify_inference_rule(
+    rule_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> InferenceRuleView:
+    """Owner ratification: dry_run -> enabled. Not model-callable."""
+    return await _rule_transition("ratify-enable", rule_id, session, current_user)
+
+
+@router.post("/inference-rules/{rule_id}/disable", response_model=InferenceRuleView)
+async def disable_inference_rule(
+    rule_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> InferenceRuleView:
+    return await _rule_transition("disable", rule_id, session, current_user)
+
+
+@router.post("/inference-rules/{rule_id}/reject", response_model=InferenceRuleView)
+async def reject_inference_rule(
+    rule_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> InferenceRuleView:
+    return await _rule_transition("reject", rule_id, session, current_user)

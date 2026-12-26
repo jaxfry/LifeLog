@@ -26,7 +26,14 @@ from app.models.client_grants import ClientAccessGrant
 from app.models.context import ReviewItem
 from app.models.planning import PlanningProfile
 from app.services.attention import AttentionLevel, get_attention_settings
-from app.services.client_grants import record_grant_usage, resolve_grant_areas
+from app.services.client_grants import (
+    authorize_grant_request,
+    clamp_to_grant_window,
+    grant_is_live,
+    moment_in_grant_window,
+    record_grant_usage,
+    resolve_grant_areas,
+)
 from app.services.tools import execute_tool
 from app.services.workload import calendar_events_for_day, resolve_zone
 
@@ -102,6 +109,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "lifelog_context_brief",
+            "stream": "brief",
             "capability": "read",
             "description": (
                 "Compile a compact, fast, zero-LLM ambient brief of the owner's current context "
@@ -147,6 +155,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_search",
+            "stream": "evidence",
             "capability": "read",
             "description": (
                 "Search the owner's authorized memories, notes, files, and timeline using LifeLog's "
@@ -166,6 +175,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_inspect_evidence",
+            "stream": "evidence",
             "capability": "read",
             "description": (
                 "Inspect the verbatim original document, capture, or evidence spans supporting a "
@@ -183,6 +193,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_commitments",
+            "stream": "commitments",
             "capability": "read",
             "description": (
                 "List open commitments and upcoming deadlines (accurately preserving date-only "
@@ -206,6 +217,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_timeline",
+            "stream": "timeline",
             "capability": "read",
             "description": (
                 "Measure recorded foreground activity and inspect recorded history without double "
@@ -228,6 +240,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_user_context",
+            "stream": "user_context",
             "capability": "read",
             "description": (
                 "Inspect the owner's explicitly declared goals, preferences, standing instructions, "
@@ -247,6 +260,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_remember",
+            "stream": "captures",
             "capability": "capture",
             "description": (
                 "Save a new durable note, thought, or clipped excerpt (e.g. from MS Teams or a web "
@@ -268,6 +282,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_propose_action",
+            "stream": "commitments",
             "capability": "propose",
             "description": (
                 "Stage a confirmable action in the owner's LifeLog Inbox (create_commitment, "
@@ -298,19 +313,55 @@ def _tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+# Tier-3 owner-only verbs. Ratification, forget, export, revoke and grant
+# widening are NEVER model-callable: no such tool exists, and calling one
+# by name is refused explicitly rather than treated as unknown.
+OWNER_ONLY_TOOL_NAMES = frozenset({
+    "lifelog_ratify", "lifelog_ratify_action", "lifelog_accept_proposal",
+    "lifelog_approve", "lifelog_decide", "lifelog_forget",
+    "lifelog_forget_request", "lifelog_export", "lifelog_revoke_grant",
+    "lifelog_widen_grant", "lifelog_enable_rule", "lifelog_ratify_rule",
+})
+
+
 def mcp_tools_for_grant(grant: ClientAccessGrant) -> list[dict[str, Any]]:
-    allowed = set(grant.capabilities or [])
-    return [
-        {k: v for k, v in tool.items() if k != "capability"}
-        for tool in _tool_definitions()
-        if tool["capability"] in allowed
-    ]
+    """Tools visible to this grant: capability, mode ceiling, background
+    read-only tier and stream scope all filter the list -- and _call_tool
+    re-enforces every one server-side, so list filtering is never the
+    only barrier."""
+    tools = []
+    for tool in _tool_definitions():
+        if authorize_grant_request(
+            grant, capability=tool["capability"], stream=tool["stream"],
+            purpose=grant.purpose,
+        ):
+            continue
+        visible = {k: v for k, v in tool.items() if k not in {"capability", "stream"}}
+        schema = dict(visible.get("inputSchema") or {})
+        props = dict(schema.get("properties") or {})
+        props["purpose"] = {
+            "type": "string",
+            "description": "Declared purpose; must match the grant purpose if one is bound.",
+        }
+        schema["properties"] = props
+        visible["inputSchema"] = schema
+        visible["annotations"] = {"readOnlyHint": tool["capability"] == "read"}
+        tools.append(visible)
+    return tools
+
+
+RESOURCE_STREAMS = {
+    "lifelog://brief/ambient": "brief",
+    "lifelog://life-md": "user_context",
+    "lifelog://user-context": "user_context",
+    "lifelog://commitments/open": "commitments",
+}
 
 
 def mcp_resources_for_grant(grant: ClientAccessGrant) -> list[dict[str, Any]]:
     if "read" not in (grant.capabilities or []):
         return []
-    return [
+    return [res for res in [
         {
             "uri": "lifelog://brief/ambient",
             "name": "Ambient Context Brief",
@@ -339,7 +390,10 @@ def mcp_resources_for_grant(grant: ClientAccessGrant) -> list[dict[str, Any]]:
             "description": "Active commitments and upcoming deadlines within grant scope.",
             "mimeType": "application/json",
         },
-    ]
+    ] if not authorize_grant_request(
+        grant, capability="read", stream=RESOURCE_STREAMS[res["uri"]],
+        purpose=grant.purpose,
+    )]
 
 
 async def _run_across_areas(
@@ -1452,6 +1506,50 @@ async def _call_tool(
     name: str,
     arguments: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
+    """Grant-broker gate, then dispatch. Every call re-checks liveness
+    (revoke/expiry), capability, mode ceiling, background tier, stream
+    scope and purpose server-side; area scope and data window are
+    enforced inside dispatch. Disclosure budget caps the response."""
+    if name in OWNER_ONLY_TOOL_NAMES or any(
+        verb in name for verb in ("ratify", "forget", "revoke", "export")
+    ):
+        return {
+            "error": (
+                f"{name} is owner-only and not model-callable. Ratification, "
+                "forget, export and revocation happen through the owner, "
+                "never through a client grant."
+            )
+        }, True
+    spec = {tool["name"]: tool for tool in _tool_definitions()}.get(name)
+    if spec is None:
+        return {"error": f"Unknown tool: {name}"}, True
+    denied = authorize_grant_request(
+        grant, capability=spec["capability"], stream=spec["stream"],
+        purpose=str(arguments.get("purpose") or "") or None,
+    )
+    if denied:
+        return {"error": denied}, True
+    result, is_error = await _dispatch_tool(session, grant, name, arguments)
+    cap = grant.max_response_chars
+    if cap and not is_error:
+        encoded = json.dumps(result, ensure_ascii=False, default=str)
+        if len(encoded) > cap:
+            return {
+                "error": (
+                    f"Response of {len(encoded)} chars exceeds this grant's "
+                    f"disclosure budget of {cap} chars; narrow the request."
+                ),
+                "disclosure_budget_chars": cap,
+            }, True
+    return result, is_error
+
+
+async def _dispatch_tool(
+    session: AsyncSession,
+    grant: ClientAccessGrant,
+    name: str,
+    arguments: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
     """Execute one MCP tool call under grant capability and area-scope enforcement."""
     tools_by_name = {tool["name"]: tool for tool in _tool_definitions()}
     spec = tools_by_name.get(name)
@@ -1489,10 +1587,10 @@ async def _call_tool(
             moment=moment,
             # MCP's historical roomy default is 6000; only the
             # wake/morning compact default shrinks (to 900).
-            max_chars=requested_chars or (
+            max_chars=min(requested_chars or (
                 900 if mode == "compact"
                 and moment.casefold() in {"wake", "morning"} else 6000
-            ),
+            ), grant.max_response_chars or 16000),
             mode=mode, timezone=tz_arg,
         )
         return result, bool(result.get("error"))
@@ -1508,6 +1606,14 @@ async def _call_tool(
                 tool_args["occurred_from"] = _parse_optional_datetime(arguments["occurred_from"])
             if arguments.get("occurred_until"):
                 tool_args["occurred_until"] = _parse_optional_datetime(arguments["occurred_until"])
+            win_start, win_end, win_err = clamp_to_grant_window(
+                grant, tool_args.get("occurred_from"), tool_args.get("occurred_until"))
+            if win_err:
+                return {"error": win_err}, True
+            if win_start is not None:
+                tool_args["occurred_from"] = win_start
+            if win_end is not None:
+                tool_args["occurred_until"] = win_end
         except (ValueError, TypeError):
             return {"error": "Invalid limit, occurred_from, or occurred_until value."}, True
 
@@ -1557,7 +1663,11 @@ async def _call_tool(
                 return res, False
         # Fallback: direct capture text lookup if no EvidenceDocument exists yet (always scope-checked!)
         capture = await session.get(Capture, source_id)
-        if capture is not None and capture.user_id == owner and not (capture.privacy or {}).get("excluded"):
+        if (
+            capture is not None and capture.user_id == owner
+            and not (capture.privacy or {}).get("excluded")
+            and moment_in_grant_window(grant, capture.captured_at)
+        ):
             from app.services.context import target_visible
 
             visible = False
@@ -1595,6 +1705,14 @@ async def _call_tool(
                 tool_args["due_date_from"] = _d.fromisoformat(str(arguments["due_date_from"])[:10])
             if arguments.get("due_date_until"):
                 tool_args["due_date_until"] = _d.fromisoformat(str(arguments["due_date_until"])[:10])
+            win_start, win_end, win_err = clamp_to_grant_window(
+                grant, tool_args.get("due_from"), tool_args.get("due_until"))
+            if win_err:
+                return {"error": win_err}, True
+            if win_start is not None:
+                tool_args["due_from"] = win_start
+            if win_end is not None:
+                tool_args["due_until"] = win_end
         except (ValueError, TypeError):
             return {"error": "Invalid limit, due_from, or due_until value."}, True
         results = await _run_across_areas(
@@ -1637,6 +1755,9 @@ async def _call_tool(
             return {"error": "Invalid start_at or end_at ISO-8601 timestamp."}, True
         if start_at is None or end_at is None:
             return {"error": "start_at and end_at are required."}, True
+        start_at, end_at, win_err = clamp_to_grant_window(grant, start_at, end_at)
+        if win_err:
+            return {"error": win_err}, True
         group_by = str(arguments.get("group_by") or "app")
         from app.services.history import recorded_time
 
@@ -1873,6 +1994,16 @@ async def handle_mcp_rpc(
             }
         )
 
+    # Per-request revalidation: reload the grant row so a revocation or
+    # expiry that landed after authentication bites on this very call.
+    if method in {"tools/list", "tools/call", "resources/list", "resources/read"}:
+        try:
+            await session.refresh(grant)
+        except Exception:
+            return fail(-32603, "Grant no longer exists.")
+        if not grant_is_live(grant):
+            return fail(-32603, "Grant is revoked or expired.")
+
     if method == "tools/list":
         return ok({"tools": mcp_tools_for_grant(grant)})
 
@@ -1894,8 +2025,11 @@ async def handle_mcp_rpc(
 
     if method == "resources/read":
         uri = str(params.get("uri") or "")
-        if "read" not in (grant.capabilities or []):
-            return fail(-32603, "Grant does not allow reading resources.")
+        denied = authorize_grant_request(
+            grant, capability="read", stream=RESOURCE_STREAMS.get(uri),
+        )
+        if denied:
+            return fail(-32603, denied)
         if uri == "lifelog://life-md":
             from app.services.assistant_context import render_life_markdown
 

@@ -31,6 +31,18 @@ class ClientAccessGrant(SQLModel, table=True):
     scope_all_areas: bool = Field(default=False, nullable=False)
     area_ids: list[str] = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
     capabilities: list[str] = Field(default_factory=lambda: ["read"], sa_column=Column(JSONB, nullable=False))
+    # Finer grant algebra (megaloop F): areas x streams x window x purpose
+    # x mode x expiry, enforced server-side per request. Empty stream_types
+    # = all streams (legacy grants); mode defaults to "act" only so legacy
+    # rows keep their capability-derived behaviour -- new grants derive
+    # mode from capabilities at issue time (see services/client_grants).
+    stream_types: list[str] = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
+    window_start: datetime | None = Field(default=None, nullable=True)
+    window_end: datetime | None = Field(default=None, nullable=True)
+    purpose: str | None = Field(default=None, max_length=200, nullable=True)
+    mode: str = Field(default="act", max_length=20, nullable=False)
+    tier: str = Field(default="foreground", max_length=20, nullable=False)
+    max_response_chars: int | None = Field(default=None, nullable=True)
     is_active: bool = Field(default=True, nullable=False)
     expires_at: datetime | None = Field(default=None, nullable=True)
     revoked_at: datetime | None = Field(default=None, nullable=True)

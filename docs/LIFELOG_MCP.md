@@ -77,6 +77,44 @@ Read-capable grants also expose:
 
 You can download everything in your LifeLog at any time from **Settings → Your Data** (or `GET /api/v1/account/export`). The portable ZIP includes `LIFE.md`, `COMMITMENTS.md`, every original note/photo/audio/file verbatim, JSON metadata, and SHA-256 checksums in `manifest.json`—with zero passwords or secret tokens exported.
 
+## Finer Grants, Background Tier & Dry-Run Rules
+
+A grant is **areas × streams × window × purpose × mode × expiry**, enforced
+server-side on every request (not just at token-auth time, so revocation and
+expiry bite mid-session):
+
+- **Streams** (`stream_types`): `brief`, `captures`, `commitments`,
+  `evidence`, `timeline`, `user_context`. Empty = all (legacy grants).
+- **Data window** (`window_start`/`window_end`): time-parameterised tools are
+  clamped to the intersection; wholly-outside requests are denied.
+- **Purpose** (`purpose`): purpose-bound grants require every call to declare
+  that exact `purpose`.
+- **Mode** (`read` | `propose` | `act`): a ceiling over capabilities.
+  `read` observes, `propose` also stages confirmable actions, `act` also
+  captures notes. No mode ratifies, forgets, exports, revokes, or widens.
+- **Tier** (`foreground` | `background`): background grants are read-only in
+  code -- they cannot be issued write capabilities and write calls are
+  refused per request.
+- **Disclosure budget** (`max_response_chars`): oversized responses are
+  refused with the cap named, instead of leaking a raw dump.
+
+**Ratification is not model-callable.** There is no MCP tool to ratify,
+approve, forget, export, revoke, or enable a rule; calling one by name is
+refused as owner-only. `lifelog_propose_action` only stages a pending Inbox
+item.
+
+**Inference rules** (`/api/v1/inference-rules`, owner session only) follow
+`disabled → dry_run → ratify-enable`: a proposed rule starts disabled,
+dry-run records would-fire hits with no side effects, and only the owner can
+ratify it enabled after at least one dry-run evaluation. Even enabled, firing
+only stages a pending proposal.
+
+**Exit proof:** `uv run python scripts/exit_drill.py` (from `server/`) runs
+export → restore into a fresh account → continue (originals, MCP commitments,
+new capture under a re-issued grant) → forget → revoke against an ephemeral
+database and prints a JSON verdict. Grants/secrets are never restored;
+connected apps must re-grant.
+
 ## Security & Trust Invariants
 
 - **Hashed tokens only:** LifeLog stores a SHA-256 hash and a 12-character non-secret display prefix.

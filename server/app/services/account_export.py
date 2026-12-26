@@ -686,6 +686,16 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "scope_all_areas": grant.scope_all_areas,
             "area_ids": grant.area_ids,
             "capabilities": grant.capabilities,
+            # Grant algebra metadata (never token material); grants are
+            # not restored -- connected apps must re-grant after restore.
+            "stream_types": list(grant.stream_types or []),
+            "window_start": grant.window_start.isoformat() if grant.window_start else None,
+            "window_end": grant.window_end.isoformat() if grant.window_end else None,
+            "purpose": grant.purpose,
+            "mode": grant.mode,
+            "tier": grant.tier,
+            "max_response_chars": grant.max_response_chars,
+            "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
             "is_active": grant.is_active,
             "use_count": grant.use_count,
             "created_at": grant.created_at.isoformat(),
