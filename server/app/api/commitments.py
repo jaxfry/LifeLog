@@ -27,6 +27,31 @@ from app.services.planning import generate_plan, regenerate_current_plan
 
 router = APIRouter()
 
+
+async def _with_stale_retry(session: AsyncSession, operation, *, attempts: int = 4):
+    """Retry a notification mutation that lost an optimistic-lock race.
+
+    The delivery ledger is JSON on the notification row (and the sync
+    registry JSON on the profile); both rows carry version tokens, so a
+    concurrent fired-vs-dismiss / ack-vs-ack raises StaleDataError for
+    the second writer instead of silently overwriting the first event.
+    Rolling back and re-running the whole operation against fresh state
+    appends both events. HTTPExceptions (409 etc.) are decisions, not
+    races, and are never retried.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm.exc import StaleDataError
+
+    for attempt in range(attempts):
+        try:
+            return await operation()
+        except (StaleDataError, IntegrityError):
+            await session.rollback()
+            if attempt == attempts - 1:
+                raise
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 CommitmentStatus = Literal["suggested", "planned", "in_progress", "completed", "cancelled"]
 
 
@@ -713,6 +738,14 @@ async def device_schedule(
     ``X-Total-Count`` / ``X-Truncated`` / ``X-Next-Offset`` headers say
     when more pages exist — truncation is never silent.
 
+    Primary-device routing (c4): once a primary alert phone is elected,
+    only it (or an opted-in secondary) receives alerts; other fetches
+    return an empty schedule with ``X-Alert-Device`` /
+    ``X-Primary-Alert-Device`` headers naming where alerts go, instead
+    of a duplicate queue every phone fires. An alert any phone has
+    reported fired leaves the schedule entirely — first fired report
+    suppresses it everywhere, no re-offer, no re-add.
+
     Past-due catch-up includes delivered alerts this client never acked
     (per-client ack tracking, bounded to ``REOFFER_WINDOW``, and only
     while no client has reported firing): if the phone that acked an
@@ -727,6 +760,7 @@ async def device_schedule(
         REOFFER_WINDOW,
         record_client_sync,
         resolve_ack_provenance,
+        schedule_alert_eligibility,
     )
 
     await cancel_suppressed_class_reminders(db_session, owner_user_id=current_user.id)
@@ -735,6 +769,33 @@ async def device_schedule(
         client_kind=client_kind, device_api_key=x_api_key,
     )
     effective_client_id = provenance["client_id"]
+    eligibility = await schedule_alert_eligibility(
+        db_session, current_user.id, provenance.get("device_id"),
+        claimed_client_id=client_id)
+    response.headers["X-Alert-Device"] = eligibility["reason"]
+    primary = eligibility.get("primary_alert_device") or {}
+    if primary.get("client_id"):
+        response.headers["X-Primary-Alert-Device"] = str(primary["client_id"])
+    if not eligibility["eligible"]:
+        # Secondary phone, not opted in: no duplicate queue. The fetch
+        # is still recorded (visible in the ledger registry) and the
+        # headers say where alerts go; opting in is one PATCH away.
+        response.headers["X-Total-Count"] = "0"
+        response.headers["X-Truncated"] = "false"
+
+        owner_id = current_user.id
+
+        async def _record_suppressed_fetch() -> None:
+            await record_client_sync(
+                db_session, owner_id,
+                client_id=effective_client_id,
+                client_kind=provenance["kind"],
+                provenance=provenance["provenance"],
+                fetched=True, pending_count=0)
+            await db_session.commit()
+
+        await _with_stale_retry(db_session, _record_suppressed_fetch)
+        return []
     active = select(Commitment.id).where(
         Commitment.owner_user_id == current_user.id, Commitment.status.in_(["planned", "in_progress"]),
     )
@@ -762,6 +823,10 @@ async def device_schedule(
         Notification.owner_user_id == current_user.id,
         or_(outstanding_notifications(), reoffer),
         or_(Notification.commitment_id.is_(None), Notification.commitment_id.in_(active)),
+        # First fired report suppresses everywhere: a fired alert never
+        # re-enters any phone's schedule (re-adding a delivered-future
+        # row would fire it a second time).
+        delivery_json["fired_at"].as_string().is_(None),
     ]
     total = int(await db_session.scalar(
         select(func.count()).select_from(Notification).where(*conditions)
@@ -772,20 +837,43 @@ async def device_schedule(
         (Notification.scheduled_for > now, 0),
         else_=1,
     )
+    # One-page refill starvation (c3 caps): rows THIS client already
+    # acked — phone ack, legacy synced_client_id, or a recorded
+    # client_ack from an unregistered install — sort after everything
+    # it has not acked, so acking page 1 always surfaces page 2 on the
+    # next fetch even for a client that never pages. A reinstall (new
+    # client id, acked nothing) still rebuilds from the earliest rows.
+    from sqlalchemy import literal
+
+    acked_by_client = case((literal(False), 1), else_=0)
+    if effective_client_id:
+        cid = str(effective_client_id)
+        acked_by_client = case((
+            or_(
+                delivery_json["client_acks"][cid].as_string().is_not(None),
+                delivery_json["synced_client_id"].as_string() == cid,
+                delivery_json["last_client_ack"]["client_id"].as_string() == cid,
+            ), 1), else_=0)
     rows = list(await db_session.scalars(select(Notification).where(*conditions)
-        .order_by(bucket, Notification.scheduled_for, Notification.id)
+        .order_by(acked_by_client, bucket, Notification.scheduled_for,
+                  Notification.id)
         .offset(offset).limit(limit)))
     truncated = offset + len(rows) < total
     response.headers["X-Total-Count"] = str(total)
     response.headers["X-Truncated"] = "true" if truncated else "false"
     if truncated:
         response.headers["X-Next-Offset"] = str(offset + len(rows))
-    await record_client_sync(db_session, current_user.id,
-                             client_id=effective_client_id,
-                             client_kind=provenance["kind"],
-                             provenance=provenance["provenance"],
-                             fetched=True, pending_count=total)
-    await db_session.commit()
+    owner_id = current_user.id
+
+    async def _record_fetch() -> None:
+        await record_client_sync(db_session, owner_id,
+                                 client_id=effective_client_id,
+                                 client_kind=provenance["kind"],
+                                 provenance=provenance["provenance"],
+                                 fetched=True, pending_count=total)
+        await db_session.commit()
+
+    await _with_stale_retry(db_session, _record_fetch)
     return rows
 
 
@@ -796,6 +884,10 @@ class NotificationClientRegister(BaseModel):
     client_kind: str | None = Field(default="phone", max_length=40)
     name: str | None = Field(default=None, max_length=200)
     rotate_key: bool = False
+    # Alert routing (c4): claim primary explicitly (reinstall/new
+    # phone), or opt a secondary phone into receiving alerts too.
+    make_primary: bool = False
+    alerts_opt_in: bool | None = None
 
 
 @router.post("/notifications/clients/register")
@@ -814,15 +906,58 @@ async def register_notification_client_endpoint(
     """
     from app.services.reminder_reliability import register_notification_client
 
-    try:
+    owner_id = current_user.id
+
+    async def _register() -> dict:
         result = await register_notification_client(
-            db_session, current_user.id, client_id=body.client_id,
+            db_session, owner_id, client_id=body.client_id,
             client_kind=body.client_kind, name=body.name,
-            rotate_key=body.rotate_key,
+            rotate_key=body.rotate_key, make_primary=body.make_primary,
+            alerts_opt_in=body.alerts_opt_in,
         )
+        await db_session.commit()
+        return result
+
+    try:
+        # Concurrent first registrations race the one-primary index;
+        # the loser retries and lands as secondary, not a 500.
+        return await _with_stale_retry(db_session, _register)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await db_session.commit()
+
+
+class NotificationClientPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    make_primary: bool = False
+    alerts_opt_in: bool | None = None
+
+
+@router.patch("/notifications/clients/{client_id}")
+async def update_notification_client_preferences(
+    client_id: str,
+    body: NotificationClientPreferences,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Per-device alert routing: opt a secondary in, or move primary."""
+    from app.services.reminder_reliability import set_alert_device_preferences
+
+    owner_id = current_user.id
+
+    async def _update() -> dict | None:
+        result = await set_alert_device_preferences(
+            db_session, owner_id, client_id,
+            make_primary=body.make_primary, alerts_opt_in=body.alerts_opt_in)
+        await db_session.commit()
+        return result
+
+    try:
+        result = await _with_stale_retry(db_session, _update)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Notification client not found")
     return result
 
 
@@ -923,9 +1058,22 @@ async def dismiss_notification(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Notification:
+    # Capture the owner id before the retry loop: rollback expires the
+    # ORM user, and touching it afterwards raises MissingGreenlet.
+    owner_id = current_user.id
+    return await _with_stale_retry(
+        db_session,
+        lambda: _dismiss_notification_once(notification_id, db_session, owner_id))
+
+
+async def _dismiss_notification_once(
+    notification_id: uuid.UUID,
+    db_session: AsyncSession,
+    owner_id: uuid.UUID,
+) -> Notification:
     from app.services.reminder_reliability import record_event
 
-    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    notification = await _owned_notification(db_session, notification_id, owner_id)
     if notification.status != "dismissed":
         notification.status = "dismissed"
         notification.dismissed_at = _utcnow()
@@ -937,7 +1085,7 @@ async def dismiss_notification(
 
 
 async def _ack_synced(
-    session: AsyncSession, notification: Notification, owner: uuid.UUID,
+    session: AsyncSession, notification_id: uuid.UUID, owner: uuid.UUID,
     client_id: str | None, client_kind: str | None = None,
     device_api_key: str | None = None,
 ) -> Notification:
@@ -964,6 +1112,7 @@ async def _ack_synced(
         synced_at,
     )
 
+    notification = await _owned_notification(session, notification_id, owner)
     if notification.status in {"cancelled", "dismissed", "failed"}:
         # Acking a dead reminder must not record a phone sync that never
         # happened (it would falsify last_phone_sync_at in the brief).
@@ -1015,11 +1164,12 @@ async def mark_notification_delivered(
     The name is kept for client compatibility; it has never meant the user
     saw the alert. ``/synced`` is the honest alias, ``/fired`` reports firing.
     """
-    notification = await _owned_notification(db_session, notification_id, current_user.id)
-    return await _ack_synced(db_session, notification, current_user.id,
-                             body.client_id if body else None,
-                             body.client_kind if body else None,
-                             device_api_key=x_api_key)
+    owner_id = current_user.id
+    return await _with_stale_retry(db_session, lambda: _ack_synced(
+        db_session, notification_id, owner_id,
+        body.client_id if body else None,
+        body.client_kind if body else None,
+        device_api_key=x_api_key))
 
 
 @router.post("/notifications/{notification_id}/synced", response_model=Notification)
@@ -1030,11 +1180,12 @@ async def mark_notification_synced(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Notification:
-    notification = await _owned_notification(db_session, notification_id, current_user.id)
-    return await _ack_synced(db_session, notification, current_user.id,
-                             body.client_id if body else None,
-                             body.client_kind if body else None,
-                             device_api_key=x_api_key)
+    owner_id = current_user.id
+    return await _with_stale_retry(db_session, lambda: _ack_synced(
+        db_session, notification_id, owner_id,
+        body.client_id if body else None,
+        body.client_kind if body else None,
+        device_api_key=x_api_key))
 
 
 @router.post("/notifications/{notification_id}/fired", response_model=Notification)
@@ -1044,6 +1195,18 @@ async def mark_notification_fired(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
+) -> Notification:
+    owner_id = current_user.id
+    return await _with_stale_retry(db_session, lambda: _mark_notification_fired_once(
+        notification_id, body, x_api_key, db_session, owner_id))
+
+
+async def _mark_notification_fired_once(
+    notification_id: uuid.UUID,
+    body: NotificationAck | None,
+    x_api_key: str | None,
+    db_session: AsyncSession,
+    owner_id: uuid.UUID,
 ) -> Notification:
     """Client reports the local alert actually fired (closes the ledger).
 
@@ -1075,11 +1238,11 @@ async def mark_notification_fired(
     )
     from app.services.reminder_reliability import fired_at as recorded_fired_at
 
-    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    notification = await _owned_notification(db_session, notification_id, owner_id)
     received_at = _utcnow()
     claimed = _normalize_dt(body.fired_at) if body and body.fired_at else received_at
     provenance = await resolve_ack_provenance(
-        db_session, current_user.id,
+        db_session, owner_id,
         client_id=body.client_id if body else None,
         client_kind=body.client_kind if body else None,
         device_api_key=x_api_key,
@@ -1100,7 +1263,7 @@ async def mark_notification_fired(
                      clock_skew=True)
         db_session.add(notification)
         await record_client_sync(
-            db_session, current_user.id,
+            db_session, owner_id,
             client_id=effective_client_id,
             client_kind=provenance["kind"],
             provenance=provenance["provenance"],
@@ -1119,7 +1282,7 @@ async def mark_notification_fired(
                      fired_clock_skew_seconds=skew_seconds,
                      clock_skew=skew)
         db_session.add(notification)
-        await record_client_sync(db_session, current_user.id,
+        await record_client_sync(db_session, owner_id,
                                  client_id=effective_client_id,
                                  client_kind=provenance["kind"],
                                  provenance=provenance["provenance"],
@@ -1138,7 +1301,7 @@ async def mark_notification_fired(
                          fired_clock_skew_seconds=skew_seconds,
                          clock_skew=skew)
             db_session.add(notification)
-        await record_client_sync(db_session, current_user.id,
+        await record_client_sync(db_session, owner_id,
                                  client_id=effective_client_id,
                                  client_kind="phone",
                                  provenance=provenance["provenance"], acked=True)
@@ -1171,7 +1334,7 @@ async def mark_notification_fired(
                          fired_clock_skew_seconds=skew_seconds,
                          clock_skew=skew, duplicate=True)
     db_session.add(notification)
-    await record_client_sync(db_session, current_user.id,
+    await record_client_sync(db_session, owner_id,
                              client_id=effective_client_id,
                              client_kind="phone",
                              provenance=provenance["provenance"], acked=True)
@@ -1201,6 +1364,18 @@ async def snooze_notification(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
+) -> Notification:
+    owner_id = current_user.id
+    return await _with_stale_retry(db_session, lambda: _snooze_notification_once(
+        notification_id, body, x_api_key, db_session, owner_id))
+
+
+async def _snooze_notification_once(
+    notification_id: uuid.UUID,
+    body: NotificationSnooze | None,
+    x_api_key: str | None,
+    db_session: AsyncSession,
+    owner_id: uuid.UUID,
 ) -> Notification:
     """Snooze an alert: create a new reminder row that fires again later.
 
@@ -1236,18 +1411,18 @@ async def snooze_notification(
         snooze_until = now + timedelta(minutes=body.minutes or 10)
     if body.idempotency_key:
         existing = (await db_session.execute(select(Notification).where(
-            Notification.owner_user_id == current_user.id,
+            Notification.owner_user_id == owner_id,
             Notification.idempotency_key == body.idempotency_key,
         ))).scalars().first()
         if existing is not None:
             return existing
-    notification = await _owned_notification(db_session, notification_id, current_user.id)
+    notification = await _owned_notification(db_session, notification_id, owner_id)
     # Dedupe window, regardless of idempotency key: two taps straddling
     # a second boundary minted different keys and two snooze rows (c3
     # disprover). A snooze of this alert created moments ago for about
     # the same time IS this snooze; return it instead of duplicating.
     recent_snooze = (await db_session.execute(select(Notification).where(
-        Notification.owner_user_id == current_user.id,
+        Notification.owner_user_id == owner_id,
         Notification.payload["delivery"]["snooze_of"].as_string()
         == str(notification.id),
         Notification.status.in_(("pending", "delivered")),
@@ -1273,11 +1448,11 @@ async def snooze_notification(
                 detail="Commitment is closed; snoozing would alert for finished work",
             )
     provenance = await resolve_ack_provenance(
-        db_session, current_user.id, client_id=body.client_id,
+        db_session, owner_id, client_id=body.client_id,
         client_kind=body.client_kind, device_api_key=x_api_key,
     )
     snoozed = Notification(
-        owner_user_id=current_user.id,
+        owner_user_id=owner_id,
         commitment_id=notification.commitment_id,
         kind=notification.kind,
         idempotency_key=body.idempotency_key or f"snooze:{notification.id}:{uuid.uuid4()}",

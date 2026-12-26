@@ -166,6 +166,17 @@ class Notification(SQLModel, table=True):
     delivered_at: datetime | None = None
     dismissed_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
+    # Optimistic-lock token (c4): the delivery ledger is a JSON
+    # read-modify-write on this row, so concurrent fired-vs-dismiss
+    # used to lose one event silently. version_id_col (below) makes
+    # the stale writer raise StaleDataError; the notification
+    # endpoints retry against fresh state and append both events.
+    version: int = Field(default=0, exclude=True, nullable=False)
+
+# SQLModel FieldInfo cannot be passed as version_id_col directly; bind
+# the mapped column after class creation (verified against SQLAlchemy:
+# stale concurrent UPDATE raises StaleDataError instead of overwriting).
+Notification.__mapper__.version_id_col = Notification.__table__.c.version
 
 
 class CommitmentProgress(SQLModel, table=True):

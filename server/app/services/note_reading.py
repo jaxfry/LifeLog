@@ -1141,12 +1141,15 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
     capture.updated_at = _now()
     session.add(capture)
     from app.services.reading_memory import persist_reading_claims
+    from app.services.reminder_reliability import effective_observed_at
 
+    observed_basis, _skew = effective_observed_at(
+        capture.captured_at, capture.created_at, capture.context_hints)
     claims = await persist_reading_claims(
         session,
         reading=reading,
         source_span=span,
-        observed_at=capture.captured_at,
+        observed_at=observed_basis,
         timezone_name=capture.timezone or "UTC",
     )
     await ensure_note_action_job(session, reading=reading, capture=capture)

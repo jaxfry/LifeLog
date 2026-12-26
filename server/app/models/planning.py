@@ -31,6 +31,13 @@ class PlanningProfile(SQLModel, table=True):
     data: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB, nullable=False))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
+    # Optimistic-lock token (c4): notification_sync registry is a JSON
+    # read-modify-write in data; concurrent phone acks lost registry
+    # entries the same way notification events were lost.
+    version: int = Field(default=0, exclude=True, nullable=False)
+
+
+PlanningProfile.__mapper__.version_id_col = PlanningProfile.__table__.c.version
 
 
 class AvailabilityWindow(SQLModel, table=True):

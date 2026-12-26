@@ -1037,7 +1037,13 @@ async def _normalize_commitment_dates(
     capture = (await session.execute(select(Capture).join(
         CaptureArtifact, CaptureArtifact.capture_id == Capture.id,
     ).where(CaptureArtifact.file_id == attachment.id, Capture.user_id == owner_user_id))).scalars().first()
-    observed_at = capture.captured_at if capture else attachment.created_at
+    if capture:
+        from app.services.reminder_reliability import effective_observed_at
+
+        observed_at, _skew = effective_observed_at(
+            capture.captured_at, capture.created_at, capture.context_hints)
+    else:
+        observed_at = attachment.created_at
     timezone_name = capture.timezone if capture else None
     if not timezone_name and owner_user_id is not None:
         profile = (await session.execute(select(PlanningProfile).where(

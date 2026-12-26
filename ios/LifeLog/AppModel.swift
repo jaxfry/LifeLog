@@ -638,6 +638,12 @@ final class AppModel: ObservableObject {
             reminderWarning = unreplayedActions > 0
                 ? "A snooze or dismiss from earlier hasn't reached LifeLog yet. It will retry when you're back online."
                 : nil
+            if let primaryName = LifeLogAPI.alertsSuppressedPrimaryName {
+                // Secondary phone: schedule is empty by design and the
+                // prune above removed duplicate local alerts. Say where
+                // alerts go instead of silently never buzzing.
+                reminderWarning = "Reminder alerts go to \(primaryName), your primary phone. This phone won't buzz for reminders."
+            }
             guard !schedule.isEmpty else { return }
             if await center.notificationSettings().authorizationStatus == .notDetermined {
                 // Background processing cannot present the authorization

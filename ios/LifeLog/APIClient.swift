@@ -684,16 +684,36 @@ struct LifeLogAPI: Sendable {
     }
 
     private struct NotificationClientRegistration: Decodable {
+        struct PrimaryAlertDevice: Decodable {
+            let clientID: String
+            let name: String?
+            enum CodingKeys: String, CodingKey {
+                case name
+                case clientID = "client_id"
+            }
+        }
         let clientID: String
         let registered: Bool
         let created: Bool
         let apiKey: String?
+        // Primary-device routing: false = this phone is secondary and
+        // receives no schedule alerts until it opts in / claims primary.
+        let alertsEnabled: Bool?
+        let primaryAlertDevice: PrimaryAlertDevice?
 
         enum CodingKeys: String, CodingKey {
             case registered, created
             case clientID = "client_id"
             case apiKey = "api_key"
+            case alertsEnabled = "alerts_enabled"
+            case primaryAlertDevice = "primary_alert_device"
         }
+    }
+
+    /// Name of the primary alert phone when this install is suppressed
+    /// as a secondary, so the UI can say where alerts actually go.
+    static var alertsSuppressedPrimaryName: String? {
+        UserDefaults.standard.string(forKey: "lifelog.alerts_suppressed_primary_name")
     }
 
     /// Register this install as a notification device (idempotent) and
@@ -701,7 +721,9 @@ struct LifeLogAPI: Sendable {
     /// failure leaves acks at the weaker registered-id tier, never blocks
     /// scheduling alerts locally.
     func ensureNotificationDeviceRegistered() async {
-        guard Self.notificationDeviceKey == nil else { return }
+        // Always register (idempotent): primary election and this
+        // install's alert eligibility can change server-side, and the
+        // response is how a suppressed secondary learns where alerts go.
         do {
             var request = try authenticatedRequest(
                 path: "/api/v1/notifications/clients/register", method: "POST")
@@ -717,6 +739,14 @@ struct LifeLogAPI: Sendable {
             if let apiKey = result.apiKey {
                 try? KeychainStore.set(
                     apiKey, for: "notification-device-key-\(Self.notificationClientID)")
+            }
+            if result.alertsEnabled == false {
+                UserDefaults.standard.set(
+                    result.primaryAlertDevice?.name ?? "your primary phone",
+                    forKey: "lifelog.alerts_suppressed_primary_name")
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: "lifelog.alerts_suppressed_primary_name")
             }
         } catch {
             // Offline or older server: reconcile proceeds; the server

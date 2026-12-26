@@ -113,9 +113,16 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
     due_value = value.get("due_at", item.payload.get("due_at"))
 
     due_at = naive_utc(datetime.fromisoformat(str(due_value).replace("Z", "+00:00"))) if due_value else None
+    from app.services.reminder_reliability import effective_observed_at
+
+    observed_basis, capture_skew_seconds = effective_observed_at(
+        capture.captured_at, capture.created_at, capture.context_hints)
     data = {"intake_identity": item.payload["intake_identity"], "capture_ids": [str(capture.id)],
-            "observed_at": capture.captured_at.isoformat(),
-            "deadline_observed_at": capture.captured_at.isoformat(),
+            "observed_at": observed_basis.isoformat(),
+            "deadline_observed_at": observed_basis.isoformat(),
+            **({"capture_clock_skew": True,
+                "capture_clock_skew_seconds": capture_skew_seconds}
+               if capture_skew_seconds is not None else {}),
             "evidence_span_id": item.payload["evidence_span_id"], "confirmed_via": str(item.id),
             "due_date": item.payload.get("due_date") if due_at is None else None,
             "deadline_timezone": item.payload.get("deadline_timezone"),

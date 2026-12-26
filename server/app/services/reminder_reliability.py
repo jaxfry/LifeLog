@@ -28,6 +28,12 @@ This module makes that gap explicit instead of silent:
   never acked it (bounded by ``REOFFER_WINDOW``), so a second phone — or a
   reinstall — late-fires it instead of the acking phone taking it to the
   grave. A fired report from any client stops re-offering (no duplicates).
+- Alert routing is primary-device (c4): only the primary registered
+  phone receives schedule alerts by default; a secondary phone must
+  opt in per device (``alerts_opt_in``) or be made primary. Two phones
+  both scheduling every alert fired 52 duplicates in the c3 scale run.
+  A fired report from any phone suppresses the alert everywhere: it is
+  never re-offered and leaves the schedule entirely.
 - Phone provenance is device-bound: ``client_kind=phone`` alone proves
   nothing (any web session can claim it). An ack counts as phone only when
   bound to a registered ``Device`` record for the owner — strongest with
@@ -105,6 +111,33 @@ def clock_skew(claimed: datetime | None, received_at: datetime) -> tuple[bool, i
         return False, None
     seconds = int((claimed - received_at).total_seconds())
     return abs(seconds) > CLOCK_SKEW_FLAG.total_seconds(), seconds
+
+
+def effective_observed_at(
+    captured_at: datetime, created_at: datetime | None,
+    context_hints: dict | None = None,
+) -> tuple[datetime, int | None]:
+    """Date-resolution basis for a capture: (basis, skew_seconds|None).
+
+    A future ``captured_at`` (client clock ahead, c3 gap 4) must not
+    silently re-date relative obligations: "due tomorrow" captured at
+    23:00 server time by a phone claiming 01:00 next day resolved two
+    days out. The capture keeps its claimed time as evidence; relative
+    dates resolve against server receipt instead, and the skew seconds
+    travel with the obligation so the flag is visible where the date
+    is. Past captured_at is ordinary offline/backfill and is untouched.
+    """
+    # Only the server-stamped hint counts: it is written at API receipt
+    # when claimed captured_at was ahead of the server clock. Deriving
+    # skew from created_at would also clamp legitimately future-dated
+    # captures (imports, source sync, simulated restatements) whose
+    # claimed time is their real observation basis.
+    stamped = (context_hints or {}).get("clock_skew") or {}
+    if isinstance(stamped, dict) and stamped.get("seconds") is not None:
+        received = _parse(stamped.get("received_at")) or created_at
+        if received is not None:
+            return received, int(stamped["seconds"])
+    return captured_at, None
 
 
 def classify_client(client_id: str | None, client_kind: str | None = None) -> str:
@@ -645,10 +678,12 @@ async def client_sync_state(session: AsyncSession, owner: uuid.UUID) -> dict:
     if meta.get("last_phone_sync_at"):
         acks.append(str(meta["last_phone_sync_at"]))
     fetches = [c["last_schedule_fetch_at"] for c in clients if c["last_schedule_fetch_at"]]
+    alert_devices = await alert_device_state(session, owner)
     return {"clients": clients,
             "last_phone_sync_at": max(acks) if acks else None,
             "last_phone_client_id": meta.get("last_phone_client_id"),
-            "last_schedule_fetch_at": max(fetches) if fetches else None}
+            "last_schedule_fetch_at": max(fetches) if fetches else None,
+            **alert_devices}
 
 
 # --- Device-bound provenance --------------------------------------------------
@@ -738,7 +773,8 @@ async def resolve_ack_provenance(
 async def register_notification_client(
     session: AsyncSession, owner: uuid.UUID, *,
     client_id: str, client_kind: str | None = None, name: str | None = None,
-    rotate_key: bool = False,
+    rotate_key: bool = False, make_primary: bool = False,
+    alerts_opt_in: bool | None = None,
 ) -> dict:
     """Bind a phone install id to a registered Device record for the owner.
 
@@ -746,6 +782,13 @@ async def register_notification_client(
     record without a key (the install already holds it); ``rotate_key``
     mints a fresh key and invalidates the old one. A client_id registered
     to someone else is a conflict, never silently adopted.
+
+    Primary election (c4): the first phone to register while no primary
+    exists becomes primary; later phones are secondary and receive no
+    schedule alerts until they opt in (``alerts_opt_in``) or explicitly
+    claim primary (``make_primary`` — the reinstall / new-phone path,
+    a user-visible act, never a silent steal). The response always
+    names the primary so a suppressed phone can say where alerts go.
     """
     import secrets
 
@@ -758,31 +801,175 @@ async def register_notification_client(
     kind = classify_client(device_id, client_kind)
     device_type = "phone" if kind == "phone" else kind
     existing = await session.get(Device, device_id)
-    if existing is not None:
-        if existing.user_id != owner:
-            raise ValueError("client_id is already registered to another account")
-        api_key = None
-        if rotate_key or not existing.is_active:
-            api_key = secrets.token_urlsafe(32)
-            existing.api_key_hash = hash_api_key(api_key)
-            existing.is_active = True
-        if name:
-            existing.name = name[:200]
-        existing.device_type = existing.device_type or device_type
-        existing.updated_at = utcnow()
-        session.add(existing)
+    created = existing is None
+    if existing is not None and existing.user_id != owner:
+        raise ValueError("client_id is already registered to another account")
+    api_key = None
+    if existing is None:
+        api_key = secrets.token_urlsafe(32)
+        device = Device(
+            id=device_id, user_id=owner, name=(name or "Phone")[:200],
+            device_type=device_type, api_key_hash=hash_api_key(api_key),
+        )
+        session.add(device)
         await session.flush()
-        return {"client_id": existing.id, "device_type": existing.device_type,
-                "registered": True, "created": False, "api_key": api_key}
-    api_key = secrets.token_urlsafe(32)
-    device = Device(
-        id=device_id, user_id=owner, name=(name or "Phone")[:200],
-        device_type=device_type, api_key_hash=hash_api_key(api_key),
-    )
+    else:
+        device = existing
+        if rotate_key or not device.is_active:
+            api_key = secrets.token_urlsafe(32)
+            device.api_key_hash = hash_api_key(api_key)
+            device.is_active = True
+        if name:
+            device.name = name[:200]
+        device.device_type = device.device_type or device_type
+    if alerts_opt_in is not None:
+        device.alerts_opt_in = alerts_opt_in
+    device.updated_at = utcnow()
     session.add(device)
     await session.flush()
+    if _device_is_phone_capable(device.device_type):
+        primary = await primary_alert_device(session, owner)
+        if make_primary or primary is None:
+            await _set_primary_alert_device(session, owner, device)
+    state = await alert_device_state(session, owner)
     return {"client_id": device.id, "device_type": device.device_type,
-            "registered": True, "created": True, "api_key": api_key}
+            "registered": True, "created": created, "api_key": api_key,
+            "is_primary_alert_device": bool(device.is_primary_alert_device),
+            "alerts_opt_in": bool(device.alerts_opt_in),
+            "alerts_enabled": bool(device.is_primary_alert_device
+                                   or device.alerts_opt_in),
+            "primary_alert_device": state["primary_alert_device"]}
+
+
+# --- Primary alert device -----------------------------------------------------
+
+async def primary_alert_device(session: AsyncSession, owner: uuid.UUID):
+    """The owner's primary alert phone, or None if none elected yet."""
+    from app.models.auth import Device
+
+    return await session.scalar(select(Device).where(
+        Device.user_id == owner,
+        Device.is_primary_alert_device.is_(True),
+        Device.is_active.is_(True),
+    ))
+
+
+async def _set_primary_alert_device(session: AsyncSession, owner: uuid.UUID, device) -> None:
+    """Make ``device`` the sole primary; demote any previous primary.
+
+    Demote-then-promote with a flush between keeps the partial unique
+    index satisfied at every statement, not just at commit.
+    """
+    from app.models.auth import Device
+
+    others = list((await session.execute(select(Device).where(
+        Device.user_id == owner,
+        Device.is_primary_alert_device.is_(True),
+        Device.id != device.id,
+    ))).scalars())
+    for other in others:
+        other.is_primary_alert_device = False
+        other.updated_at = utcnow()
+        session.add(other)
+    if others:
+        await session.flush()
+    if not device.is_primary_alert_device:
+        device.is_primary_alert_device = True
+        device.updated_at = utcnow()
+        session.add(device)
+        await session.flush()
+
+
+async def set_alert_device_preferences(
+    session: AsyncSession, owner: uuid.UUID, client_id: str, *,
+    make_primary: bool = False, alerts_opt_in: bool | None = None,
+) -> dict | None:
+    """Explicit per-device alert routing change; None if not owned."""
+    from app.models.auth import Device
+
+    device = await session.get(Device, str(client_id)[:120])
+    if device is None or device.user_id != owner or not device.is_active:
+        return None
+    if alerts_opt_in is not None:
+        device.alerts_opt_in = alerts_opt_in
+        device.updated_at = utcnow()
+        session.add(device)
+        await session.flush()
+    if make_primary:
+        if not _device_is_phone_capable(device.device_type):
+            raise ValueError("Only a phone device can be the primary alert device")
+        await _set_primary_alert_device(session, owner, device)
+    state = await alert_device_state(session, owner)
+    return {"client_id": device.id,
+            "is_primary_alert_device": bool(device.is_primary_alert_device),
+            "alerts_opt_in": bool(device.alerts_opt_in),
+            "alerts_enabled": bool(device.is_primary_alert_device
+                                   or device.alerts_opt_in),
+            "primary_alert_device": state["primary_alert_device"]}
+
+
+async def alert_device_state(session: AsyncSession, owner: uuid.UUID) -> dict:
+    """Primary/opted-in alert phones, for brief + ledger visibility."""
+    from app.models.auth import Device
+
+    rows = list((await session.execute(select(Device).where(
+        Device.user_id == owner, Device.is_active.is_(True),
+    ).order_by(col(Device.created_at).asc(), col(Device.id).asc()))).scalars())
+    phones = [d for d in rows if _device_is_phone_capable(d.device_type)
+              and (d.is_primary_alert_device or d.alerts_opt_in)]
+    primary = next((d for d in rows if d.is_primary_alert_device), None)
+    return {
+        "primary_alert_device": (
+            {"client_id": primary.id, "name": primary.name}
+            if primary is not None else None),
+        "alert_devices": [
+            {"client_id": d.id, "name": d.name,
+             "is_primary_alert_device": bool(d.is_primary_alert_device),
+             "alerts_opt_in": bool(d.alerts_opt_in)}
+            for d in phones
+        ],
+    }
+
+
+async def schedule_alert_eligibility(
+    session: AsyncSession, owner: uuid.UUID, device_id: str | None,
+    claimed_client_id: str | None = None,
+) -> dict:
+    """Whether this schedule fetch may receive alerts, and why not.
+
+    No primary elected yet = legacy behaviour (everyone eligible) so an
+    existing single phone is never cut off by the upgrade; registration
+    elects a primary from then on. Once a primary exists, only it and
+    opted-in secondaries receive alerts — an unregistered or secondary
+    fetch gets an empty schedule plus the primary's identity, never a
+    silent duplicate queue.
+    """
+    primary = await primary_alert_device(session, owner)
+    if primary is None:
+        return {"eligible": True, "reason": "no_primary_elected",
+                "primary_alert_device": None}
+    if not device_id and not claimed_client_id:
+        # No identity claimed at all: legacy/debug fetch, not a phone
+        # install. Routing governs identified installs; a bare fetch
+        # cannot ack as a phone, so it cannot falsify sync either.
+        return {"eligible": True, "reason": "no_client_identity",
+                "primary_alert_device": {"client_id": primary.id,
+                                         "name": primary.name}}
+    primary_info = {"client_id": primary.id, "name": primary.name}
+    if device_id and str(device_id) == primary.id:
+        return {"eligible": True, "reason": "primary",
+                "primary_alert_device": primary_info}
+    if device_id:
+        from app.models.auth import Device
+
+        device = await session.get(Device, str(device_id)[:120])
+        if (device is not None and device.user_id == owner
+                and device.is_active and device.alerts_opt_in
+                and _device_is_phone_capable(device.device_type)):
+            return {"eligible": True, "reason": "secondary_opted_in",
+                    "primary_alert_device": primary_info}
+    return {"eligible": False, "reason": "secondary_not_opted_in",
+            "primary_alert_device": primary_info}
 
 
 # --- Missed catch-up ----------------------------------------------------------

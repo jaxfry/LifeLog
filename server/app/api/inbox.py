@@ -12,7 +12,14 @@ from app.core.database import get_session
 from app.core.dependencies import get_current_user
 from app.models.auth import User
 from app.models.context import ReviewItem
-from app.services.inbox import bulk_accept_confident, decide_review_item, obligation_previews, suggest_entity_merges
+from app.services.inbox import (
+    bulk_accept_confident,
+    bulk_confirm_duplicates,
+    bulk_triage,
+    decide_review_item,
+    obligation_previews,
+    suggest_entity_merges,
+)
 
 router = APIRouter()
 
@@ -52,6 +59,8 @@ class ObligationPreview(BaseModel):
     capture_id: str | None = None
     capture_kind: str | None = None
     captured_at: str | None = None
+    # Client clock ahead at capture: relative dates used server receipt.
+    capture_clock_skew_seconds: int | None = None
     photo_file_id: str | None = None
     photo_download_path: str | None = None
     commitment_id: str | None = None
@@ -178,6 +187,47 @@ async def bulk_accept_inbox(
     return result
 
 
+class BulkTriageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # One daily triage action (c4): bulk-accept confident cards, and
+    # only when explicitly asked group-confirm possible duplicates /
+    # dismiss missed-reminder catch-ups. Defaults keep those decisions
+    # visible and separate.
+    confirm_duplicates: bool = False
+    dismiss_missed: bool = False
+    limit: int = Field(default=500, ge=1, le=500)
+
+
+@router.post("/inbox/bulk-triage")
+async def bulk_triage_inbox(
+    body: BulkTriageRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Whole daily triage in one decision; every skip reported."""
+    result = await bulk_triage(
+        session, user_id=user.id, limit=body.limit,
+        confirm_duplicates=body.confirm_duplicates,
+        dismiss_missed=body.dismiss_missed,
+    )
+    await session.commit()
+    return result
+
+
+@router.post("/inbox/bulk-confirm-duplicates")
+async def bulk_confirm_duplicates_inbox(
+    body: BulkTriageRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Group-confirm every possible-duplicate card in one decision."""
+    result = await bulk_confirm_duplicates(
+        session, user_id=user.id, limit=body.limit)
+    await session.commit()
+    return result
+
+
 class BulkDismissRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -217,14 +267,26 @@ async def decide_inbox_item(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> InboxItemOut:
-    item = await session.get(ReviewItem, item_id)
-    if item is None or item.user_id != user.id:
-        raise HTTPException(status_code=404, detail="Review item not found")
-    try:
-        await decide_review_item(session, item, body.decision, body.value)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await session.commit()
+    from sqlalchemy.orm.exc import StaleDataError
+
+    # A missed-catch-up dismiss racing a fired report touches the same
+    # notification ledger row; retry against fresh state so both events
+    # survive instead of one overwriting the other (c4).
+    owner_id = user.id  # rollback expires the ORM user; capture first
+    for attempt in range(4):
+        item = await session.get(ReviewItem, item_id)
+        if item is None or item.user_id != owner_id:
+            raise HTTPException(status_code=404, detail="Review item not found")
+        try:
+            await decide_review_item(session, item, body.decision, body.value)
+            await session.commit()
+            break
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except StaleDataError:
+            await session.rollback()
+            if attempt == 3:
+                raise
     await session.refresh(item)
     return (await _serialize(session, [item]))[0]
 

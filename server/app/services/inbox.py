@@ -380,6 +380,16 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         preview["capture_kind"] = capture.kind
         preview["captured_at"] = capture.captured_at.isoformat() if capture.captured_at else None
         preview["capture_id"] = str(capture.id)
+        # Future captured_at: relative dates resolved against server
+        # receipt; say so on the card instead of hiding the basis (c4).
+        from app.services.reminder_reliability import effective_observed_at
+
+        _basis, skew_seconds = effective_observed_at(
+            capture.captured_at, getattr(capture, "created_at", None),
+            getattr(capture, "context_hints", None))
+        if skew_seconds is not None:
+            preview["flags"] = [*preview["flags"], "capture_clock_skew"]
+            preview["capture_clock_skew_seconds"] = skew_seconds
     if claim is None or claim.owner_user_id != item.user_id or claim.invalidated_at \
             or claim.reconciliation_status in {"rejected", "superseded"}:
         return preview
@@ -1286,8 +1296,23 @@ async def bulk_accept_confident(
                 fresh_target != entry.get("moved_commitment_id")
                 or fresh_target in merged_into
             ):
-                skipped.append({"item_id": str(item_id), "reasons": ["possible_duplicate"]})
-                continue
+                # Exact duplicate auto-merge (c4): same normalized title
+                # and same due date as the commitment an earlier item in
+                # this run just created/merged is the same obligation
+                # restated, not a decision. Anything else (renamed,
+                # re-dated, merely similar) stays possible_duplicate.
+                from app.services.commitments import commitment_identity_tokens
+
+                exact_duplicate = (
+                    not fresh_moved.get("date_changed")
+                    and fresh.get("title") and fresh_moved.get("title")
+                    and commitment_identity_tokens(str(fresh["title"]))
+                    == commitment_identity_tokens(str(fresh_moved["title"]))
+                )
+                if not exact_duplicate:
+                    skipped.append({"item_id": str(item_id),
+                                    "reasons": ["possible_duplicate"]})
+                    continue
         try:
             async with session.begin_nested():
                 item = await session.get(ReviewItem, item_id)
@@ -1308,6 +1333,96 @@ async def bulk_accept_confident(
             session.expire_all()
             failed.append({"item_id": str(item_id), "error": str(exc)})
     return {"accepted": accepted, "skipped": skipped, "failed": failed}
+
+
+async def bulk_confirm_duplicates(
+    session: AsyncSession, *, user_id: uuid.UUID, limit: int = 500,
+) -> dict:
+    """One group decision for every possible-duplicate card (c4).
+
+    Cards whose only bulk blocker is ``possible_duplicate`` are accepted
+    together: exact restatements merge into the existing commitment,
+    uncertain ones become separate commitments still flagged
+    ``possible_duplicate_of``. Cards with any other blocker (past date,
+    conflict, coverage hint, low confidence...) are skipped with
+    reasons — group-confirming duplicates must not wave those through.
+    This replaces the forced one-by-one decision the c3 scale run
+    measured at 1/day forever.
+    """
+    statement = select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == "source_obligation",
+        ReviewItem.status == "pending",
+    ).order_by(col(ReviewItem.created_at).asc()).limit(limit)
+    items = list((await session.execute(statement)).scalars())
+    previews = await obligation_previews(session, items)
+    accepted: list[dict] = []
+    skipped: list[dict] = []
+    failed: list[dict] = []
+    for item in items:
+        preview = previews.get(item.id) or {}
+        reasons = _bulk_reasons(preview)
+        if reasons != ["possible_duplicate"]:
+            if reasons:
+                skipped.append({"item_id": str(item.id), "reasons": reasons})
+            continue
+        try:
+            async with session.begin_nested():
+                current = await session.get(ReviewItem, item.id)
+                if current is None or current.status != "pending":
+                    raise ValueError("Review item is no longer pending")
+                await decide_review_item(session, current, "accept", {})
+                commitment_id = (current.payload or {}).get("commitment_id")
+            accepted.append({"item_id": str(item.id),
+                             "commitment_id": commitment_id,
+                             "title": preview.get("title")})
+        except Exception as exc:  # per-item isolation, as bulk-accept
+            session.expire_all()
+            failed.append({"item_id": str(item.id), "error": str(exc)})
+    return {"accepted": accepted, "skipped": skipped, "failed": failed}
+
+
+async def bulk_triage(
+    session: AsyncSession, *, user_id: uuid.UUID, limit: int = 500,
+    confirm_duplicates: bool = False, dismiss_missed: bool = False,
+) -> dict:
+    """The whole daily Inbox triage as one user action (c4 admin floor).
+
+    Bulk-accept confident obligations, optionally group-confirm the
+    possible-duplicate cards, optionally dismiss missed-reminder
+    catch-ups (reminder too, matching the per-item dismiss choice).
+    The c3 scale persona needed bulk + forced-individual + individual
+    missed dismissals = 28 actions/14d steady; this is 1/day = 14/14d
+    with every skip still reported by reason.
+    """
+    result: dict = {"bulk_accept": await bulk_accept_confident(
+        session, user_id=user_id, limit=limit)}
+    if confirm_duplicates:
+        result["confirm_duplicates"] = await bulk_confirm_duplicates(
+            session, user_id=user_id, limit=limit)
+    if dismiss_missed:
+        items = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == user_id,
+            ReviewItem.kind == "missed_reminder",
+            ReviewItem.status == "pending",
+        ).order_by(col(ReviewItem.created_at).asc()).limit(limit))).scalars())
+        dismissed: list[str] = []
+        failed: list[dict] = []
+        for item in items:
+            try:
+                async with session.begin_nested():
+                    current = await session.get(ReviewItem, item.id)
+                    if current is None or current.status != "pending":
+                        continue
+                    await decide_review_item(session, current, "dismiss", {})
+                dismissed.append(str(item.id))
+            except Exception as exc:
+                session.expire_all()
+                failed.append({"item_id": str(item.id), "error": str(exc)})
+        result["dismiss_missed"] = {"dismissed": dismissed,
+                                    "dismissed_count": len(dismissed),
+                                    "failed": failed}
+    return result
 
 
 def _titles_cover(accepted_title: str, pending_title: str) -> bool:

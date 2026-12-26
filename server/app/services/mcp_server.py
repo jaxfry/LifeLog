@@ -1200,6 +1200,10 @@ async def compile_context_brief(
             sync_state["last_schedule_fetch_at"] if areas is None else None),
         "awaiting_phone_sync_count": awaiting_sync,
         "missed_count": missed_count,
+        # Which phone alerts actually go to (c4 primary-device routing);
+        # whole-device metadata, so scoped grants do not get it either.
+        "primary_alert_device": (
+            sync_state.get("primary_alert_device") if areas is None else None),
     }
 
     if mode == "compact":

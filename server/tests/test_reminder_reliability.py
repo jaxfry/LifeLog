@@ -109,6 +109,7 @@ async def test_missed_reminder_surfaces_in_inbox_brief_and_ledger(
     commitment = await _create(async_client, title="Chemistry lab report", due_at=due.isoformat())
     notice = (await session.execute(select(Notification))).scalars().one()
     # Phone never synced; the reminder time passes.
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=2)
     session.add(notice)
     await session.commit()
@@ -179,6 +180,7 @@ async def test_synced_reminder_past_due_is_presumed_fired_not_missed(
         f"/api/v1/notifications/{notice.id}/delivered", json={"client_id": "iphone-1"},
     )
     assert ack.status_code == 200
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=2)
     session.add(notice)
     await session.commit()

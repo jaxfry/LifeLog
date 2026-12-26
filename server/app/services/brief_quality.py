@@ -447,7 +447,7 @@ def render_compact(
             "reminder_sync": {
                 key: (reminder_sync or {}).get(key)
                 for key in ("last_phone_sync_at", "awaiting_phone_sync_count",
-                            "missed_count")
+                            "missed_count", "primary_alert_device")
             },
         } if shape_switched else {}),
         **({"scope": scope} if scope else {}),

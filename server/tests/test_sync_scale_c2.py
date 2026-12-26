@@ -78,6 +78,7 @@ async def test_ack_then_lost_phone_reoffers_to_never_acked_phone(
         f"/api/v1/notifications/{notice.id}/synced",
         json={"client_id": "ios-phone-b", "client_kind": "phone"})
     assert ack.json()["status"] == "delivered"
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = _now() - timedelta(hours=2)
     session.add(notice)
     await session.commit()
@@ -142,11 +143,13 @@ async def test_presumed_fired_expires_to_missed_without_fired_report(
         f"/api/v1/notifications/{notice.id}/synced",
         json={"client_id": "ios-phone-a", "client_kind": "phone"})
     # Within the window: presumed. Past it with no fired report: missed.
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = _now() - timedelta(hours=47)
     session.add(notice)
     await session.commit()
     assert (await _ledger_entry(async_client, notice.id))["state"] == "presumed_fired"
 
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = _now() - timedelta(hours=49)
     session.add(notice)
     await session.commit()

@@ -719,7 +719,17 @@ def title_similarity(left: str, right: str) -> float:
 
 
 def _numeric_tokens(title: str) -> set[str]:
-    return {token for token in _content_tokens(title) if any(ch.isdigit() for ch in token)}
+    """Number identity of a title: digit groups, leading zeros stripped.
+
+    "PS7" and "Problem set 7" share {7} (rename, possible duplicate);
+    "Comm obligation D01-0" {1, 0} vs "D01-1" {1, 1} conflict
+    (distinct numbered work). Token-level comparison got both wrong.
+    """
+    numbers: set[str] = set()
+    for token in _content_tokens(title):
+        for group in re.findall(r"\d+", token):
+            numbers.add(str(int(group)))
+    return numbers
 
 
 def _split_alnum(token: str) -> tuple[str, str] | None:
@@ -809,6 +819,14 @@ async def find_obligation_match(
             continue
         if commitment_identity_tokens(row.title) == commitment_identity_tokens(title):
             scored.append((1.0, row))
+            continue
+        # Conflicting numbers are distinct numbered work, never a
+        # possible duplicate (c4 admin floor): "Comm obligation D01-0"
+        # vs "D01-1" scored 0.6 similarity and forced a manual decision
+        # every day in the c3 scale run. Same principle _titles_cover
+        # already applies (PS7 is never PS8).
+        row_numbers, title_numbers = _numeric_tokens(row.title), _numeric_tokens(title)
+        if row_numbers and title_numbers and row_numbers != title_numbers:
             continue
         similarity = title_similarity(row.title, title)
         shared = _content_tokens(row.title) & _content_tokens(title)
@@ -1167,8 +1185,15 @@ async def reconcile_reading_commitment(
     if policy == "off" and not approved:
         return None
     title = proposal["title"].strip()
+    # Future captured_at (client clock ahead) resolves relative dates
+    # against server receipt, flagged — never silently re-dated (c4).
+    from app.services.reminder_reliability import effective_observed_at
+
+    observed_basis, capture_skew_seconds = effective_observed_at(
+        capture.captured_at, capture.created_at,
+        getattr(capture, "context_hints", None))
     resolution = resolve_obligation_deadline_detailed(
-        proposal.get("due_expression"), observed_at=capture.captured_at,
+        proposal.get("due_expression"), observed_at=observed_basis,
         timezone_name=capture.timezone or "UTC",
         evidence_quote=proposal.get("deadline_quote"),
         normalized_phrase=proposal.get("due_expression_normalized"),
@@ -1331,7 +1356,7 @@ async def reconcile_reading_commitment(
                     deadline_timezone=capture.timezone or "UTC",
                     original_due_phrase=proposal["due_expression"],
                     normalized_due_phrase=proposal.get("due_expression_normalized"),
-                    deadline_observed_at=capture.captured_at.isoformat())
+                    deadline_observed_at=observed_basis.isoformat())
     independent = bool(not created and not data.get("capture_ids") and not data.get("auto_activated"))
     data.update(
         capture_ids=sorted(set(data.get("capture_ids", [])) | {str(capture.id)}),
@@ -1339,8 +1364,11 @@ async def reconcile_reading_commitment(
         source_verified=data.get("source_verified", False), auto_activated=data.get("auto_activated", created),
         independent_work=data.get("independent_work", independent),
         action_reading_ids=sorted(set(data.get("action_reading_ids", [])) | {str(reading.id)}),
-        observed_at=max(data.get("observed_at") or "", capture.captured_at.isoformat()),
+        observed_at=max(data.get("observed_at") or "", observed_basis.isoformat()),
     )
+    if capture_skew_seconds is not None:
+        data["capture_clock_skew_seconds"] = capture_skew_seconds
+        data["capture_clock_skew"] = True
     if created:
         data["action_context"] = proposal.get("context")
         data["evidence_span_id"] = str(reading.evidence_span_id)

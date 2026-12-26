@@ -117,6 +117,7 @@ async def test_web_ack_never_falsifies_phone_sync(
 
     # Time passes with the phone offline: missed, never presumed_fired,
     # and the phone can still fetch it late.
+    await session.refresh(notice)  # c4 version token
     notice.scheduled_for = _now() - timedelta(hours=2)
     session.add(notice)
     await session.commit()
