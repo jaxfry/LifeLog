@@ -132,6 +132,80 @@ def validate_obligation_correction(value: dict) -> dict:
     return correction
 
 
+_GROUNDING_STOPWORDS = frozenset({
+    "due", "by", "on", "at", "the", "a", "an", "for", "to", "of", "in",
+    "submit", "please", "january", "february", "march", "april", "may",
+    "june", "july", "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct",
+    "nov", "dec", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur",
+    "thurs", "fri", "sat", "sun", "tomorrow", "tmrw", "today", "tonight",
+    "am", "pm", "eod",
+})
+_ABBREVIATIONS = {
+    "hwk": "homework", "homework": "hwk", "rpt": "report", "report": "rpt",
+    "phys": "physics", "physics": "phys", "chem": "chemistry",
+    "chemistry": "chem", "bio": "biology", "biology": "bio",
+    "calc": "calculus", "calculus": "calc", "eng": "english",
+    "english": "eng", "q": "question", "question": "q",
+}
+
+
+def _grounding_tokens(text: str | None, *, keep_numbers: bool = True) -> list[str]:
+    tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
+    return [
+        token for token in tokens
+        if token not in _GROUNDING_STOPWORDS and (keep_numbers or not token.isdigit())
+    ]
+
+
+def _token_grounded(token: str, source: set[str]) -> bool:
+    if token in source or _ABBREVIATIONS.get(token) in source:
+        return True
+    if token.rstrip("s") in {item.rstrip("s") for item in source}:
+        return True
+    return len(token) >= 4 and any(
+        len(item) >= 4 and difflib.SequenceMatcher(None, token, item).ratio() >= 0.82
+        for item in source
+    )
+
+
+def _title_is_grounded(title: str, quote: str | None, deadline_quote: str | None) -> bool:
+    """Most title content must appear in the evidence, not just the model.
+
+    A hallucinated title on a real quote ("Physics final exam" on a board
+    header) otherwise bulk-accepts while the real obligation never appears.
+    """
+    title_tokens = _grounding_tokens(title)
+    if not title_tokens:
+        return True
+    source = set(_grounding_tokens(quote)) | set(_grounding_tokens(deadline_quote))
+    grounded = sum(1 for token in title_tokens if _token_grounded(token, source))
+    return grounded * 2 >= len(title_tokens)
+
+
+def _deadline_is_bound(quote: str | None, deadline_quote: str | None) -> bool:
+    """The deadline quote must belong to this obligation's line.
+
+    Both quotes can be verbatim yet swapped between obligations (quote
+    "Problem set 7 due Jan 8", deadline_quote "Lab report due Jan 14").
+    A bare date quote ("due Jan 8") has no content tokens and stays bound;
+    disjoint content on both sides is the swap signature.
+    """
+    if not deadline_quote:
+        return True
+    quote_tokens = set(_grounding_tokens(quote, keep_numbers=False))
+    deadline_tokens = set(_grounding_tokens(deadline_quote, keep_numbers=False))
+    if not quote_tokens or not deadline_tokens:
+        return True
+    return any(_token_grounded(token, quote_tokens) for token in deadline_tokens)
+
+
+# A school-board obligation more than this far past capture is almost
+# always a misread month (Jan->Jun); flag for a human, never bulk-accept.
+FAR_FUTURE_DAYS = 120
+
+
 def _obligation_preview(item: ReviewItem, claim: object | None, capture: object | None,
                         photo_file_id: uuid.UUID | None, *, now: datetime) -> dict:
     """What a client needs to render one source obligation before accept.
@@ -252,7 +326,37 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         flags.append("conflict")
         blockers.append("conflict")
     if not (claim.data or {}).get("grounding_exact"):
+        flags.append("fuzzy_grounding")
         blockers.append("ungrounded")
+    if proposal.get("intent") != "obligation" or proposal.get("operation", "track") != "track":
+        # Reader called a future obligation completed/possible/context.
+        # Surfaced for the owner to confirm; never bulk-accepted as-is.
+        flags.append(f"reader_intent_{proposal.get('intent') or 'unknown'}")
+        blockers.append("intent_misclassified")
+    if not _title_is_grounded(
+        str(proposal.get("title") or ""), preview["quote"], preview["deadline_quote"]
+    ):
+        flags.append("title_ungrounded")
+        blockers.append("title_ungrounded")
+    if not _deadline_is_bound(preview["quote"], preview["deadline_quote"]):
+        flags.append("deadline_unbound")
+        blockers.append("deadline_unbound")
+    crossed = re.search(r"\[crossed out:([^\]]+)\]", preview["quote"] or "", re.I)
+    if crossed and phrase and phrase.casefold() in crossed.group(1).casefold():
+        flags.append("crossed_out_date")
+        blockers.append("crossed_out_date")
+    if preview["due_date"] and preview["capture_kind"] in {"photo", "scan"}:
+        try:
+            zone = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        observed_local = (
+            observed_at.replace(tzinfo=UTC).astimezone(zone).date()
+            if observed_at.tzinfo is None else observed_at.astimezone(zone).date()
+        )
+        if (date.fromisoformat(preview["due_date"]) - observed_local).days > FAR_FUTURE_DAYS:
+            flags.append("far_future")
+            blockers.append("far_future")
     confidence = preview["confidence"]
     if confidence is None:
         # Unknown confidence is not confident: bulk accept must not treat a
@@ -409,10 +513,13 @@ async def review_source_obligation_claim(
     if await action_policy(session, owner) == "off":
         return None
     action = (claim.data or {}).get("proposed_action")
-    if (not action or action.get("intent") != "obligation"
-            or action.get("operation", "track") != "track"
-            or not (claim.data or {}).get("grounding_exact")):
+    if not action or not action.get("title"):
         return None
+    # Fuzzy-grounded and intent-misclassified claims surface flagged
+    # (preview blockers keep them out of bulk-accept) instead of vanishing:
+    # a reader paraphrasing a quote by one character, or calling a future
+    # obligation "completed", must not lose the obligation silently. The
+    # intent gate below still keeps genuine past/completed work quiet.
     capture = None
     resolved_capture_id = capture_id
     if resolved_capture_id is None and (claim.data or {}).get("capture_id"):
@@ -457,7 +564,31 @@ async def review_source_obligation_claim(
         normalized_phrase=action.get("due_expression_normalized"),
     )
     quote = claim.data.get("quote") or ""
+    intent_ok = (
+        action.get("intent") == "obligation"
+        and action.get("operation", "track") == "track"
+    )
+    if not intent_ok:
+        from app.services.abstention import obligation_like
+
+        if (
+            action.get("intent") not in {"completed", "possibility", "context"}
+            or resolution.status == "past"
+            or not (action.get("due_expression") or obligation_like(quote))
+        ):
+            return None
+    surface_flags = []
+    if not (claim.data or {}).get("grounding_exact"):
+        surface_flags.append("fuzzy_grounding")
+    if not intent_ok:
+        surface_flags.append(f"reader_intent_{action.get('intent')}")
     summary = quote
+    if surface_flags:
+        summary += (
+            "\nFlagged for check (" + ", ".join(surface_flags) + "): the reader's "
+            "quote or classification may be off. Accepting tracks it as an "
+            "obligation; rejecting keeps it as memory only."
+        )
     if action.get("due_expression"):
         summary = f"{quote}\n{describe_resolution(resolution, action['due_expression'])}"
     payload: dict = {
@@ -467,6 +598,7 @@ async def review_source_obligation_claim(
         "due_local_date": local_due_date(resolution),
         "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
         **resolution.as_data(),
+        "surface_flags": surface_flags,
     }
     match = await find_obligation_match(
         session, owner=owner, title=action["title"], area_id=area_id,
@@ -493,7 +625,7 @@ async def review_source_obligation_claim(
         session, user_id=owner, kind="source_obligation",
         source_type="memory_claim", source_id=claim.id,
         title=(f"Check the photo before tracking: {action['title']}"
-               if claim.data.get("attribution") == "local_ocr"
+               if claim.data.get("attribution") == "local_ocr" or surface_flags
                else f"Track this obligation? {action['title']}"),
         summary=summary, consequential=True, life_area_id=area_id,
         capture_id=resolved_capture_id, confidence=claim.conclusion_confidence,
@@ -1047,6 +1179,28 @@ async def decide_review_item(
 
         if decision == "accept":
             correction = validate_obligation_correction(value)
+            # Deliberate single accept is the owner confirming a flagged
+            # fuzzy/intent-misclassified card; bulk-accept never reaches
+            # here for those (preview blockers). Record the override on
+            # the claim so confirm can distinguish it from reader output.
+            from app.models.claims import MemoryClaim
+
+            claim = await session.get(MemoryClaim, item.source_id)
+            if claim is not None and claim.owner_user_id == item.user_id:
+                proposal = dict((claim.data or {}).get("proposed_action") or {})
+                if proposal and (
+                    proposal.get("intent") != "obligation"
+                    or proposal.get("operation", "track") != "track"
+                    or not (claim.data or {}).get("grounding_exact")
+                ):
+                    proposal["intent"] = "obligation"
+                    proposal["operation"] = "track"
+                    claim.data = {
+                        **claim.data, "proposed_action": proposal,
+                        "user_confirmed_obligation": True,
+                    }
+                    session.add(claim)
+                    await session.flush()
             record = await confirm_source_obligation(
                 session, owner=item.user_id, claim_id=item.source_id,
                 area_id=item.life_area_id, correction=correction or None,
