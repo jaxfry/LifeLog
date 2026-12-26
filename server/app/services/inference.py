@@ -834,10 +834,21 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
             jaccard = len(ids & other_ids) / len(ids | other_ids)
             containment = len(ids & other_ids) / len(ids)
             if other.detector == candidate.detector:
-                threshold = 0.5 if candidate.detector == "routine" else 0.6
-                if jaccard >= threshold:
-                    drop = True
-                    break
+                # Distinct anchored identities (two coworkers in the
+                # same units, two employers sharing context, two
+                # places) are not duplicates however much their
+                # evidence overlaps; identity dedupe above already
+                # collapsed true copies.
+                if candidate.detector in {
+                    "person", "person_circle", "org_role", "place",
+                }:
+                    pass
+                else:
+                    threshold = (
+                        0.5 if candidate.detector == "routine" else 0.6)
+                    if jaccard >= threshold:
+                        drop = True
+                        break
             if candidate.detector == "routine" and other.detector in {
                 "org_role", "project",
             } and containment >= 0.8:
@@ -1069,7 +1080,35 @@ def detect_places(units: list[UnitFeatures]) -> list[Candidate]:
                 if cursor.hour >= 22 or cursor.hour < 5:
                     overnight[key] += (step_end - cursor).total_seconds()
                 cursor = step_end
-    home_key = overnight.most_common(1)[0][0] if overnight else None
+    # A night-shift workplace accumulates more 22:00-05:00 dwell than
+    # home ever does (c4 nurse: the hospital became the household
+    # candidate, was skipped as an org anchor, and the employment
+    # role vanished). An institution-named place is a role anchor,
+    # never home; a source-labelled home wins over raw overnight
+    # dwell whenever it recurs.
+    def _place_name(key: str) -> str:
+        return key[6:] if key.startswith("place:") else ""
+
+    labelled_home = [
+        key for key, group in groups.items()
+        if _distinct_days(group) >= 3
+        and _place_name(key).split()[:1] in (
+            ["home"], ["house"], ["apartment"], ["flat"], ["condo"])
+    ]
+    if labelled_home:
+        home_key = max(
+            labelled_home,
+            key=lambda key: (overnight.get(key, 0.0),
+                             _distinct_days(groups[key])),
+        )
+    else:
+        overnight_candidates = [
+            (seconds, key) for key, seconds in overnight.items()
+            if not _institution_in(_place_name(key))
+        ]
+        home_key = (
+            max(overnight_candidates)[1] if overnight_candidates else None
+        )
     if home_key and _distinct_days(groups[home_key]) < 3:
         home_key = None
 
@@ -1199,7 +1238,12 @@ def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
             units=cluster,
             seed_features=_seed(cluster, "detector:routine"),
             group_strengths=_group_strengths(cluster),
-            pattern_extra={**extra, "routine_signature": signature},
+            pattern_extra={
+                **extra, "routine_signature": signature,
+                # Modal place is the routine's anchor for the §4
+                # screen (clinic routine vs hospital-work routine).
+                "place_key": pattern["place_key"],
+            },
         ))
     return candidates
 
@@ -1267,7 +1311,22 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
         for title in unit.titles:
             proper_tokens.update(
                 w for w, cap in _phrase_words(title) if cap and len(w) >= 4)
+    # A word of a named place is that place's name, not a project
+    # identity (c4 nurse: "Mary"/"Hospital"/"Daycare" ratified as
+    # projects while the employment anchor was missing). Institution
+    # words likewise never name a project on their own. A file-path
+    # token still counts: the user works on it, wherever they sit.
+    place_name_words = {
+        word
+        for unit in units
+        if unit.place_key and unit.place_key.startswith("place:")
+        for word, _cap in _phrase_words(unit.place_key[6:])
+    }
     for token, group in token_units.items():
+        if token in INSTITUTION_WORDS:
+            continue
+        if token in place_name_words and token not in path_tokens:
+            continue
         days = _distinct_days(group)
         if len(group) < 4 or days < 3:
             continue
@@ -1358,6 +1417,17 @@ def _qualifying_people(units: list[UnitFeatures]) -> set[str]:
             provenance[person] |= unit.people_source_kinds.get(person, set())
     qualifying = set()
     for person, kinds in provenance.items():
+        # Automated/system senders are not people however often they
+        # write (reminder/organizer/admin clips recur daily).
+        local = person.split("@")[0].strip(" \"'<").casefold()
+        if local in {
+            "reminders", "reminder", "organizer", "admin",
+            "administrator", "me", "self", "deals", "system",
+            "mailer-daemon", "donotreply", "do-not-reply",
+        } or any(marker in local for marker in (
+            "no-reply", "noreply", "notification", "reminder",
+        )):
+            continue
         if "@" not in person and (
             _is_place_like_name(person) or person in place_names
         ):
@@ -1840,8 +1910,12 @@ def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
     # One institution, one proposal: a phrase project echoing an
     # org-role label ("Harbourview Museum" as both) is a duplicate
     # claim, not corroboration.
-    org_labels = {c.label.casefold() for c in org_roles}
-    projects = [c for c in projects if c.label.casefold() not in org_labels]
+    def _label_norm(label: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", label.casefold()).strip()
+
+    org_labels = {_label_norm(c.label) for c in org_roles}
+    projects = [
+        c for c in projects if _label_norm(c.label) not in org_labels]
     routines = detect_routines(units)
     people = detect_people(units)
     candidates = places + org_roles + projects + routines + people
@@ -2003,14 +2077,109 @@ async def _active_constraints(
     ).scalars().all())
 
 
-def _candidate_sensitive_category(candidate: Candidate) -> str | None:
-    texts = [title for unit in candidate.units for title in unit.titles[:2]]
-    texts += [token for unit in candidate.units for token in unit.tokens]
-    return sensitive_category_for(candidate.kind, candidate.label, texts[:80])
+def _candidate_sensitive_category(
+    candidate: Candidate,
+    work_place_keys: frozenset[str] | set[str] = frozenset(),
+) -> str | None:
+    """§4 screen over the candidate's own identity, not ambient texture.
+
+    The old screen scanned every title/token in the merged units, so
+    AF's place-name tokens made "hospital" taint everyone who
+    messaged in a hospital channel: person candidates were suppressed
+    as health inferences before persistence (c4 nurse people = 0),
+    and the daycare place was health-tier via co-occurring units.
+    What is screened is what the structure would assert: its label
+    and its anchor (place name, project phrase, person forms). A
+    place/routine at a place-of-care is health-tier only when that
+    place is not already a work anchor — a nurse's hospital routine
+    is a worker pattern, a patient's clinic routine is not. Ambient
+    titles still count for pattern structures, but only for
+    unconditional terms ("therapy session" at a geo cell), never
+    for conditional place-of-care words in co-occurring texture,
+    and never against a person.
+    """
+    extra = candidate.pattern_extra or {}
+    place_key = str(extra.get("place_key") or "")
+    anchor_texts: list[str] = []
+    if place_key.startswith("place:"):
+        anchor_texts.append(place_key[6:])
+    if candidate.detector == "project":
+        anchor_texts.append(str(
+            extra.get("anchor_phrase") or extra.get("anchor_token") or ""))
+    if candidate.detector == "person":
+        anchor_texts += [
+            str(form) for form in extra.get("person_forms") or []]
+    category = sensitive_category_for(
+        candidate.kind, candidate.label, anchor_texts)
+    if (
+        category == "health"
+        and candidate.detector in {"place", "routine"}
+        and place_key in work_place_keys
+        and sensitive_category_for(candidate.kind, candidate.label) is None
+    ):
+        category = None
+    if category:
+        return category
+    if candidate.detector in {"place", "routine", "project", "org_role"}:
+        texts = [
+            title for unit in candidate.units for title in unit.titles[:2]]
+        # Work-kind screen: unconditional terms only, conditional
+        # hospital/clinic words in ambient titles do not taint. A
+        # pattern structure whose evidence titles name therapy is a
+        # health pattern whatever its label says; a person is not.
+        return sensitive_category_for("employment", None, texts[:80])
+    return None
+
+
+def _structure_sensitive_category(
+    structure: InferredStructure,
+    work_place_keys: frozenset[str] | set[str] = frozenset(),
+) -> str | None:
+    """Sweep-time twin of _candidate_sensitive_category for stored rows.
+
+    Recomputed from label + anchor, never from ambient top_tokens:
+    a stored person whose units mentioned a hospital must not be
+    withdrawn on the next nightly run.
+    """
+    pattern = structure.pattern or {}
+    place_key = str(pattern.get("place_key") or "")
+    anchor_texts = [place_key[6:]] if place_key.startswith("place:") else []
+    if structure.detector == "project":
+        anchor_texts.append(str(
+            pattern.get("anchor_phrase")
+            or pattern.get("anchor_token") or ""))
+    category = sensitive_category_for(
+        structure.kind, structure.label, anchor_texts)
+    if (
+        category == "health"
+        and structure.detector in {"place", "routine"}
+        and place_key in work_place_keys
+        and sensitive_category_for(structure.kind, structure.label) is None
+    ):
+        category = None
+    if category:
+        return category
+    if structure.detector in {"place", "routine", "project", "org_role"}:
+        return sensitive_category_for(
+            "employment", None,
+            [str(t) for t in pattern.get("top_tokens") or []])
+    return None
+
+
+def _work_place_keys(candidates: list[Candidate]) -> set[str]:
+    """Places an org-role candidate claims as work/school/client."""
+    return {
+        str(c.pattern_extra.get("place_key"))
+        for c in candidates
+        if c.detector == "org_role"
+        and c.kind in {"employment", "education", "client", "course"}
+        and c.pattern_extra.get("place_key")
+    }
 
 
 def _suppression_for(
-    candidate: Candidate, constraints: list[UserConstraint]
+    candidate: Candidate, constraints: list[UserConstraint],
+    work_place_keys: frozenset[str] | set[str] = frozenset(),
 ) -> UserConstraint | None:
     """Reject is permanent (§9): overlap matching, no evidence override.
 
@@ -2021,7 +2190,8 @@ def _suppression_for(
     whole kind/category. Materially stronger evidence never re-proposes;
     resurrection is user-initiated only (revoke the constraint).
     """
-    candidate_category = _candidate_sensitive_category(candidate)
+    candidate_category = _candidate_sensitive_category(
+        candidate, work_place_keys)
     anchors = {
         f for f in candidate.seed_features
         if f.startswith(("anchor:", "place:", "person:", "project-token:", "domain:"))
@@ -3333,7 +3503,36 @@ async def run_inference(
     # built; partitioned events wait for it. NULL-partition events
     # (legacy self + unattributed ingestion, the normal stream) and
     # self-subject events stay in.
+    # Clipped email/calendar text is a Capture, not an Event, so
+    # people/facets named only there never reached inference (c4:
+    # student/retiree people F1 0 — their senders live in clip
+    # headers). Processable owner/self note captures join as units:
+    # title is the clip intent, text carries the header lines the
+    # people extractor reads. Excluded/private, other-actor, and
+    # other/unknown-subject captures stay quarantined, exactly as
+    # partitioned events do below.
+    from app.models.captures import Capture
+    from app.services.context import capture_processable
+
+    captures = list((
+        await session.execute(
+            select(Capture)
+            .where(
+                Capture.user_id == owner_user_id,
+                Capture.kind == "note",
+                col(Capture.text_content).is_not(None),
+            )
+            .order_by(col(Capture.captured_at).asc())
+        )
+    ).scalars().all())
+    captures = [
+        capture for capture in captures
+        if capture_processable(capture)
+        and capture.actor_kind == "owner"
+        and capture.subject_kind == "self"
+    ]
     partitioned_ids = {e.subject_id for e in events if e.subject_id}
+    partitioned_ids |= {c.subject_id for c in captures if c.subject_id}
     if partitioned_ids:
         from app.services.subjects import list_subjects
 
@@ -3345,12 +3544,37 @@ async def run_inference(
             e for e in events
             if e.subject_id is None or e.subject_id in self_ids
         ]
-    units = build_units(events)
+        captures = [
+            c for c in captures
+            if c.subject_id is None or c.subject_id in self_ids
+        ]
+    real_event_ids = {event.id for event in events}
+    capture_events = [
+        Event(
+            id=capture.id,
+            owner_user_id=owner_user_id,
+            source_log_id=capture.id,
+            event_type="note",
+            start_time=capture.captured_at,
+            end_time=capture.captured_at + timedelta(minutes=10),
+            logical_date=capture.captured_at.date().isoformat(),
+            data={
+                "source": "capture",
+                "title": capture.intent or "",
+                "text": capture.text_content or "",
+                "app": (capture.context_hints or {}).get("source_app"),
+                "capture_id": str(capture.id),
+            },
+        )
+        for capture in captures
+    ]
+    units = build_units([*events, *capture_events])
     reference = reference_time or (
         max((u.end for u in units), default=None) or _now()
     )
     constraints = await _active_constraints(session, owner_user_id)
     candidates = detect_all(units) if units else []
+    work_place_keys = _work_place_keys(candidates)
     claim_signals = await _load_claim_signals(session, owner_user_id)
 
     existing_rows = list((
@@ -3424,7 +3648,8 @@ async def run_inference(
                 structure.superseded_by = None
         # §9: reject/don't-infer is permanent. No material-new-evidence
         # re-proposal, at any confidence, from any source mix.
-        suppression = _suppression_for(candidate, constraints)
+        suppression = _suppression_for(
+            candidate, constraints, work_place_keys)
         if suppression is not None or (
             structure is not None and structure.state == "rejected"
         ):
@@ -3435,7 +3660,8 @@ async def run_inference(
         # §4: sensitive categories off by default. The deterministic
         # screen runs before persistence: no structure, claim, or label
         # in a non-consented category is created or kept unratified.
-        sensitive_category = _candidate_sensitive_category(candidate)
+        sensitive_category = _candidate_sensitive_category(
+            candidate, work_place_keys)
         if sensitive_category and not consent.get(sensitive_category):
             suppressed_sensitive += 1
             if structure is not None and structure.state not in {
@@ -3633,8 +3859,11 @@ async def run_inference(
             # Only ratified structure projects into the claim layer that
             # briefs/grants/recall read (§2). Proposed/tentative structure
             # creates no MemoryClaim at all.
+            # Capture units carry capture ids, not event ids; claim
+            # evidence FKs to events only.
             support_event_ids = [
                 event_id for u in candidate.units for event_id in u.event_ids
+                if event_id in real_event_ids
             ]
             claim = await _upsert_structure_claim(
                 session, structure, support_event_ids
@@ -3651,6 +3880,21 @@ async def run_inference(
     # claims are invalidated, non-consented sensitive unratified
     # structures are withdrawn with mechanical labels.
     touched_ids = {structure.id for structure, _candidate in touched}
+    sweep_work_place_keys = set(work_place_keys) | {
+        str((s.pattern or {}).get("place_key"))
+        for s in existing_rows
+        if s.detector == "org_role"
+        and s.kind in {"employment", "education", "client", "course"}
+        and (s.pattern or {}).get("place_key")
+    }
+    org_label_token_sets = [
+        {token for token in re.split(r"[^a-z0-9]+", label.casefold())
+         if token}
+        for label in (
+            [c.label for c in candidates if c.detector == "org_role"]
+            + [s.label for s in existing_rows if s.detector == "org_role"]
+        )
+    ]
     for structure in existing_rows:
         if structure.state in {"ratified", "ended", "merged", "split"}:
             continue
@@ -3666,6 +3910,26 @@ async def run_inference(
             and structure.label_source != "user"
             and structure.state in {"proposed", "candidate"}
         ):
+            # A junk project minted before its org anchor formed
+            # ("Mary"/"Hospital" before St. Mary Hospital employment)
+            # is superseded once the org exists; left alone it stays
+            # proposed and consumes the ask budget. Ratified rows
+            # are never touched (sweep skips them above).
+            if structure.detector == "project":
+                anchor_words = set(str(
+                    pattern.get("anchor_phrase")
+                    or pattern.get("anchor_token") or ""
+                ).split())
+                if anchor_words and len(anchor_words) <= 3 and any(
+                    anchor_words <= org_tokens
+                    for org_tokens in org_label_token_sets
+                ):
+                    structure.state = "withdrawn"
+                    structure.pattern = {
+                        **pattern, "superseded_by_org": True}
+                    structure.updated_at = _now()
+                    session.add(structure)
+                    continue
             quality = pattern.get("label_quality")
             if quality is None:
                 quality = label_text_quality(structure.kind, structure.label)
@@ -3699,10 +3963,8 @@ async def run_inference(
                 structure.pattern = {**pattern, "label_quality": quality}
                 structure.updated_at = _now()
                 session.add(structure)
-        category = pattern.get("sensitive_category") or sensitive_category_for(
-            structure.kind, structure.label,
-            list(pattern.get("top_tokens") or []),
-        )
+        category = _structure_sensitive_category(
+            structure, sweep_work_place_keys)
         if category and not consent.get(category):
             structure.state = "withdrawn"
             if structure.label_source != "user":

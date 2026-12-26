@@ -117,6 +117,27 @@ def domain_of(value: object) -> str | None:
     return None
 
 
+# Clipped email/calendar text carries its people in header lines, not
+# structured fields ("From: Ruth Calder <ruth@example.org>"). Only
+# header-shaped lines at the top of the text count; a name mentioned
+# in a body is a mention, not a counterparty.
+_HEADER_PEOPLE_RE = re.compile(
+    r"^(from|sender|organizer|attendees?|participants?|to|cc):\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _header_person(value: str) -> str:
+    """Display name when present, else the address/handle itself."""
+    value = value.strip().strip(",;")
+    if "<" in value:
+        display = value.split("<", 1)[0].strip(" \"'")
+        if display:
+            return display.casefold()
+        value = value.split("<", 1)[1].split(">", 1)[0].strip()
+    return value.strip(" \"'").casefold()
+
+
 def _people_from(data: dict, source_kind: str = "") -> frozenset[str]:
     people: set[str] = set()
     for key in ("attendees", "participants", "people", "recipients", "to", "cc"):
@@ -135,6 +156,32 @@ def _people_from(data: dict, source_kind: str = "") -> frozenset[str]:
             value = value.get("email") or value.get("name")
         if value:
             people.add(str(value).strip().casefold())
+    # Chat digests nest their authors in sample/message rows; the
+    # digest event itself has no top-level author (c4: student people
+    # lived only there and never formed).
+    for key in ("samples", "messages"):
+        value = data.get(key)
+        if isinstance(value, (list, tuple)):
+            for entry in value:
+                if isinstance(entry, dict):
+                    entry = (
+                        entry.get("author") or entry.get("name")
+                        or entry.get("email") or entry.get("sender") or ""
+                    )
+                    if entry:
+                        people.add(str(entry).strip().casefold())
+    for key in ("text", "body", "content", "excerpt"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        for line in value.splitlines()[:12]:
+            match = _HEADER_PEOPLE_RE.match(line.strip())
+            if not match:
+                continue
+            for part in match.group(2).split(","):
+                person = _header_person(part)
+                if person:
+                    people.add(person)
     if not is_people_bearing_source(source_kind):
         # Transit from/to are stops, bank counterparties are merchants:
         # only an email-shaped identifier is a person from these sources.
