@@ -52,6 +52,16 @@ async def _seed(
     return rows
 
 
+async def _register_phone(async_client: AsyncClient, client_id: str = "ios-test") -> dict:
+    # Phone acks are device-bound: the install registers first.
+    response = await async_client.post(
+        "/api/v1/notifications/clients/register",
+        json={"client_id": client_id, "client_kind": "phone"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 async def _brief_token(async_client: AsyncClient) -> str:
     issued = await async_client.post(
         "/api/v1/clients/grants",
@@ -117,6 +127,7 @@ async def test_web_ack_never_falsifies_phone_sync(
     assert [row["id"] for row in schedule] == [str(notice.id)]
 
     # The phone ack is the one that counts.
+    await _register_phone(async_client)
     ack = await async_client.post(f"/api/v1/notifications/{notice.id}/synced", json=PHONE)
     assert ack.json()["status"] == "delivered"
     state = (await async_client.get(f"/api/v1/commitments/{commitment_id}/reminder")).json()
@@ -176,6 +187,7 @@ async def test_schedule_window_slides_and_backlog_does_not_block_future(
 
     # Acking the first page slides the window: the next fetch leads with
     # the 32 future alerts that were previously unreachable.
+    await _register_phone(async_client)
     for row in page:
         ack = await async_client.post(
             f"/api/v1/notifications/{row['id']}/synced", json=PHONE)
@@ -377,6 +389,7 @@ async def test_clock_skewed_fired_report_is_recorded_not_dropped(
     rows = await _seed(session, mock_user.id, 2,
                        scheduled_for=_now() + timedelta(hours=2), prefix="Skew")
     skewed, web_claim = rows
+    await _register_phone(async_client)
     await async_client.post(f"/api/v1/notifications/{skewed.id}/synced", json=PHONE)
     # Device clock +2h: it fired "early" and reports a future fired_at.
     claimed = _now() + timedelta(hours=2)

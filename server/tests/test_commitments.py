@@ -26,6 +26,9 @@ async def test_task_edits_preserve_reminder_receipts_and_shared_identity(
     response = await async_client.patch(f"/api/v1/commitments/{record.id}", json={"description": "Bring photo"})
     assert response.status_code == 200, response.text
     assert len((await session.execute(select(Notification))).scalars().all()) == 1
+    # Phone acks are device-bound: register the install first.
+    await async_client.post("/api/v1/notifications/clients/register",
+        json={"client_id": "ios-test", "client_kind": "phone"})
     endpoint = "delivered" if receipt_status == "delivered" else "dismiss"
     response = await async_client.post(f"/api/v1/notifications/{notification.id}/{endpoint}",
         json={"client_id": "ios-test", "client_kind": "phone"})

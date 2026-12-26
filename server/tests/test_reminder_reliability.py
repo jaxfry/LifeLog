@@ -27,6 +27,15 @@ async def _create(async_client: AsyncClient, **body) -> dict:
     return response.json()
 
 
+async def _register_iphone(async_client: AsyncClient) -> None:
+    # Phone acks are device-bound: the install registers first.
+    response = await async_client.post(
+        "/api/v1/notifications/clients/register",
+        json={"client_id": "iphone-1", "client_kind": "phone"},
+    )
+    assert response.status_code == 200, response.text
+
+
 async def _reminder(async_client: AsyncClient, commitment_id: str) -> dict:
     response = await async_client.get(f"/api/v1/commitments/{commitment_id}/reminder")
     assert response.status_code == 200, response.text
@@ -65,6 +74,7 @@ async def test_sync_gap_is_visible_until_phone_acks(
     assert ledger["last_phone_sync_at"] is None
 
     # The ack (existing iOS endpoint) is what proves the phone has it.
+    await _register_iphone(async_client)
     ack = await async_client.post(
         f"/api/v1/notifications/{notice_id}/delivered", json={"client_id": "iphone-1"},
     )
@@ -140,14 +150,18 @@ async def test_missed_reminder_surfaces_in_inbox_brief_and_ledger(
     assert [r["state"] for r in ledger["reminders"]] == ["missed"]
     assert len(ledger["missed"]) == 1
 
-    # Acknowledging the catch-up dismisses the stale reminder so a later
-    # phone sync does not buzz it, and the item does not resurrect.
+    # Acknowledging the catch-up ("Got it") is decoupled from the
+    # reminder: it stays live so the phone still late-fires it on next
+    # sync, and the item does not resurrect. Only the explicit
+    # "Dismiss reminder too" choice dismisses the reminder itself.
+    assert missed[0]["payload"]["accept_keeps_late_alert"] is True
+    assert missed[0]["payload"]["dismiss_also_dismisses_reminder"] is True
     decision = await async_client.post(
         f"/api/v1/inbox/{missed[0]['id']}/decision", json={"decision": "accept"},
     )
     assert decision.status_code == 200, decision.text
     await session.refresh(notice)
-    assert notice.status == "dismissed"
+    assert notice.status == "pending"
     inbox = (await async_client.get("/api/v1/inbox")).json()
     assert [i for i in inbox if i["kind"] == "missed_reminder"] == []
 
@@ -160,6 +174,7 @@ async def test_synced_reminder_past_due_is_presumed_fired_not_missed(
     due = datetime.now(UTC) + timedelta(days=1)
     commitment = await _create(async_client, title="English essay", due_at=due.isoformat())
     notice = (await session.execute(select(Notification))).scalars().one()
+    await _register_iphone(async_client)
     ack = await async_client.post(
         f"/api/v1/notifications/{notice.id}/delivered", json={"client_id": "iphone-1"},
     )
@@ -226,6 +241,7 @@ async def test_changed_deadline_cancels_old_and_ledger_shows_both(
     due = datetime.now(UTC) + timedelta(days=5)
     commitment = await _create(async_client, title="Physics lab", due_at=due.isoformat())
     notice = (await session.execute(select(Notification))).scalars().one()
+    await _register_iphone(async_client)
     await async_client.post(
         f"/api/v1/notifications/{notice.id}/delivered", json={"client_id": "iphone-1"},
     )

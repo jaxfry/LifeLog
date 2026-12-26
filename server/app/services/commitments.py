@@ -379,6 +379,12 @@ def _reminder_keys(commitment: Commitment) -> tuple[str, list[str]]:
     return key, legacy_keys
 
 
+def _is_snooze(item: Notification) -> bool:
+    if item.idempotency_key and item.idempotency_key.startswith("snooze:"):
+        return True
+    return bool(((item.payload or {}).get("delivery") or {}).get("snooze_of"))
+
+
 async def cancel_superseded_reminders(
     session: AsyncSession, commitment: Commitment,
 ) -> int:
@@ -413,7 +419,9 @@ async def cancel_superseded_reminders(
 
     cancelled = 0
     for item in reminders:
-        if item is keeper:
+        if item is keeper or _is_snooze(item):
+            # A snooze is a user-requested extra alert, not a superseded
+            # deadline reminder; only closing the commitment cancels it.
             continue
         if item.status == "pending" or (
             item.status == "delivered" and item.scheduled_for > now
@@ -489,7 +497,7 @@ async def ensure_due_reminder(
     from app.services.reminder_reliability import delivery, mark_scheduled, record_event
 
     for item in reminders:
-        if item is previous:
+        if item is previous or _is_snooze(item):
             continue
         if item.status == "pending" or (item.status == "delivered" and item.scheduled_for > now):
             item.status = "cancelled"

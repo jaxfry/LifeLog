@@ -674,17 +674,82 @@ struct LifeLogAPI: Sendable {
         return created
     }
 
+    /// Device key issued when this install registered as a notification
+    /// device. Acks are device-bound: the server credits phone sync only
+    /// for a registered device, never for a self-declared client_kind.
+    static var notificationDeviceKey: String? {
+        // Keyed by install id: a reinstall mints a new client id and must
+        // not present the previous install's device key.
+        KeychainStore.string(for: "notification-device-key-\(notificationClientID)")
+    }
+
+    private struct NotificationClientRegistration: Decodable {
+        let clientID: String
+        let registered: Bool
+        let created: Bool
+        let apiKey: String?
+
+        enum CodingKeys: String, CodingKey {
+            case registered, created
+            case clientID = "client_id"
+            case apiKey = "api_key"
+        }
+    }
+
+    /// Register this install as a notification device (idempotent) and
+    /// store the issued device key. Called before schedule/ack traffic;
+    /// failure leaves acks at the weaker registered-id tier, never blocks
+    /// scheduling alerts locally.
+    func ensureNotificationDeviceRegistered() async {
+        guard Self.notificationDeviceKey == nil else { return }
+        do {
+            var request = try authenticatedRequest(
+                path: "/api/v1/notifications/clients/register", method: "POST")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(nil, forHTTPHeaderField: "X-API-Key")
+            request.httpBody = try encoder.encode([
+                "client_id": Self.notificationClientID,
+                "client_kind": "phone",
+                "name": "iPhone",
+            ])
+            let result = try decoder.decode(
+                NotificationClientRegistration.self, from: try await perform(request))
+            if let apiKey = result.apiKey {
+                try? KeychainStore.set(
+                    apiKey, for: "notification-device-key-\(Self.notificationClientID)")
+            }
+        } catch {
+            // Offline or older server: reconcile proceeds; the server
+            // records provenance honestly either way.
+        }
+    }
+
+    /// Notification endpoints present the notification device key (or
+    /// none) — never the collector device key, which would bind acks to
+    /// the wrong registered device.
+    private func notificationRequest(path: String, method: String) throws -> URLRequest {
+        var request = try authenticatedRequest(path: path, method: method)
+        request.setValue(Self.notificationDeviceKey, forHTTPHeaderField: "X-API-Key")
+        return request
+    }
+
     func deviceSchedule() async throws -> [LifeLogNotification] {
+        await ensureNotificationDeviceRegistered()
         // The schedule is paged (48/page, unacked future first); walk every
         // page so a backlog can never hide later alerts, and so the
         // retained set used to prune stale local requests is complete.
+        // Past-due alerts another phone acked but never fired are
+        // re-offered to this install (per-client ack tracking server-side).
         let pageSize = 48
         var all: [LifeLogNotification] = []
         var offset = 0
         while offset < pageSize * 100 {
-            let page: [LifeLogNotification] = try await read(
-                "/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)"
-                + "&client_kind=phone&limit=\(pageSize)&offset=\(offset)")
+            let request = try notificationRequest(
+                path: "/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)"
+                    + "&client_kind=phone&limit=\(pageSize)&offset=\(offset)",
+                method: "GET")
+            let page: [LifeLogNotification] = try decoder.decode(
+                [LifeLogNotification].self, from: try await perform(request))
             all += page
             if page.count < pageSize { break }
             offset += page.count
@@ -701,7 +766,7 @@ struct LifeLogAPI: Sendable {
     /// what lets the server distinguish "on the phone" from "merely scheduled
     /// server-side". (The legacy /delivered name meant the same thing.)
     func acknowledgeNotification(_ id: UUID) async throws {
-        var request = try authenticatedRequest(
+        var request = try notificationRequest(
             path: "/api/v1/notifications/\(id)/synced",
             method: "POST"
         )
@@ -712,12 +777,44 @@ struct LifeLogAPI: Sendable {
 
     /// Report that a local alert actually fired, closing its delivery ledger.
     func reportNotificationFired(_ id: UUID) async throws {
-        var request = try authenticatedRequest(
+        var request = try notificationRequest(
             path: "/api/v1/notifications/\(id)/fired",
             method: "POST"
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try encoder.encode(["client_id": Self.notificationClientID, "client_kind": "phone"])
+        _ = try await perform(request)
+    }
+
+    /// Snooze a fired alert: the server creates a new reminder row that
+    /// fires again after `minutes`; the next reconcile schedules it
+    /// locally and acks it like any other alert.
+    func snoozeNotification(_ id: UUID, minutes: Int, idempotencyKey: String) async throws {
+        struct Body: Encodable {
+            let minutes: Int
+            let clientID: String
+            let clientKind: String
+            let idempotencyKey: String
+
+            enum CodingKeys: String, CodingKey {
+                case minutes
+                case clientID = "client_id"
+                case clientKind = "client_kind"
+                case idempotencyKey = "idempotency_key"
+            }
+        }
+        var request = try notificationRequest(
+            path: "/api/v1/notifications/\(id)/snooze", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(
+            minutes: minutes, clientID: Self.notificationClientID,
+            clientKind: "phone", idempotencyKey: idempotencyKey))
+        _ = try await perform(request)
+    }
+
+    func dismissNotification(_ id: UUID) async throws {
+        let request = try notificationRequest(
+            path: "/api/v1/notifications/\(id)/dismiss", method: "POST")
         _ = try await perform(request)
     }
 

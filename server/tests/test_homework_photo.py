@@ -154,6 +154,8 @@ async def test_one_photo_two_deadlines(
         assert task["reminder_default"] == "previous_evening"
         local = datetime.fromisoformat(task["reminder_at"]).astimezone(ZoneInfo(zone))
         assert local.date() == day + timedelta(days=1) and local.hour == 19
+        await async_client.post("/api/v1/notifications/clients/register",
+            json={"client_id": "ios-test", "client_kind": "phone"})
         assert (await async_client.post(f"/api/v1/notifications/{notices[0]['id']}/delivered",
             json={"client_id": "ios-test", "client_kind": "phone"})).status_code == 200
         assert len((await async_client.get("/api/v1/notifications/schedule")).json()) == 1

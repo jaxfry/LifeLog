@@ -1009,6 +1009,8 @@ async def test_school_notifications_are_quiet_idempotent_and_acknowledged(
     assert due.status_code == 200
     # The scheduler clock is deliberately fixed in the future, so acknowledge
     # the durable delivery row directly through its owner-scoped endpoint.
+    await async_client.post("/api/v1/notifications/clients/register",
+        json={"client_id": "ios-test", "client_kind": "phone"})
     delivered = await async_client.post(f"/api/v1/notifications/{class_notice.id}/delivered",
         json={"client_id": "ios-test", "client_kind": "phone"})
     assert delivered.status_code == 200

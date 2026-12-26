@@ -560,10 +560,14 @@ struct ScheduledAlert {
     let title: String
     let body: String
     let link: String?
+    var category: String? = nil
 
     func matches(_ item: LifeLogNotification, scope current: String) -> Bool {
+        // Category included so alerts scheduled before snooze actions
+        // existed are replaced with category-bearing copies.
         scope == current && id == item.id.uuidString && scheduledAt == item.scheduledFor.timeIntervalSince1970
             && title == item.title && body == (item.body ?? "") && link == (item.deepLink ?? "lifelog://today")
+            && category == LifeLogNotificationCategory.reminder
     }
 
     func shouldRemove(scope current: String?, retained: Set<String>?, now: Date) -> Bool {
