@@ -46,6 +46,7 @@ from app.services.amendments import (
     CONSEQUENTIAL_KINDS as _AMENDMENT_CONSEQUENTIAL_KINDS,
 )
 from app.services.amendments import (
+    INBOUND_CEILING,
     LABEL_GATE_MIN,
     PROPOSE_THRESHOLD,
     SINGLE_SOURCE_CEILING,
@@ -276,7 +277,9 @@ class Candidate:
         elif self.detector == "org_role":
             anchor = f"org:{extra.get('anchor_domain') or extra.get('place_key')}"
         elif self.detector == "project":
-            anchor = f"project:{extra.get('anchor_token')}"
+            anchor = (
+                f"project:{extra.get('anchor_phrase') or extra.get('anchor_token')}"
+            )
         elif self.detector == "person":
             anchor = f"person:{extra.get('person')}"
         elif self.detector == "person_circle":
@@ -542,8 +545,54 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
     reasons: list[str] = []
     if base < LABEL_QUALITY_FLOOR:
         return base, ["label_text_below_floor"]
+    if candidate.detector == "routine":
+        # AF: a semantically named routine is ratifiable; a descriptive-
+        # only one (schedule + mechanical place + apps) persists as
+        # tentative between floor and gate, capped and never surfaced.
+        if candidate.pattern_extra.get("descriptive_only"):
+            return 0.4, ["descriptive_only_routine"]
+        if candidate.pattern_extra.get("semantic_phrase"):
+            return 0.8, ["semantic_routine_phrase"]
+        return base, reasons
     if candidate.detector == "project":
-        token = str(candidate.pattern_extra.get("anchor_token") or "")
+        phrase = str(candidate.pattern_extra.get("anchor_phrase") or "").strip()
+        if phrase and len(phrase.split()) >= 2:
+            # AF phrase project ("community garden"): credit the phrase
+            # anchor itself, verified against the units' titles, instead
+            # of scoring an absent single anchor_token as junk (which
+            # returned c3 school/retiree recall to zero). Evidence-scaled:
+            # the detector's declared quality counts only when the phrase
+            # really recurs on >=3 days in these units.
+            phrase_units = [
+                u for u in units
+                if any(
+                    phrase in " ".join(w for w, _ in _phrase_words(t))
+                    for t in u.titles
+                )
+            ]
+            if phrase_units:
+                days = _distinct_days(phrase_units)
+                kinds: set[str] = set()
+                for unit in phrase_units:
+                    for word in phrase.split():
+                        kinds |= unit.token_source_kinds.get(word, set())
+                declared = float(
+                    candidate.pattern_extra.get("label_quality") or 0.0)
+                computed = (
+                    0.45 + 0.04 * min(days, 5)
+                    + (0.08 if len(kinds) >= 2 else 0.0)
+                    + 0.03 * (len(phrase.split()) - 2)
+                )
+                score = min(0.9, max(computed, declared if days >= 3 else 0.0))
+                reasons.append("anchor_phrase_recurs_in_titles")
+                if len(kinds) >= 2:
+                    reasons.append("anchor_phrase_across_sources")
+                return round(score, 4), reasons
+        token = str(
+            candidate.pattern_extra.get("anchor_token")
+            or (phrase if phrase and " " not in phrase else "")
+            or ""
+        )
         path_share = (
             sum(1 for u in units if token in u.path_tokens)
             / max(1, len(units))
@@ -620,6 +669,14 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
             reasons.append("token_named_like_proper_noun")
         if len(anchor_kinds) >= 2:
             reasons.append("token_across_sources")
+        # AF single distinctive token (proper noun / path token, >=3
+        # days by detector construction): credit its declared quality
+        # up to the proper-noun band when the token really appears.
+        declared = float(candidate.pattern_extra.get("label_quality") or 0.0)
+        if declared and token and (token_titles or path_share):
+            if declared > score:
+                reasons.append("distinctive_token_anchor")
+            score = max(score, min(declared, 0.8))
         return round(max(0.0, min(0.9, score)), 4), reasons
     if candidate.detector == "person":
         forms = candidate.pattern_extra.get("person_forms") or [
@@ -633,9 +690,20 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
             return 0.0, ["person_only_from_non_people_sources"]
         return base, reasons
     if candidate.detector == "org_role":
-        if not candidate.pattern_extra.get("anchor_domain") and str(
-            candidate.pattern_extra.get("place_key") or ""
-        ).startswith("geo:"):
+        place_key = str(candidate.pattern_extra.get("place_key") or "")
+        # AF institution anchor: a named institution place (school /
+        # museum / library) corroborated at realistic dwell is a real
+        # role anchor, not mechanical dwell — credit it like a domain
+        # anchor. A geo cell with no name earns no such credit.
+        if place_key.startswith("place:") and (
+            candidate.pattern_extra.get("institution_anchor")
+            or _institution_in(place_key.removeprefix("place:"))
+            or _institution_in(label)
+        ):
+            return max(base, 0.8), ["institution_anchor"]
+        if not candidate.pattern_extra.get("anchor_domain") and (
+            place_key.startswith("geo:")
+        ):
             return 0.4, ["mechanical_place_anchor"]
         return base, reasons
     return base, reasons
@@ -686,9 +754,12 @@ def anchor_source_kinds(candidate: Candidate) -> set[str]:
     extra = candidate.pattern_extra or {}
     kinds: set[str] = set()
     if candidate.detector == "project":
-        token = str(extra.get("anchor_token") or "")
+        anchor_words = str(
+            extra.get("anchor_phrase") or extra.get("anchor_token") or ""
+        ).split()
         for unit in candidate.units:
-            kinds |= unit.token_source_kinds.get(token, set())
+            for word in anchor_words:
+                kinds |= unit.token_source_kinds.get(word, set())
     elif candidate.detector == "person":
         forms = extra.get("person_forms") or [extra.get("person") or ""]
         for unit in candidate.units:
@@ -773,8 +844,13 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                 drop = True
                 break
             if candidate.detector == "project" and other.detector == "org_role":
-                token = str(candidate.pattern_extra.get("anchor_token") or "")
-                if containment >= 0.85 and token in org_label_tokens:
+                anchor_words = set(str(
+                    candidate.pattern_extra.get("anchor_phrase")
+                    or candidate.pattern_extra.get("anchor_token") or ""
+                ).split())
+                if containment >= 0.85 and anchor_words and (
+                    anchor_words <= org_label_tokens
+                ):
                     drop = True
                     break
         if not drop:
@@ -795,8 +871,11 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                     drop = True
                     break
         if candidate.detector == "project" and ids:
-            token = str(candidate.pattern_extra.get("anchor_token") or "")
-            if token in org_label_tokens:
+            anchor_words = set(str(
+                candidate.pattern_extra.get("anchor_phrase")
+                or candidate.pattern_extra.get("anchor_token") or ""
+            ).split())
+            if anchor_words and anchor_words <= org_label_tokens:
                 for other in containers:
                     if other.detector != "org_role":
                         continue
@@ -807,6 +886,135 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
         if not drop:
             final.append(candidate)
     return final
+
+
+# Semantic phrase mining (school / volunteer / retiree lives)
+#
+# c3 sim: student and retiree matched zero true facets. Their lives are
+# not anchored by an org email domain or a 6-hour dwell block; they are
+# named in recurring multiword phrases across email subjects, calendar
+# titles, bank payees, chat servers and app titles ("coding club",
+# "community garden", "archive volunteering"). Single-token projects
+# either glued onto activity texture (calculus, committee) or were
+# pruned by label-quality gates, leaving descriptive routine/place
+# garbage as the only ratifiable surface. Phrases are mined generically
+# from titles — no persona vocabulary — and must recur across days and
+# (usually) source kinds before they can name a structure.
+# --------------------------------------------------------------------------
+
+# Institution-type words: a place/phrase carrying one is an organization
+# anchor candidate (school, museum, library...), not mere dwell. Leisure
+# venues (gym, hall, cafe, park) are deliberately absent: dwelling there
+# is a place/routine, not a role.
+INSTITUTION_WORDS = frozenset({
+    "school", "secondary", "elementary", "university", "college",
+    "academy", "hospital", "clinic", "dental", "museum", "library",
+    "institute", "polytechnic", "kindergarten", "preschool",
+})
+SCHOOL_WORDS = frozenset({
+    "school", "secondary", "elementary", "university", "college",
+    "academy", "polytechnic", "kindergarten", "preschool",
+})
+# Words that make a phrase administrative texture, not a structure name.
+PHRASE_JUNK_WORDS = frozenset({
+    "update", "updates", "weekly", "reminder", "reminders", "due",
+    "submit", "submitted", "payroll", "payment", "payments", "invoice",
+    "invoices", "newsletter", "deals", "unsubscribe", "tentative",
+    "optional", "cancelled", "canceled", "done", "completed", "general",
+    "announcements", "announcement", "thread", "schedule", "portal",
+    "login", "account", "statement", "renewal", "booking", "appointment",
+    "folder", "file", "files", "notes", "note", "rubric", "homework",
+    "playlist", "tracks", "mix", "focus", "session", "sessions",
+    "meeting", "meetings", "call", "calls", "event", "events",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "today", "tomorrow", "tonight", "morning", "evening",
+    "afternoon", "night", "daily", "monthly", "annual", "new", "old",
+    "bring", "finish", "return", "book", "pay", "send", "deliver",
+    "prepare", "sign", "renew", "check", "get", "make",
+    # Role descriptors, not project names ("grade 12 student",
+    # "retired teacher", "teachers pension"): the org-role detector
+    # owns roles; a phrase project echoing one is a false proposal.
+    "student", "students", "teacher", "teachers", "schoolteacher",
+    "retired", "grade", "pension", "pupil", "undergraduate",
+    "shift", "shifts", "sales", "handover", "standup",
+})
+# Single tokens that are activity texture, never a project identity.
+ACTIVITY_TOKENS = frozenset({
+    "calculus", "physics", "chemistry", "biology", "algebra", "geometry",
+    "committee", "homework", "rubric", "notes", "playlist", "shift",
+    "payroll", "payment", "pension", "update", "weekly", "rehearsal",
+    "practice", "lesson", "lessons", "class", "classes", "lecture",
+    "student", "teacher", "school", "garden", "choir", "club", "team",
+    "archive", "museum", "library", "community", "centre", "center",
+    "association", "society", "group", "crew", "volunteer",
+    "volunteering", "tutoring", "photo", "editing", "build", "project",
+    "work", "home", "general", "channel", "server", "tracks",
+})
+_PHRASE_WORD_RE = re.compile(r"[^\W\d_][\w'-]*|\d+", re.UNICODE)
+_PHRASE_STOP = frozenset({
+    "the", "a", "an", "at", "in", "on", "of", "for", "to", "and", "with",
+    "from", "by", "is", "are", "was", "my", "our", "your", "this", "that",
+})
+
+
+def _phrase_words(title: str) -> list[tuple[str, bool]]:
+    """(lowercased word, was_capitalized) sequence for one title."""
+    words = []
+    for match in _PHRASE_WORD_RE.finditer(title.replace("-", " ").replace("_", " ")):
+        raw = match.group(0)
+        words.append((raw.casefold(), raw[:1].isupper()))
+    return words
+
+
+def _title_phrases(
+    units: list[UnitFeatures],
+) -> dict[str, dict]:
+    """Recurring 2-3 word title phrases with their supporting units.
+
+    A phrase qualifies as *evidence* here; detectors apply their own
+    day/source/quality bars. Junk-headed phrases (administrative
+    texture) and all-generic phrases never enter the table.
+    """
+    table: dict[str, dict] = {}
+    for unit in units:
+        seen_in_unit: set[str] = set()
+        for title in unit.titles:
+            words = _phrase_words(title)
+            for size in (2, 3):
+                for i in range(len(words) - size + 1):
+                    window = words[i:i + size]
+                    lowered = [w for w, _ in window]
+                    if lowered[0] in _PHRASE_STOP or lowered[-1] in _PHRASE_STOP:
+                        continue
+                    if any(w in PHRASE_JUNK_WORDS for w in lowered):
+                        continue
+                    if all(w in GENERIC_TOKENS or w in _PHRASE_STOP
+                           for w in lowered):
+                        continue
+                    if sum(len(w) >= 3 for w in lowered) < 2:
+                        continue
+                    phrase = " ".join(lowered)
+                    entry = table.setdefault(phrase, {
+                        "units": {}, "proper_words": set(),
+                        "title_days": set(),
+                    })
+                    entry["units"][unit.target_id] = unit
+                    entry["title_days"].add(unit.day)
+                    entry["proper_words"].update(
+                        w for w, cap in window if cap and len(w) >= 3)
+                    seen_in_unit.add(phrase)
+    return table
+
+
+def _phrase_label(phrase: str) -> str:
+    return " ".join(
+        word if word in _PHRASE_STOP else word.title()
+        for word in phrase.split()
+    )
+
+
+def _institution_in(text: str) -> bool:
+    return bool({w for w, _ in _phrase_words(text)} & INSTITUTION_WORDS)
 
 
 # --------------------------------------------------------------------------
@@ -852,8 +1060,15 @@ def detect_places(units: list[UnitFeatures]) -> list[Candidate]:
     overnight: Counter = Counter()
     for key, group in groups.items():
         for unit in group:
-            if unit.start.hour >= 22 or unit.start.hour < 5:
-                overnight[key] += unit.duration_seconds
+            # Overlap with night hours, not start hour: an evening unit
+            # merged through midnight is overnight dwell even though it
+            # started at 20:00 (else home forms an employment anchor).
+            cursor = unit.start
+            while cursor < unit.end:
+                step_end = min(unit.end, cursor + timedelta(hours=1))
+                if cursor.hour >= 22 or cursor.hour < 5:
+                    overnight[key] += (step_end - cursor).total_seconds()
+                cursor = step_end
     home_key = overnight.most_common(1)[0][0] if overnight else None
     if home_key and _distinct_days(groups[home_key]) < 3:
         home_key = None
@@ -927,12 +1142,38 @@ def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
         if len(cluster) < 4 or _distinct_days(cluster) < 3:
             continue
         pattern = pattern_for(cluster)
-        top_token = next(
-            (t for t in pattern["top_tokens"] if t not in GENERIC_TOKENS), None
-        )
-        label = _descriptive(pattern)
-        if top_token:
-            label = f"{label} · {top_token}"
+        # Semantic label first: a recurring calendar/title phrase inside
+        # the cluster ("community choir rehearsal", "school day at …")
+        # is what the routine *is*; the descriptive pattern is evidence,
+        # not a name. A cluster with no semantic anchor is descriptive-
+        # only garbage for ratification purposes (c3: "Tue/Thu/Fri/Sun
+        # 15:39-20:00 · Place 066A · Spotify/Code · arm" ratified while
+        # true facets were never asked) — it stays tentative and is
+        # never surfaced for a verdict until it earns a name.
+        semantic = None
+        for phrase, entry in _title_phrases(cluster).items():
+            days = len(entry["title_days"])
+            if days < 3 and not (days >= 2 and entry["proper_words"]):
+                continue
+            score = (days, len(phrase.split()), len(entry["proper_words"]))
+            if semantic is None or score > semantic[0]:
+                semantic = (score, phrase)
+        descriptive = _descriptive(pattern)
+        if semantic is not None:
+            label = f"{_phrase_label(semantic[1])} · {descriptive}"
+            label_confidence = 0.72
+            extra = {"semantic_phrase": semantic[1], "label_quality": 0.8}
+        else:
+            top_token = next(
+                (t for t in pattern["top_tokens"]
+                 if t not in GENERIC_TOKENS and t not in ACTIVITY_TOKENS),
+                None,
+            )
+            label = descriptive
+            if top_token:
+                label = f"{label} · {top_token}"
+            label_confidence = 0.4
+            extra = {"descriptive_only": True, "label_quality": 0.2}
         # Stable routine identity: where + which part of the week +
         # which part of the day. Token/app wording drifts nightly and
         # must not mint a new routine each run (c2: 11 student
@@ -954,32 +1195,89 @@ def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
             detector="routine",
             kind="routine",
             label=label,
-            label_confidence=0.55,
+            label_confidence=label_confidence,
             units=cluster,
             seed_features=_seed(cluster, "detector:routine"),
             group_strengths=_group_strengths(cluster),
-            pattern_extra={"routine_signature": signature},
+            pattern_extra={**extra, "routine_signature": signature},
         ))
     return candidates
 
 
 def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
+    """Phrase-first project detection.
+
+    School/volunteer/retiree projects are named by recurring phrases
+    ("coding club", "community garden", "archive volunteering"), not
+    by a distinctive single token with a file path. A phrase must recur
+    on >=3 days and either span >=2 source kinds, carry a proper noun,
+    or recur on >=5 days. Single tokens survive only when distinctive
+    (proper noun in titles or a path token) and never when they are
+    activity texture (calculus/committee/playlist/...). School-shaped
+    phrases are left to the org-role detector (education), so the same
+    institution is not proposed twice under two kinds.
+    """
+    phrases = _title_phrases(units)
+    scored: list[tuple] = []
+    for phrase, entry in phrases.items():
+        group = list(entry["units"].values())
+        days = _distinct_days(group)
+        if days < 3 or len(group) < 3:
+            continue
+        if len(group) > 0.6 * max(1, len(units)):
+            continue  # glue phrase, not a project
+        words = set(phrase.split())
+        if words & SCHOOL_WORDS:
+            continue  # org-role detector owns school institutions
+        source_kinds = {k for u in group for k in u.source_kinds}
+        proper = len(entry["proper_words"])
+        if len(source_kinds) < 2 and not proper and days < 5:
+            continue
+        # A phrase made only of activity words ("photo editing") needs
+        # a proper noun or a third word to be an identity, not texture.
+        if words <= ACTIVITY_TOKENS and not proper and len(words) < 3:
+            continue
+        # Proper noun + deliverable texture ("Acme Rebrand Site") is the
+        # token project "Acme" with work texture around it, not a phrase
+        # identity; the single-token detector owns it (AC precision).
+        texture = words & {
+            "site", "website", "rebrand", "redesign", "homepage",
+            "landing", "deck", "rollout", "migration", "guidelines",
+        }
+        if len(texture) >= 2 or (
+            texture and proper
+            and (words - texture) <= set(entry["proper_words"])
+        ):
+            continue
+        quality = min(0.9, 0.55 + 0.08 * min(3, len(source_kinds))
+                      + 0.05 * min(2, proper) + 0.03 * (len(words) - 2))
+        score = days + 2 * len(source_kinds) + proper + len(words)
+        scored.append((score, days, phrase, group, quality, entry))
+
+    # Single distinctive tokens (client/product names) as fallback.
     token_units: dict[str, list[UnitFeatures]] = defaultdict(list)
-    path_token_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+    path_tokens: set[str] = set()
+    proper_tokens: set[str] = set()
     for unit in units:
         for token in unit.tokens:
-            if token not in GENERIC_TOKENS and len(token) >= 4:
+            if (token not in GENERIC_TOKENS and token not in ACTIVITY_TOKENS
+                    and len(token) >= 4):
                 token_units[token].append(unit)
-        for token in unit.path_tokens:
-            if token not in GENERIC_TOKENS and len(token) >= 4:
-                path_token_units[token].append(unit)
-    scored = []
+        path_tokens.update(unit.path_tokens)
+        for title in unit.titles:
+            proper_tokens.update(
+                w for w, cap in _phrase_words(title) if cap and len(w) >= 4)
     for token, group in token_units.items():
         days = _distinct_days(group)
         if len(group) < 4 or days < 3:
             continue
         if len(group) > 0.6 * max(1, len(units)):
             continue  # glue token, not a project
+        if token not in path_tokens and token not in proper_tokens:
+            continue  # lowercase texture token: not an identity
+        if any(token in phrase.split() for _s, _d, phrase, _g, _q, _e
+               in scored):
+            continue  # a phrase already names it better
         # When overlapping tokens compete for the same units, the
         # proper-noun / file-path token is the project name ("Acme"
         # over "rebrand"); alphabetical order must not decide.
@@ -997,25 +1295,45 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
         path_share = (
             sum(1 for u in group if token in u.path_tokens) / len(group)
         )
-        scored.append(
-            (days, len(group), capital_share + path_share, token, group))
-    scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        quality = 0.8 if token in path_tokens else 0.65
+        scored.append((days + 2 * (capital_share + path_share), days,
+                       token, group, quality, None))
+
+    scored.sort(key=lambda item: (-item[0], item[2]))
     candidates = []
     used: list[set[uuid.UUID]] = []
-    for _days, _count, _rank, token, group in scored[:24]:
+    used_title_days: list[set[str]] = []
+    for _score, _days, phrase, group, quality, entry in scored[:32]:
         ids = {u.target_id for u in group}
-        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.85 for prior in used):
+        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.7
+               for prior in used):
+            continue
+        # Two phrases naming one project co-occur in the same titles
+        # ("coding club robot arm build"): keep the stronger, drop the
+        # echo instead of proposing the same facet twice.
+        title_days = set(entry["title_days"]) if entry else set()
+        if title_days and any(
+            len(title_days & prior) / max(1, min(len(title_days), len(prior)))
+            >= 0.8 and len(title_days & prior) >= 2
+            for prior in used_title_days
+        ):
             continue
         used.append(ids)
+        used_title_days.append(title_days)
         candidates.append(Candidate(
             detector="project",
             kind="project",
-            label=token.replace("-", " ").replace("_", " ").title(),
-            label_confidence=0.8 if token in path_token_units else 0.6,
+            label=_phrase_label(phrase),
+            label_confidence=round(quality, 3),
             units=group,
-            seed_features=_seed(group, "detector:project", f"project-token:{token}"),
+            seed_features=_seed(group, "detector:project",
+                                f"project-phrase:{phrase}"),
             group_strengths=_group_strengths(group),
-            pattern_extra={"anchor_token": token},
+            pattern_extra={
+                "anchor_phrase": phrase,
+                **({"anchor_token": phrase} if " " not in phrase else {}),
+                "label_quality": round(quality, 3),
+            },
         ))
         if len(candidates) >= 8:
             break
@@ -1103,16 +1421,29 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
             for form in forms_by_canonical[person]:
                 source_kinds |= unit.people_source_kinds.get(form, set())
         # Attendee-list noise (every classmate, every day) is not a person
-        # structure: require cross-source presence or real volume.
-        if days < 4 or len(group) < 4:
-            continue
-        if len(source_kinds) < 2 and len(group) < 10:
+        # structure: require cross-source presence or real volume. But
+        # school/retiree people live in sparse email/calendar only (c3:
+        # zero people facets for both): a full-name identity recurring
+        # on >=3 days is a person, not attendee noise.
+        display = person.split("<")[0].strip(" \"'")
+        full_name = len([w for w in display.replace(".", " ").split()
+                         if len(w) >= 2 and "@" not in w]) >= 2
+        if full_name and days >= 3 and len(group) >= 3:
+            pass
+        elif days < 4 or len(group) < 4 or (len(source_kinds) < 2 and len(group) < 10):
             continue
         scored.append((days, len(group), person, group))
     scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
     candidates = []
     for _days, _count, person, group in scored[:8]:
-        label = _canonical_person(person.removeprefix("name:")).title()
+        name_forms = [
+            f.split("<")[0].strip(" \"'") for f in forms_by_canonical[person]
+        ]
+        full_forms = [f for f in name_forms if " " in f and "@" not in f]
+        if full_forms:
+            label = max(full_forms, key=len).title()
+        else:
+            label = _canonical_person(person.removeprefix("name:")).title()
         candidates.append(Candidate(
             detector="person",
             kind="person",
@@ -1185,7 +1516,9 @@ def _kind_distribution(
     tokens = set(pattern["top_tokens"])
     people = {p for u in units for p in u.people}
     logits = {"employment": 0.0, "education": -0.5, "client": -0.8,
-              "recurring_context": -1.5}
+              "project": -1.0, "recurring_context": -1.5}
+    place_name = (place_key or "").removeprefix("place:")
+    title_words = {w for w, _ in _phrase_words(titles + " " + place_name)}
     components: dict[str, dict[str, float]] = {}
 
     def apply(kind: str, *, keyword: float, structural: float) -> float:
@@ -1208,6 +1541,15 @@ def _kind_distribution(
         edu_keyword += 1.5
     if re.search(r"\b(class|lecture|seminar|tutorial|lab|homeroom)\b", titles, re.I):
         edu_keyword += 1.2
+    # A school-shaped institution name is education evidence even with
+    # no LMS/.edu domain (the c3 student: generic email domain, GPS
+    # dwell at a secondary school, calendar titles naming it).
+    if {w for w, _ in _phrase_words(place_name)} & SCHOOL_WORDS:
+        edu_keyword += 2.2
+    elif title_words & SCHOOL_WORDS:
+        edu_keyword += 1.2
+    if title_words & {"student", "semester", "homeroom", "pupil"}:
+        edu_keyword += 0.8
     edu_structural = 0.0
     if len(people) >= 8:
         edu_structural += 0.8
@@ -1265,6 +1607,25 @@ def _kind_distribution(
         client_structural += 0.4
     client = apply("client", keyword=client_keyword, structural=client_structural)
 
+    # Volunteer/community anchors (museum archive, garden committee,
+    # choir) are projects, not jobs or clients: part-week, short dwell,
+    # no org domain, community vocabulary in the titles that name them.
+    project_words = title_words & {
+        "volunteer", "volunteering", "club", "committee", "choir",
+        "society", "association", "crew", "team", "archive", "garden",
+        "community", "league", "ensemble", "troupe",
+    }
+    project_keyword = 0.8 * len(project_words)
+    project_structural = 0.0
+    if pattern["days_per_week"] < 3.5:
+        project_structural += 0.8
+    if pattern["median_duration_hours"] < 4:
+        project_structural += 0.6
+    if anchor_domain is None and place_key:
+        project_structural += 0.5
+    project = apply("project", keyword=project_keyword,
+                    structural=project_structural)
+
     # Strong education/client evidence is evidence *against* employment:
     # this is what stops the engine inventing a job for a student/freelancer.
     # The education trigger reads raw hint presence (multiple
@@ -1274,6 +1635,12 @@ def _kind_distribution(
         logits["employment"] -= 1.8
     if client >= 2.5 and org_anchor_count >= 2:
         logits["employment"] -= 1.2
+    # Volunteering / retired / student evidence is evidence against an
+    # invented job at that anchor (retiree must not gain employment).
+    if project_keyword >= 1.6 or title_words & {"retired", "pension"}:
+        logits["employment"] -= 1.5
+    if project >= 2.5:
+        logits["client"] -= 0.8
     if anchor_domain is None and pattern["days_per_week"] < 2:
         logits["recurring_context"] += 1.5
         logits["employment"] -= 1.0
@@ -1298,13 +1665,28 @@ def detect_org_roles(
     for unit in units:
         for domain in unit.org_domains:
             domain_units[domain].append(unit)
+    def _reserved_domain(domain: str) -> bool:
+        # example.org/com/net are placeholders, never an employer/school
+        # (generic mailbox domains in sparse lives). The .example TLD
+        # stays allowed: the synthetic test convention uses it for
+        # fictional-but-real orgs.
+        labels = domain.casefold().split(".")
+        return labels[0] == "example" and labels[-1] in {"org", "com", "net"}
+
     domain_anchors = {
         domain: group for domain, group in domain_units.items()
-        if _distinct_days(group) >= 3
+        if _distinct_days(group) >= 3 and not _reserved_domain(domain)
     }
     # Place anchors only with a real schedule: a Tuesday bridge club
-    # (1 day/week, 2 h, no org domain) must not become a job.
+    # (1 day/week, 2 h, no org domain) must not become a job. But an
+    # institution-named place (school/museum/library/hospital) with a
+    # part-week schedule is a role anchor for school/volunteer lives:
+    # GPS dwell there is typically a 2 h visit, not a 6 h work block,
+    # and requiring >=3 h median dwell zeroed student/retiree roles
+    # in c3. Institution anchors need corroboration instead: calendar
+    # or people evidence, or titles naming the institution.
     place_anchors: dict[str, list[UnitFeatures]] = {}
+    institution_places: set[str] = set()
     for place in places:
         if place.pattern_extra.get("is_home"):
             continue
@@ -1323,13 +1705,40 @@ def detect_org_roles(
         calendar_days = _distinct_days(
             [u for u in place.units if u.is_calendar])
         people_days = _distinct_days([u for u in place.units if u.people])
+        # A source-labelled home ("Home on ...") is never a role anchor,
+        # even when overnight detection missed it.
+        name_words = [w for w, _ in _phrase_words(
+            str(place_key).removeprefix("place:"))]
+        if name_words and name_words[0] in {"home", "house", "apartment"}:
+            continue
         if (
             pattern["distinct_days"] >= 6
             and pattern["days_per_week"] >= 2.5
             and pattern["median_duration_hours"] >= 3
             and (calendar_days >= 3 or people_days >= 3)
         ):
-            place_anchors[place.pattern_extra["place_key"]] = place.units
+            place_anchors[place_key] = place.units
+            continue
+        place_name = str(place_key).removeprefix("place:")
+        if not _institution_in(place_name):
+            continue
+        if pattern["distinct_days"] < 4 or pattern["days_per_week"] < 1.2:
+            continue
+        name_words = {w for w, _ in _phrase_words(place_name)
+                      if len(w) >= 4 and w not in INSTITUTION_WORDS}
+        corroboration_days = {
+            u.day for u in units
+            if u.is_calendar or u.people
+            or (name_words and any(
+                name_words & {w for w, _ in _phrase_words(t)}
+                for t in u.titles))
+        }
+        dwell_days = {u.day for u in place.units}
+        if len(corroboration_days & dwell_days) >= 2 or len(
+            corroboration_days
+        ) >= 3:
+            place_anchors[place_key] = place.units
+            institution_places.add(place_key)
 
     anchors: list[tuple[str | None, str | None, list[UnitFeatures]]] = []
     claimed_places: set[str] = set()
@@ -1359,7 +1768,23 @@ def detect_org_roles(
     for place_key, group in sorted(place_anchors.items()):
         if place_key in claimed_places:
             continue
-        anchors.append((None, place_key, list(group)))
+        support = list(group)
+        # Title-linked units belong to the anchor too: the email subject
+        # or calendar title naming the institution is evidence about
+        # that role even when the unit carries no GPS place.
+        place_name = str(place_key).removeprefix("place:")
+        name_words = {w for w, _ in _phrase_words(place_name)
+                      if len(w) >= 4 and w not in INSTITUTION_WORDS}
+        if name_words and _institution_in(place_name):
+            support_ids = {u.target_id for u in support}
+            support += [
+                u for u in units
+                if u.target_id not in support_ids and any(
+                    name_words & {w for w, _ in _phrase_words(t)}
+                    and _institution_in(t)
+                    for t in u.titles)
+            ]
+        anchors.append((None, place_key, support))
 
     candidates = []
     for domain, place_key, support in anchors:
@@ -1394,6 +1819,12 @@ def detect_org_roles(
             pattern_extra={
                 "anchor_domain": domain,
                 "place_key": place_key,
+                "institution_anchor": bool(
+                    place_key in institution_places
+                    or (place_key and str(place_key).startswith("place:")
+                        and _institution_in(
+                            str(place_key).removeprefix("place:")))
+                ),
                 "kind_distribution": distribution,
                 "keyword_logits_capped": keyword_components,
                 "runner_up_kind": runner_up,
@@ -1406,6 +1837,11 @@ def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
     places = detect_places(units)
     org_roles = detect_org_roles(units, places)
     projects = detect_projects(units)
+    # One institution, one proposal: a phrase project echoing an
+    # org-role label ("Harbourview Museum" as both) is a duplicate
+    # claim, not corroboration.
+    org_labels = {c.label.casefold() for c in org_roles}
+    projects = [c for c in projects if c.label.casefold() not in org_labels]
     routines = detect_routines(units)
     people = detect_people(units)
     candidates = places + org_roles + projects + routines + people
@@ -1500,6 +1936,8 @@ def score_membership(
     } - excluded
     if pattern.get("anchor_token"):
         pattern_feats.add(pattern["anchor_token"].casefold())
+    if pattern.get("anchor_phrase"):
+        pattern_feats.update(str(pattern["anchor_phrase"]).casefold().split())
     unit_feats = (
         set(unit.tokens) | {a.casefold() for a in unit.apps} | set(unit.domains)
     ) - excluded
@@ -1515,6 +1953,12 @@ def score_membership(
     total_weight = sum(w for w, _ in signals.values())
     p = sum(w * m for w, m in signals.values()) / total_weight
     if kind == "project" and pattern.get("anchor_token") in unit.tokens:
+        p = max(p, 0.78)
+    if kind == "project" and pattern.get("anchor_phrase") and any(
+        str(pattern["anchor_phrase"]).casefold()
+        in " ".join(w for w, _ in _phrase_words(t))
+        for t in unit.titles
+    ):
         p = max(p, 0.78)
     components = {name: round(match, 4) for name, (_w, match) in signals.items()}
     return round(max(0.0, min(1.0, p)), 4), components
@@ -1919,6 +2363,8 @@ def _candidate_anchor_tokens(candidate: Candidate) -> set[str]:
         anchors.append(_org_label(str(pattern["anchor_domain"])))
     if pattern.get("anchor_token"):
         anchors.append(str(pattern["anchor_token"]))
+    if pattern.get("anchor_phrase"):
+        anchors.append(str(pattern["anchor_phrase"]))
     if pattern.get("person"):
         anchors.append(str(pattern["person"]).split("@")[0])
     place_key = pattern.get("place_key")
@@ -2443,6 +2889,7 @@ async def surface_proposals(
         s for s in proposed
         if s.id not in already
         and _label_quality_ok(s)
+        and not (s.pattern or {}).get("descriptive_only")
         and s.existence_confidence >= propose_threshold_for(s.kind)
         and not (s.pattern or {}).get("quiet_list_only")
         and not (
@@ -2721,8 +3168,15 @@ def _structure_identity_keys(structure: InferredStructure) -> set[str]:
         for anchor in (pattern.get("anchor_domain"), pattern.get("place_key")):
             if anchor:
                 keys.add(f"org_role:org:{anchor}")
-    elif detector == "project" and pattern.get("anchor_token"):
-        keys.add(f"project:project:{pattern['anchor_token']}")
+    elif detector == "project" and (
+        pattern.get("anchor_phrase") or pattern.get("anchor_token")
+    ):
+        keys.add(
+            "project:project:"
+            f"{pattern.get('anchor_phrase') or pattern.get('anchor_token')}"
+        )
+        if pattern.get("anchor_token"):
+            keys.add(f"project:project:{pattern['anchor_token']}")
     elif detector == "person" and pattern.get("person"):
         raw = str(pattern["person"]).casefold()
         identity = raw if "@" in raw or raw.startswith("name:") else (
@@ -3038,6 +3492,15 @@ async def run_inference(
             existence, kind=candidate.kind, provenance=provenance,
             source_kind_count=unit_source_kind_count,
         )
+        # Label-quality gate: a descriptive-only cluster (schedule +
+        # mechanical place + apps, no semantic name) may be a real
+        # pattern, but it is not ratifiable — c3 ratified exactly this
+        # garbage while true facets never reached the ask budget. It
+        # stays tentative (candidate) until semantic evidence names it.
+        if candidate.pattern_extra.get("descriptive_only"):
+            if existence > INBOUND_CEILING:
+                existence = INBOUND_CEILING
+            components["descriptive_only_ceiling"] = INBOUND_CEILING
         components.update(ceiling_components)
         # Label-quality gate: a real cluster with a weak/junk label is
         # tentative at most, never a proposal (c2 proposed precision

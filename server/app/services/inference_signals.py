@@ -298,6 +298,27 @@ def facets_for_event(event: Event) -> Facets:
         path_tokens |= tokenize(urlparse(str(url)).path)
     people = _people_from(data, source_kind_for(event))
     place_key, geo = _place_key(data)
+    # Structured label fields are source semantics, not free text: a bank
+    # payee, chat server/channel, or playlist name is how non-email lives
+    # (school clubs, volunteer orgs, committees) name their structures.
+    # Without them inference only ever sees email/calendar titles and
+    # descriptive app/place texture. They join title tokens (and stand
+    # in as the title when there is none) but never people/org domains.
+    label_texts = [
+        str(data[key]).strip()
+        for key in ("payee", "merchant", "channel", "server", "playlist",
+                    "team", "group_name")
+        if data.get(key) and str(data[key]).strip()
+    ]
+    # A named place's own words are evidence tokens (the GPS visit and
+    # the calendar entry naming the same institution must be able to
+    # cluster); the place *structure* still keeps its mechanical label.
+    place_text = next(
+        (str(data[key]).strip()
+         for key in ("location", "place", "place_name", "venue")
+         if data.get(key) and str(data[key]).strip()),
+        None,
+    )
     user_side, inbound_only, automated, shared = _provenance_for_event(event, data)
     status = str(data.get("status") or data.get("state") or "").casefold()
     is_afk = bool(data.get("afk") or data.get("is_afk") or status in {"afk", "idle", "away"})
@@ -309,8 +330,15 @@ def facets_for_event(event: Event) -> Facets:
         app=str(app).strip() if app else None,
         domain=domain,
         path_tokens=path_tokens,
-        title_tokens=tokenize(title),
-        title=str(title).strip() if title else None,
+        title_tokens=(
+            tokenize(title)
+            | frozenset().union(*(tokenize(t) for t in label_texts))
+            if label_texts else tokenize(title)
+        ) | tokenize(place_text),
+        title=(
+            str(title).strip() if title
+            else (label_texts[0] if label_texts else None)
+        ),
         people=people,
         org_domains=_org_domains(people, data),
         place_key=place_key,
