@@ -12,7 +12,9 @@ from app.models.auth import User
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import LifeArea
 
-VALID_CAPABILITIES: tuple[str, ...] = ("read", "capture", "propose")
+# "ratify" (§6.4): a voice client may answer spoken proposals. Grantable
+# separately; a clock grant is read+ratify, never capture by default.
+VALID_CAPABILITIES: tuple[str, ...] = ("read", "capture", "propose", "ratify")
 VALID_CLIENT_TYPES: tuple[str, ...] = ("mcp", "assistant", "device", "custom")
 TOKEN_PREFIX = "llg_"
 

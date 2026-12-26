@@ -21,12 +21,18 @@ const PERMISSION_OPTIONS = [
     label: 'Suggest tasks & reminders',
     detail: 'Stage reminders or tasks in your Inbox—nothing changes until you confirm.',
   },
+  {
+    id: 'ratify',
+    label: 'Ask me one question (voice)',
+    detail: 'Let a clock or voice device ask one yes/no question at wake and record your answer. Reversible decisions only.',
+  },
 ];
 
 const PERMISSION_BADGES = {
   read: 'Can read',
   capture: 'Can save notes',
   propose: 'Can suggest actions',
+  ratify: 'Can ask & record answers',
 };
 
 export default function ConnectedClientsTab() {

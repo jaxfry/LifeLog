@@ -28,6 +28,30 @@ DEFAULT_LEVEL = "interrupt_for_consequences"
 DEFAULT_DIGEST_HOUR = 18
 DEFAULT_PROACTIVE_DAILY_CAP = 1
 MINIMUM_INTERRUPT_CONFIDENCE = 0.75
+# Voice/proactive Phase 1 (megaloop ux/voice-proactive.md §4-§5, §9):
+# priority classes, a rolling weekly ceiling, per-topic cooldown, and
+# terminal feedback labels. All state lives in notification payloads and
+# the audit ledger — no migration.
+PROACTIVE_KINDS: tuple[str, ...] = (
+    "memory_digest", "attention_consequence", "inbox_escalation",
+)
+PRIORITIES: tuple[str, ...] = ("P1", "P2", "P3")
+FEEDBACK_LABELS: frozenset[str] = frozenset({
+    "accepted", "corrected", "wrong", "should_have_stayed_silent",
+    "deferred", "dismissed", "ignored", "expired",
+})
+TOPIC_COOLDOWN = timedelta(hours=72)
+PROACTIVE_EXPIRY = timedelta(hours=48)
+
+
+def weekly_cap_for(daily_cap: int) -> int:
+    """Rolling 7-day ceiling: ``min(7 * cap, cap + 4)`` (cap 1 → 5/week).
+
+    Two silent days a week minimum, by construction (§4.2).
+    """
+    if daily_cap <= 0:
+        return 0
+    return min(7 * daily_cap, daily_cap + 4)
 
 
 class AttentionLevel(StrEnum):
@@ -53,6 +77,104 @@ class AttentionFinding:
     verified: bool = False
     confidence: float = 0.0
     payload: dict = field(default_factory=dict)
+    # §4.3 priority class. None derives it: verified+consequential is P1,
+    # everything else P3. P2 is for deadline-bearing ratification requests.
+    priority: str | None = None
+    # §5 why-now citation. None constructs a deterministic template from the
+    # finding's own source/reason; a supplied dict must be complete or the
+    # finding is rejected — no why-now, no surface.
+    why_now: dict | None = None
+    # Cooldown identity (§4.2). Defaults to ``source_type:source_id``; never
+    # put title text here — audit detail stays content-free.
+    topic_key: str | None = None
+    # Material state change (deadline moved into ≤48h, contradicting
+    # evidence) named in why-now exempts the topic cooldown.
+    material_change: bool = False
+    deadline: str | None = None
+
+    @property
+    def resolved_priority(self) -> str:
+        if self.priority in PRIORITIES:
+            return str(self.priority)
+        return "P1" if (self.consequential and self.verified) else "P3"
+
+    @property
+    def resolved_topic_key(self) -> str:
+        return self.topic_key or f"{self.source_type}:{self.source_id}"
+
+
+_TRIGGER_BY_REASON = {
+    "verified_consequential_correction": "correction_applied",
+    "unresolved_conflict": "conflict",
+}
+_SPOKEN_BY_TRIGGER = {
+    "correction_applied": "a verified correction changed this",
+    "conflict": "two sources disagree on this",
+    "unaccepted_due": "it is due soon and not yet accepted",
+    "deadline_moved": "a newer source moved the deadline",
+    "thread_quiet": "the thread has gone quiet",
+    "possible_answer": "a later note might answer it",
+}
+
+
+def build_why_now(
+    finding: AttentionFinding, *, tier: str, now: datetime | None = None,
+) -> dict | None:
+    """Validate or deterministically construct the §5.1 why-now citation.
+
+    Returns None when no citation can be constructed (missing source or an
+    incomplete supplied citation); the caller must not surface then.
+    """
+    moment = now or _now()
+    if not finding.source_type or finding.source_id is None or not finding.title.strip():
+        return None
+    supplied = finding.why_now
+    if supplied is not None:
+        trigger = str(supplied.get("trigger") or "").strip()
+        refs = supplied.get("source_refs")
+        spoken = " ".join(str(supplied.get("spoken") or "").split())
+        if not trigger or not isinstance(refs, list) or not refs or not spoken:
+            return None
+        why = dict(supplied)
+        why["trigger"] = trigger
+        why["spoken"] = " ".join(spoken.split()[:12])
+    else:
+        reason = str(finding.payload.get("reason") or "")
+        trigger = str(finding.payload.get("trigger") or "") or _TRIGGER_BY_REASON.get(
+            reason, "new_evidence",
+        )
+        spoken = _SPOKEN_BY_TRIGGER.get(
+            trigger,
+            f"new {finding.source_type.replace('_', ' ')} evidence arrived",
+        )
+        why = {
+            "trigger": trigger,
+            "source_refs": [{"type": finding.source_type, "id": str(finding.source_id)}],
+            "spoken": spoken,
+        }
+    why.setdefault("observed_at", moment.replace(tzinfo=UTC).isoformat())
+    if finding.deadline and not why.get("deadline"):
+        why["deadline"] = finding.deadline
+    why.setdefault("confidence", finding.confidence)
+    gate = dict(why.get("gate") or {})
+    gate.setdefault("tier", tier)
+    gate.setdefault("priority", finding.resolved_priority)
+    gate.setdefault("consequential", finding.consequential)
+    gate.setdefault("verified", finding.verified)
+    why["gate"] = gate
+    if not why.get("expires_at"):
+        expires = moment + PROACTIVE_EXPIRY
+        deadline_raw = str(why.get("deadline") or "")
+        try:
+            deadline_at = datetime.fromisoformat(deadline_raw.replace("Z", "+00:00"))
+            if deadline_at.tzinfo is not None:
+                deadline_at = deadline_at.astimezone(UTC).replace(tzinfo=None)
+            if moment < deadline_at < expires:
+                expires = deadline_at
+        except ValueError:
+            pass
+        why["expires_at"] = expires.replace(tzinfo=UTC).isoformat()
+    return why
 
 
 def _now() -> datetime:
@@ -128,10 +250,22 @@ async def surface_discovery(
     owner_user_id: uuid.UUID,
     finding: AttentionFinding,
 ) -> Notification | None:
-    """Turn one passive finding into an interruption, a digest item, or nothing."""
+    """Turn one passive finding into an interruption, a digest item, or nothing.
+
+    Deterministic necessity gate (§1/§5): no why-now citation, no surface.
+    Budget (§4): daily cap + rolling weekly ceiling; P1 may preempt a
+    still-pending non-P1 digest instead of being blocked by it, so a
+    trivial morning discovery cannot spend the slot an evening escalation
+    needs. P2/P3 findings never interrupt immediately — at the interrupt
+    level they are held to the digest release window.
+    """
+    from app.services.audit import record_audit
+
     settings = await get_attention_settings(session, owner_user_id)
     if settings.level == AttentionLevel.OFF.value:
         return None
+    if finding.priority is not None and finding.priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {PRIORITIES}")
     if not await _source_visible(
         session,
         owner_user_id=owner_user_id,
@@ -139,6 +273,7 @@ async def surface_discovery(
         source_id=finding.source_id,
     ):
         return None
+    priority = finding.resolved_priority
     if settings.level == AttentionLevel.INTERRUPT_FOR_CONSEQUENCES.value:
         if not (
             finding.consequential
@@ -146,41 +281,348 @@ async def surface_discovery(
             and finding.confidence >= MINIMUM_INTERRUPT_CONFIDENCE
         ):
             return None
-        kind = "attention_consequence"
+        kind = "attention_consequence" if priority == "P1" else "memory_digest"
     elif settings.level == AttentionLevel.DIGEST.value:
         kind = "memory_digest"
     else:
         return None
-
-    # Hard proactive bound: at most ``proactive_daily_cap`` NEW proactive
-    # notifications per owner-local day (default 1). Appending to today's
-    # existing digest / returning an idempotent interrupt is not a new action.
-    from app.services.audit import record_audit
+    tier = "T3" if kind == "attention_consequence" else "T2"
+    why_now = build_why_now(finding, tier=tier)
+    if why_now is None:
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            evidence_type=finding.source_type or None,
+            evidence_id=finding.source_id,
+            detail={"kind": kind, "priority": priority,
+                    "topic_key": finding.resolved_topic_key,
+                    "reason": "missing_why_now"},
+        )
+        return None
+    expires_raw = str(why_now.get("expires_at") or "")
+    try:
+        expires_at = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+        if expires_at.tzinfo is not None:
+            expires_at = expires_at.astimezone(UTC).replace(tzinfo=None)
+    except ValueError:
+        expires_at = None
+    if expires_at is not None and expires_at <= _now():
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            evidence_type=finding.source_type, evidence_id=finding.source_id,
+            detail={"kind": kind, "priority": priority,
+                    "topic_key": finding.resolved_topic_key, "reason": "expired"},
+        )
+        return None
+    # Carry the citation on the finding payload so both notification
+    # builders (and direct callers of them) store the same shape.
+    finding = AttentionFinding(
+        title=finding.title, summary=finding.summary,
+        source_type=finding.source_type, source_id=finding.source_id,
+        consequential=finding.consequential, verified=finding.verified,
+        confidence=finding.confidence,
+        payload={**finding.payload, "why_now": why_now, "priority": priority,
+                 "topic_key": finding.resolved_topic_key,
+                 "label": None, "expires_at": why_now.get("expires_at")},
+        priority=priority, why_now=why_now,
+        topic_key=finding.resolved_topic_key,
+        material_change=finding.material_change, deadline=finding.deadline,
+    )
 
     existing = await _existing_proactive(session, owner_user_id, settings, kind, finding)
-    if existing is None and await _proactive_created_today(session, owner_user_id) >= (
-        settings.proactive_daily_cap
+    contains = existing is not None and _existing_contains(existing, kind, finding)
+    if contains:
+        # Idempotent re-surface of the same finding: not a new action,
+        # no second audit row, never resurrects a decided digest.
+        return existing
+    if existing is not None and existing.status != "pending":
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            evidence_type=finding.source_type, evidence_id=finding.source_id,
+            detail={"kind": kind, "priority": priority,
+                    "topic_key": finding.resolved_topic_key,
+                    "reason": "already_surfaced_today"},
+        )
+        return None
+
+    # Per-topic cooldown (§4.2): P2/P3 topics rest 72h after a surface or a
+    # wrong/should-have-stayed-silent label, unless state materially
+    # changed. P1 is exempt — its gate already requires verified
+    # consequence, and escalation buckets are material by construction.
+    if priority != "P1" and not finding.material_change and await _topic_in_cooldown(
+        session, owner_user_id, finding.resolved_topic_key,
     ):
         await record_audit(
             session, owner_user_id=owner_user_id, actor_type="proactive",
             action="proactive_suppressed",
             evidence_type=finding.source_type, evidence_id=finding.source_id,
-            detail={"kind": kind, "cap": settings.proactive_daily_cap},
+            detail={"kind": kind, "priority": priority,
+                    "topic_key": finding.resolved_topic_key,
+                    "reason": "topic_cooldown"},
         )
         return None
+
+    # Hard proactive bound: at most ``proactive_daily_cap`` NEW proactive
+    # notifications per owner-local day (default 1) and the rolling weekly
+    # ceiling. Appending to today's existing digest is not a new action.
+    created = existing is None
+    if created:
+        daily_full = await _proactive_created_today(session, owner_user_id) >= (
+            settings.proactive_daily_cap
+        )
+        weekly_full = await _proactive_created_since(
+            session, owner_user_id, _now() - timedelta(days=7),
+        ) >= weekly_cap_for(settings.proactive_daily_cap)
+        if daily_full or weekly_full:
+            preempted = (
+                priority == "P1"
+                and settings.proactive_daily_cap > 0
+                and await preempt_pending_digest(session, owner_user_id)
+            )
+            if not preempted:
+                await record_audit(
+                    session, owner_user_id=owner_user_id, actor_type="proactive",
+                    action="proactive_suppressed",
+                    evidence_type=finding.source_type, evidence_id=finding.source_id,
+                    detail={"kind": kind, "priority": priority,
+                            "topic_key": finding.resolved_topic_key,
+                            "cap": settings.proactive_daily_cap,
+                            "weekly_cap": weekly_cap_for(settings.proactive_daily_cap),
+                            "reason": "weekly_cap" if weekly_full and not daily_full
+                            else "proactive_cap"},
+                )
+                return None
     if kind == "attention_consequence":
         notification = await _interrupt_notification(session, owner_user_id, finding)
     else:
         notification = await _digest_notification(session, owner_user_id, settings, finding)
-    created = existing is None
     await record_audit(
         session, owner_user_id=owner_user_id, actor_type="proactive",
         action="proactive_created" if created else "proactive_appended",
         target_type="notification", target_id=notification.id,
         evidence_type=finding.source_type, evidence_id=finding.source_id,
-        detail={"kind": kind, "cap": settings.proactive_daily_cap},
+        detail={"kind": kind, "priority": priority, "tier": tier,
+                "topic_key": finding.resolved_topic_key,
+                "trigger": why_now.get("trigger"),
+                "cap": settings.proactive_daily_cap,
+                "cooldown_until": (_now() + TOPIC_COOLDOWN).isoformat()},
     )
     return notification
+
+
+def _existing_contains(
+    existing: Notification, kind: str, finding: AttentionFinding,
+) -> bool:
+    if kind == "attention_consequence":
+        return True  # idempotency key is per-source
+    return any(
+        item.get("source_type") == finding.source_type
+        and str(item.get("source_id")) == str(finding.source_id)
+        for item in ((existing.payload or {}).get("items") or [])
+        if isinstance(item, dict)
+    )
+
+
+async def _topic_in_cooldown(
+    session: AsyncSession, owner_user_id: uuid.UUID, topic_key: str,
+) -> bool:
+    from app.models.ownership import AgentAuditEvent
+
+    rows = list((await session.execute(select(AgentAuditEvent).where(
+        AgentAuditEvent.owner_user_id == owner_user_id,
+        AgentAuditEvent.created_at >= _now() - timedelta(days=14),
+    ))).scalars())
+    now = _now()
+    for row in rows:
+        detail = row.detail or {}
+        if detail.get("topic_key") != topic_key:
+            continue
+        until_raw = detail.get("cooldown_until")
+        if not until_raw:
+            continue
+        try:
+            until = datetime.fromisoformat(str(until_raw).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if until.tzinfo is not None:
+            until = until.astimezone(UTC).replace(tzinfo=None)
+        if until > now:
+            return True
+    return False
+
+
+async def _proactive_created_since(
+    session: AsyncSession, owner_user_id: uuid.UUID, since: datetime,
+) -> int:
+    from sqlalchemy import func
+
+    from app.models.ownership import AgentAuditEvent
+
+    count = await session.scalar(
+        select(func.count()).select_from(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == owner_user_id,
+            AgentAuditEvent.action == "proactive_created",
+            AgentAuditEvent.created_at >= since,
+        )
+    )
+    return int(count or 0)
+
+
+async def preempt_pending_digest(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> bool:
+    """Cancel a still-pending non-P1 digest so a P1 surface can take the slot.
+
+    The digest items fall back to pull (Inbox/brief, T1) — they are not
+    deleted from memory, only un-pushed. A delivered digest cannot be
+    preempted; repetition already happened.
+    """
+    from app.services.audit import record_audit
+
+    pending = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        Notification.kind == "memory_digest",
+        Notification.status == "pending",
+    ).order_by(Notification.created_at.desc()))).scalars())
+    for notification in pending:
+        items = [
+            item for item in ((notification.payload or {}).get("items") or [])
+            if isinstance(item, dict)
+        ]
+        if items and all(item.get("priority") == "P1" for item in items):
+            continue
+        notification.status = "cancelled"
+        notification.payload = {
+            **(notification.payload or {}),
+            "label": "dismissed",
+            "suppressed_reason": "preempted_by_p1",
+        }
+        session.add(notification)
+        await session.flush()
+        await record_audit(
+            session, owner_user_id=owner_user_id, actor_type="proactive",
+            action="proactive_suppressed",
+            target_type="notification", target_id=notification.id,
+            detail={"kind": "memory_digest", "reason": "preempted_by_p1",
+                    "count": len(items)},
+        )
+        return True
+    return False
+
+
+async def apply_proactive_label(
+    session: AsyncSession,
+    notification: Notification,
+    label: str,
+    *,
+    actor_type: str = "owner",
+) -> Notification:
+    """Write a terminal feedback label (§9) onto a proactive notification.
+
+    ``wrong`` / ``should_have_stayed_silent`` also cancel a pending surface
+    and start the topic cooldown: true-but-not-worth-pushing must change
+    future behaviour, not just be recorded.
+    """
+    from app.services.audit import record_audit
+
+    if notification.kind not in PROACTIVE_KINDS:
+        raise ValueError("Feedback labels apply to proactive notifications only")
+    if label not in FEEDBACK_LABELS:
+        raise ValueError(f"label must be one of {sorted(FEEDBACK_LABELS)}")
+    payload = dict(notification.payload or {})
+    payload["label"] = label
+    payload["labelled_at"] = _now().replace(tzinfo=UTC).isoformat()
+    notification.payload = payload
+    if label in {"wrong", "should_have_stayed_silent"} and notification.status == "pending":
+        notification.status = "cancelled"
+        payload["suppressed_reason"] = label
+        notification.payload = payload
+    session.add(notification)
+    await session.flush()
+    detail: dict = {"kind": notification.kind, "label": label,
+                    "topic_key": payload.get("topic_key")}
+    if label in {"wrong", "should_have_stayed_silent", "dismissed"}:
+        detail["cooldown_until"] = (_now() + TOPIC_COOLDOWN).isoformat()
+    await record_audit(
+        session, owner_user_id=notification.owner_user_id, actor_type=actor_type,
+        action="proactive_labelled",
+        target_type="notification", target_id=notification.id,
+        detail=detail,
+    )
+    return notification
+
+
+async def defer_proactive(
+    session: AsyncSession,
+    notification: Notification,
+    *,
+    until: datetime,
+) -> tuple[Notification, bool]:
+    """Defer-once-then-suppress (§4.4). Returns (notification, suppressed)."""
+    from app.services.audit import record_audit
+
+    if notification.kind not in PROACTIVE_KINDS:
+        raise ValueError("Defer applies to proactive notifications only")
+    payload = dict(notification.payload or {})
+    defer_count = int(payload.get("defer_count") or 0)
+    if defer_count >= 1:
+        payload["label"] = "deferred"
+        payload["suppressed_reason"] = "deferred_twice"
+        notification.payload = payload
+        if notification.status in {"pending", "delivered"}:
+            notification.status = "cancelled"
+        session.add(notification)
+        await session.flush()
+        await record_audit(
+            session, owner_user_id=notification.owner_user_id, actor_type="owner",
+            action="proactive_suppressed",
+            target_type="notification", target_id=notification.id,
+            detail={"kind": notification.kind, "reason": "deferred_twice",
+                    "topic_key": payload.get("topic_key"),
+                    "cooldown_until": (_now() + TOPIC_COOLDOWN).isoformat()},
+        )
+        return notification, True
+    payload["defer_count"] = 1
+    payload["label"] = "deferred"
+    payload["deferred_until"] = until.replace(tzinfo=UTC).isoformat()
+    notification.payload = payload
+    notification.scheduled_for = until
+    if notification.status == "delivered":
+        notification.status = "pending"
+        notification.delivered_at = None
+    session.add(notification)
+    await session.flush()
+    await record_audit(
+        session, owner_user_id=notification.owner_user_id, actor_type="owner",
+        action="proactive_deferred",
+        target_type="notification", target_id=notification.id,
+        detail={"kind": notification.kind, "topic_key": payload.get("topic_key")},
+    )
+    return notification, False
+
+
+async def proactive_defer_time(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    when: str,
+    *,
+    now: datetime | None = None,
+) -> datetime:
+    """The two spoken defer options (§4.4): tonight (18:00 local) or tomorrow morning (09:00)."""
+    if when not in {"tonight", "tomorrow_morning"}:
+        raise ValueError("when must be tonight or tomorrow_morning")
+    profile = await _profile(session, owner_user_id)
+    zone = ZoneInfo(profile.timezone if profile else "UTC")
+    moment = (now or _now()).replace(tzinfo=UTC).astimezone(zone)
+    if when == "tonight":
+        target = datetime.combine(moment.date(), time(18), tzinfo=zone)
+        if target <= moment:
+            target += timedelta(days=1)
+    else:
+        target = datetime.combine(moment.date() + timedelta(days=1), time(9), tzinfo=zone)
+    return target.astimezone(UTC).replace(tzinfo=None)
 
 
 async def _existing_proactive(
@@ -428,6 +870,32 @@ async def _source_visible(
     return policy is None or policy.visibility != "private"
 
 
+
+def _enriched_payload(finding: AttentionFinding, *, tier: str) -> dict:
+    """Payload with why-now/priority/topic/label, whoever the caller was."""
+    payload = dict(finding.payload)
+    why_now = payload.get("why_now") or build_why_now(finding, tier=tier)
+    if why_now is not None:
+        payload.setdefault("why_now", why_now)
+        payload.setdefault("expires_at", why_now.get("expires_at"))
+    payload.setdefault("priority", finding.resolved_priority)
+    payload.setdefault("topic_key", finding.resolved_topic_key)
+    payload.setdefault("label", None)
+    return payload
+
+
+def _push_body(finding: AttentionFinding) -> str | None:
+    """§5.2 push body: summary plus the spoken why-now clause."""
+    why_now = (finding.payload or {}).get("why_now") or build_why_now(finding, tier="T3")
+    spoken = str((why_now or {}).get("spoken") or "").strip()
+    summary = (finding.summary or "").strip()
+    if spoken and summary:
+        return f"{summary} Why now: {spoken}."
+    if spoken:
+        return f"Why now: {spoken}."
+    return finding.summary
+
+
 async def _interrupt_notification(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -454,10 +922,11 @@ async def _interrupt_notification(
         throttle_key=f"attention:{finding.source_type}:{finding.source_id}",
         channel="local",
         title=finding.title[:500],
-        body=finding.summary,
+        body=_push_body(finding),
         scheduled_for=scheduled,
         deep_link="lifelog://inbox",
-        payload={**finding.payload, "source_type": finding.source_type, "source_id": str(finding.source_id)},
+        payload={**_enriched_payload(finding, tier="T3"),
+                 "source_type": finding.source_type, "source_id": str(finding.source_id)},
     )
     session.add(notification)
     await session.flush()
@@ -498,7 +967,7 @@ async def _digest_notification(
         "consequential": finding.consequential,
         "verified": finding.verified,
         "confidence": finding.confidence,
-        **finding.payload,
+        **_enriched_payload(finding, tier="T2"),
     }
     if existing is None:
         existing = Notification(
@@ -511,7 +980,10 @@ async def _digest_notification(
             body="Quiet updates from your memory.",
             scheduled_for=scheduled,
             deep_link="lifelog://inbox",
-            payload={"items": [item]},
+            payload={"items": [item], "label": None,
+                     "priority": item.get("priority"),
+                     "why_now": item.get("why_now"),
+                     "expires_at": item.get("expires_at")},
         )
         session.add(existing)
         await session.flush()
@@ -526,7 +998,7 @@ async def _digest_notification(
         for value in items
     ):
         items.append(item)
-    existing.payload = {"items": items}
+    existing.payload = {**(existing.payload or {}), "items": items}
     existing.body = f"{len(items)} quiet update(s) from your memory."
     session.add(existing)
     await session.flush()
