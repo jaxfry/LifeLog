@@ -68,6 +68,12 @@ _CATALOG: dict[str, dict[str, Any]] = {
         "overflow_due_tomorrow": "more due tomorrow",
         "overflow_needs_review": "more needing review",
         "overflow_unaccepted_due": "more unaccepted due soon",
+        "ancient_overdue": {
+            "one": "{n} older overdue obligation still open "
+                   "(over a week) — counted, not named here",
+            "other": "{n} older overdue obligations still open "
+                     "(over a week) — counted, not named here",
+        },
         "overflow_calendar_today": "more scheduled today",
         "needs_review_line": {
             "one": "{n} obligation needs review — date unclear",
@@ -155,6 +161,12 @@ _CATALOG: dict[str, dict[str, Any]] = {
         "overflow_due_tomorrow": "autres à faire demain",
         "overflow_needs_review": "autres à vérifier",
         "overflow_unaccepted_due": "autres non acceptés à échéance proche",
+        "ancient_overdue": {
+            "one": "{n} obligation plus ancienne toujours ouverte "
+                   "(plus d'une semaine) — comptée, non nommée ici",
+            "other": "{n} obligations plus anciennes toujours ouvertes "
+                     "(plus d'une semaine) — comptées, non nommées ici",
+        },
         "overflow_calendar_today": "autres prévus aujourd'hui",
         "needs_review_line": {
             "one": "{n} obligation à vérifier — date incertaine",

@@ -473,12 +473,16 @@ async def test_context_brief_carries_ratified_structures_scoped(
     session.add_all([whole, scoped])
     await session.commit()
 
-    brief = await compile_context_brief(session, whole, max_chars=8000)
+    # Compile at fixture time: brief admission excludes structures
+    # whose evidence is >7d stale (impl AD lemons guard).
+    brief = await compile_context_brief(
+        session, whole, max_chars=8000, now=BASE + timedelta(days=26))
     assert [row["label"] for row in brief["structures"]] == ["Acme"]
     assert brief["structure_count"] == 1
     assert "Alpha Secondary" not in str(brief["structures"])
 
-    brief = await compile_context_brief(session, scoped, max_chars=8000)
+    brief = await compile_context_brief(
+        session, scoped, max_chars=8000, now=BASE + timedelta(days=26))
     assert brief["structures"] == []  # proposed + other-area: fail closed
 
 

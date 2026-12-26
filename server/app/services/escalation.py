@@ -128,6 +128,10 @@ def escalation_entries(
     for item in items:
         if item.kind not in PROVISIONAL_KINDS or item.status != "pending":
             continue
+        if (item.payload or {}).get("cancellation"):
+            # A pending closure decision is not an unaccepted deadline;
+            # naming it as one would brief cancelled work as due.
+            continue
         preview = previews.get(item.id) or {}
         if item.kind == "source_obligation" and not preview.get("source_available"):
             continue
