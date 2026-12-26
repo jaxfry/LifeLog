@@ -279,6 +279,101 @@ async def get_school_readiness(
             "lesson_recording_required": False, "text_capture_requires_school_setup": False}
 
 
+# --- School activation: inferred + ratified, default off (AU) -------------
+# The proposal surface. GET never mints an area; ratify/reject are the
+# one-tap decisions; timetable proposals are inferred, not typed.
+
+@router.get("/activation")
+async def get_school_activation(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import (
+        migrate_legacy_school,
+        propose_school_from_evidence,
+        school_status,
+    )
+
+    status_value = await school_status(session, user.id)
+    if status_value["reason"] == "legacy_data":
+        status_value = await migrate_legacy_school(session, user.id)
+        await session.commit()
+    elif status_value["state"] == "off":
+        status_value = await propose_school_from_evidence(session, user.id)
+        await session.commit()
+    return status_value
+
+
+@router.post("/activation/ratify")
+async def ratify_school_activation(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import ratify_school
+
+    result = await ratify_school(session, user.id)
+    await session.commit()
+    return result
+
+
+@router.post("/activation/reject")
+async def reject_school_activation(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import reject_school
+
+    result = await reject_school(session, user.id)
+    await session.commit()
+    return result
+
+
+@router.post("/timetable/infer")
+async def infer_school_timetable(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import infer_timetable_proposals
+
+    proposals = await infer_timetable_proposals(session, user.id)
+    await session.commit()
+    return {"proposals": proposals}
+
+
+@router.post("/timetable/proposals/{proposal_id}/ratify")
+async def ratify_timetable_proposal(
+    proposal_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import decide_timetable_proposal
+
+    try:
+        proposal = await decide_timetable_proposal(session, user.id, proposal_id, accept=True)
+    except ValueError as exc:
+        await session.rollback()
+        raise _bad_request(exc) from exc
+    await session.commit()
+    return {"proposal": proposal}
+
+
+@router.post("/timetable/proposals/{proposal_id}/reject")
+async def reject_timetable_proposal(
+    proposal_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.school_activation import decide_timetable_proposal
+
+    try:
+        proposal = await decide_timetable_proposal(session, user.id, proposal_id, accept=False)
+    except ValueError as exc:
+        await session.rollback()
+        raise _bad_request(exc) from exc
+    await session.commit()
+    return {"proposal": proposal}
+
+
 @router.post("/setup", status_code=status.HTTP_201_CREATED)
 async def setup_school(
     body: TermCreate,

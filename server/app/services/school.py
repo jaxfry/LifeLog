@@ -120,6 +120,13 @@ async def create_term(
     session.add(term)
     await session.flush()
     await link_target(session, area.id, "academic_term", term.id, role="primary", source="school")
+    # Explicitly creating school data is ratification by action; record it
+    # as the same inferred structure an evidence proposal would create, so
+    # CRUD is a correction path, not a parallel universe (AU).
+    from app.core.config import school_module_composed
+    if school_module_composed():
+        from app.services.school_activation import ratify_school
+        await ratify_school(session, owner_user_id, source="user_created_term")
     return term
 
 
@@ -410,8 +417,16 @@ async def materialize_upcoming_meetings(
     if owner_user_id is not None:
         statement = statement.where(CourseMeetingPattern.owner_user_id == owner_user_id)
     rows = (await session.execute(statement)).all()
+    # A deactivated school area is the owner saying "off": do not keep
+    # materializing their timetable behind their back (AU). Owners with
+    # legacy patterns and no area row are legacy-active, not paused.
+    paused = set((await session.execute(select(LifeArea.user_id).where(
+        LifeArea.slug == "school", LifeArea.is_active == False,
+    ))).scalars().all())
     created = 0
     for pattern, course, term in rows:
+        if pattern.owner_user_id in paused:
+            continue
         timezone = ZoneInfo(term.timezone)
         local_today = current.replace(tzinfo=UTC).astimezone(timezone).date()
         first_day = max(local_today, pattern.effective_from, term.starts_on)

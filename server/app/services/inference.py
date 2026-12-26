@@ -4295,6 +4295,17 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
         if entity is not None and structure.label_source == "user":
             entity.name = structure.label
             session.add(entity)
+    if structure.life_area_id is None and structure.kind == "education":
+        # Ratifying "this is my school" activates School itself (AU):
+        # the slug-school area, not a lookalike area nothing checks.
+        from app.core.config import school_module_composed
+        if school_module_composed():
+            from app.services.school_activation import ratify_school
+            await ratify_school(session, structure.owner_user_id,
+                                source="education_structure_ratified")
+            from app.services.school import ensure_school_area
+            structure.life_area_id = (
+                await ensure_school_area(session, structure.owner_user_id)).id
     if structure.life_area_id is None and structure.kind in LIFE_AREA_KINDS:
         slug_base = _slugify(structure.label)
         slug = f"{slug_base or 'structure'}-{str(structure.id)[:8]}"

@@ -45,7 +45,7 @@ from app.api import (
     workload,
 )
 from app.composition import configure_life_areas
-from app.core.config import settings
+from app.core.config import school_module_composed, settings
 from app.core.database import async_session_factory, close_db, init_db
 from app.core.logger import get_logger, setup_logging
 from app.core.rate_limit import limiter
@@ -348,7 +348,7 @@ async def lifespan(app: FastAPI):
             max_instances=1,
             coalesce=True,
         )
-        if settings.SCHOOL_ENABLED:
+        if school_module_composed():
             scheduler.add_job(
                 _run_school_notifications,
                 "interval",
@@ -449,7 +449,7 @@ app.include_router(life_areas.router, prefix="/api/v1", tags=["life-areas"])
 app.include_router(captures.router, prefix="/api/v1", tags=["captures"])
 app.include_router(sources.router, prefix="/api/v1", tags=["sources"])
 app.include_router(subjects.router, prefix="/api/v1", tags=["subjects"])
-if settings.SCHOOL_ENABLED:
+if school_module_composed():
     from app.api import school
 
     app.include_router(school.router, prefix="/api/v1", tags=["school"])

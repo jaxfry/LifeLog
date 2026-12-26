@@ -7,7 +7,16 @@ ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
 
 
 class Settings(BaseSettings):
-    SCHOOL_ENABLED: bool = True
+    # School is inferred + ratified per owner, like any other structure
+    # (megaloop AU): it is NOT default-on for a non-school life.
+    #   None (default, "auto"): module composed but dormant per owner --
+    #     school activates only when the owner ratifies an evidence-backed
+    #     proposal, explicitly creates school data, or already has legacy
+    #     school rows (migrated, never deleted).
+    #   True: operator force-on (legacy deployments): composed and shown
+    #     to every owner, exactly the pre-AU behaviour.
+    #   False: hard off: no school routes, tables, tools or hooks at all.
+    SCHOOL_ENABLED: bool | None = None
     model_config = SettingsConfigDict(
         env_file=ROOT_ENV_FILE,
         env_file_encoding="utf-8",
@@ -246,3 +255,17 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def school_module_composed() -> bool:
+    """School code/routes/tables exist unless hard-disabled.
+
+    Composed is not active: in the default auto mode activation is
+    per-owner and ratified (services/school_activation.py).
+    """
+    return settings.SCHOOL_ENABLED is not False
+
+
+def school_force_enabled() -> bool:
+    """Operator force-on: legacy default-on behaviour for every owner."""
+    return settings.SCHOOL_ENABLED is True
