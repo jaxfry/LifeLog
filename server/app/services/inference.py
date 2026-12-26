@@ -62,12 +62,32 @@ from app.services.amendments import (
     sensitive_consent,
     validate_proposal_card,
 )
-from app.services.inference_signals import GENERIC_TOKENS, UnitFeatures, build_units
+from app.services.inference_signals import (
+    GENERIC_TOKENS,
+    UnitFeatures,
+    build_units,
+    is_people_bearing_source,
+)
 from app.services.textnorm import canonical_key as _canonical_key
 from app.services.textnorm import slugify as _slugify
 from app.services.textnorm import tokens as _unicode_tokens
 
-DETECTOR_VERSION = 2
+# v3 (megaloop c2 finding 3): stable anchor identity (seed drift no
+# longer mints duplicate structures), label-quality gate, calibrated
+# existence caps. Derivation keys changed shape; run_inference
+# reconciles legacy rows by identity/label and merges duplicates.
+DETECTOR_VERSION = 3
+# Deterministic pattern recurrence is never 0.99-certain identity:
+# unratified existence caps here whatever the log-odds sum says.
+EXISTENCE_CAP = 0.95
+# app_domain + lexical are the same window texture measured twice;
+# their combined contribution caps at one group's worth.
+TEXTURE_GROUP_CAP = 0.8
+# Label quality below this is not a structure at all (generic token,
+# transit stop as person, single-initial client): never persisted.
+# Between floor and LABEL_GATE_MIN it may exist as tentative only.
+LABEL_QUALITY_FLOOR = 0.35
+LABEL_QUALITY_CEILING = 0.69
 # AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
 # The old 0.65 band and "candidate usable in brief" rule are deleted.
 WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
@@ -175,12 +195,31 @@ def score_confidence(
     """
     components: dict = {"prior": KIND_PRIORS.get(kind, -1.0)}
     logit = components["prior"]
+    contributions: dict[str, float] = {}
     for group, cap in GROUP_CAPS.items():
         strength = max(0.0, min(1.0, group_strengths.get(group, 0.0)))
         contribution = round(min(cap, strength * cap), 4)
         if contribution:
-            components[group] = contribution
-            logit += contribution
+            contributions[group] = contribution
+    # Correlated texture: app share and token share over the same units
+    # are one signal, not two independent groups (c2: both 0.7895).
+    texture = contributions.get("app_domain", 0.0) + contributions.get(
+        "lexical", 0.0)
+    if texture > TEXTURE_GROUP_CAP:
+        excess = texture - TEXTURE_GROUP_CAP
+        cut = min(excess, contributions.get("lexical", 0.0))
+        if cut:
+            contributions["lexical"] = round(
+                contributions["lexical"] - cut, 4)
+            excess -= cut
+        if excess > 0 and contributions.get("app_domain"):
+            contributions["app_domain"] = round(
+                contributions["app_domain"] - excess, 4)
+        contributions = {k: v for k, v in contributions.items() if v > 0}
+        components["texture_group_cap"] = TEXTURE_GROUP_CAP
+    for group, contribution in contributions.items():
+        components[group] = contribution
+        logit += contribution
     if contradiction:
         components["contradiction"] = -round(contradiction, 4)
         logit -= contradiction
@@ -188,6 +227,9 @@ def score_confidence(
         components["staleness"] = -round(staleness_penalty, 4)
         logit -= staleness_penalty
     p = _sigmoid(logit)
+    if p > EXISTENCE_CAP:
+        p = EXISTENCE_CAP
+        components["existence_cap"] = EXISTENCE_CAP
     if source_kind_count <= 1 and p > SINGLE_SOURCE_CEILING:
         p = SINGLE_SOURCE_CEILING
         components["single_source_ceiling"] = SINGLE_SOURCE_CEILING
@@ -218,9 +260,36 @@ class Candidate:
     claim_evidence: list[dict] = field(default_factory=list)
 
     @property
+    def identity_key(self) -> str:
+        """Stable identity: the anchor, nothing that drifts.
+
+        The old derivation key hashed seed_features (top-3 tokens,
+        modal place, top people), so the same Playlist/Alder St Stop/
+        Westbrook Secondary minted a new structure every time the
+        top-token order flipped (c2: 11-34 duplicate labels/persona).
+        Identity is detector + anchor only; seed_features remain for
+        suppression-overlap matching, never for identity.
+        """
+        extra = self.pattern_extra or {}
+        if self.detector == "place":
+            anchor = f"place:{extra.get('place_key')}"
+        elif self.detector == "org_role":
+            anchor = f"org:{extra.get('anchor_domain') or extra.get('place_key')}"
+        elif self.detector == "project":
+            anchor = f"project:{extra.get('anchor_token')}"
+        elif self.detector == "person":
+            anchor = f"person:{extra.get('person')}"
+        elif self.detector == "person_circle":
+            anchor = "circle:" + ",".join(sorted(extra.get("people") or []))
+        elif self.detector == "routine":
+            anchor = f"routine:{extra.get('routine_signature')}"
+        else:
+            anchor = "|".join(sorted(self.seed_features))
+        return f"{self.detector}:{anchor}"
+
+    @property
     def derivation_key(self) -> str:
-        seed = "|".join(sorted(self.seed_features))
-        digest = hashlib.sha256(f"{self.detector}|{seed}".encode()).hexdigest()[:24]
+        digest = hashlib.sha256(self.identity_key.encode()).hexdigest()[:24]
         return f"inference:{self.detector}:{digest}"
 
     @property
@@ -391,6 +460,356 @@ def _org_label(domain: str) -> str:
 
 
 # --------------------------------------------------------------------------
+# Label quality (c2 finding 3): existence of a recurring cluster is not
+# evidence its label names a real facet. Generic tokens, place-shaped
+# "people", and single-initial "clients" are dropped before persistence;
+# weak-but-real labels stay tentative via LABEL_QUALITY_CEILING.
+# --------------------------------------------------------------------------
+
+_PLACE_LIKE_SUFFIXES = frozenset({
+    "stop", "station", "terminal", "depot", "platform", "centre",
+    "center", "hall", "gym", "school", "hospital", "clinic", "office",
+    "building", "tower", "plaza", "mall", "park", "street", "st",
+    "avenue", "ave", "road", "rd", "drive", "dr", "crescent", "lane",
+    "library", "museum", "cafe", "restaurant", "store", "shop",
+    "airport", "harbour", "harbor", "bridge", "campus", "secondary",
+    "elementary", "university", "college", "academy", "coworking",
+})
+
+
+def _is_place_like_name(name: str) -> bool:
+    tokens = [t for t in re.split(r"[^a-z0-9]+", str(name).casefold()) if t]
+    return bool(tokens) and tokens[-1] in _PLACE_LIKE_SUFFIXES
+
+
+def _normalized_label(label: object) -> str:
+    return re.sub(r"\s+", " ", str(label or "").casefold()).strip(" .")
+
+
+def label_text_quality(kind: str, label: str) -> float:
+    """Quality of the label text alone (legacy-row sweep + gate)."""
+    text = _normalized_label(label)
+    if not text:
+        return 0.0
+    if kind == "person":
+        if _is_place_like_name(text):
+            return 0.0
+        if "@" in text:
+            return 0.85
+        parts = [p for p in text.split(" ") if p]
+        if all(len(p) <= 1 for p in parts):
+            return 0.1
+        return 0.75 if len(parts) >= 2 else 0.5
+    if kind == "person_circle":
+        members = text.removeprefix("circle:").split(",")
+        if any(_is_place_like_name(m.strip()) for m in members):
+            return 0.0
+        return 0.5
+    if kind in {"employment", "education", "client", "course",
+                "organization", "org_role"}:
+        if len(text.replace(" ", "")) <= 2:
+            return 0.0  # client "C" / "M": an initial, not an org
+        return 0.8
+    if kind == "project":
+        if text in GENERIC_TOKENS:
+            return 0.1
+        return 0.6
+    if kind in {"place", "household"}:
+        return 0.4  # mechanical by design (§3.2); exempt from ceiling
+    if kind == "routine":
+        return 0.55  # descriptive pattern label: provable, not semantic
+    return 0.55
+
+
+def _concentration(units: list[UnitFeatures], attr: str) -> float:
+    """Share of units carrying the modal value of a Counter attr."""
+    if not units:
+        return 0.0
+    totals: Counter = Counter()
+    for unit in units:
+        value = getattr(unit, attr)
+        if isinstance(value, Counter):
+            totals.update(value.keys())
+        elif value:
+            totals[value] += 1
+    return max(totals.values()) / len(units) if totals else 0.0
+
+
+def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
+    """(score, reasons) for a candidate's label naming a real facet."""
+    kind, label, units = candidate.kind, candidate.label, candidate.units
+    base = label_text_quality(kind, label)
+    reasons: list[str] = []
+    if base < LABEL_QUALITY_FLOOR:
+        return base, ["label_text_below_floor"]
+    if candidate.detector == "project":
+        token = str(candidate.pattern_extra.get("anchor_token") or "")
+        path_share = (
+            sum(1 for u in units if token in u.path_tokens)
+            / max(1, len(units))
+        )
+        app_conc = _concentration(units, "apps")
+        place_conc = _concentration(units, "place_key")
+        people_conc = 0.0
+        if units:
+            people_totals: Counter = Counter()
+            for unit in units:
+                people_totals.update(unit.people)
+            if people_totals:
+                people_conc = max(people_totals.values()) / len(units)
+        distinct_apps = len({a for u in units for a in u.apps})
+        distinct_places = len({u.place_key for u in units if u.place_key})
+        # Proper-noun evidence: the token appears capitalized mid-title
+        # ("Acme rebrand", "Museum committee"), not only lowercase
+        # topic texture ("robot arm notes", "physics rubric").
+        titles = [t for u in units for t in u.titles]
+        token_titles = [
+            t for t in titles
+            if re.search(rf"\b{re.escape(token)}\b", t, re.I)
+        ]
+        capital_share = (
+            sum(
+                1 for t in token_titles
+                if re.search(rf"(?<!^)\b{re.escape(token.capitalize())}\b", t)
+            ) / len(token_titles)
+            if token_titles else 0.0
+        )
+        # Anchor-bearing source kinds: a project named in email +
+        # calendar + files is a facet; a token in one app's window
+        # titles only is that app's texture.
+        anchor_kinds: set[str] = set()
+        token_apps: set[str] = set()
+        for unit in units:
+            anchor_kinds |= unit.token_source_kinds.get(token, set())
+            token_apps |= unit.token_apps.get(token, set())
+        # A token that only ever appears in media apps / media,
+        # transit, banking, or health sources is consumption texture
+        # ("Evening Playlist", payee names), not a project.
+        media_apps = {
+            "spotify", "youtube", "music", "apple music", "podcasts",
+            "netflix", "twitch", "soundcloud", "bandcamp",
+        }
+        if token_apps and token_apps <= media_apps:
+            return 0.1, ["token_only_in_media_apps"]
+        texture_markers = (
+            "transit", "banking", "bank", "health", "spotify", "gps",
+            "location", "fitness", "weather",
+        )
+        if anchor_kinds and all(
+            any(marker in kind for marker in texture_markers)
+            for kind in anchor_kinds
+        ):
+            return 0.1, ["token_only_from_texture_sources"]
+        # A project token lives in files/paths, one app context, one
+        # place, with the same people, named like a proper noun across
+        # sources. A topic token (robot, rubric) is lowercase,
+        # single-source, and spread over contexts. Merged units make
+        # concentration alone weak evidence, so it is weighted low.
+        score = (
+            0.20 + 0.25 * path_share + 0.10 * app_conc
+            + 0.10 * place_conc + 0.10 * people_conc
+            + 0.15 * capital_share
+            + (0.10 if len(anchor_kinds) >= 2 else 0.0)
+        )
+        if distinct_apps >= 4 or distinct_places >= 3:
+            score -= 0.15
+            reasons.append("token_spread_across_contexts")
+        if path_share >= 0.3:
+            reasons.append("token_in_file_paths")
+        if capital_share >= 0.5:
+            reasons.append("token_named_like_proper_noun")
+        if len(anchor_kinds) >= 2:
+            reasons.append("token_across_sources")
+        return round(max(0.0, min(0.9, score)), 4), reasons
+    if candidate.detector == "person":
+        forms = candidate.pattern_extra.get("person_forms") or [
+            candidate.pattern_extra.get("person") or ""
+        ]
+        kinds = set()
+        for unit in units:
+            for form in forms:
+                kinds |= unit.people_source_kinds.get(str(form), set())
+        if kinds and not any(is_people_bearing_source(k) for k in kinds):
+            return 0.0, ["person_only_from_non_people_sources"]
+        return base, reasons
+    if candidate.detector == "org_role":
+        if not candidate.pattern_extra.get("anchor_domain") and str(
+            candidate.pattern_extra.get("place_key") or ""
+        ).startswith("geo:"):
+            return 0.4, ["mechanical_place_anchor"]
+        return base, reasons
+    return base, reasons
+
+
+def _apply_relevance(candidate: Candidate) -> None:
+    """Zero/scale evidence groups that cannot support this detector.
+
+    Every group was computed over the same merged units, so a Spotify
+    token collected schedule+place+people+app+lexical at near-cap and
+    saturated at 0.99. Groups now count only where they are evidence
+    *for this kind of structure*; place dwell scales by how
+    concentrated the candidate actually is at its modal place.
+    """
+    strengths = dict(candidate.group_strengths)
+    place_conc = _concentration(candidate.units, "place_key")
+    detector = candidate.detector
+    if detector == "project":
+        strengths["people"] = 0.0
+        strengths["email_domain"] = 0.0
+        strengths["place_dwell"] = strengths.get("place_dwell", 0.0) * place_conc
+    elif detector in {"person", "person_circle"}:
+        strengths["app_domain"] = 0.0
+        strengths["lexical"] = 0.0
+        strengths["place_dwell"] = strengths.get("place_dwell", 0.0) * place_conc
+        strengths["email_domain"] = strengths.get("email_domain", 0.0) * 0.5
+    elif detector == "place":
+        for group in ("people", "app_domain", "lexical", "email_domain"):
+            strengths[group] = 0.0
+    elif detector == "routine":
+        strengths["people"] = 0.0
+        strengths["email_domain"] = 0.0
+        strengths["lexical"] = 0.0
+        strengths["place_dwell"] = strengths.get("place_dwell", 0.0) * place_conc
+    elif detector == "org_role":
+        strengths["lexical"] = 0.0
+        strengths["place_dwell"] = strengths.get("place_dwell", 0.0) * place_conc
+    candidate.group_strengths = strengths
+
+
+def anchor_source_kinds(candidate: Candidate) -> set[str]:
+    """Source kinds that actually carried the anchor signal.
+
+    Not the union over merged units: banking/health/transit events
+    sharing a 30-minute window with a Spotify title do not corroborate
+    a "Playlist project" (c2: 7 source kinds, ceiling never bit).
+    """
+    extra = candidate.pattern_extra or {}
+    kinds: set[str] = set()
+    if candidate.detector == "project":
+        token = str(extra.get("anchor_token") or "")
+        for unit in candidate.units:
+            kinds |= unit.token_source_kinds.get(token, set())
+    elif candidate.detector == "person":
+        forms = extra.get("person_forms") or [extra.get("person") or ""]
+        for unit in candidate.units:
+            for form in forms:
+                kinds |= unit.people_source_kinds.get(str(form), set())
+    elif candidate.detector == "person_circle":
+        for person in extra.get("people") or []:
+            for unit in candidate.units:
+                kinds |= unit.people_source_kinds.get(str(person), set())
+    elif candidate.detector == "place":
+        place_key = str(extra.get("place_key") or "")
+        for unit in candidate.units:
+            kinds |= unit.place_source_kinds.get(place_key, set())
+    elif candidate.detector == "org_role":
+        domain = extra.get("anchor_domain")
+        place_key = extra.get("place_key")
+        for unit in candidate.units:
+            if domain:
+                kinds |= unit.domain_source_kinds.get(str(domain), set())
+            if place_key:
+                kinds |= unit.place_source_kinds.get(str(place_key), set())
+    if not kinds:
+        # Routine (a pattern across sources) or legacy units without
+        # provenance: kinds present in a real share of units only.
+        counts: Counter = Counter()
+        for unit in candidate.units:
+            counts.update(unit.source_kinds)
+        threshold = max(1, int(0.2 * len(candidate.units)))
+        kinds = {k for k, n in counts.items() if n >= threshold}
+    return kinds
+
+
+def _unit_ids(candidate: Candidate) -> set[uuid.UUID]:
+    return {u.target_id for u in candidate.units}
+
+
+def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
+    """Merge/drop duplicate proposals within one detector pass.
+
+    Identity duplicates keep the best-supported copy; same-detector
+    near-duplicates (unit Jaccard) collapse; a routine contained in
+    an org/project is that structure's schedule, not a second
+    proposal; a project token derived from the org's own name
+    ("Willow" inside Willow Creek Elementary) is not a project.
+    """
+    by_identity: dict[str, Candidate] = {}
+    for candidate in candidates:
+        prior = by_identity.get(candidate.identity_key)
+        if prior is None or (
+            _distinct_days(candidate.units), len(candidate.units)
+        ) > (_distinct_days(prior.units), len(prior.units)):
+            by_identity[candidate.identity_key] = candidate
+    pool = list(by_identity.values())
+
+    orgs = [c for c in pool if c.detector == "org_role"]
+    org_label_tokens = {
+        token for org in orgs
+        for token in re.split(r"[^a-z0-9]+", org.label.casefold()) if token
+    }
+    kept: list[Candidate] = []
+    # Strongest first so overlap collapse keeps the best-supported copy.
+    pool.sort(
+        key=lambda c: (-_distinct_days(c.units), -len(c.units), c.identity_key)
+    )
+    for candidate in pool:
+        ids = _unit_ids(candidate)
+        drop = False
+        for other in kept:
+            other_ids = _unit_ids(other)
+            if not ids or not other_ids:
+                continue
+            jaccard = len(ids & other_ids) / len(ids | other_ids)
+            containment = len(ids & other_ids) / len(ids)
+            if other.detector == candidate.detector:
+                threshold = 0.5 if candidate.detector == "routine" else 0.6
+                if jaccard >= threshold:
+                    drop = True
+                    break
+            if candidate.detector == "routine" and other.detector in {
+                "org_role", "project",
+            } and containment >= 0.8:
+                drop = True
+                break
+            if candidate.detector == "project" and other.detector == "org_role":
+                token = str(candidate.pattern_extra.get("anchor_token") or "")
+                if containment >= 0.85 and token in org_label_tokens:
+                    drop = True
+                    break
+        if not drop:
+            kept.append(candidate)
+    # Routines/projects sorted after orgs by support may have been
+    # checked before their container was kept; second pass for those.
+    containers = [c for c in kept if c.detector in {"org_role", "project"}]
+    final: list[Candidate] = []
+    for candidate in kept:
+        ids = _unit_ids(candidate)
+        drop = False
+        if candidate.detector == "routine" and ids:
+            for other in containers:
+                if other is candidate:
+                    continue
+                other_ids = _unit_ids(other)
+                if other_ids and len(ids & other_ids) / len(ids) >= 0.8:
+                    drop = True
+                    break
+        if candidate.detector == "project" and ids:
+            token = str(candidate.pattern_extra.get("anchor_token") or "")
+            if token in org_label_tokens:
+                for other in containers:
+                    if other.detector != "org_role":
+                        continue
+                    other_ids = _unit_ids(other)
+                    if other_ids and len(ids & other_ids) / len(ids) >= 0.85:
+                        drop = True
+                        break
+        if not drop:
+            final.append(candidate)
+    return final
+
+
+# --------------------------------------------------------------------------
 # Detectors (pure functions over units; noise belongs nowhere)
 # --------------------------------------------------------------------------
 
@@ -514,6 +933,23 @@ def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
         label = _descriptive(pattern)
         if top_token:
             label = f"{label} · {top_token}"
+        # Stable routine identity: where + which part of the week +
+        # which part of the day. Token/app wording drifts nightly and
+        # must not mint a new routine each run (c2: 11 student
+        # routines, near-identical labels).
+        weekday_fraction = pattern["weekday_fraction"]
+        dow_bucket = (
+            "weekday" if weekday_fraction >= 0.8
+            else "weekend" if weekday_fraction <= 0.2 else "mixed"
+        )
+        hour_bucket = int(pattern["median_start_hour"] // 3 * 3)
+        # App-set anchor is order-insensitive: Excel/Mail vs Mail/Excel
+        # is the same evening routine, not two.
+        anchor = pattern["place_key"] or (
+            "+".join(sorted(a.casefold() for a in pattern["top_apps"][:2]))
+            if pattern["top_apps"] else "anywhere"
+        )
+        signature = f"{anchor}|{dow_bucket}|{hour_bucket}"
         candidates.append(Candidate(
             detector="routine",
             kind="routine",
@@ -522,6 +958,7 @@ def detect_routines(units: list[UnitFeatures]) -> list[Candidate]:
             units=cluster,
             seed_features=_seed(cluster, "detector:routine"),
             group_strengths=_group_strengths(cluster),
+            pattern_extra={"routine_signature": signature},
         ))
     return candidates
 
@@ -543,11 +980,29 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
             continue
         if len(group) > 0.6 * max(1, len(units)):
             continue  # glue token, not a project
-        scored.append((days, len(group), token, group))
-    scored.sort(reverse=True)
+        # When overlapping tokens compete for the same units, the
+        # proper-noun / file-path token is the project name ("Acme"
+        # over "rebrand"); alphabetical order must not decide.
+        titles = [t for u in group for t in u.titles]
+        token_titles = [
+            t for t in titles if re.search(rf"\b{re.escape(token)}\b", t, re.I)
+        ]
+        capital_share = (
+            sum(
+                1 for t in token_titles
+                if re.search(rf"(?<!^)\b{re.escape(token.capitalize())}\b", t)
+            ) / len(token_titles)
+            if token_titles else 0.0
+        )
+        path_share = (
+            sum(1 for u in group if token in u.path_tokens) / len(group)
+        )
+        scored.append(
+            (days, len(group), capital_share + path_share, token, group))
+    scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
     candidates = []
     used: list[set[uuid.UUID]] = []
-    for _days, _count, token, group in scored[:24]:
+    for _days, _count, _rank, token, group in scored[:24]:
         ids = {u.target_id for u in group}
         if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.85 for prior in used):
             continue
@@ -567,15 +1022,86 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
     return candidates
 
 
-def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
-    person_units: dict[str, list[UnitFeatures]] = defaultdict(list)
+def _qualifying_people(units: list[UnitFeatures]) -> set[str]:
+    """People identifiers that could name a person, not a place/merchant.
+
+    A transit stop ("alder st stop"), a station, or a name equal to a
+    known place is not a person however often it recurs; an identifier
+    seen only via non-people sources (transit/banking/health) is not
+    a person either. Email-shaped identifiers always qualify on form.
+    """
+    place_names = {
+        unit.place_key[6:] for unit in units
+        if unit.place_key and unit.place_key.startswith("place:")
+    }
+    provenance: dict[str, set[str]] = defaultdict(set)
     for unit in units:
         for person in unit.people:
-            person_units[person].append(unit)
+            provenance[person] |= unit.people_source_kinds.get(person, set())
+    qualifying = set()
+    for person, kinds in provenance.items():
+        if "@" not in person and (
+            _is_place_like_name(person) or person in place_names
+        ):
+            continue
+        if kinds and not any(is_people_bearing_source(k) for k in kinds):
+            continue
+        qualifying.add(person)
+    return qualifying
+
+
+def _canonical_person(identifier: str) -> str:
+    local = str(identifier).split("@")[0]
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", local.casefold())).strip()
+
+
+def _person_identities(qualifying: set[str]) -> dict[str, str]:
+    """Raw identifier -> person identity, without merging namesakes.
+
+    c.delaney@x.edu and "C. Delaney" are one person, not duplicate
+    structures; but sam@helios.example and sam@family.example are
+    two Sams and must never merge. Email identity keeps its domain;
+    a bare name form joins an email identity only when exactly one
+    email shares its canonical local part, else it stays separate.
+    First-name-only forms stay distinct from full names.
+    """
+    emails_by_local: dict[str, set[str]] = defaultdict(set)
+    for person in qualifying:
+        if "@" in person:
+            emails_by_local[_canonical_person(person)].add(person.casefold())
+    identities: dict[str, str] = {}
+    for person in qualifying:
+        if "@" in person:
+            identities[person] = person.casefold()
+        else:
+            matches = emails_by_local.get(_canonical_person(person), set())
+            identities[person] = (
+                next(iter(matches)) if len(matches) == 1
+                else f"name:{_canonical_person(person)}"
+            )
+    return identities
+
+
+def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
+    qualifying = _qualifying_people(units)
+    identities = _person_identities(qualifying)
+    forms_by_canonical: dict[str, set[str]] = defaultdict(set)
+    for person in qualifying:
+        forms_by_canonical[identities[person]].add(person)
+    person_units: dict[str, dict[uuid.UUID, UnitFeatures]] = defaultdict(dict)
+    for unit in units:
+        for person in unit.people & qualifying:
+            person_units[identities[person]][unit.target_id] = unit
     scored = []
-    for person, group in person_units.items():
+    for person, group_by_id in person_units.items():
+        group = sorted(group_by_id.values(), key=lambda u: u.start)
         days = _distinct_days(group)
-        source_kinds = {kind for u in group for kind in u.source_kinds}
+        # Anchor-bearing kinds only: merged-unit source union made
+        # every attendee look cross-source (c2 saturation).
+        source_kinds: set[str] = set()
+        for unit in group:
+            for form in forms_by_canonical[person]:
+                source_kinds |= unit.people_source_kinds.get(form, set())
         # Attendee-list noise (every classmate, every day) is not a person
         # structure: require cross-source presence or real volume.
         if days < 4 or len(group) < 4:
@@ -583,25 +1109,33 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
         if len(source_kinds) < 2 and len(group) < 10:
             continue
         scored.append((days, len(group), person, group))
-    scored.sort(reverse=True)
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
     candidates = []
     for _days, _count, person, group in scored[:8]:
-        label = person.split("@")[0].replace(".", " ").replace("_", " ").title()
+        label = _canonical_person(person.removeprefix("name:")).title()
         candidates.append(Candidate(
             detector="person",
             kind="person",
             label=label,
-            label_confidence=0.7,
+            label_confidence=label_text_quality("person", label),
             units=group,
             seed_features=_seed(group, "detector:person", f"person:{person}"),
             group_strengths=_group_strengths(group),
-            pattern_extra={"person": person},
+            pattern_extra={
+                "person": person,
+                "person_forms": sorted(forms_by_canonical[person]),
+            },
         ))
-    # Circles: >=3 people co-occurring >=4 times on >=3 days.
+    # Circles: >=3 qualifying people co-occurring >=4 times on >=3 days.
+    # Place-shaped members are filtered before set formation, so a
+    # circle can never again read "f. hassan, queen st stop, ...".
     set_units: dict[frozenset, list[UnitFeatures]] = defaultdict(list)
     for unit in units:
-        if 3 <= len(unit.people) <= 8:
-            set_units[frozenset(unit.people)].append(unit)
+        members = {
+            identities[p] for p in unit.people & qualifying
+        }
+        if 3 <= len(members) <= 8:
+            set_units[frozenset(members)].append(unit)
     circles = [
         (len(group), people, group)
         for people, group in set_units.items()
@@ -609,7 +1143,8 @@ def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
     ]
     circles.sort(key=lambda item: -item[0])
     for _count, people, group in circles[:4]:
-        names = sorted(p.split("@")[0] for p in people)
+        names = sorted(
+            _canonical_person(p.removeprefix("name:")) for p in people)
         candidates.append(Candidate(
             detector="person_circle",
             kind="person_circle",
@@ -773,11 +1308,26 @@ def detect_org_roles(
     for place in places:
         if place.pattern_extra.get("is_home"):
             continue
+        place_key = str(place.pattern_extra.get("place_key") or "")
+        # A place literally named home/house is a household, never an
+        # employer, however regular the evenings there are.
+        if place_key.startswith("place:") and place_key[6:] in {
+            "home", "house", "apartment", "flat", "condo",
+        }:
+            continue
         pattern = pattern_for(place.units)
+        # Place-only org evidence needs a social/scheduled signal:
+        # calendar entries or people on >=3 days. App dwell alone at
+        # a gym/home cluster is a place/routine, not a job or school
+        # (c2: education "Community Gym").
+        calendar_days = _distinct_days(
+            [u for u in place.units if u.is_calendar])
+        people_days = _distinct_days([u for u in place.units if u.people])
         if (
             pattern["distinct_days"] >= 6
             and pattern["days_per_week"] >= 2.5
             and pattern["median_duration_hours"] >= 3
+            and (calendar_days >= 3 or people_days >= 3)
         ):
             place_anchors[place.pattern_extra["place_key"]] = place.units
 
@@ -858,21 +1408,29 @@ def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
     projects = detect_projects(units)
     routines = detect_routines(units)
     people = detect_people(units)
-    # A routine that is >=85% the same units as a project/org-role is that
-    # structure wearing a second hat: proposing both wastes the Inbox cap
-    # and margin-caps its own memberships into ambiguity. The org-role
-    # pattern still carries the shift/schedule descriptively.
-    project_id_sets = [
-        {u.target_id for u in c.units} for c in projects + org_roles
-    ]
-    kept_routines = []
-    for routine in routines:
-        ids = {u.target_id for u in routine.units}
-        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.85
-               for prior in project_id_sets):
+    candidates = places + org_roles + projects + routines + people
+    # Label-quality gate + evidence relevance, then dedupe/merge.
+    # Below-floor labels (generic token, stop-as-person, initial-as-
+    # client) are not persisted at all; weak labels are recorded in
+    # pattern_extra and capped tentative in run_inference.
+    gated: list[Candidate] = []
+    for candidate in candidates:
+        quality, reasons = label_quality(candidate)
+        candidate.pattern_extra = {
+            **candidate.pattern_extra,
+            "label_quality": quality,
+            "label_quality_reasons": reasons,
+            "identity_key": candidate.identity_key,
+        }
+        if quality < LABEL_QUALITY_FLOOR:
             continue
-        kept_routines.append(routine)
-    return places + org_roles + projects + kept_routines + people
+        if candidate.detector == "project":
+            # Project label confidence is the distinctiveness score,
+            # not a flat 0.6/0.8 that cleared the gate for junk.
+            candidate.label_confidence = quality
+        _apply_relevance(candidate)
+        gated.append(candidate)
+    return dedupe_candidates(gated)
 
 
 # --------------------------------------------------------------------------
@@ -1873,9 +2431,18 @@ async def surface_proposals(
         return len(live_pending)
     already = {item.source_id for item in live_pending}
 
+    def _label_quality_ok(s: InferredStructure) -> bool:
+        if s.kind in {"place", "household"} or s.label_source == "user":
+            return True
+        quality = (s.pattern or {}).get("label_quality")
+        if quality is None:
+            quality = label_text_quality(s.kind, s.label)
+        return float(quality) >= LABEL_GATE_MIN
+
     waiting = [
         s for s in proposed
         if s.id not in already
+        and _label_quality_ok(s)
         and s.existence_confidence >= propose_threshold_for(s.kind)
         and not (s.pattern or {}).get("quiet_list_only")
         and not (
@@ -2141,6 +2708,144 @@ async def surface_dormant_asks(
 # --------------------------------------------------------------------------
 
 
+def _structure_identity_keys(structure: InferredStructure) -> set[str]:
+    """Identity keys for a persisted row, incl. pre-v3 legacy rows."""
+    pattern = structure.pattern or {}
+    detector = structure.detector
+    keys: set[str] = set()
+    if pattern.get("identity_key"):
+        keys.add(str(pattern["identity_key"]))
+    if detector == "place" and pattern.get("place_key"):
+        keys.add(f"place:place:{pattern['place_key']}")
+    elif detector == "org_role":
+        for anchor in (pattern.get("anchor_domain"), pattern.get("place_key")):
+            if anchor:
+                keys.add(f"org_role:org:{anchor}")
+    elif detector == "project" and pattern.get("anchor_token"):
+        keys.add(f"project:project:{pattern['anchor_token']}")
+    elif detector == "person" and pattern.get("person"):
+        raw = str(pattern["person"]).casefold()
+        identity = raw if "@" in raw or raw.startswith("name:") else (
+            f"name:{_canonical_person(raw)}")
+        keys.add(f"person:person:{identity}")
+    elif detector == "person_circle" and pattern.get("people"):
+        keys.add(
+            "person_circle:circle:"
+            + ",".join(sorted(str(p) for p in pattern["people"]))
+        )
+    elif detector == "routine":
+        signature = pattern.get("routine_signature")
+        if not signature:
+            weekday_fraction = pattern.get("weekday_fraction", 0.5)
+            dow_bucket = (
+                "weekday" if weekday_fraction >= 0.8
+                else "weekend" if weekday_fraction <= 0.2 else "mixed"
+            )
+            hour_bucket = int((pattern.get("median_start_hour") or 0) // 3 * 3)
+            anchor = pattern.get("place_key") or (
+                "+".join(sorted(
+                    str(a).casefold() for a in pattern["top_apps"][:2]))
+                if pattern.get("top_apps") else "anywhere"
+            )
+            signature = f"{anchor}|{dow_bucket}|{hour_bucket}"
+        keys.add(f"routine:routine:{signature}")
+    if detector == "routine":
+        keys.add(f"routine:label:{_normalized_label(structure.label)}")
+    if detector not in {"routine", "place"}:
+        # Label fallback catches anchor switches (domain <-> place)
+        # and legacy rows whose pattern lacks anchor fields.
+        keys.add(f"{detector}:label:{_normalized_label(structure.label)}")
+    return keys
+
+
+def _candidate_identity_keys(candidate: Candidate) -> set[str]:
+    keys = {candidate.identity_key}
+    extra = candidate.pattern_extra or {}
+    if candidate.detector == "org_role":
+        for anchor in (extra.get("anchor_domain"), extra.get("place_key")):
+            if anchor:
+                keys.add(f"org_role:org:{anchor}")
+    if candidate.detector != "place":
+        keys.add(
+            f"{candidate.detector}:label:{_normalized_label(candidate.label)}"
+        )
+    return keys
+
+
+async def _reconcile_duplicate_structures(
+    session: AsyncSession, structures: list[InferredStructure]
+) -> tuple[dict[str, InferredStructure], int]:
+    """Merge pre-v3 duplicate rows sharing an identity (c2: 11-34 each).
+
+    Keeper: ratified/ended/rejected first, then most evidence days,
+    then earliest. Non-terminal duplicates become ``merged`` with
+    ``superseded_by`` pointing at the keeper; terminal rows are never
+    rewritten. Returns (identity -> keeper index, merged count).
+    """
+    parent: dict[uuid.UUID, uuid.UUID] = {s.id: s.id for s in structures}
+
+    def find(node: uuid.UUID) -> uuid.UUID:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    by_key: dict[str, InferredStructure] = {}
+    keys_by_id: dict[uuid.UUID, set[str]] = {}
+    for structure in structures:
+        keys = _structure_identity_keys(structure)
+        keys_by_id[structure.id] = keys
+        for key in keys:
+            prior = by_key.get(key)
+            if prior is None:
+                by_key[key] = structure
+            else:
+                root_a, root_b = find(structure.id), find(prior.id)
+                if root_a != root_b:
+                    parent[root_b] = root_a
+    groups: dict[uuid.UUID, list[InferredStructure]] = defaultdict(list)
+    for structure in structures:
+        groups[find(structure.id)].append(structure)
+
+    state_rank = {
+        "ratified": 5, "ended": 4, "rejected": 4, "dormant": 3,
+        "proposed": 2, "candidate": 1, "withdrawn": 0,
+        "merged": -1, "split": -1,
+    }
+    index: dict[str, InferredStructure] = {}
+    merged = 0
+    for group in groups.values():
+        keeper = sorted(
+            group,
+            key=lambda s: (
+                -state_rank.get(s.state, 0),
+                -s.evidence_day_count,
+                s.created_at,
+            ),
+        )[0]
+        for structure in group:
+            for key in keys_by_id[structure.id]:
+                index[key] = keeper
+            if structure is keeper or structure.state in {
+                "ratified", "ended", "rejected", "merged", "split",
+            }:
+                continue
+            structure.state = "merged"
+            structure.superseded_by = keeper.id
+            structure.pattern = {
+                **(structure.pattern or {}),
+                "merged_into": str(keeper.id),
+                "duplicate_merged": True,
+            }
+            structure.updated_at = _now()
+            session.add(structure)
+            await _invalidate_unratified_claim(session, structure)
+            merged += 1
+    if merged:
+        await session.flush()
+    return index, merged
+
+
 async def run_inference(
     session: AsyncSession,
     *,
@@ -2149,7 +2854,8 @@ async def run_inference(
 ) -> dict:
     """One deterministic detector pass over the owner's events.
 
-    Idempotent by derivation_key. Corrections (constraints) are read before
+    Idempotent by stable anchor identity (derivation_key + legacy
+    reconciliation). Corrections (constraints) are read before
     scoring and obeyed during membership assignment. Reference time defaults
     to the latest evidence time so backfill imports are deterministic and a
     historical import does not instantly stale everything.
@@ -2172,16 +2878,20 @@ async def run_inference(
     candidates = detect_all(units) if units else []
     claim_signals = await _load_claim_signals(session, owner_user_id)
 
-    existing = {
-        s.derivation_key: s
-        for s in (
-            await session.execute(
-                select(InferredStructure).where(
-                    InferredStructure.owner_user_id == owner_user_id
-                )
+    existing_rows = list((
+        await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == owner_user_id
             )
-        ).scalars().all()
-    }
+        )
+    ).scalars().all())
+    existing = {s.derivation_key: s for s in existing_rows}
+    existing_by_id = {s.id: s for s in existing_rows}
+    # Merge duplicate rows minted by seed drift before matching
+    # candidates, so a candidate reuses the keeper, never a sibling.
+    identity_index, merged_duplicates = await _reconcile_duplicate_structures(
+        session, existing_rows
+    )
     kind_overrides = {
         c.structure_id: (c.payload or {}).get("to_kind")
         for c in constraints
@@ -2216,14 +2926,33 @@ async def run_inference(
             # Forgotten structure: same pattern must never re-derive.
             suppressed += 1
             continue
-        source_kinds = {kind for u in candidate.units for kind in u.source_kinds}
+        source_kinds = anchor_source_kinds(candidate)
         if apply_claim_signals(candidate, claim_signals):
             source_kinds.add("claims")
         structure = existing.get(candidate.derivation_key)
+        if structure is None:
+            for key in _candidate_identity_keys(candidate):
+                structure = identity_index.get(key)
+                if structure is not None:
+                    break
+        if structure is not None and structure.state == "merged":
+            keeper = (
+                existing_by_id.get(structure.superseded_by)
+                if structure.superseded_by else None
+            )
+            if keeper is not None and keeper is not structure:
+                structure = keeper
+            else:
+                # Merged with no keeper on record: revive as tentative
+                # rather than minting a colliding derivation key.
+                structure.state = "candidate"
+                structure.superseded_by = None
         # §9: reject/don't-infer is permanent. No material-new-evidence
         # re-proposal, at any confidence, from any source mix.
         suppression = _suppression_for(candidate, constraints)
-        if suppression is not None:
+        if suppression is not None or (
+            structure is not None and structure.state == "rejected"
+        ):
             suppressed += 1
             if structure is not None and structure.state == "rejected":
                 touched.append((structure, candidate))
@@ -2289,6 +3018,19 @@ async def run_inference(
             source_kind_count=unit_source_kind_count,
         )
         components.update(ceiling_components)
+        # Label-quality gate: a real cluster with a weak/junk label is
+        # tentative at most, never a proposal (c2 proposed precision
+        # 0.07-0.36 was mostly confident junk labels). Places are
+        # exempt: mechanical labels are by design (§3.2).
+        quality = float(candidate.pattern_extra.get("label_quality") or 0.0)
+        components["label_quality"] = quality
+        if (
+            quality < LABEL_GATE_MIN
+            and candidate.kind not in {"place", "household"}
+            and existence > LABEL_QUALITY_CEILING
+        ):
+            existence = LABEL_QUALITY_CEILING
+            components["label_quality_ceiling"] = LABEL_QUALITY_CEILING
         components["band"] = confidence_band(existence)
         pattern["propose_threshold"] = propose_threshold_for(candidate.kind)
         if structure is None:
@@ -2424,11 +3166,55 @@ async def run_inference(
     # Sweep pre-amendment rows the detectors no longer touch: unratified
     # claims are invalidated, non-consented sensitive unratified
     # structures are withdrawn with mechanical labels.
-    for structure in existing.values():
+    touched_ids = {structure.id for structure, _candidate in touched}
+    for structure in existing_rows:
         if structure.state in {"ratified", "ended", "merged", "split"}:
             continue
         await _invalidate_unratified_claim(session, structure)
         pattern = structure.pattern or {}
+        # Legacy junk sweep (c2): rows the gated detectors no longer
+        # emit — generic-token projects, stops-as-people, initial
+        # clients — are withdrawn, weak labels demoted to tentative,
+        # and saturated confidence recalibrated to the cap. User-named
+        # and ratified rows are never touched here.
+        if (
+            structure.id not in touched_ids
+            and structure.label_source != "user"
+            and structure.state in {"proposed", "candidate"}
+        ):
+            quality = pattern.get("label_quality")
+            if quality is None:
+                quality = label_text_quality(structure.kind, structure.label)
+            quality = float(quality)
+            if quality < LABEL_QUALITY_FLOOR:
+                structure.state = "withdrawn"
+                structure.pattern = {
+                    **pattern,
+                    "label_quality": quality,
+                    "label_quality_swept": True,
+                }
+                structure.updated_at = _now()
+                session.add(structure)
+                continue
+            if structure.existence_confidence > EXISTENCE_CAP:
+                structure.existence_confidence = EXISTENCE_CAP
+                structure.confidence_components = {
+                    **(structure.confidence_components or {}),
+                    "existence_cap": EXISTENCE_CAP,
+                }
+                session.add(structure)
+            if (
+                quality < LABEL_GATE_MIN
+                and structure.kind not in {"place", "household"}
+                and structure.state == "proposed"
+            ):
+                structure.state = "candidate"
+                structure.existence_confidence = min(
+                    structure.existence_confidence, LABEL_QUALITY_CEILING
+                )
+                structure.pattern = {**pattern, "label_quality": quality}
+                structure.updated_at = _now()
+                session.add(structure)
         category = pattern.get("sensitive_category") or sensitive_category_for(
             structure.kind, structure.label,
             list(pattern.get("top_tokens") or []),
@@ -2485,6 +3271,7 @@ async def run_inference(
         "candidates": len(candidates),
         "suppressed_by_correction": suppressed,
         "suppressed_sensitive": suppressed_sensitive,
+        "merged_duplicates": merged_duplicates,
         "structures": len(all_structures),
         "by_state": dict(by_state),
         "by_kind": dict(by_kind),
