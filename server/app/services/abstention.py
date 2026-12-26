@@ -43,7 +43,7 @@ _DATEISH = re.compile(
     r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b"
     r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"
     r"|\b\d{4}-\d{2}-\d{2}\b"
-    r"|\b(?:tomorrow|tonight|next week|this week|end of (?:the )?(?:day|week|month))\b",
+    r"|\b(?:tomorrow|tmrw|tmrrw|tonight|next week|this week|eod|end of (?:the )?(?:day|week|month))\b",
     re.IGNORECASE,
 )
 _DUE_PHRASE = re.compile(
@@ -52,7 +52,7 @@ _DUE_PHRASE = re.compile(
     re.IGNORECASE,
 )
 _TASK_NOUN = re.compile(
-    r"\b(?:homework|assignment|lab report|essay|quiz|exam|midterm|final|project|"
+    r"\b(?:homework|hwk|assignment|lab report|lab rpt|essay|quiz|exam|midterm|final|project|"
     r"presentation|application|form|permission slip|worksheet|problem set|"
     r"reading response|deadline)\b",
     re.IGNORECASE,
@@ -77,6 +77,16 @@ def obligation_like(text: str | None) -> bool:
     if not _DATEISH.search(text):
         return False
     if _DUE_PHRASE.search(text):
+        return True
+    # "Quiz on Jan 11": assessment + explicit calendar date is an
+    # obligation even without "due" or an action verb. Weekday-only
+    # mentions ("final is on Friday") stay quiet.
+    if re.search(
+        r"\b(?:quiz|exam|test|midterm|presentation)\b[^.\n]{0,40}\bon\s+"
+        r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}"
+        r"|\d{1,2}/\d{1,2})\b",
+        text, re.IGNORECASE,
+    ):
         return True
     return bool(_TASK_NOUN.search(text) and _ACTION_VERB.search(text))
 

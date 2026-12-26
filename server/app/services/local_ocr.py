@@ -48,17 +48,41 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
         ):
             continue
         match = find_deadline_phrase(quote)
-        if not match:
+        if not match or not match[0].casefold().startswith("due "):
+            # Assessment lines state the day without "due": "Quiz on Jan 11".
+            # Only an explicit calendar date counts, so "Movie night on
+            # Friday" and "final is on Friday" stay unsuggested.
+            on_match = re.match(
+                r"^(.+?)\s+on\s+((?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)"
+                r"[a-z]*\.?\s+\d{1,2}(?:\s*,?\s*\d{4})?|\d{1,2}/\d{1,2}(?:/\d{2,4})?)"
+                r"(\s+(?:at\s+|@\s*)?\d{1,2}(?::\d{2})?\s*(?:am|pm))?\s*\.?$",
+                quote, re.I,
+            )
+            if not on_match or not re.search(
+                r"(?i)\b(?:quiz|exam|test|midterm|final|presentation|lab|assignment|"
+                r"homework|hwk|essay|project|deadline)\b", on_match.group(1),
+            ):
+                continue
+            title = on_match.group(1).strip(" \u2022*-\u2013\u2014:\t")
+            expression = "on " + on_match.group(2) + (on_match.group(3) or "")
+            resolution = resolve_obligation_deadline_detailed(
+                expression, observed_at=observed_at, timezone_name=timezone,
+                evidence_quote=quote,
+            )
+            if title and any(c.isalpha() for c in title) and resolution.status in {
+                "resolved", "past", "ambiguous",
+            }:
+                candidates.append((quote, title, expression))
+                if len(candidates) >= 12:
+                    break
             continue
         phrase, start, end = match
-        if not phrase.casefold().startswith("due "):
-            continue
         title = quote[:start].strip(" \u2022*-\u2013\u2014:\t")
         if not title or not any(c.isalpha() for c in title):
             continue
         suffix = quote[end:].rstrip(" .")
         if suffix and not re.fullmatch(
-            r"\s+(?:at\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})", suffix, re.I,
+            r"\s+(?:at\s+|@\s*)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})", suffix, re.I,
         ):
             continue
         expression = quote[start:end] + suffix
