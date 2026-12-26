@@ -90,6 +90,9 @@ class EvidenceItem:
     text: str
     source_kind: str = "event"
     subject_id: str | None = None   # None = owner-self partition
+    # AY derived tagging: unknown-lineage rows are quarantined and
+    # must never egress as owner-self just because subject_id is None.
+    subject_kind: str = "self"      # self|other|unknown
     partition_state: str = "open"   # open|sealed|revoked|ended|pending
     sensitive_category: str | None = None
     occurred_at: str | None = None
@@ -184,8 +187,14 @@ def build_evidence_packet(
         if item.partition_state in SEALED_PARTITION_STATES:
             drop("sealed_partition")
             continue
+        if item.subject_kind == "unknown":
+            drop("unknown_lineage")  # AY quarantine: fail closed pre-egress
+            continue
         if item.subject_id != scope_subject_id:
             drop("out_of_scope_subject")  # wall: other partition, incl. self
+            continue
+        if scope_subject_id is None and item.subject_kind != "self":
+            drop("out_of_scope_subject")
             continue
         category = item.sensitive_category or sensitive_category_for(
             None, item.text)

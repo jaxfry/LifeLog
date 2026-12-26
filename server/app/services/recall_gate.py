@@ -244,6 +244,15 @@ async def partition_visible(
     row = await session.get(model, row_id)
     if row is None:
         return False
+    # AZ x AY: shared-device quarantine sets actor_kind=unknown/other
+    # while subject_kind may still read "self"; unknown attribution is
+    # never recall evidence, and other-actor rows need an open
+    # partition to be spoken.
+    actor = getattr(row, "actor_kind", "owner")
+    if actor == "unknown":
+        return False
+    if actor == "other" and row.subject_id is None:
+        return False
     if row.subject_id is not None:
         subject = await get_subject(session, owner_user_id, row.subject_id)
         return subject is not None and subject_is_open(subject)
