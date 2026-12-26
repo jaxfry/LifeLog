@@ -8,8 +8,10 @@ does not refill the rolling windows. The ledger is the audit answer to
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
-from sqlalchemy import CheckConstraint, Index
+from sqlalchemy import CheckConstraint, Column, Index
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field, SQLModel
 
 
@@ -63,6 +65,15 @@ class AskLedgerEntry(SQLModel, table=True):
     batch_id: uuid.UUID | None = Field(default=None, index=True)
     budget_phase: str = Field(nullable=False)
     value_score: float = Field(default=0.0, nullable=False)
+    # Decision-time calibration snapshot (REAUDIT-c3 §6 Step 0): the
+    # existence/label confidence, kind, detector, components, ceilings,
+    # kind distribution, value inputs and band words AS SHOWN when this
+    # ask surfaced. The live structure's scores mutate every inference
+    # run; joining a verdict to today's confidence for yesterday's ask
+    # would make calibration fiction. Content-free (no label text).
+    snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSONB, nullable=False)
+    )
     surfaced_at: datetime = Field(default_factory=_utcnow, nullable=False, index=True)
     verdict: str | None = Field(default=None, index=True)
     verdict_at: datetime | None = None

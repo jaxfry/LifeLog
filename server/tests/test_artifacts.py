@@ -66,7 +66,7 @@ async def test_artifact_deadline_requires_quoted_phrase_and_original_capture_clo
     monkeypatch.setattr("app.services.artifacts._utcnow", lambda: datetime(2026, 9, 5))
     memory = ExtractedMemory(commitments=[ExtractedCommitment(
         title="Submit the lab report", due_at="2050-01-01T00:00:00", original_due_phrase="tomorrow",
-        evidence_quote=text, confidence=0.99,
+        evidence_quote=text, confidence=0.99, owner_obligation=True,
     )])
     with patch("app.services.artifacts.extract_memory", AsyncMock(return_value=memory)):
         await process_artifact(session, attachment.id)
@@ -128,7 +128,7 @@ async def test_artifact_pipeline_promotes_grounded_memory(session, tmp_path, mon
             ExtractedCommitment(
                 title="Submit the lab report",
                 due_at="2026-09-10T17:00:00",
-                confidence=0.97,
+                confidence=0.97, owner_obligation=True,
                 evidence_quote="Submit the lab report by 2026-09-10T17:00:00",
             )
         ],

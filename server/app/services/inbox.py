@@ -2210,6 +2210,11 @@ async def decide_review_item(
         flags=context.get("flags") or [],
         item_kind=item.kind,
         via=context.get("via") or "single",
+        model=context.get("model"),
+        prompt_version=context.get("prompt_version"),
+        reader_confidence_raw=context.get("reader_confidence_raw",
+                                          context.get("score")),
+        subject_type=item.source_type, subject_id=str(item.source_id),
     ))
     session.add(item)
     session.add(ReviewDecision(review_item_id=item.id, decision=decision, value=value))

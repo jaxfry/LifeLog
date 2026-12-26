@@ -749,6 +749,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "verdict_at": row.verdict_at.isoformat() if row.verdict_at else None,
             "deliberation_ms": row.deliberation_ms,
             "surface_privacy_tier": row.surface_privacy_tier,
+            "snapshot": row.snapshot or {},
             "created_at": row.created_at.isoformat(),
         }
         for row in ask_rows

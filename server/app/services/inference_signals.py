@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from app.models.ingest import Event
+from app.services.textnorm import tokens as _unicode_tokens
 
 PERSONAL_EMAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
@@ -41,19 +42,19 @@ GENERIC_TOKENS = frozenset({
     "studio", "microsoft", "apple", "zoom", "teams", "slack", "outlook",
 })
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{2,}")
 _EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+\.[\w.-]+)")
 
 
 def tokenize(text: object) -> frozenset[str]:
     if not text:
         return frozenset()
-    tokens = set()
-    for raw in _TOKEN_RE.findall(str(text).casefold()):
-        for part in re.split(r"[-_]", raw):
-            if len(part) >= 3 and part not in STOPWORDS and not part.isdigit():
-                tokens.add(part)
-    return frozenset(tokens)
+    # Unicode tokens (anti-hardcode N1): accented/CJK/Cyrillic words are
+    # whole tokens, not fragments. textnorm splits on -/_ like the old
+    # ASCII regex did, so ASCII behaviour is unchanged.
+    return frozenset(
+        token for token in _unicode_tokens(str(text))
+        if len(token) >= 3 and token not in STOPWORDS and not token.isdigit()
+    )
 
 
 def domain_of(value: object) -> str | None:

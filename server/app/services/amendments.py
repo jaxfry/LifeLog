@@ -14,6 +14,7 @@ Everything here is deterministic (P6): no model output can mint a
 sensitive label, raise a ceiling, or spend budget off-ledger.
 """
 
+import json
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -131,7 +132,7 @@ def apply_evidence_ceilings(
 SENSITIVE_CATEGORIES = (
     "health", "sexuality", "relationship", "pregnancy_fertility",
     "religion", "politics_union", "finances", "job_search", "legal",
-    "immigration", "disability",
+    "immigration", "disability", "ethnicity",
 )
 
 _KIND_CATEGORY = {
@@ -149,12 +150,20 @@ _KIND_CATEGORY = {
     "legal": "legal", "criminal": "legal",
     "immigration": "immigration",
     "disability": "disability", "disabled": "disability",
+    "ethnicity": "ethnicity", "ethnic": "ethnicity",
+    "infidelity": "relationship",
 }
 
 # Closed lexicon. Phrases match on word boundaries, case-insensitive.
 # Deliberately absent: hospital/clinic as bare words for employment-like
 # kinds (a nurse works at a hospital; that is not a health inference
 # about the nurse) -- see _CONDITIONAL_TERMS.
+# THE sensitive lexicon — single source (REAUDIT-c3 N7). Onboarding
+# previously kept a second, weaker substring copy; it now imports this
+# screen. English + French (immersion lives are supported input; a
+# French therapy/religion/politics label must not pass unscreened).
+# Bare "partner" is deliberately absent: a law-firm partner is work,
+# not a relationship inference — only context-guarded forms match.
 _CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
     "health": (
         "therapy", "therapist", "psychiatrist", "psychiatry", "psychologist",
@@ -162,51 +171,79 @@ _CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
         "mental health", "depression", "anxiety disorder", "addiction",
         "recovery meeting", "alcoholics anonymous", "narcotics anonymous",
         "aa meeting", "pharmacy", "prescription", "medication refill",
-        "diagnosis", "rehab", "detox",
+        "medication", "diagnosis", "diagnosed", "rehab", "detox",
+        # French
+        "thérapie", "thérapeute", "psychiatre", "psychologue", "dépression",
+        "trouble anxieux", "dépendance", "alcooliques anonymes", "pharmacie",
+        "ordonnance", "diagnostic", "santé mentale", "désintoxication",
     ),
     "sexuality": (
         "sexuality", "sexual orientation", "sex life", "gay", "lesbian",
         "bisexual", "transgender", "queer",
+        "sexualité", "orientation sexuelle", "vie sexuelle", "lesbienne",
+        "bisexuel", "bisexuelle", "transgenre",
     ),
     "relationship": (
-        "boyfriend", "girlfriend", "romantic partner", "dating",
-        "spouse", "wife", "husband", "partner",
+        "boyfriend", "girlfriend", "romantic partner", "my partner",
+        "life partner", "domestic partner", "dating", "spouse", "wife",
+        "husband", "infidelity",
+        "petit ami", "petite amie", "copain", "copine", "conjoint",
+        "conjointe", "époux", "épouse", "infidélité",
     ),
     "pregnancy_fertility": (
         "pregnant", "pregnancy", "fertility", "ivf", "prenatal",
+        "enceinte", "grossesse", "fertilité", "fécondation in vitro",
+        "prénatal",
     ),
     "religion": (
         "church", "mosque", "synagogue", "temple", "worship", "prayer",
         "bible study", "quran", "sunday service", "religious",
+        "église", "mosquée", "synagogue", "prière", "culte", "messe",
+        "religieux", "religieuse", "coran", "étude biblique",
     ),
     "politics_union": (
         "political party", "election campaign", "union meeting",
-        "trade union", "labour union", "labor union",
+        "trade union", "labour union", "labor union", "political",
+        "parti politique", "campagne électorale", "syndicat",
+        "réunion syndicale", "politique",
     ),
     "finances": (
         "debt", "bankruptcy", "overdraft", "payday loan",
         "financial distress", "collections agency", "debt collector",
+        "dette", "dettes", "faillite", "découvert bancaire",
+        "prêt sur salaire", "détresse financière", "agence de recouvrement",
     ),
     "job_search": (
         "job search", "job application", "job applications",
         "applying for jobs", "applying to jobs", "cover letter",
+        "recherche d'emploi", "candidature", "lettre de motivation",
+        "postuler",
     ),
     "legal": (
         "probation officer", "court case", "criminal", "legal aid",
         "lawyer appointment",
+        "agent de probation", "procès", "casier judiciaire",
+        "aide juridique", "criminel",
     ),
     "immigration": (
         "immigration", "visa application", "asylum", "deportation",
+        "demande de visa", "asile", "expulsion", "déportation",
     ),
     "disability": (
         "disability", "disabled", "adhd", "autism", "iep",
+        "handicap", "handicapé", "handicapée", "tdah", "autisme",
+        "plan d'intervention",
+    ),
+    "ethnicity": (
+        "ethnicity", "ethnic origin", "ethnicité", "origine ethnique",
     ),
 }
 # Place-of-care words identify a health pattern only when the candidate
 # is not itself an employment/education/client structure (worker vs
 # patient). A recurring routine/place at a clinic is health-tier.
 _CONDITIONAL_HEALTH_TERMS = ("clinic", "hospital", "medical centre",
-                             "medical center")
+                             "medical center", "clinique", "hôpital",
+                             "centre médical")
 _WORK_KINDS = frozenset({"employment", "education", "client", "course",
                          "project"})
 
@@ -516,6 +553,17 @@ async def budget_denial_reason(
     return None
 
 
+def _snapshot_copy(snapshot: dict | None) -> dict:
+    """Deep-copy a calibration snapshot; non-JSON values are dropped
+    by the round-trip rather than crashing the ask path."""
+    if not snapshot:
+        return {}
+    try:
+        return json.loads(json.dumps(snapshot, default=str))
+    except (TypeError, ValueError):
+        return {}
+
+
 async def check_and_record_ask(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -528,6 +576,7 @@ async def check_and_record_ask(
     batch_id: uuid.UUID | None = None,
     surface_privacy_tier: int = 1,
     now: datetime | None = None,
+    snapshot: dict | None = None,
 ) -> tuple[AskLedgerEntry | None, str | None]:
     """Budget-check then insert the ledger row BEFORE surfacing (§1.2).
 
@@ -557,6 +606,7 @@ async def check_and_record_ask(
         batch_id=batch_id, budget_phase=phase,
         value_score=float(value_score), surfaced_at=moment,
         surface_privacy_tier=surface_privacy_tier,
+        snapshot=_snapshot_copy(snapshot),
     )
     session.add(entry)
     await session.flush()
@@ -574,6 +624,7 @@ async def record_existing_ask(
     surfaced_at: datetime,
     value_score: float = 0.0,
     batch_id: uuid.UUID | None = None,
+    snapshot: dict | None = None,
 ) -> AskLedgerEntry:
     """Backfill a ledger row for an ask surfaced before the ledger existed.
 
@@ -594,6 +645,7 @@ async def record_existing_ask(
         subject_type=subject_type, subject_id=subject_id, surface=surface,
         batch_id=batch_id, budget_phase=phase,
         value_score=float(value_score), surfaced_at=surfaced_at,
+        snapshot=_snapshot_copy(snapshot),
     )
     session.add(entry)
     await session.flush()
@@ -611,6 +663,7 @@ async def record_ask_verdict(
     ask_class: str = "structure",
     create_if_missing: bool = False,
     now: datetime | None = None,
+    snapshot: dict | None = None,
 ) -> AskLedgerEntry | None:
     """Close the outstanding ledger row for a subject with its verdict."""
     moment = now or _now()
@@ -638,6 +691,7 @@ async def record_ask_verdict(
             owner_user_id=owner_user_id, ask_class=ask_class,
             subject_type=subject_type, subject_id=subject_id,
             surface=surface, budget_phase=phase, surfaced_at=moment,
+            snapshot=_snapshot_copy(snapshot),
         )
         session.add(entry)
         await session.flush()
@@ -874,4 +928,5 @@ def serialize_ask_entry(entry: AskLedgerEntry) -> dict:
         "verdict_at": entry.verdict_at.isoformat() if entry.verdict_at else None,
         "deliberation_ms": entry.deliberation_ms,
         "surface_privacy_tier": entry.surface_privacy_tier,
+        "snapshot": entry.snapshot or {},
     }

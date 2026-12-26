@@ -369,6 +369,15 @@ async def next_proposal(
         surface="voice_wake" if moment == "wake" else "voice_session",
         value_score=float(chosen.confidence or 0.0),
         surface_privacy_tier=0,
+        snapshot={
+            "snapshot_version": 1,
+            "review_item_kind": chosen.kind,
+            "confidence": chosen.confidence,
+            "consequential": chosen.consequential,
+            "priority": chosen.priority,
+            "source_type": chosen.source_type,
+            "source_id": str(chosen.source_id),
+        },
     )
     if entry is None:
         return None, reason or "ask_budget"
