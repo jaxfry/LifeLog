@@ -18,7 +18,7 @@ from app.models.claims import (
 )
 from app.models.client_grants import ClientAccessGrant
 from app.models.config import Extension, Prompt, SystemConfig
-from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewDecision, ReviewItem
+from app.models.context import ContextLink, LifeArea, LineageEpoch, MemoryPolicy, ReviewDecision, ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.models.files import (
     Commitment,
@@ -114,6 +114,7 @@ __all__ = [
     "InferenceRule",
     "InferredStructure",
     "LifeArea",
+    "LineageEpoch",
     "Measurement",
     "MembershipAssignment",
     "MemoryClaim",

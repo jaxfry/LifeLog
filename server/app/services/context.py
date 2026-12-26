@@ -432,17 +432,24 @@ async def _lineage_blockers(
         root: {root} for root in roots
     }
     while frontier:
-        frontier_ids = [identifier for _kind, identifier in frontier]
+        # Group by kind so each query hits the (owner, target_type,
+        # target_id) index; ungrouped target_id IN (...) scans every owner
+        # edge per level (megaloop impl-x).
+        by_kind: dict[str, list[uuid.UUID]] = {}
+        for kind, identifier in frontier:
+            by_kind.setdefault(kind, []).append(identifier)
         edges = []
-        for start in range(0, len(frontier_ids), 400):
-            chunk = frontier_ids[start:start + 400]
-            edges.extend((await session.execute(select(
-                MemoryDependency.source_type, MemoryDependency.source_id,
-                MemoryDependency.target_type, MemoryDependency.target_id,
-            ).where(
-                MemoryDependency.owner_user_id == user_id,
-                MemoryDependency.target_id.in_(chunk),
-            ))).all())
+        for kind, identifiers in by_kind.items():
+            for start in range(0, len(identifiers), 400):
+                chunk = identifiers[start:start + 400]
+                edges.extend((await session.execute(select(
+                    MemoryDependency.source_type, MemoryDependency.source_id,
+                    MemoryDependency.target_type, MemoryDependency.target_id,
+                ).where(
+                    MemoryDependency.owner_user_id == user_id,
+                    MemoryDependency.target_type == kind,
+                    MemoryDependency.target_id.in_(chunk),
+                ))).all())
         next_frontier: dict[tuple[str, uuid.UUID], set[tuple[str, uuid.UUID]]] = {}
         for source_type, source_id, target_type, target_id in edges:
             target = (target_type, target_id)
@@ -723,6 +730,311 @@ async def lineage_permits(
             ):
                 return False
     return True
+
+
+# --- Bulk lineage verdicts (megaloop impl-x perf) ---------------------------
+# lineage_permits walks the full upstream closure per target. Known-context
+# edges make every reading derive (transitively) from ~all prior readings,
+# so per-target walks are O(history) each and a drain of N scope jobs is
+# O(N^2). The verdict only depends on whether a *blocking* node is upstream:
+# private/excluded policy, selected_areas policy not allowing the area,
+# missing/other-owner/unprocessable capture, superseded event. Equivalently,
+# a target is blocked iff it is a descendant (incl. itself) of a blocking
+# seed. Seed enumeration is restriction-sized (indexed), and the descendant
+# walk touches only the restricted subgraph -- with no restrictions it is
+# O(1) per job regardless of history. Semantics are identical to
+# lineage_permits per target/area; tests pin equivalence incl. cycles,
+# missing captures, other-owner captures, superseded events, and
+# selected-area intersections. Never cap the walk: a restriction at any
+# depth still blocks.
+
+_LINEAGE_SEED_CACHE: dict[uuid.UUID, tuple[int | None, frozenset, dict]] = {}
+_LINEAGE_CACHE_DISABLED = False
+
+
+async def _lineage_epoch(session: AsyncSession, owner: uuid.UUID) -> int | None:
+    """Restriction epoch for seed caching (Postgres + migration 056 only).
+
+    Triggers bump the epoch on any mutation that can change the seed set.
+    No row means no such mutation since the migration, so seeds are stable.
+    Returns None for "no row"; raises if the table is absent (caller then
+    disables caching for the process and computes seeds directly).
+    """
+    from sqlalchemy import text
+
+    return await session.scalar(
+        text("SELECT epoch FROM lineage_epochs WHERE owner_user_id = :owner"),
+        {"owner": str(owner)},
+    )
+
+
+async def _lineage_seeds(
+    session: AsyncSession, owner: uuid.UUID,
+) -> tuple[set[tuple[str, uuid.UUID]], dict[tuple[str, uuid.UUID], set[str]]]:
+    """(blocked seeds, selected_areas seeds -> allowed area id strings)."""
+    from types import SimpleNamespace
+
+    from app.models.captures import Capture
+    from app.models.ingest import Event
+    from app.models.intelligence import MemoryDependency
+
+    blocked: set[tuple[str, uuid.UUID]] = set()
+    selected: dict[tuple[str, uuid.UUID], set[str]] = {}
+    for target_type, target_id, visibility, sensitivity, allowed in (
+        await session.execute(select(
+            MemoryPolicy.target_type, MemoryPolicy.target_id,
+            MemoryPolicy.visibility, MemoryPolicy.sensitivity,
+            MemoryPolicy.allowed_area_ids,
+        ).where(
+            MemoryPolicy.user_id == owner,
+            or_(MemoryPolicy.visibility.in_(["private", "selected_areas"]),
+                MemoryPolicy.sensitivity == "excluded"),
+        ))
+    ).all():
+        if visibility == "private" or sensitivity == "excluded":
+            blocked.add((target_type, target_id))
+        else:
+            selected[(target_type, target_id)] = {str(area) for area in allowed or []}
+
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    if dialect == "postgresql":
+        # Exact capture_processable negation in SQL (JSONB truthiness for
+        # privacy.excluded matches Python: bool/number/string/array/object).
+        from sqlalchemy import text
+
+        bad_captures = (await session.execute(
+            select(Capture.id).where(
+                Capture.user_id == owner,
+                or_(
+                    Capture.status == "cancelled",
+                    text(
+                        "(CASE jsonb_typeof(captures.privacy -> 'excluded') "
+                        "WHEN 'boolean' THEN (captures.privacy ->> 'excluded')::boolean "
+                        "WHEN 'number' THEN (captures.privacy ->> 'excluded')::numeric <> 0 "
+                        "WHEN 'string' THEN captures.privacy ->> 'excluded' <> '' "
+                        "WHEN 'array' THEN jsonb_array_length(captures.privacy -> 'excluded') > 0 "
+                        "WHEN 'object' THEN captures.privacy -> 'excluded' <> '{}'::jsonb "
+                        "ELSE false END)"
+                    ),
+                    text("captures.privacy ->> 'process' = 'false'"),
+                    text("captures.privacy ->> 'visibility' = 'private'"),
+                ),
+            )
+        )).scalars().all()
+        blocked.update(("capture", capture_id) for capture_id in bad_captures)
+    else:
+        # Superset by key presence, exact verdict in Python (test dialect).
+        for capture_id, privacy, status in (
+            await session.execute(select(Capture.id, Capture.privacy, Capture.status).where(
+                Capture.user_id == owner,
+                or_(
+                    Capture.status == "cancelled",
+                    cast(Capture.privacy, String).contains('"excluded"'),
+                    cast(Capture.privacy, String).contains('"process"'),
+                    cast(Capture.privacy, String).contains('"visibility"'),
+                ),
+            ))
+        ).all():
+            if not capture_processable(SimpleNamespace(privacy=privacy, status=status)):
+                blocked.add(("capture", capture_id))
+
+    # Capture ancestors with no owned row (erased / other-owner edge): every
+    # non-root ancestor is a dependency source, so anti-join sources.
+    owned_capture = select(Capture.id).where(
+        Capture.id == MemoryDependency.source_id, Capture.user_id == owner,
+    ).exists()
+    blocked.update(
+        ("capture", source_id)
+        for source_id in (await session.execute(
+            select(MemoryDependency.source_id).distinct().where(
+                MemoryDependency.owner_user_id == owner,
+                MemoryDependency.source_type == "capture",
+                ~owned_capture,
+            )
+        )).scalars()
+    )
+    # Superseded event ancestors (any event owner, matching lineage_permits).
+    blocked.update(
+        ("event", source_id)
+        for source_id in (await session.execute(
+            select(MemoryDependency.source_id).distinct()
+            .join(Event, Event.id == MemoryDependency.source_id)
+            .where(
+                MemoryDependency.owner_user_id == owner,
+                MemoryDependency.source_type == "event",
+                Event.is_superseded == True,
+            )
+        )).scalars()
+    )
+    return blocked, selected
+
+
+async def _lineage_seeds_cached(
+    session: AsyncSession, owner: uuid.UUID,
+) -> tuple[set[tuple[str, uuid.UUID]], dict[tuple[str, uuid.UUID], set[str]]]:
+    global _LINEAGE_CACHE_DISABLED
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    if _LINEAGE_CACHE_DISABLED or dialect != "postgresql":
+        return await _lineage_seeds(session, owner)
+    try:
+        async with session.begin_nested():
+            epoch = await _lineage_epoch(session, owner)
+    except Exception:
+        _LINEAGE_CACHE_DISABLED = True  # migration 056 not applied; stay exact
+        return await _lineage_seeds(session, owner)
+    hit = _LINEAGE_SEED_CACHE.get(owner)
+    if hit is not None and hit[0] == epoch:
+        return set(hit[1]), {node: set(allowed) for node, allowed in hit[2].items()}
+    blocked, selected = await _lineage_seeds(session, owner)
+    try:
+        async with session.begin_nested():
+            epoch_after = await _lineage_epoch(session, owner)
+    except Exception:
+        epoch_after = object()  # never cache on doubt
+    if epoch_after == epoch:
+        if len(_LINEAGE_SEED_CACHE) > 64:
+            _LINEAGE_SEED_CACHE.clear()
+        _LINEAGE_SEED_CACHE[owner] = (
+            epoch, frozenset(blocked),
+            {node: frozenset(allowed) for node, allowed in selected.items()},
+        )
+    return blocked, selected
+
+
+async def lineage_permits_many(
+    session: AsyncSession,
+    owner: uuid.UUID,
+    targets: list[tuple[str, uuid.UUID]],
+    *,
+    areas: list[uuid.UUID | None],
+    processing: bool = False,
+    include_selected_areas: bool = False,
+) -> dict[tuple[str, uuid.UUID], bool]:
+    """Bulk ``lineage_permits``: target permits if any listed area permits.
+
+    Same verdicts as calling ``lineage_permits`` per target/area, at
+    restriction-subgraph cost instead of per-target upstream-closure cost.
+    """
+    from app.models.captures import Capture
+    from app.models.ingest import Event
+    from app.models.intelligence import MemoryDependency
+
+    roots = list(dict.fromkeys(targets))
+    if not roots:
+        return {}
+    if not areas:
+        return {root: False for root in roots}  # any() over no areas
+    selected_relevant = not processing and not (
+        include_selected_areas and None in areas
+    )
+
+    blocked_seeds, selected_seeds = await _lineage_seeds_cached(session, owner)
+    # Roots are not dependency sources of themselves: check capture/event
+    # roots explicitly (missing/other-owner/unprocessable/superseded).
+    capture_roots = [identifier for kind, identifier in roots if kind == "capture"]
+    if capture_roots:
+        found = {
+            capture_id: (user_id, privacy, status)
+            for capture_id, user_id, privacy, status in (await session.execute(
+                select(Capture.id, Capture.user_id, Capture.privacy, Capture.status)
+                .where(Capture.id.in_(capture_roots))
+            )).all()
+        }
+        from types import SimpleNamespace
+
+        for capture_id in capture_roots:
+            row = found.get(capture_id)
+            if row is None or row[0] != owner or not capture_processable(
+                SimpleNamespace(privacy=row[1], status=row[2])
+            ):
+                blocked_seeds.add(("capture", capture_id))
+    event_roots = [identifier for kind, identifier in roots if kind == "event"]
+    if event_roots:
+        blocked_seeds.update(
+            ("event", event_id)
+            for event_id in (await session.execute(
+                select(Event.id).where(
+                    Event.id.in_(event_roots), Event.is_superseded == True,
+                )
+            )).scalars()
+        )
+
+    # Propagate seed state to descendants, level by level. Frontier queries
+    # group by kind so each hits the (owner, source_type, source_id) index;
+    # an ungrouped source_id IN (...) scans every owner edge per level.
+    # State per node: [blocked, selected-area intersection over candidate
+    # areas]. Merging only strengthens (blocked flips once, intersection
+    # shrinks at most len(areas) times), so cycles terminate. Stop early
+    # once every root is resolved blocked; never cap the walk otherwise.
+    candidate_areas = {str(area) for area in areas if area is not None}
+    state: dict[tuple[str, uuid.UUID], list] = {}
+
+    def merge(node: tuple[str, uuid.UUID], blocked: bool,
+               intersection: frozenset | None) -> bool:
+        current = state.get(node)
+        if current is None:
+            state[node] = [blocked, intersection]
+            return True
+        strengthened = False
+        if blocked and not current[0]:
+            current[0] = True
+            strengthened = True
+        if intersection is not None:
+            merged = intersection if current[1] is None else current[1] & intersection
+            if merged != current[1]:
+                current[1] = merged
+                strengthened = True
+        return strengthened
+
+    frontier: set[tuple[str, uuid.UUID]] = set()
+    for node in blocked_seeds:
+        if merge(node, True, None):
+            frontier.add(node)
+    if selected_relevant:
+        for node, allowed in selected_seeds.items():
+            if node in blocked_seeds:
+                continue
+            if merge(node, False, frozenset(allowed & candidate_areas)):
+                frontier.add(node)
+
+    def root_resolved_false(root: tuple[str, uuid.UUID]) -> bool:
+        entry = state.get(root)
+        return entry is not None and (
+            entry[0] or (selected_relevant and entry[1] is not None and not entry[1])
+        )
+
+    while frontier and not all(root_resolved_false(root) for root in roots):
+        by_kind: dict[str, list[uuid.UUID]] = {}
+        for kind, identifier in frontier:
+            by_kind.setdefault(kind, []).append(identifier)
+        next_frontier: set[tuple[str, uuid.UUID]] = set()
+        for kind, identifiers in by_kind.items():
+            for start in range(0, len(identifiers), 400):
+                chunk = identifiers[start:start + 400]
+                for source_id, target_type, target_id in (await session.execute(
+                    select(
+                        MemoryDependency.source_id,
+                        MemoryDependency.target_type,
+                        MemoryDependency.target_id,
+                    ).where(
+                        MemoryDependency.owner_user_id == owner,
+                        MemoryDependency.source_type == kind,
+                        MemoryDependency.source_id.in_(chunk),
+                    )
+                )).all():
+                    blocked, intersection = state[(kind, source_id)]
+                    if merge((target_type, target_id), blocked, intersection):
+                        next_frontier.add((target_type, target_id))
+        frontier = next_frontier
+
+    verdicts: dict[tuple[str, uuid.UUID], bool] = {}
+    for root in roots:
+        entry = state.get(root)
+        verdicts[root] = entry is None or not (
+            entry[0]
+            or (selected_relevant and entry[1] is not None and not entry[1])
+        )
+    return verdicts
 
 
 async def recognize_areas(

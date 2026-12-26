@@ -575,17 +575,21 @@ async def _known_context(
             return True
         return bool(reading_areas & current_area_ids) if current_area_ids else False
 
+    # One bulk lineage verdict for every candidate reading: per-reading
+    # upstream walks are O(history) each via known-context edges, which made
+    # scope-job drains quadratic in lifetime size (megaloop impl-x).
+    from app.services.context import lineage_permits_many
+
+    candidate_rows = [reading for reading in rows if visible(reading)]
+    permitted = await lineage_permits_many(
+        session, owner_user_id,
+        [("memory_reading", reading.id) for reading in candidate_rows],
+        areas=list(current_area_ids) or [None],
+    )
     items: list[dict[str, Any]] = []
     refs: dict[tuple[str, int], dict[str, Any]] = {}
-    for reading in rows:
-        if not visible(reading):
-            continue
-        from app.services.context import lineage_permits
-
-        if not any([
-            await lineage_permits(session, owner_user_id, "memory_reading", reading.id, area_id)
-            for area_id in (current_area_ids or {None})
-        ]):
+    for reading in candidate_rows:
+        if not permitted.get(("memory_reading", reading.id), False):
             continue
         for index, observation in enumerate(reading.observations):
             if observation.get("status") in {"dismissed", "corrected", "contradicted", "superseded"}:

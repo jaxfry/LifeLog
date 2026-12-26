@@ -90,19 +90,17 @@ async def current_user_context(
     ).limit(limit))).scalars())
     if not enforce_policy:
         return records
-    from app.services.context import lineage_permits
+    from app.services.context import lineage_permits_many
 
-    if effective_areas is None:
-        return [record for record in records if await lineage_permits(
-            session, owner_user_id, "capture", record.source_capture_id, None,
-        )]
-    permitted: list[UserContext] = []
-    for record in records:
-        for aid in effective_areas:
-            if await lineage_permits(session, owner_user_id, "capture", record.source_capture_id, aid):
-                permitted.append(record)
-                break
-    return permitted
+    permitted = await lineage_permits_many(
+        session, owner_user_id,
+        [("capture", record.source_capture_id) for record in records],
+        areas=[None] if effective_areas is None else list(effective_areas),
+    )
+    return [
+        record for record in records
+        if permitted.get(("capture", record.source_capture_id), False)
+    ]
 
 
 VALID_CONTEXT_KINDS = ("background", "goal", "instruction", "preference", "decision")

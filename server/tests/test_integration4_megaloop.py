@@ -27,7 +27,7 @@ from app.services.source_secrets import set_source_secret
 VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 
 
-def test_migration_chain_single_head_055_behind_o_054():
+def test_migration_chain_single_head_behind_o_054():
     revisions = {}
     for path in VERSIONS.glob("*.py"):
         text = path.read_text()
@@ -42,9 +42,11 @@ def test_migration_chain_single_head_055_behind_o_054():
     # O owns 054 (map surface); U's snapshot is 055 revising it.
     assert revisions["054"][0] == "054_ask_ledger_map_surface.py"
     assert revisions["055"] == ("055_ask_ledger_snapshot.py", "054")
+    # Integration-5 (impl-x lineage perf) renumbered 055->056 behind U.
+    assert revisions["056"] == ("056_lineage_perf.py", "055")
     downs = {down for _, down in revisions.values() if down}
     heads = sorted(set(revisions) - downs)
-    assert heads == ["055"], f"expected single head 055, got {heads}"
+    assert heads == ["056"], f"expected single head 056, got {heads}"
 
 
 @pytest.mark.asyncio

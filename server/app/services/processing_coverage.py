@@ -15,7 +15,7 @@ from app.models.captures import Capture, ProcessingJob
 from app.models.evidence import EvidenceDocument
 from app.models.ingest import Event, RawLog
 from app.models.intelligence import DirtyScope
-from app.services.context import lineage_permits, target_visible
+from app.services.context import lineage_permits_many, target_visible, visible_targets
 
 
 async def day_report(session: AsyncSession, owner: uuid.UUID, start: datetime, end: datetime) -> dict[str, Any]:
@@ -43,20 +43,23 @@ async def day_report(session: AsyncSession, owner: uuid.UUID, start: datetime, e
             .scalars()
             .all()
         )
+        # Bulk verdicts: per-row lineage walks are O(history) each.
+        visible = await visible_targets(
+            session, user_id=owner,
+            targets=[(kind, row.id) for row in rows], area_ids=None,
+        )
+        processing_ok = await lineage_permits_many(
+            session, owner, [(kind, row.id) for row in rows],
+            areas=[None], processing=True,
+        )
         for row in rows:
-            if getattr(row, "is_superseded", False) or not await target_visible(
-                session,
-                user_id=owner,
-                target_type=kind,
-                target_id=row.id,
-                area_id=None,
-            ):
+            if getattr(row, "is_superseded", False) or (kind, row.id) not in visible:
                 continue
             if kind == "capture" and row.context_hints.get("source_event_id"):
                 continue  # Note capture is the same evidence as its source event.
             state = (
                 "unprocessed"
-                if await lineage_permits(session, owner, kind, row.id, None, processing=True)
+                if processing_ok.get((kind, row.id), False)
                 else "processing_excluded"
             )
             if kind == "capture" and state == "unprocessed":
