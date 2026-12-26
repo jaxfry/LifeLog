@@ -120,6 +120,134 @@ def due_bucket(due_date: date | None, today: date) -> str:
     return "later"
 
 
+# Megaloop c2: the brief named the ancient-overdue pile oldest-first, so
+# weeks-old obligations (often done-but-unrecorded, or naming a facet
+# that ended weeks ago) filled every slot, due-today/tomorrow lines were
+# shortened to 12 chars or dropped, and the adaptive cap ballooned past
+# the 300-token gate to fit the pile. Admission is now obligations-first
+# by actionability: today, tomorrow, and *recent* overdue are named;
+# ancient overdue (>7d) decays to a counted overflow line in the wake
+# brief (lemons guard) and at most a couple of names in the full brief.
+ANCIENT_OVERDUE_DAYS = 7
+BRIEF_NAMED_CAP = 12
+
+
+def obligation_group(entry: dict[str, Any], today: date) -> str:
+    """Admission group for one open-commitment entry (bucket + age)."""
+    bucket = entry.get("bucket") or _entry_bucket(entry, today)
+    raw = entry.get("due_date") or entry.get("due") or entry.get("due_at")
+    due: date | None = None
+    if raw:
+        try:
+            due = date.fromisoformat(str(raw)[:10])
+        except ValueError:
+            due = None
+    if bucket == "overdue":
+        # Shaped commitments (interval/threshold/invoice) surface on
+        # their own state; an old spine due date does not make a
+        # currently-late shape ancient.
+        shape = entry.get("shape_state") or {}
+        if shape.get("state") in {"overdue", "late", "due", "closing"}:
+            return "overdue_recent"
+        if due is not None and (today - due).days > ANCIENT_OVERDUE_DAYS:
+            return "overdue_ancient"
+        return "overdue_recent"
+    if bucket == "later" and due is not None and (due - today).days <= 7:
+        return "later_soon"
+    return bucket
+
+
+_ADMISSION_RANK = {
+    "due_today": 0,
+    "due_tomorrow": 1,
+    "overdue_recent": 2,
+    "later_soon": 3,
+    "overdue_ancient": 4,
+    "later": 5,
+    "dateless": 6,
+}
+# Display order keeps the established reading shape (recent overdue
+# first, then today, then tomorrow); ancient overdue reads after
+# tomorrow, never as the headline pile.
+_DISPLAY_RANK = {
+    "overdue_recent": 0,
+    "due_today": 1,
+    "due_tomorrow": 2,
+    "overdue_ancient": 3,
+    "later_soon": 4,
+    "later": 5,
+    "dateless": 6,
+}
+
+
+def admission_sort_key(entry: dict[str, Any], today: date) -> tuple:
+    """Who gets named first when slots are scarce (today/tomorrow win)."""
+    group = obligation_group(entry, today)
+    due = str(entry.get("due_date") or entry.get("due") or "9999-12-31")
+    # Recent/ancient overdue: most recent first (yesterday is actionable,
+    # last month is archaeology). Everything else: soonest first.
+    due_key = tuple(-int(part) for part in due[:10].split("-")) \
+        if group in {"overdue_recent", "overdue_ancient"} and due[:4].isdigit() \
+        else (0, 0, 0)
+    return (
+        _ADMISSION_RANK[group],
+        due if group not in {"overdue_recent", "overdue_ancient"} else "",
+        due_key,
+        -float(entry.get("salience") or 0.0),
+        str(entry.get("title") or "").casefold(),
+        str(entry.get("id") or ""),
+    )
+
+
+def display_sort_key(entry: dict[str, Any], today: date) -> tuple:
+    group = obligation_group(entry, today)
+    return (
+        _DISPLAY_RANK[group],
+        str(entry.get("due_date") or entry.get("due") or "9999-12-31"),
+        str(entry.get("title") or "").casefold(),
+        str(entry.get("id") or ""),
+    )
+
+
+def admit_obligations(
+    entries: list[dict[str, Any]],
+    today: date,
+    *,
+    ancient_cap: int = 0,
+    cap: int = BRIEF_NAMED_CAP,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Name today/tomorrow/recent-overdue first; count the rest.
+
+    Returns (shown in display order, overflow counts by due bucket).
+    The named cap grows past the usual 8 only for urgent lines
+    (today/tomorrow/recent overdue), never for the ancient pile.
+    """
+    ordered = sorted(entries, key=lambda e: admission_sort_key(e, today))
+    urgent = sum(
+        1 for e in ordered
+        if obligation_group(e, today)
+        in {"due_today", "due_tomorrow", "overdue_recent"}
+    )
+    named_cap = max(8, min(urgent, cap)) if urgent > 8 else cap
+    shown: list[dict[str, Any]] = []
+    overflow: dict[str, int] = {}
+    ancient_named = 0
+    for entry in ordered:
+        group = obligation_group(entry, today)
+        bucket = entry.get("bucket") or _entry_bucket(entry, today)
+        if group == "overdue_ancient" and ancient_named >= ancient_cap:
+            overflow[bucket] = overflow.get(bucket, 0) + 1
+            continue
+        if len(shown) >= named_cap:
+            overflow[bucket] = overflow.get(bucket, 0) + 1
+            continue
+        if group == "overdue_ancient":
+            ancient_named += 1
+        shown.append(entry)
+    shown.sort(key=lambda e: display_sort_key(e, today))
+    return shown, overflow
+
+
 _OVERFLOW_LABELS = (
     ("overdue", "more overdue"),
     ("due_today", "more due today"),
@@ -366,12 +494,18 @@ def trim_brief(
                 entry.pop(key, None)
             if entry.get("due_date"):
                 entry.pop("due_at", None)
-    # Only now touch commitments, farthest/least-salient first (list is
-    # protected-first, then salience), and never a protected
-    # (overdue/today/tomorrow) one — those fall back to compact instead.
+    # Only now touch commitments, farthest first (display order puts
+    # far/dateless and ancient-overdue at the tail), and never a
+    # protected today/tomorrow/recent-overdue one — those fall back to
+    # compact instead. Ancient overdue (>7d) is protected by due date
+    # alone; it yields here, counted, before needs-review/unaccepted
+    # titles do (c2 lemons pile).
     while _size(brief) > limit and brief.get("open_commitments"):
         last = brief["open_commitments"][-1]
-        if last.get("protected"):
+        if last.get("protected") and not (
+            today is not None
+            and obligation_group(last, today) == "overdue_ancient"
+        ):
             break
         record(brief["open_commitments"].pop())
     # Review-flagged obligations outlive far confident ones, but yield to
@@ -436,10 +570,14 @@ def render_compact(
     never yield to a due line. ``abstention_count`` (reader hints) is
     reported separately and never inflates ``pending_inbox_count``.
     With ``adaptive`` (the wake/morning default budget, not an explicit
-    caller cap), a heavy morning raises the cap toward 1600 chars so
-    every due-today line is named; overflow counting is the fallback
-    only beyond that. Exact-time deadlines today sort before date-only
-    ones, so an 23:59 deadline is never the alphabetical tail dropped.
+    caller cap), a heavy morning raises the cap toward 1200 chars
+    (~300 tokens, the brief gate) so due-today/tomorrow lines are named
+    whole; overflow counting is the fallback only beyond that. Ancient
+    overdue (>7d) is counted, never named, in the wake shape: naming it
+    daily is the lemons failure (c2: dead facets asserted at day 29 via
+    stale overdue titles) and it crowds out today's lines. Exact-time
+    deadlines today sort before date-only ones, so an 23:59 deadline is
+    never the alphabetical tail dropped.
     """
     # Exact-deadline-today first among protected lines (stable otherwise):
     # trimming pops from the end, so ordering decides who survives.
@@ -447,6 +585,15 @@ def render_compact(
         return bool(entry.get("protected") and entry.get("due_at")
                     and _entry_bucket(entry, today) == "due_today")
 
+    ancient_overflow = 0
+    if today is not None:
+        kept: list[dict[str, Any]] = []
+        for entry in due:
+            if obligation_group(entry, today) == "overdue_ancient":
+                ancient_overflow += 1
+            else:
+                kept.append(entry)
+        due = kept
     due = sorted(due, key=lambda e: 0 if _exact_today(e) else 1)
     protected_today = sum(
         1 for entry in due
@@ -455,14 +602,12 @@ def render_compact(
     )
     effective_max = max_chars
     # Calendar lines are part of the spoken morning; a heavy day (protected
-    # obligations + today's events) raises the adaptive cap the same way.
+    # obligations + today's events) raises the adaptive cap the same way,
+    # but never past the ~300-token speakable ceiling: past that, counted
+    # overflow beats a 430-token brief with mangled titles (c2 median).
     heavy_today = protected_today + len(calendar_today or [])
     if adaptive and max_chars >= 900 and heavy_today > 5:
-        effective_max = min(1600, max(max_chars, 900 + 110 * (heavy_today - 5)))
-    if adaptive and awaiting_phone_sync_count:
-        # The awaiting-sync line is trust-critical; on the adaptive wake
-        # budget it raises the cap instead of displacing a due-today name.
-        effective_max += 140
+        effective_max = min(1200, max(max_chars, 900 + 100 * (heavy_today - 5)))
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -524,6 +669,8 @@ def render_compact(
         if key in {"overdue", "due_today", "due_tomorrow", "needs_review",
                    "calendar_today"} and value
     }
+    if ancient_overflow:
+        counts["overdue"] = counts.get("overdue", 0) + ancient_overflow
     # needs_review detail may already be capped by the caller; the total is
     # the honesty signal and starts as overflow beyond the detail shown.
     review_total = needs_review_count if needs_review_count is not None else len(needs_review)
@@ -606,37 +753,41 @@ def render_compact(
             1 for entry in brief["open_commitments"] if entry.get("protected"))
         return _size(brief) - markers * len(', "protected": true')
 
+    # Obligations-first trim (c2): ambient detail — needs-review lines,
+    # missed-reminder detail, the awaiting-sync sentence, calendar
+    # detail, far/dateless lines, unaccepted titles beyond the first —
+    # yields before any due-today/tomorrow/recent-overdue name, and
+    # names drop whole (counted) before titles are mangled: a 12-char
+    # title stub is neither speakable nor recognizable.
     while _trim_size() > limit and brief.get("needs_review"):
         brief["needs_review"].pop()
         counts["needs_review"] = counts.get("needs_review", 0) + 1
         sync_overflow()
     if _trim_size() > limit:
         brief.pop("needs_review", None)
-    while _trim_size() > limit and len(brief.get("unaccepted_due") or []) > 1:
-        brief["unaccepted_due"].pop()
-        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
-        sync_overflow()
-    # Calendar detail yields before obligations; dropped events counted.
-    while _trim_size() > limit and brief.get("calendar_today"):
-        brief["calendar_today"].pop()
-        counts["calendar_today"] = counts.get("calendar_today", 0) + 1
-        sync_overflow()
+    # Missed detail yields beyond the first entry; missed_count stays.
+    # Three missed entries with UUID refs ate ~330 chars in c2 — more
+    # than three due lines — while the count carried the signal.
+    while _trim_size() > limit and len(brief.get("missed_reminders", [])) > 1:
+        brief["missed_reminders"].pop()
+    if _trim_size() > limit:
+        # The awaiting-sync sentence yields; its count never does.
+        brief.pop("awaiting_phone_sync_line", None)
+    # Far/dateless obligations yield before today's calendar: an event
+    # today is today's business, a task due next week is not.
     while _trim_size() > limit and brief["open_commitments"]:
         if brief["open_commitments"][-1].get("protected"):
             break
         brief["open_commitments"].pop()
-    # Tomorrow names yield before today titles shorten: a counted
-    # "+2 more due tomorrow" beats mangling every due-today name to fit
-    # tomorrow's lines in (Jan 15 sim shape).
-    while protected_today > 5 and _trim_size() > limit \
-            and brief["open_commitments"] and \
-            _entry_bucket(brief["open_commitments"][-1], today) == "due_tomorrow":
-        brief["open_commitments"].pop()
-        counts["due_tomorrow"] = counts.get("due_tomorrow", 0) + 1
+    # Calendar detail yields before protected obligations; counted.
+    while _trim_size() > limit and brief.get("calendar_today"):
+        brief["calendar_today"].pop()
+        counts["calendar_today"] = counts.get("calendar_today", 0) + 1
         sync_overflow()
-    # Missed detail yields beyond the first entry; missed_count stays.
-    while _trim_size() > limit and len(brief.get("missed_reminders", [])) > 1:
-        brief["missed_reminders"].pop()
+    while _trim_size() > limit and len(brief.get("unaccepted_due") or []) > 1:
+        brief["unaccepted_due"].pop()
+        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
+        sync_overflow()
     # Protected due lines win over redundant counts (~50 chars together;
     # at max_chars=500 counts displaced a commitment in the harness).
     # Each restates a field that stays: needs_review_count repeats
@@ -679,23 +830,54 @@ def render_compact(
         brief.pop("reminder_sync", None)
     if _trim_size() > limit:
         brief.pop("requested_mode", None)
-    # Last resort at tiny budgets: shorten titles rather than drop a
-    # protected obligation or the last missed reminder.
-    titled = lambda: (  # noqa: E731
-        brief["open_commitments"] + brief.get("missed_reminders", [])
-        + brief.get("unaccepted_due", [])
-    )
-    # Shorten only to a still-recognizable floor (~16 chars) at speakable
-    # budgets; below that a counted overflow line ("+3 more due today")
-    # beats seven mangled titles a clock cannot read aloud (B14). An
-    # explicitly tiny budget (<700) keeps the old max-lines behaviour:
-    # there the caller asked for as many protected lines as fit (B9).
-    # Heavy mornings shorten harder (12) before any due-today name drops.
-    title_floor = (12 if protected_today > 5 else 16) if effective_max >= 700 else 8
+    # Last missed detail yields before a due name does (count stays).
+    while _trim_size() > limit and brief.get("missed_reminders"):
+        brief["missed_reminders"].pop()
+
+    def _pop_worst_open(groups: tuple[str, ...]) -> bool:
+        """Drop the last named line of the lowest-priority group present."""
+        for group in groups:
+            for idx in range(len(brief["open_commitments"]) - 1, -1, -1):
+                entry = brief["open_commitments"][idx]
+                entry_group = (
+                    obligation_group(entry, today) if today is not None
+                    else _entry_bucket(entry, today)
+                )
+                if entry_group == group:
+                    brief["open_commitments"].pop(idx)
+                    bucket = _entry_bucket(entry, today)
+                    counts[bucket] = counts.get(bucket, 0) + 1
+                    sync_overflow()
+                    return True
+        return False
+
+    # Tomorrow, then recent-overdue names yield whole (counted) before
+    # any due-today title is shortened — and before tomorrow titles are
+    # shortened either: "+2 more due tomorrow" beats stubs (c2).
+    while _trim_size() > limit and _pop_worst_open(
+            ("due_tomorrow", "overdue_recent")):
+        pass
+    # Shortening is the last resort, and at speakable budgets it never
+    # touches due-today/tomorrow titles. Floor 20 keeps a recognizable
+    # name; an explicitly tiny budget (<700) keeps the old max-lines
+    # behaviour the caller asked for (B9).
+    def _shortenable() -> list[dict[str, Any]]:
+        entries = (
+            brief["open_commitments"] + brief.get("missed_reminders", [])
+            + brief.get("unaccepted_due", [])
+        )
+        if effective_max >= 700 and today is not None:
+            entries = [
+                e for e in entries
+                if _entry_bucket(e, today) not in {"due_today", "due_tomorrow"}
+            ]
+        return entries
+
+    title_floor = 20 if effective_max >= 700 else 8
     while _trim_size() > limit and any(
-        len(e["title"]) > title_floor + 1 for e in titled()
+        len(e["title"]) > title_floor + 1 for e in _shortenable()
     ):
-        longest = max(titled(), key=lambda e: len(e["title"]))
+        longest = max(_shortenable(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
         cut = max(title_floor, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"

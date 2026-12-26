@@ -196,6 +196,15 @@ def _descriptive_line(structure: InferredStructure) -> str:
     return descriptive or structure.label
 
 
+# Brief admission is tighter than state dormancy (STALE_DAYS=45 in the
+# engine): the brief is unprompted surfacing, so a ratified structure
+# whose evidence stopped over a week ago leaves the brief (it stays in
+# the life map and searchable) instead of being asserted present-tense
+# for 45 days — the c2 lemons half-life was 16-18d. A recent dormant
+# confirmation ("still at X?" answered yes) refreshes admission.
+BRIEF_STRUCTURE_EVIDENCE_DAYS = 7
+
+
 async def brief_structure_payload(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -203,14 +212,18 @@ async def brief_structure_payload(
     area_ids: list[uuid.UUID] | None = None,
     limit: int = 8,
     suppression_patterns: list | None = None,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Ratified structures for the context brief, as descriptive lines.
 
     Only ``ratified`` — proposed/candidate/dormant/ended structures are
     never briefed as present-tense fact (dormant silence is not an end,
-    but it is also not a current claim). Scoped grants fail closed: with
-    ``area_ids`` set, only structures ratified into one of those Life
-    Areas appear; whole-life (``None``) sees all ratified structures.
+    but it is also not a current claim). Ended-likely, valid-until-past,
+    and evidence-stale (>7d, when ``now`` is given) ratified structures
+    are excluded too: state transitions lag evidence, brief admission
+    must not. Scoped grants fail closed: with ``area_ids`` set, only
+    structures ratified into one of those Life Areas appear; whole-life
+    (``None``) sees all ratified structures.
     """
     statement = select(InferredStructure).where(
         InferredStructure.owner_user_id == owner_user_id,
@@ -245,8 +258,30 @@ async def brief_structure_payload(
             pattern.get("sensitive_category")
             or sensitive_category_for(structure.kind, structure.label)
             or pattern.get("auto_ratified")
+            or pattern.get("ended_likely")
+            or pattern.get("ended_announced_at")
         ):
             continue
+        if now is not None:
+            if structure.valid_until is not None \
+                    and structure.valid_until <= now:
+                continue
+            confirmed_raw = pattern.get("dormant_confirmed_at")
+            try:
+                confirmed_at = (
+                    datetime.fromisoformat(str(confirmed_raw))
+                    if confirmed_raw else None
+                )
+            except ValueError:
+                confirmed_at = None
+            freshest = max(
+                (stamp for stamp in
+                 (structure.last_evidence_at, confirmed_at) if stamp),
+                default=None,
+            )
+            if freshest is not None and \
+                    (now - freshest).days > BRIEF_STRUCTURE_EVIDENCE_DAYS:
+                continue
         line = _descriptive_line(structure)
         if suppression_patterns:
             from app.services.brief_quality import matches_suppression

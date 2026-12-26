@@ -1004,7 +1004,7 @@ async def reconcile_reading_actions(
     # so the direct-user auto-track gate above skips it. It must land in
     # the Inbox like any source obligation — never silently vanish.
     from app.models.context import MemoryPolicy
-    from app.services.inbox import review_source_obligation_claim
+    from app.services.inbox import closure_candidate, review_source_obligation_claim
 
     policy = (await session.execute(select(MemoryPolicy).where(
         MemoryPolicy.user_id == capture.user_id,
@@ -1024,8 +1024,10 @@ async def reconcile_reading_actions(
         # Inbox (flagged, bulk-blocked); review_source_obligation_claim
         # decides whether they are obligation-bearing at all.
         if (observation.get("kind") not in {
-                    "commitment", "obligation", "open_loop", "event"}
-                or observation.get("polarity") == "negative"
+                    "commitment", "obligation", "open_loop", "event",
+                    "statement"}
+                or (observation.get("polarity") == "negative"
+                    and observation.get("kind") != "statement")
                 or observation.get("commitment_id")
                 or not observation.get("claim_id")
                 or not (source_authored
@@ -1033,6 +1035,10 @@ async def reconcile_reading_actions(
                         or observation.get("attribution")
                         or observation.get("authority_class") != "direct_user")):
             continue
+        if observation.get("kind") == "statement" and not (
+                closure_candidate(observation.get("statement"))
+                or closure_candidate(observation.get("quote"))):
+            continue  # plain statements are memory, not Inbox work
         claim = await session.get(MemoryClaim, uuid.UUID(observation["claim_id"]))
         if claim is None or claim.invalidated_at \
                 or claim.reconciliation_status in {"rejected", "superseded"}:

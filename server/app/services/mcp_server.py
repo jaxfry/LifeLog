@@ -482,6 +482,8 @@ async def compile_context_brief(
     from app.services.brief_quality import (
         CAPTURE_SALIENCE_FLOOR,
         THREAD_SALIENCE_FLOOR,
+        admission_sort_key,
+        admit_obligations,
         capture_salience,
         commitment_salience,
         decided_obligation_claim_ids,
@@ -489,6 +491,7 @@ async def compile_context_brief(
         is_protected_due,
         load_suppression_patterns,
         matches_suppression,
+        obligation_group,
         overflow_line,
         render_compact,
         thread_salience,
@@ -782,22 +785,14 @@ async def compile_context_brief(
             needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
         else:
             open_commitments.append(entry)
-    # Protected (overdue/today/tomorrow) first in calendar order, then the
-    # rest by salience. The shown list grows past the usual 8 to hold
-    # protected lines (up to 16); anything beyond that is overflow, counted
-    # per bucket below and in the overflow line — never a silent drop.
-    _bucket_rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2, "later": 3, "dateless": 4}
-    open_commitments.sort(key=lambda e: (
-        0 if e["protected"] else 1,
-        _bucket_rank[e["bucket"]] if e["protected"] else 0,
-        e["due_date"] or "9999-12-31" if e["protected"] else "",
-        -e["salience"] if not e["protected"] else 0.0,
-        e["title"].casefold(), e["id"],
-    ))
-    needs_review.sort(key=lambda e: (
-        _bucket_rank[e["bucket"]], e["due_date"] or "9999-12-31",
-        e["title"].casefold(), e["id"],
-    ))
+    # Obligations-first admission (megaloop c2): today, tomorrow, and
+    # recent overdue are named before anything else; ancient overdue
+    # (>7d) decays to a counted overflow line in the wake shape and at
+    # most two names in the full brief, instead of filling every slot
+    # oldest-first and asserting ended facets weeks later. Display
+    # order stays recent-overdue, today, tomorrow. Anything not named
+    # is overflow, counted per bucket — never a silent drop.
+    needs_review.sort(key=lambda e: admission_sort_key(e, today))
     counts: dict[str, int] = {
         "open_commitments": len(open_commitments),
         "needs_review": len(needs_review),
@@ -807,14 +802,12 @@ async def compile_context_brief(
         "dateless": sum(1 for e in open_commitments if e["bucket"] == "dateless"),
     }
     needs_review_total = len(needs_review)
-    protected_count = sum(1 for e in open_commitments if e["protected"])
-    shown_cap = max(8, min(protected_count, 16))
-    overflow: dict[str, int] = {}
-    for entry in open_commitments[shown_cap:]:
-        overflow[entry["bucket"]] = overflow.get(entry["bucket"], 0) + 1
-    # Exact urgency totals over every open commitment, before the shown cap.
+    # Exact urgency totals over every open commitment, before admission.
     all_open_commitments = list(open_commitments)
-    open_commitments = open_commitments[:shown_cap]
+    open_commitments, overflow = admit_obligations(
+        open_commitments, today,
+        ancient_cap=0 if mode == "compact" else 2,
+    )
     needs_review = needs_review[:8]
     for entry in open_commitments + needs_review:
         entry.pop("bucket", None)
@@ -1413,8 +1406,17 @@ async def compile_context_brief(
         {ans.get("question_id") for ans in answered_questions if ans.get("question_id")}
     )
     answered_questions_count = distinct_answered + extra_answered_questions
+    # Ancient overdue is counted, not named, in highlights too: naming
+    # the pile daily asserts ended facets (c2 lemons) and pushes
+    # due-today lines past the 8-line spoken cap.
+    recent_overdue = sorted(
+        (e for e in overdue_items
+         if obligation_group(e, today) != "overdue_ancient"),
+        key=lambda e: e.get("due_date") or "", reverse=True,
+    )
+    ancient_overdue_count = len(overdue_items) - len(recent_overdue)
     today_lines: list[str] = []
-    for item in overdue_items:
+    for item in recent_overdue:
         item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
         due_txt = item.get("due_date") or (
             _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
@@ -1451,6 +1453,11 @@ async def compile_context_brief(
         highlights.append(f"+ {len(today_lines) - 8} more scheduled or due today")
     else:
         highlights.extend(today_lines)
+    if ancient_overdue_count and not overflow.get("overdue"):
+        noun = "obligation" if ancient_overdue_count == 1 else "obligations"
+        highlights.append(
+            f"{ancient_overdue_count} older overdue {noun} still open "
+            "(over a week) — counted, not named here")
     line = overflow_line(overflow)
     if line:
         highlights.append(line)
@@ -1521,6 +1528,7 @@ async def compile_context_brief(
             session, owner,
             area_ids=None if whole_life else list(areas or []),
             suppression_patterns=patterns,
+            now=now,
         )
         if mode != "compact" else []
     )

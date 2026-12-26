@@ -396,7 +396,17 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         return preview
     proposal = (claim.data or {}).get("proposed_action") or {}
     if not proposal.get("title"):
-        return preview
+        # Statement-shaped closure card: no proposed action exists, but
+        # the card must still preview as the tracked work it would
+        # cancel, not as source-unavailable.
+        cancellation = (item.payload or {}).get("cancellation") or {}
+        if not cancellation.get("title"):
+            return preview
+        proposal = {
+            "title": cancellation["title"],
+            "due_expression": cancellation.get("due_date"),
+            "deadline_quote": (claim.data or {}).get("quote"),
+        }
     preview["source_available"] = True
     preview["attribution"] = (claim.data or {}).get("attribution")
     preview["modality"] = claim.modality
@@ -928,6 +938,164 @@ async def _surface_pending_conflicts(
         preview["confident"] = False
 
 
+# ---------------------------------------------------------- closure claims
+#
+# Megaloop c2: a cancellation announcement ("This is cancelled and no
+# longer required: Attend cancelled vendor webinar") is read as a
+# *statement* claim with no proposed action/title, so it never reached
+# the cancellation-card path below and the tracked obligation stayed
+# open in every persona/actor. Closure detection is deterministic over
+# the statement/quote text: extract the candidate work title, match it
+# against open commitments with the same graded matcher as duplicates,
+# and surface the same deliberate single-decision card. No match, no
+# card — cancelled work we never tracked needs no decision.
+
+_CLOSURE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    ("Cancelled", re.compile(
+        r"\b(?:cancelled|canceled)[,\s]+(?:and\s+)?no\s+longer\s+"
+        r"(?:required|needed|due)\s*[:\-—]\s*(.+)$", re.I)),
+    ("Cancelled", re.compile(
+        r"^\s*(?:please\s+note\s*[:\-—]?\s*)?"
+        r"(?:cancelled|canceled|called\s+off|withdrawn|"
+        r"no\s+longer\s+(?:required|needed|due))\s*[:\-—]\s*(.+)$", re.I)),
+    ("Done", re.compile(
+        r"^\s*(?:completed\s+today|done|completed|finished)\s*[:\-—]\s*(.+)$",
+        re.I)),
+    ("Ended", re.compile(
+        r"^\s*(?:please\s+note\s*[:\-—]?\s*)?([^.]+?)\s+has\s+ended\b", re.I)),
+    ("Cancelled", re.compile(
+        r"^\s*([^.]+?)\s+(?:has\s+been|is|was)\s+"
+        r"(?:cancelled|canceled|called\s+off|withdrawn)\b", re.I)),
+    ("Done", re.compile(
+        r"^\s*([^.]+?)\s+(?:has\s+been|is|was)\s+"
+        r"(?:completed|finished|done)\b", re.I)),
+    ("Done", re.compile(
+        r"^\s*(.+?)\s*\.\s*no\s+longer\s+outstanding\b", re.I)),
+)
+
+
+def _clean_closure_candidate(raw: str) -> str:
+    candidate = raw.strip().strip("\"'\u201c\u201d\u2018\u2019")
+    candidate = re.sub(r"^please\s+note\s*[:\-—]?\s*", "", candidate, flags=re.I)
+    candidate = re.sub(r"^(?:reminder|subject|update)\s*[:\-—]\s*", "",
+                       candidate, flags=re.I)
+    # Trailing clauses that are not part of the work title.
+    candidate = re.split(
+        r"\.\s+(?:this|it|no\s+longer|please)\b", candidate, flags=re.I)[0]
+    candidate = re.sub(r"\s+is\s+due\b.*$", "", candidate, flags=re.I)
+    candidate = re.sub(r"\s+due\s+\d{4}-\d{2}-\d{2}.*$", "", candidate)
+    return candidate.strip().rstrip(".").strip()
+
+
+def closure_candidate(text: str | None) -> tuple[str, str] | None:
+    """(verb, candidate title) for explicit closure language, else None.
+
+    Deliberately narrow: a closure predicate must govern the candidate
+    ("Cancelled: X", "X has been cancelled", "X has ended"). A title
+    that merely contains the word ("Attend cancelled vendor webinar is
+    due Friday") is a live obligation, not a cancellation.
+    """
+    if not text:
+        return None
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        for verb, pattern in _CLOSURE_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            candidate = _clean_closure_candidate(match.group(1))
+            if len(candidate) >= 3 and not re.search(
+                    r"\bis\s+due\b", candidate, re.I):
+                return verb, candidate
+    return None
+
+
+async def _surface_closure_card(
+    session: AsyncSession, *, owner: uuid.UUID, claim: object,
+    verb: str, match: dict, quote: str,
+    area_id: uuid.UUID | None, capture_id: uuid.UUID | None,
+) -> ReviewItem:
+    """The deliberate single-decision card for closing tracked work."""
+    from app.services.commitments import commitment_local_due_date
+
+    record = match["record"]
+    from_due = commitment_local_due_date(record)
+    summary = (
+        f"{quote}\n{verb}: this matches tracked work \"{record.title}\""
+        f"{f' (due {from_due})' if from_due else ''}. "
+        "Accepting cancels it and its reminder; rejecting keeps tracking it."
+    )
+    item = await upsert_review_item(
+        session, user_id=owner, kind="source_obligation",
+        source_type="memory_claim", source_id=claim.id,
+        title=f"{verb}? Stop tracking: {record.title}",
+        summary=summary, consequential=True, life_area_id=area_id,
+        capture_id=capture_id,
+        confidence=claim.conclusion_confidence,
+        payload={
+            "claim_id": str(claim.id),
+            "cancellation": {
+                "commitment_id": str(record.id),
+                "title": record.title,
+                "due_date": from_due,
+                "match": match["match"],
+                "similarity": match["similarity"],
+            },
+            "surface_flags": ["cancellation"],
+        },
+        choices=[{"id": "accept", "label": "Cancel obligation"},
+                 {"id": "reject", "label": "Keep tracking"}],
+    )
+    from app.services.memory_dependencies import depend
+
+    await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+    return item
+
+
+async def _stamp_structure_ended_announcement(
+    session: AsyncSession, *, owner: uuid.UUID, candidate: str,
+    observed_at: str | None,
+) -> bool:
+    """An explicit "X has ended" announcement excludes X from the brief.
+
+    State itself waits for the user's dormant-ask verdict (silence and
+    announcements do not end a ratified structure), but unprompted
+    present-tense briefing stops immediately — the c2 lemons failure.
+    Only a label-contained match stamps; token overlap alone does not.
+    """
+    from app.models.inference import InferredStructure
+    from app.services.textnorm import canonical_key
+
+    folded_candidate = canonical_key(candidate)
+    if len(folded_candidate) < 4:
+        return False
+    structures = list((await session.execute(select(InferredStructure).where(
+        InferredStructure.owner_user_id == owner,
+        InferredStructure.state.in_(["ratified", "proposed", "dormant"]),
+    ))).scalars())
+    best = None
+    for structure in structures:
+        folded_label = canonical_key(structure.label)
+        if len(folded_label) < 4:
+            continue
+        if (folded_label in folded_candidate
+                or folded_candidate in folded_label) and (
+                best is None
+                or len(folded_label) > len(canonical_key(best.label))):
+            best = structure
+    if best is None:
+        return False
+    pattern = dict(best.pattern or {})
+    if not pattern.get("ended_announced_at"):
+        pattern["ended_announced_at"] = observed_at or _now().isoformat()
+        best.pattern = pattern
+        session.add(best)
+        await session.flush()
+    return True
+
+
 async def review_source_obligation_claim(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     capture_id: uuid.UUID | None = None, area_id: uuid.UUID | None = None,
@@ -951,6 +1119,34 @@ async def review_source_obligation_claim(
         return None
     action = (claim.data or {}).get("proposed_action")
     if not action or not action.get("title"):
+        # Statement-shaped closure ("Cancelled: X", "X has ended") has
+        # no proposed action; detect it from the statement/quote and
+        # surface the same closure card an action-shaped read would.
+        claim_data = claim.data or {}
+        closure = closure_candidate(claim_data.get("statement")) or \
+            closure_candidate(claim_data.get("quote"))
+        if closure is None:
+            return None
+        verb, candidate = closure
+        resolved_capture_id = capture_id
+        if resolved_capture_id is None and claim_data.get("capture_id"):
+            try:
+                resolved_capture_id = uuid.UUID(str(claim_data["capture_id"]))
+            except ValueError:
+                resolved_capture_id = None
+        match = await find_obligation_match(
+            session, owner=owner, title=candidate, area_id=area_id,
+            source_capture_id=resolved_capture_id)
+        if match is not None and match["match"] in {"confident", "uncertain"}:
+            return await _surface_closure_card(
+                session, owner=owner, claim=claim, verb=verb, match=match,
+                quote=str(claim_data.get("quote")
+                          or claim_data.get("statement") or ""),
+                area_id=area_id, capture_id=resolved_capture_id)
+        if verb == "Ended":
+            await _stamp_structure_ended_announcement(
+                session, owner=owner, candidate=candidate,
+                observed_at=claim_data.get("observed_at"))
         return None
     # Fuzzy-grounded and intent-misclassified claims surface flagged
     # (preview blockers keep them out of bulk-accept) instead of vanishing:
@@ -1012,12 +1208,20 @@ async def review_source_obligation_claim(
     # cancellation language always counts; a bare completed/finished read
     # counts when it carries no future due date of its own (that shape is
     # the reader misclassifying a live obligation, surfaced below as one).
+    # A cancellation word that lives only inside the work title itself
+    # ("Attend cancelled vendor webinar is due Friday") is a live
+    # obligation announcement, not a closure: strip exact title
+    # occurrences from the quote before judging closure language, and
+    # let a title count only when it is closure-shaped ("Cancelled: X").
+    _title_text = str(action.get("title") or "")
+    _quote_without_title = re.sub(
+        re.escape(_title_text), "", quote, flags=re.I) if _title_text else quote
     cancellation_language = bool(re.search(
         r"\bcancell?ed\b|\bcancellation\b|\bcalled off\b|\bno longer due\b"
         r"|\bdo not (?:hand|turn) in\b|\bdon'?t (?:hand|turn) in\b"
         r"|\bnot required\b|\bwithdrawn\b|\bannul[ée]\b",
-        f"{action.get('title') or ''} {quote}", re.I,
-    ))
+        _quote_without_title, re.I,
+    )) or closure_candidate(_title_text) is not None
     completion_read = (
         action.get("intent") == "completed"
         or action.get("operation") in {"finished", "cancelled", "canceled"}
@@ -1027,41 +1231,11 @@ async def review_source_obligation_claim(
             session, owner=owner, title=action["title"], area_id=area_id,
             source_capture_id=resolved_capture_id)
         if match is not None and match["match"] in {"confident", "uncertain"}:
-            record = match["record"]
-            from app.services.commitments import commitment_local_due_date
-
-            from_due = commitment_local_due_date(record)
             verb = "Cancelled" if cancellation_language else "Done"
-            summary = (
-                f"{quote}\n{verb}: this matches tracked work \"{record.title}\""
-                f"{f' (due {from_due})' if from_due else ''}. "
-                "Accepting cancels it and its reminder; rejecting keeps tracking it."
-            )
-            item = await upsert_review_item(
-                session, user_id=owner, kind="source_obligation",
-                source_type="memory_claim", source_id=claim.id,
-                title=f"{verb}? Stop tracking: {record.title}",
-                summary=summary, consequential=True, life_area_id=area_id,
-                capture_id=resolved_capture_id,
-                confidence=claim.conclusion_confidence,
-                payload={
-                    "claim_id": str(claim.id),
-                    "cancellation": {
-                        "commitment_id": str(record.id),
-                        "title": record.title,
-                        "due_date": from_due,
-                        "match": match["match"],
-                        "similarity": match["similarity"],
-                    },
-                    "surface_flags": ["cancellation"],
-                },
-                choices=[{"id": "accept", "label": "Cancel obligation"},
-                         {"id": "reject", "label": "Keep tracking"}],
-            )
-            from app.services.memory_dependencies import depend
-
-            await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
-            return item
+            return await _surface_closure_card(
+                session, owner=owner, claim=claim, verb=verb, match=match,
+                quote=quote, area_id=area_id,
+                capture_id=resolved_capture_id)
         if cancellation_language and not action.get("due_expression"):
             # Nothing tracked matches, so there is no reminder to stop;
             # do not invent an obligation card for cancelled work.
