@@ -336,6 +336,9 @@ export const capturesAPI = {
   updatePrivacy: async (id, value) => (await api.patch(`/captures/${id}/privacy`, value)).data,
   delete: async (id) => api.delete(`/captures/${id}`),
   export: async (id) => (await api.get(`/captures/${id}/export`, { responseType: 'blob' })).data,
+  correctAttribution: async (id, value) => (
+    await api.patch(`/captures/${id}/attribution`, value)
+  ).data,
   confirmClassification: async (id, label) => (
     await api.post(`/captures/${id}/classification`, { label })
   ).data,
@@ -579,4 +582,48 @@ export const experienceAPI = {
   search: async (query, areaId = null) => (
     await api.get('/search', { params: { q: query, life_area_id: areaId, include_graph: false, limit: 40 } })
   ).data,
+};
+
+// Any-life surface (cycle 4 impl V): personal day, shapes, open loops,
+// attribution, subject walls, voice-ratify status. Mutations go to the
+// original endpoints; this client only names them in one place.
+export const anylifeAPI = {
+  surface: async () => (await api.get('/anylife/surface')).data,
+  scanShapeProposals: async (captureId = null) => (
+    await api.post('/anylife/shape-proposals/scan',
+      captureId ? { capture_id: captureId } : {})
+  ).data,
+  acceptShapeProposal: async (captureId, proposalKey) => (
+    await api.post('/anylife/shape-proposals/accept',
+      { capture_id: captureId, proposal_key: proposalKey })
+  ).data,
+};
+
+export const personalDayAPI = {
+  get: async () => (await api.get('/planning/personal-day')).data,
+  // Ask LifeLog to infer an anchor. Proposing changes nothing.
+  propose: async () => (await api.post('/planning/personal-day/propose')).data,
+  // Empty body ratifies the stored proposal; a boundary_time corrects it.
+  ratify: async (body = {}) => (await api.put('/planning/personal-day', {
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    ...body,
+  })).data,
+  clear: async () => (await api.delete('/planning/personal-day')).data,
+};
+
+export const openLoopsAPI = {
+  list: async () => (await api.get('/open-loops')).data,
+  ratify: async (id) => (await api.post(`/open-loops/${id}/ratify`)).data,
+  drop: async (id, label = 'not_a_loop') => (
+    await api.post(`/open-loops/${id}/drop`, { label })
+  ).data,
+  done: async (id, label = 'done') => (
+    await api.post(`/open-loops/${id}/done`, { label })
+  ).data,
+  snooze: async (id, until) => (
+    await api.post(`/open-loops/${id}/snooze`, { until })
+  ).data,
+  draft: async (id) => (await api.post(`/open-loops/${id}/draft`)).data,
+  // Approve never sends; it returns the text for the owner to send.
+  approveDraft: async (id) => (await api.post(`/open-loops/${id}/draft/approve`)).data,
 };

@@ -17,6 +17,10 @@ export default function CaptureDetail() {
     client.invalidateQueries({ queryKey: ['capture-status', id] });
     client.invalidateQueries({ queryKey: ['capture-understanding', id] });
   } });
+  const attribution = useMutation({
+    mutationFn: (value) => capturesAPI.correctAttribution(id, value),
+    onSuccess: () => client.invalidateQueries({ queryKey: ['capture-status', id] }),
+  });
   const briefVisibility = useMutation({
     mutationFn: (suppress) => capturesAPI.setBriefVisibility(id, suppress),
     onSuccess: () => client.invalidateQueries({ queryKey: ['capture-status', id] }),
@@ -59,6 +63,35 @@ export default function CaptureDetail() {
       {typeof capture.context_hints?.context === 'string' && <p className="whitespace-pre-wrap break-words text-stone-700">{capture.context_hints.context}</p>}
       {detail.data.artifacts.map(file => <div key={file.id} className="py-3"><div className="flex gap-4 justify-between items-center"><p className="break-all">{file.filename}</p><button className="quiet-button shrink-0" onClick={() => download(file)}>Download original</button></div><MediaPreview file={file} /></div>)}
       {error && <p role="alert" className="text-rose-700">{error}</p>}
+    </section>
+
+    <section className="memory-card" aria-label="Who this is from and about">
+      <h2 className="section-title mb-2">Who is this from, and about?</h2>
+      <p className="text-sm text-stone-600">
+        From {capture.actor_label || capture.actor_kind || 'you'}, about{' '}
+        {capture.subject_label || capture.subject_kind || 'you'}
+        {capture.attribution_confidence != null
+          ? ` · ${Math.round(capture.attribution_confidence * 100)}% sure` : ''}
+        {capture.attribution_source ? ` · ${capture.attribution_source}` : ''}.
+        {capture.actor_kind && capture.actor_kind !== 'owner'
+          ? ' While it is attributed to someone else it stays out of your brief.'
+          : ''}
+      </p>
+      <div className="flex flex-wrap gap-2 mt-3">
+        <button type="button" className="btn-secondary" disabled={attribution.isPending}
+          onClick={() => attribution.mutate({ actor_kind: 'owner', subject_kind: 'self' })}>
+          Mine, about me</button>
+        <button type="button" className="btn-secondary" disabled={attribution.isPending}
+          onClick={() => attribution.mutate({ actor_kind: 'other' })}>
+          Someone else’s</button>
+        <button type="button" className="quiet-button" disabled={attribution.isPending}
+          onClick={() => attribution.mutate({ actor_kind: 'unknown', subject_kind: 'unknown' })}>
+          Not sure — keep it quarantined</button>
+      </div>
+      {attribution.isSuccess && <p role="status" className="text-sm text-stone-600 mt-2">
+        Correction saved; it sticks and outranks inference.</p>}
+      {attribution.isError && <p role="alert" className="text-sm text-rose-700 mt-2">
+        Correction didn’t save.</p>}
     </section>
     <label className="block text-sm text-stone-600">View understanding in <select className="input-field w-auto ml-3" value={area || ''} onChange={event => setParams(event.target.value ? { area: event.target.value } : {})}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
     <CaptureUnderstanding id={id} areaId={area} />

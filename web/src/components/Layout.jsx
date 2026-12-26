@@ -88,6 +88,7 @@ const Layout = ({ children }) => {
   const planningItems = [
     { name: 'Things to do', path: '/work', icon: Calendar },
     { name: 'Inbox', path: '/inbox', icon: Inbox, badge: inboxCount },
+    { name: 'Your day & loops', path: '/any-life', icon: Clock },
     ...(features.data?.school ? [{ name: 'School', path: '/school', icon: GraduationCap }] : []),
   ];
   const moreItems = [
