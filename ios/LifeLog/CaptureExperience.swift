@@ -26,17 +26,35 @@ struct CaptureView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Keep the moment.").font(.largeTitle.bold())
-                        Text("A thought, a conversation, something you saw. Save it now; make sense of it over time.")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Photograph it or say it. That's the whole job — LifeLog reads it, files it, and reminds you.")
+                            .font(.body).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         ConnectionStatus()
                     }
                     if model.audio.isRecording { recordingPanel }
+                    // The hallway flow: two big doors, zero fields. Everything
+                    // else is demoted below; nobody picks a category first.
+                    VStack(spacing: 12) {
+                        Button { camera = true } label: {
+                            Label("Photograph it", systemImage: "camera.fill")
+                                .font(.title3.bold())
+                                .frame(maxWidth: .infinity).padding(.vertical, 14)
+                        }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera) || working)
+                        Button { Task { await model.startRecording() } } label: {
+                            Label(model.audio.isRecording ? "Recording…" : "Say it",
+                                  systemImage: "waveform")
+                                .font(.title3.bold())
+                                .frame(maxWidth: .infinity).padding(.vertical, 14)
+                        }
+                        .buttonStyle(.bordered).controlSize(.large)
+                        .disabled(model.audio.isRecording || working)
+                    }
+                    Text("Other ways to keep something")
+                        .font(.headline).foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
-                        tile("Camera", subtitle: "Take a photo", symbol: "camera") { camera = true }
-                            .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera) || working)
-                        tile(model.audio.isRecording ? "Recording" : "Audio", subtitle: "Record a voice note", symbol: "waveform") {
-                            Task { await model.startRecording() }
-                        }.disabled(model.audio.isRecording || working)
                         tile("Note", subtitle: "Write what's on your mind", symbol: "text.alignleft") { noteEditor = true }
                         tile("File", subtitle: "Bring something with you", symbol: "doc.badge.plus") { files = true }.disabled(working)
                     }
@@ -164,7 +182,7 @@ struct CaptureView: View {
     }
 }
 
-private struct ImportReceipt: View {
+struct ImportReceipt: View {
     let artifact: BufferedArtifact
     @EnvironmentObject private var life: LifeLogExperience
     @EnvironmentObject private var model: AppModel
@@ -180,25 +198,29 @@ private struct ImportReceipt: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Latest import").font(.caption).foregroundStyle(.secondary)
+            Label("Got it — saved.", systemImage: "checkmark.circle.fill")
+                .font(.title3.bold()).foregroundStyle(.teal)
+            Text("You can put your phone away. LifeLog will read this and remind you if something is due.")
+                .font(.body).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             StageLabel(stage: stage)
             if stage == .local || stage == .uploading {
-                Text("Your original is safe on this iPhone. Upload continues when connected.").font(.footnote)
+                Text("Your original is safe on this iPhone. Upload continues when connected.").font(.body)
             }
-            if let error { Text(error).font(.footnote).foregroundStyle(.orange) }
+            if let error { Text(error).font(.body).foregroundStyle(.orange) }
             if stage == .review {
                 if life.signedIn {
                     Button("Review suggestions") { reviewing = true }.buttonStyle(.borderedProminent)
-                } else { Text("Sign in to review suggestions.").font(.footnote) }
+                } else { Text("Sign in to review suggestions.").font(.body) }
             }
-            NavigationLink("Inspect original and processing") {
+            NavigationLink("See the original") {
                 SavedMemoryView(item: MemoryCard(id: artifact.id.uuidString, title: capture?.title ?? artifact.originalFilename,
                     text: capture?.textContent, kind: artifact.kind.rawValue, date: artifact.createdAt,
                     stage: stage, serverID: artifact.serverCaptureID, artifact: artifact))
             }
             Button("Refresh status") {
                 Task { await model.syncEngine.syncNow(); await model.refreshSnapshot(); attempt += 1 }
-            }.font(.footnote)
+            }.font(.body)
         }.memoryPaper()
         .sheet(isPresented: $reviewing, onDismiss: { attempt += 1 }) { InboxView(captureID: artifact.serverCaptureID) }
         .task(id: "\(verifiedID?.uuidString ?? "")-\(attempt)") {

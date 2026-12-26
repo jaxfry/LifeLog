@@ -339,9 +339,12 @@ async def create_pairing_session(
     session.add(row)
     await session.flush()
     exp = int(row.expires_at.replace(tzinfo=UTC).timestamp())
+    # The session id must ride in the payload: claim/redeem address the
+    # session by id, so a phone scanning only origin+code could never
+    # consume the invite (lane P pairing consumption).
     qr_payload = (
         f"lifelog://pair?v=1&origin={quote(origin, safe='')}"
-        f"&code={quote(code, safe='')}&exp={exp}"
+        f"&session={row.id}&code={quote(code, safe='')}&exp={exp}"
     )
     return {
         "session_id": str(row.id),

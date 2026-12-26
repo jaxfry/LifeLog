@@ -96,6 +96,11 @@ async def test_pairing_happy_path_single_use(session, mock_user):
     owner_id = mock_user.id
     created, code = await _created(session, owner_id)
     assert created["qr_payload"].startswith("lifelog://pair?v=1&")
+    # A scanning phone needs the session id in the payload itself:
+    # claim/redeem are addressed by session id (lane P).
+    payload = parse_qs(urlparse(created["qr_payload"]).query)
+    assert payload["session"][0] == created["session_id"]
+    assert payload["origin"][0] == "https://lifelog.example.com"
     assert "brief" in created["scope_copy"]  # proposed scope, plain words
     session_id = uuid.UUID(created["session_id"])
 

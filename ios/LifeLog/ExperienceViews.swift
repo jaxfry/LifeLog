@@ -74,6 +74,9 @@ struct RootView: View {
         }
         .id(life.scopeIdentity)
         .tint(LifeLogStyle.accent)
+        // Large type is a front-door requirement (R18), not a setting:
+        // never cap Dynamic Type below the user's OS choice, including
+        // accessibility sizes. Cards stack instead of truncating.
         .onOpenURL { model.openDeepLink($0) }
         .onReceive(NotificationCenter.default.publisher(for: .lifeLogDeepLink)) {
             if let url = $0.object as? URL { model.openDeepLink(url) }
@@ -85,7 +88,15 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: $model.showingSettings) { SettingsView() }
-        .sheet(isPresented: $model.showingSchool) { SchoolMobileView().preferredColorScheme(.dark).presentationDragIndicator(.visible) }
+        .sheet(item: $model.pendingPairing) { invite in
+            PairingView(invite: invite).presentationDragIndicator(.visible)
+        }
+        .alert("Pairing", isPresented: Binding(
+            get: { model.pairingError != nil && model.pendingPairing == nil },
+            set: { if !$0 { model.pairingError = nil } })) {
+                Button("OK") { model.pairingError = nil }
+            } message: { Text(model.pairingError ?? "") }
+        .sheet(isPresented: $model.showingSchool) { SchoolMobileView().presentationDragIndicator(.visible) }
         .sheet(isPresented: $model.showingQueue) { QueueView() }
         .sheet(isPresented: $model.showingPrivacy) { PrivacyView() }
         .sheet(item: $model.exportedCapture) { export in
@@ -125,7 +136,7 @@ struct ConnectionStatus: View {
             HStack(spacing: 7) {
                 Image(systemName: model.syncEngine.lastError != nil ? "exclamationmark.icloud" : "checkmark.shield")
                 Text(label).font(.caption.weight(.medium))
-                Image(systemName: "chevron.right").font(.caption2)
+                Image(systemName: "chevron.right").font(.caption)
             }.foregroundStyle(model.syncEngine.lastError != nil ? Color.orange : .secondary)
         }.buttonStyle(.plain).accessibilityLabel("Capture storage and upload status: \(label)")
     }
@@ -136,6 +147,227 @@ struct ConnectionStatus: View {
         if !model.syncEngine.isOnline { return "Offline · captures stay on iPhone" }
         if model.snapshot.pendingCount > 0 { return "\(model.snapshot.pendingCount) waiting to upload" }
         return "Uploads up to date"
+    }
+}
+
+/// Right / Wrong / Not now, in the user's words, large enough to tap
+/// standing in a hallway. Stacks vertically at accessibility type sizes
+/// instead of squeezing or truncating.
+struct RatificationButtons: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let disabled: Bool
+    let answer: (ProposalAnswer) -> Void
+
+    var body: some View {
+        let buttons = Group {
+            Button { answer(.right) } label: {
+                Label("Right", systemImage: "checkmark")
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            Button { answer(.wrong) } label: {
+                Label("Wrong", systemImage: "xmark")
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+            }
+            .buttonStyle(.bordered)
+            Button("Not now") { answer(.notNow) }
+                .frame(maxWidth: .infinity).padding(.vertical, 6)
+        }
+        .controlSize(.large)
+        .disabled(disabled)
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: 10) { buttons }
+        } else {
+            HStack(spacing: 10) { buttons }
+        }
+    }
+}
+
+/// One ratification ask. Silence is a valid answer; ignoring the card
+/// changes nothing.
+struct RatificationCard: View {
+    let heading: String
+    let sentence: String
+    let evidence: String?
+    let saving: Bool
+    let failed: Bool
+    let answer: (ProposalAnswer) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(heading, systemImage: "sparkles")
+                .font(.subheadline.bold()).foregroundStyle(.teal)
+            Text(sentence).font(.title3.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            if let evidence, !evidence.isEmpty {
+                Text(evidence).font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if failed {
+                Text("That answer didn't save. Try again.")
+                    .font(.body).foregroundStyle(.orange)
+            }
+            RatificationButtons(disabled: saving, answer: answer)
+        }
+        .memoryPaper()
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// The life-map proposal card (web parity): at most one ask on Today,
+/// loaded quietly — an empty or failed load renders nothing rather
+/// than assigning homework.
+struct LifeMapProposalCard: View {
+    @EnvironmentObject private var life: LifeLogExperience
+    @State private var proposals: [LifeMapProposal] = []
+    @State private var answered: Set<UUID> = []
+    @State private var saving = false
+    @State private var failed = false
+
+    private var proposal: LifeMapProposal? {
+        proposals.first { !answered.contains($0.structureID) }
+    }
+
+    var body: some View {
+        Group {
+            if let proposal {
+                RatificationCard(
+                    heading: "Worth a quick check"
+                        + (proposal.confidenceWords.map { " · \($0)" } ?? ""),
+                    sentence: proposal.sentence,
+                    evidence: proposal.evidenceSummary,
+                    saving: saving,
+                    failed: failed
+                ) { answer in
+                    Task { await decide(proposal, answer: answer) }
+                }
+            }
+        }
+        .task(id: life.connectionID) {
+            guard life.signedIn else { proposals = []; return }
+            proposals = (try? await life.api.lifeMap())?.proposals ?? []
+        }
+    }
+
+    private func decide(_ proposal: LifeMapProposal, answer: ProposalAnswer) async {
+        saving = true
+        defer { saving = false }
+        do {
+            try await life.api.decideStructure(proposal.structureID, answer: answer)
+            answered.insert(proposal.structureID)
+            failed = false
+            await life.refresh()
+        } catch {
+            failed = true
+        }
+    }
+}
+
+/// School proposal on Today (AU): shown instead of the life-map card so
+/// there is never more than one ask competing for the hallway moment.
+struct SchoolProposalCard: View {
+    @EnvironmentObject private var model: AppModel
+    let activation: SchoolActivation
+    @State private var saving = false
+    @State private var failed = false
+
+    var body: some View {
+        RatificationCard(
+            heading: "Worth a quick check",
+            sentence: activation.proposalSentence,
+            evidence: "Saying no is fine. Nothing changes until you say yes.",
+            saving: saving,
+            failed: failed
+        ) { answer in
+            switch answer {
+            case .notNow:
+                model.schoolProposalSnoozed = true
+            case .right, .wrong:
+                saving = true
+                Task {
+                    failed = !(await model.decideSchoolActivation(ratify: answer == .right))
+                    saving = false
+                }
+            }
+        }
+    }
+}
+
+/// Hero capture on Today: photograph it or say it, zero fields, then a
+/// receipt that lets the phone go back in the pocket.
+struct HeroCaptureCard: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var camera = false
+    @State private var working = false
+    @State private var lastImport: UUID?
+    @State private var notice: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Keep something").font(.title3.bold())
+            Text("A board, a letter, a thought. Photograph it or say it — no forms, no folders.")
+                .font(.body).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            #if os(iOS)
+            Button { camera = true } label: {
+                Label("Photograph it", systemImage: "camera.fill")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(working)
+            #endif
+            Button {
+                Task {
+                    await model.startRecording()
+                    model.selectedTab = .capture
+                }
+            } label: {
+                Label("Say it", systemImage: "waveform")
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 10)
+            }
+            .buttonStyle(.bordered).controlSize(.large)
+            .disabled(working || model.audio.isRecording)
+            if working { ProgressView("Saving…") }
+            if let notice {
+                Label(notice, systemImage: "exclamationmark.circle")
+                    .font(.body).foregroundStyle(.orange)
+            }
+            #if os(iOS)
+            if let lastImport,
+               let artifact = model.snapshot.artifacts.first(where: { $0.id == lastImport }) {
+                ImportReceipt(artifact: artifact).id(artifact.id)
+            }
+            #endif
+        }
+        .memoryPaper()
+        #if os(iOS)
+        .sheet(isPresented: $camera) {
+            PhotoCamera { data in Task { await stage(data) } }
+                .ignoresSafeArea()
+        }
+        #endif
+    }
+
+    private func stage(_ data: Data) async {
+        working = true
+        defer { working = false }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("capture-\(UUID()).jpg")
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            notice = "This photo couldn't be saved safely. Please try again."
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        if let saved = await model.preserveImportedFile(url, kind: .photo, mimeType: "image/jpeg") {
+            lastImport = saved
+            notice = nil
+            await model.refreshSnapshot()
+            Task { await model.syncEngine.syncNow() }
+        } else {
+            notice = "Not saved yet. Open Capture and try again before leaving."
+        }
     }
 }
 
@@ -161,6 +393,15 @@ struct TodayView: View {
                         Text("Today").font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
                         ConnectionStatus()
                     }.padding(.top, 8)
+                    HeroCaptureCard()
+                    if life.signedIn {
+                        if let activation = model.schoolActivation,
+                           activation.isProposed, !model.schoolProposalSnoozed {
+                            SchoolProposalCard(activation: activation)
+                        } else {
+                            LifeMapProposalCard()
+                        }
+                    }
                     if model.audio.isRecording { ActiveRecordingCard() }
                     if let reminderWarning = model.reminderWarning {
                         Label(reminderWarning, systemImage: "bell.slash")
@@ -215,7 +456,7 @@ struct TodayView: View {
                                     Text(event.allDay ? "All day" : event.startAt.formatted(date: .omitted, time: .shortened))
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(.teal)
-                                        .frame(width: 68, alignment: .leading)
+                                        .frame(minWidth: 68, alignment: .leading)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(event.title).font(.subheadline.weight(.medium))
                                         if let location = event.location, !location.isEmpty {
@@ -283,8 +524,8 @@ struct TodayView: View {
                         }.memoryPaper()
                     }
                     Button { model.selectedTab = .capture } label: {
-                        Label("Capture something", systemImage: "plus").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
-                    }.buttonStyle(.borderedProminent).controlSize(.large)
+                        Label("More ways to capture", systemImage: "plus").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }.buttonStyle(.bordered).controlSize(.large)
                     if !life.failures.isEmpty {
                         Text("Some server information couldn't refresh. Saved captures remain available on this iPhone.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -298,7 +539,8 @@ struct TodayView: View {
                         Button { model.showingSettings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings")
                     }
                 }
-                .refreshable { await life.refresh(); await model.refreshSnapshot(); await model.syncEngine.syncNow() }
+                .task(id: life.connectionID) { if life.signedIn { await model.refreshSchool() } }
+                .refreshable { await life.refresh(); await model.refreshSchool(); await model.refreshSnapshot(); await model.syncEngine.syncNow() }
                 .sheet(item: $selectedSubject) { subject in
                     AssistantView(anchor: subject).presentationDragIndicator(.visible)
                 }
@@ -388,10 +630,9 @@ struct MemoriesView: View {
                     if !query.isEmpty {
                         if life.signedIn {
                             areaPicker
-                            Text("Search runs when you press Search.").font(.caption).foregroundStyle(.secondary)
                             if let error { ExperienceError(message: error) { Task { await search() } } }
-                            if searching { ProgressView("Searching shared memory…").frame(maxWidth: .infinity) }
-                            else if searched && hits.isEmpty { ExperienceEmptyState(title: "No matches yet", message: "Try a name, a phrase, or a different Life Area.", symbol: "magnifyingglass") }
+                            if searching { ProgressView("Searching as you type…").frame(maxWidth: .infinity) }
+                            else if searched && hits.isEmpty { ExperienceEmptyState(title: "No matches yet", message: "Try a name or a phrase from the original.", symbol: "magnifyingglass") }
                             ForEach(hits) { hit in
                                 NavigationLink { RecallDetailView(hit: hit) } label: {
                                     VStack(alignment: .leading, spacing: 8) {
@@ -426,15 +667,24 @@ struct MemoriesView: View {
                 }.padding(20)
             }.background(LifeLogStyle.canvas).lifeLogPage("Memories")
                 .searchable(text: $query, prompt: "People, projects, moments…")
-                .onSubmit(of: .search) { Task { await search() } }
-                .onChange(of: query) { _, _ in searched = false; hits = []; error = nil }
-                .onChange(of: area) { _, _ in searched = false; hits = [] }
+                // Search as you type (web parity): debounced, stale
+                // searches cancelled by the task identity. No button,
+                // no pressing Search.
+                .task(id: query + "|" + (area?.uuidString ?? "all")) {
+                    guard LiveSearch.shouldSearch(query), life.signedIn else {
+                        searched = false; hits = []; error = nil; searching = false
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(LiveSearch.debounceMilliseconds))
+                    guard !Task.isCancelled else { return }
+                    await search()
+                }
                 .toolbar { Button { model.showingSettings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Settings") }
                 .refreshable { await life.refresh(); await model.refreshSnapshot() }
         }
     }
     private var areaPicker: some View {
-        Picker("Life Area", selection: $area) {
+        Picker("Looking in", selection: $area) {
             Text("Whole life").tag(UUID?.none)
             ForEach(life.areas) { item in Text(item.name).tag(Optional(item.id)) }
         }
@@ -447,10 +697,13 @@ struct MemoriesView: View {
         defer { searching = false }
         do {
             let value = try await life.api.recall(text, area: requestedArea)
-            guard query.trimmingCharacters(in: .whitespacesAndNewlines) == text,
+            guard !Task.isCancelled,
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == text,
                   area == requestedArea, scope == life.scopeIdentity else { return }
             hits = value.hits; searched = true
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
     }
 }
 
@@ -479,7 +732,7 @@ struct DayTimelineView: View {
             if let error { ExperienceError(message: error) { Task { await load(reset: true) } } }
             ForEach(recorded) { item in
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack { Text(item.recordKind == "planned" ? "PLANNED" : "RECORDED").font(.caption2.bold()).foregroundStyle(.teal)
+                    HStack { Text(item.recordKind == "planned" ? "PLANNED" : "RECORDED").font(.caption.bold()).foregroundStyle(.teal)
                         Spacer(); Text(item.occurredAt.formatted(date: .omitted, time: .shortened)).font(.caption).foregroundStyle(.secondary) }
                     Text(item.title).font(.headline)
                     if let text = item.text { Text(text).font(.subheadline).lineLimit(5) }

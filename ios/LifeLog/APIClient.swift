@@ -323,83 +323,9 @@ struct LifeLogAPI: Sendable {
         return try decoder.decode(SchoolToday.self, from: try await perform(request))
     }
 
-    func schoolReadiness() async throws -> SchoolReadiness {
-        let request = try authenticatedRequest(path: "/api/v1/school/readiness", method: "GET")
-        return try decoder.decode(SchoolReadiness.self, from: try await perform(request))
-    }
-
     func schoolTerms() async throws -> [SchoolTerm] {
         let request = try authenticatedRequest(path: "/api/v1/school/terms", method: "GET")
         return try decoder.decode([SchoolTerm].self, from: try await perform(request))
-    }
-
-    func setupSchool(
-        name: String,
-        startsOn: String,
-        endsOn: String,
-        recordingPermissionAcknowledged: Bool
-    ) async throws -> SchoolTerm {
-        struct TermData: Encodable {
-            let recordingPermissionAcknowledged: Bool
-            enum CodingKeys: String, CodingKey {
-                case recordingPermissionAcknowledged = "recording_permission_acknowledged"
-            }
-        }
-        struct Body: Encodable {
-            let name: String
-            let timezone: String
-            let startsOn: String
-            let endsOn: String
-            let data: TermData
-            enum CodingKeys: String, CodingKey {
-                case name, timezone, data
-                case startsOn = "starts_on"
-                case endsOn = "ends_on"
-            }
-        }
-        var request = try authenticatedRequest(path: "/api/v1/school/setup", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(
-            Body(
-                name: name,
-                timezone: TimeZone.current.identifier,
-                startsOn: startsOn,
-                endsOn: endsOn,
-                data: TermData(recordingPermissionAcknowledged: recordingPermissionAcknowledged)
-            )
-        )
-        return try decoder.decode(SchoolTerm.self, from: try await perform(request))
-    }
-
-    func saveSchoolPlanningProfile(capacityMinutes: Int, quietStart: String, quietEnd: String) async throws {
-        struct Body: Encodable {
-            let timezone: String
-            let dailyCapacityMinutes: [String: Int]
-            let preferredBlockMinutes = [5, 15, 25]
-            let bufferDays = 1
-            let quietHours: [String: String]
-            enum CodingKeys: String, CodingKey {
-                case timezone
-                case dailyCapacityMinutes = "daily_capacity_minutes"
-                case preferredBlockMinutes = "preferred_block_minutes"
-                case bufferDays = "buffer_days"
-                case quietHours = "quiet_hours"
-            }
-        }
-        let schoolDays = Dictionary(
-            uniqueKeysWithValues: ["monday", "tuesday", "wednesday", "thursday", "friday"]
-                .map { ($0, capacityMinutes) }
-        )
-        var request = try authenticatedRequest(path: "/api/v1/planning/profile", method: "PUT")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(
-            Body(
-                timezone: TimeZone.current.identifier,
-                dailyCapacityMinutes: schoolDays,
-                quietHours: ["start": quietStart, "end": quietEnd]
-            )
-        )
-        _ = try await perform(request)
     }
 
     func downloadFile(_ id: UUID, filename: String) async throws -> URL {
@@ -412,14 +338,15 @@ struct LifeLogAPI: Sendable {
         return url
     }
 
-    func createSchoolCourse(termID: UUID, name: String, code: String, room: String) async throws -> SchoolCourse {
+    func createSchoolCourse(termID: UUID?, name: String, code: String, room: String) async throws -> SchoolCourse {
         struct Body: Encodable {
-            let termID: UUID
+            let termID: UUID?
             let displayName: String
             let code: String?
             let room: String?
+            let timezone: String
             enum CodingKeys: String, CodingKey {
-                case code, room
+                case code, room, timezone
                 case termID = "term_id"
                 case displayName = "display_name"
             }
@@ -431,32 +358,32 @@ struct LifeLogAPI: Sendable {
                 termID: termID,
                 displayName: name,
                 code: code.isEmpty ? nil : code,
-                room: room.isEmpty ? nil : room
+                room: room.isEmpty ? nil : room,
+                timezone: TimeZone.current.identifier
             )
         )
         return try decoder.decode(SchoolCourse.self, from: try await perform(request))
     }
 
     func createSchoolWork(
-        courseID: UUID,
+        courseID: UUID?,
+        courseName: String? = nil,
         title: String,
-        kind: String,
-        dueAt: Date?,
-        estimateMinutes: Int?
+        kind: String = "assignment",
+        dueAt: Date? = nil
     ) async throws -> SchoolWorkItem {
         struct Body: Encodable {
-            let courseSectionID: UUID
+            let courseSectionID: UUID?
+            let courseName: String?
             let title: String
             let kind: String
             let dueAt: Date?
-            let estimateMinMinutes: Int?
-            let estimateMaxMinutes: Int?
+            let timezone: String
             enum CodingKeys: String, CodingKey {
-                case title, kind
+                case title, kind, timezone
                 case courseSectionID = "course_section_id"
+                case courseName = "course_name"
                 case dueAt = "due_at"
-                case estimateMinMinutes = "estimate_min_minutes"
-                case estimateMaxMinutes = "estimate_max_minutes"
             }
         }
         var request = try authenticatedRequest(path: "/api/v1/school/work", method: "POST")
@@ -464,11 +391,11 @@ struct LifeLogAPI: Sendable {
         request.httpBody = try encoder.encode(
             Body(
                 courseSectionID: courseID,
+                courseName: courseName,
                 title: title,
                 kind: kind,
                 dueAt: dueAt,
-                estimateMinMinutes: estimateMinutes,
-                estimateMaxMinutes: estimateMinutes
+                timezone: TimeZone.current.identifier
             )
         )
         return try decoder.decode(SchoolWorkItem.self, from: try await perform(request))
@@ -528,21 +455,14 @@ struct LifeLogAPI: Sendable {
         return try decoder.decode(SchoolClassDetail.self, from: try await perform(request))
     }
 
-    func addSchoolBreakdownItem(commitmentID: UUID, title: String, minutes: Int = 15) async throws {
-        struct Body: Encodable {
-            let title: String
-            let estimatedMinutes: Int
-            enum CodingKeys: String, CodingKey {
-                case title
-                case estimatedMinutes = "estimated_minutes"
-            }
-        }
+    func addSchoolBreakdownItem(commitmentID: UUID, title: String) async throws {
+        struct Body: Encodable { let title: String }
         var request = try authenticatedRequest(
             path: "/api/v1/commitments/\(commitmentID)/breakdown",
             method: "POST"
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(Body(title: title, estimatedMinutes: minutes))
+        request.httpBody = try encoder.encode(Body(title: title))
         _ = try await perform(request)
     }
 
@@ -1103,5 +1023,92 @@ extension LifeLogAPI {
     }
     func validateDeviceKey() async throws {
         let _: WireValue = try await read("/api/v1/client/identity")
+    }
+}
+
+extension LifeLogAPI {
+    // MARK: Front door (lane P): school activation, life map, pairing.
+
+    /// AU activation state. `nil` means the server predates AU (404) or
+    /// school is composed off — either way the phone shows no gate and
+    /// infers "active" from any legacy school data it already has.
+    func schoolActivation() async throws -> SchoolActivation? {
+        do {
+            let request = try authenticatedRequest(
+                path: "/api/v1/school/activation", method: "GET")
+            return try decoder.decode(
+                SchoolActivation.self, from: try await perform(request))
+        } catch APIError.httpStatus(404, _) {
+            return nil
+        }
+    }
+
+    func decideSchoolActivation(ratify: Bool) async throws -> SchoolActivation {
+        let request = try authenticatedRequest(
+            path: "/api/v1/school/activation/\(ratify ? "ratify" : "reject")",
+            method: "POST")
+        return try decoder.decode(
+            SchoolActivation.self, from: try await perform(request))
+    }
+
+    func lifeMap() async throws -> LifeMap {
+        try await read("/api/v1/lifemap")
+    }
+
+    func decideStructure(_ id: UUID, answer: ProposalAnswer) async throws {
+        struct Body: Encodable {
+            let decision: String
+            let value: [String: String] = [:]
+        }
+        var request = try authenticatedRequest(
+            path: "/api/v1/inference/structures/\(id)/decision", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(decision: answer.rawValue))
+        _ = try await perform(request)
+    }
+
+    /// Pairing claim/redeem are unauthenticated by necessity: this phone
+    /// has no credential yet. Requests go only to the invite's pinned
+    /// origin and carry no existing token or device key.
+    private func pairingAPI(for invite: PairingInvite) -> LifeLogAPI {
+        var configuration = self.configuration
+        configuration.serverURL = invite.origin
+        configuration.bearerToken = ""
+        configuration.refreshToken = ""
+        configuration.deviceAPIKey = ""
+        return LifeLogAPI(configuration: configuration, session: session)
+    }
+
+    func claimPairing(_ invite: PairingInvite, deviceName: String) async throws -> PairingClaim {
+        struct Body: Encodable {
+            let code: String
+            let deviceName: String
+            enum CodingKeys: String, CodingKey {
+                case code
+                case deviceName = "device_name"
+            }
+        }
+        let api = pairingAPI(for: invite)
+        let request = try api.request(
+            path: "/api/v1/pairing/sessions/\(invite.sessionID)/claim",
+            method: "POST",
+            body: Body(code: invite.code, deviceName: deviceName))
+        return try decoder.decode(PairingClaim.self, from: try await api.perform(request))
+    }
+
+    /// Redeem answers 409 until the signed-in surface approves the SAS;
+    /// callers poll gently (the endpoint is rate-limited) until success
+    /// or a terminal error.
+    func redeemPairing(_ invite: PairingInvite, claimToken: String) async throws -> PairingRedeemed {
+        struct Body: Encodable {
+            let claimToken: String
+            enum CodingKeys: String, CodingKey { case claimToken = "claim_token" }
+        }
+        let api = pairingAPI(for: invite)
+        let request = try api.request(
+            path: "/api/v1/pairing/sessions/\(invite.sessionID)/redeem",
+            method: "POST",
+            body: Body(claimToken: claimToken))
+        return try decoder.decode(PairingRedeemed.self, from: try await api.perform(request))
     }
 }

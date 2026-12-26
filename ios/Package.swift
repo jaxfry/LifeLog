@@ -15,7 +15,7 @@ let package = Package(
             "SettingsExperience.swift", "MemoryDetailView.swift", "PendingNotificationActions.swift",
             "Info.plist", "LifeLog.entitlements"
         ], sources: ["Models.swift", "ExperienceModels.swift", "APIClient.swift", "ExperienceStore.swift",
-                    "LocalVault.swift", "KeychainStore.swift", "PrivacyEngine.swift"]),
+                    "LocalVault.swift", "KeychainStore.swift", "PrivacyEngine.swift", "FrontDoor.swift"]),
         .testTarget(name: "LifeLogCoreTests", dependencies: ["LifeLogCore"], path: "CoreTests")
     ], swiftLanguageModes: [.v5]
 )
