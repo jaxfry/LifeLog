@@ -10,8 +10,8 @@ reduction: 5k stranger messages become "active in #general, 3 mentions".
 
 Raw events are not deleted or mutated; they stay queryable evidence. The
 reader/intake layer consumes ``passthrough + digests`` instead of the raw
-stream. Wiring that selection into intake is the integration step after
-this lane; the stage itself is pure, deterministic, and testable here.
+stream (wired in ``app.services.flood_reader`` + the incremental reader's
+bundle selection). The stage itself stays pure and deterministic.
 """
 
 import hashlib
@@ -37,6 +37,16 @@ class FloodConfig:
 class FloodResult:
     passthrough: list[dict[str, Any]] = field(default_factory=list)
     digests: list[dict[str, Any]] = field(default_factory=list)
+    # Full member external_ids per digest, parallel to ``digests``. The
+    # digest payload itself only carries capped sample ids (reader text
+    # must stay small); this is the accounting/erase linkage that proves
+    # every digested raw event is still reachable evidence.
+    digest_members: list[list[str]] = field(default_factory=list)
+    # Indexes into the input list, parallel to passthrough/digests.
+    # External ids repeat across revisions; indexes never do, so callers
+    # mapping back to stored rows must use these, not external_id.
+    passthrough_indexes: list[int] = field(default_factory=list)
+    digest_member_indexes: list[list[int]] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -184,8 +194,11 @@ def preaggregate(
     cfg = config or FloodConfig()
     for event in events:
         validate_connector_event(event)
+    index_of = {id(event): i for i, event in enumerate(events)}
     passthrough: list[dict[str, Any]] = []
     digests: list[dict[str, Any]] = []
+    digest_members: list[list[str]] = []
+    digest_member_indexes: list[list[int]] = []
     digested = 0
     for session in sessionize(events, gap_minutes=cfg.gap_minutes):
         # In a large session, participated-thread text passes only as
@@ -209,15 +222,26 @@ def preaggregate(
         elif rest:
             passthrough.extend(keep)
             digests.append(_digest(rest, cfg))
+            digest_members.append([str(e["data"].get("external_id")) for e in rest])
+            digest_member_indexes.append([index_of[id(e)] for e in rest])
             digested += len(rest)
         else:
             passthrough.extend(keep)
     passthrough.sort(key=lambda e: (_moment(e), e["data"].get("external_id") or ""))
-    digests.sort(key=lambda e: (_moment(e), e["data"].get("external_id") or ""))
+    paired = sorted(
+        zip(digests, digest_members, digest_member_indexes, strict=True),
+        key=lambda trio: (_moment(trio[0]), trio[0]["data"].get("external_id") or ""),
+    )
+    digests = [trio[0] for trio in paired]
+    digest_members = [trio[1] for trio in paired]
+    digest_member_indexes = [trio[2] for trio in paired]
     reader_count = len(passthrough) + len(digests)
     return FloodResult(
         passthrough=passthrough,
         digests=digests,
+        digest_members=digest_members,
+        passthrough_indexes=[index_of[id(e)] for e in passthrough],
+        digest_member_indexes=digest_member_indexes,
         stats={
             "input_events": len(events),
             "passthrough_events": len(passthrough),

@@ -13,6 +13,8 @@ Connectors emit observations only: no obligations, commitments,
 preferences, or facet labels (enforced in provenance validation).
 """
 
+import html
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,7 +45,7 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
             "media.playlist.observed.v1",
             "media.top_snapshot.observed.v1",
         ],
-        "real_poller": False,  # BYO-client OAuth broker is phase 0 item 2, not this lane
+        "real_poller": False,  # OAuth broker exists; real Spotify poller does not yet
     },
     "teams": {
         "extension_id": "com.lifelog.teams",
@@ -92,6 +94,18 @@ CONNECTOR_SPECS: dict[str, dict[str, Any]] = {
             "media.achievement.observed.v1",
         ],
         "real_poller": True,  # user-generated Web API key (§4.6)
+    },
+    "gmail": {
+        "extension_id": "com.lifelog.gmail",
+        "event_types": ["comms.email.observed.v1", "comms.email_thread.observed.v1"],
+        # OAuth broker skeleton exists (lifelog_sdk.oauth); no real Gmail
+        # poller yet, so the fake must never pass for a live mailbox.
+        "real_poller": False,
+    },
+    "calendar": {
+        "extension_id": "com.lifelog.calendar",
+        "event_types": ["time.event.observed.v1"],
+        "real_poller": False,  # EventKit/Google poller not in this lane (§4.11)
     },
 }
 
@@ -496,6 +510,169 @@ def normalize_steam(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict
     return events
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_DROP_RE = re.compile(
+    r"<(script|style|head)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def _html_to_text(raw: str) -> str:
+    """HTML -> inert text at ingestion (§1.4.2): no remote fetch, ever."""
+    without_blocks = _HTML_DROP_RE.sub(" ", raw)
+    text = html.unescape(_HTML_TAG_RE.sub(" ", without_blocks))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _person_keys(people: Any) -> list[dict[str, str]]:
+    pairs: list[tuple[str, Any]] = []
+    for person in people or []:
+        if isinstance(person, dict):
+            pairs.append(("email", str(person.get("email") or "").strip().casefold() or None))
+            pairs.append(("display_name", person.get("display_name") or person.get("name")))
+        elif isinstance(person, str) and person.strip():
+            pairs.append(("email", person.strip().casefold()))
+    return _keys(*pairs)
+
+
+def normalize_gmail(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Gmail records -> comms.email(.thread).observed.v1 (§4.1).
+
+    Authorship is derived from the sender against the user's own addresses
+    (payload ``self_addresses``), never from first-person wording: a
+    forwarded chain quoting the user stays ``other``/``reported``. Bulk/list
+    mail is ``bot`` so the flood stage can digest it. Body is S3;
+    metadata-only records (no body) are S2. Attachments are metadata only --
+    a record carrying attachment content is rejected at the boundary.
+    """
+    source = "com.lifelog.gmail"
+    events = []
+    for rec in _records(payload):
+        kind = rec.get("kind")
+        if kind == "thread":
+            events.append(_event(
+                "comms.email_thread.observed.v1", source=source,
+                external_id=rec["external_id"], occurred_at=rec["occurred_at"],
+                observed_at=rec["observed_at"], authorship="system",
+                observation_kind="direct", sensitivity="S2",
+                identity_keys=_person_keys(rec.get("participants")),
+                deleted=bool(rec.get("deleted")), thread_id=rec.get("thread_id"),
+                subject=rec.get("subject"), message_count=rec.get("message_count"),
+                user_replied=rec.get("user_replied"),
+                container={"kind": "thread", "id": rec.get("thread_id"),
+                           "name": rec.get("subject")},
+            ))
+            continue
+        if kind != "email":
+            raise ValueError(f"unknown gmail record kind: {kind!r}")
+        attachments = rec.get("attachments") or []
+        for attachment in attachments:
+            if isinstance(attachment, dict) and any(
+                    attachment.get(k) for k in ("content", "data", "body", "base64")):
+                raise ValueError(
+                    "gmail attachment content must not enter a record; metadata only")
+        sender = rec.get("from") or {}
+        sender_email = str(sender.get("email") or "").strip().casefold()
+        self_addresses = {
+            str(a).strip().casefold() for a in rec.get("self_addresses") or []}
+        labels = [str(label) for label in rec.get("labels") or []]
+        bulk = bool(rec.get("list_id") or rec.get("bulk")
+                    or "CATEGORY_PROMOTIONS" in labels or "CATEGORY_SOCIAL" in labels)
+        if sender_email and sender_email in self_addresses:
+            authorship, observation = "self", "user_authored"
+        elif bulk:
+            authorship, observation = "bot", "reported"
+        elif sender_email:
+            authorship, observation = "other", "reported"
+        else:
+            authorship, observation = "unknown", "reported"
+        body = rec.get("body_text")
+        if body is None and rec.get("body_html"):
+            body = _html_to_text(str(rec["body_html"]))
+        metadata_only = bool(rec.get("metadata_only")) or body is None
+        if metadata_only:
+            body = None
+        recipients = rec.get("to") or []
+        cc = rec.get("cc") or []
+        # Flood anchor: a direct personal mail to the user (sole recipient,
+        # no cc, not bulk) is a mention; newsletters/cc noise digest (§1.4.4).
+        direct_to_user = (
+            authorship == "other" and not cc and len(recipients) == 1
+            and str((recipients[0] or {}).get("email") or "").strip().casefold()
+            in self_addresses
+        )
+        events.append(_event(
+            "comms.email.observed.v1", source=source, external_id=rec["external_id"],
+            occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
+            authorship=authorship, observation_kind=observation,
+            sensitivity="S2" if metadata_only else "S3",
+            identity_keys=_person_keys([sender, *recipients, *cc]),
+            deleted=bool(rec.get("deleted")), raw_ref=rec.get("raw_ref"),
+            thread_id=rec.get("thread_id"), subject=rec.get("subject"),
+            snippet=rec.get("snippet"), text=body,
+            metadata_only=True if metadata_only else None,
+            labels=labels or None, list_id=rec.get("list_id"),
+            bulk=True if bulk else None,
+            quoted_depth=rec.get("quoted_depth"),
+            history_id=rec.get("history_id"),
+            mentions_user=True if direct_to_user else None,
+            user_participated=authorship == "self" or bool(rec.get("user_replied")),
+            attachments=[{
+                "filename": a.get("filename"), "mime_type": a.get("mime_type"),
+                "size_bytes": a.get("size_bytes"),
+            } for a in attachments if isinstance(a, dict)] or None,
+            # Flood container: bulk mail sessionizes by list (a newsletter
+            # flood digests as one activity), personal mail by thread
+            # (anchors keep their context). thread_id stays a field either way.
+            container=(
+                {"kind": "list", "id": rec.get("list_id") or "bulk", "name": rec.get("list_id")}
+                if bulk else
+                {"kind": "thread", "id": rec.get("thread_id"),
+                 "name": rec.get("subject")}),
+        ))
+    return events
+
+
+def normalize_calendar(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Calendar records -> time.event.observed.v1 (§4.11).
+
+    Organizer is the author: someone else's invite is ``reported`` however
+    imperative its title, and a cancellation is a tombstone revision so
+    derived obligations can die with it. Title/attendees S2; a description
+    body makes the record S3. Free/busy-only records carry no title at all.
+    """
+    source = "com.lifelog.calendar"
+    events = []
+    for rec in _records(payload):
+        if rec.get("kind") != "calendar_event":
+            raise ValueError(f"unknown calendar record kind: {rec.get('kind')!r}")
+        organizer = rec.get("organizer") or {}
+        organizer_is_self = bool(rec.get("organizer_is_self"))
+        status = str(rec.get("status") or "confirmed")
+        free_busy_only = bool(rec.get("free_busy_only"))
+        description = None if free_busy_only else rec.get("description")
+        rsvp = rec.get("rsvp_status")
+        events.append(_event(
+            "time.event.observed.v1", source=source, external_id=rec["external_id"],
+            occurred_at=rec["occurred_at"], observed_at=rec["observed_at"],
+            authorship="self" if organizer_is_self else "other",
+            observation_kind="user_authored" if organizer_is_self else "reported",
+            sensitivity="S3" if description else "S2",
+            identity_keys=_person_keys([organizer, *(rec.get("attendees") or [])]),
+            end_time=rec.get("ended_at"),
+            deleted=bool(rec.get("deleted")) or status == "cancelled",
+            source_timezone=rec.get("source_timezone"),
+            calendar_id=rec.get("calendar_id"), series_key=rec.get("series_key"),
+            title=None if free_busy_only else rec.get("title"),
+            text=description,
+            location=None if free_busy_only else rec.get("location"),
+            status=status, rsvp_status=rsvp, all_day=rec.get("all_day"),
+            free_busy_only=True if free_busy_only else None,
+            user_participated=organizer_is_self or rsvp in ("accepted", "tentative"),
+            container={"kind": "calendar", "id": rec.get("calendar_id"),
+                       "name": rec.get("calendar_name")},
+        ))
+    return events
+
+
 NORMALIZERS = {
     "spotify": normalize_spotify,
     "teams": normalize_teams,
@@ -505,6 +682,8 @@ NORMALIZERS = {
     "health": normalize_health,
     "anilist": normalize_anilist,
     "steam": normalize_steam,
+    "gmail": normalize_gmail,
+    "calendar": normalize_calendar,
 }
 
 

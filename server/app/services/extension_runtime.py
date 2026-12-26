@@ -97,6 +97,31 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
             manifest = ExtensionManifest.model_validate(extension.config)
             if "collector" not in manifest.capabilities:
                 raise ValueError(f"extension {connection.extension_id} lacks collector capability")
+            # OAuth broker: refresh an expired token before polling so a
+            # poller never has to mint its own, and never hand a poller
+            # reserved broker state (the PKCE verifier). invalid_grant
+            # raises ConnectorAuthError -> visible error/reconnect below.
+            # Done before loading checkpoints so the commit cannot expire
+            # objects the poll loop is about to read.
+            from app.services.oauth_broker import (
+                RESERVED_SECRET_KEYS,
+                connected_and_fresh,
+                refresh_oauth,
+            )
+            from lifelog_sdk.oauth import PROVIDER_BY_EXTENSION
+
+            secrets = await get_source_secrets(session, connection.id)
+            if connection.extension_id in PROVIDER_BY_EXTENSION \
+                    and secrets.get("refresh_token") \
+                    and not connected_and_fresh(secrets):
+                await refresh_oauth(session, connection)
+                await session.commit()
+                connection = await session.get(SourceConnection, connection_id)
+                secrets = await get_source_secrets(session, connection_id)
+            secrets = {
+                key: value for key, value in secrets.items()
+                if key not in RESERVED_SECRET_KEYS
+            }
             checkpoints = (
                 await session.execute(
                     select(SourceCheckpoint).where(
@@ -105,7 +130,6 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                 )
             ).scalars().all()
             checkpoints_by_stream = {item.stream: item for item in checkpoints}
-            secrets = await get_source_secrets(session, connection.id)
             current_checkpoint = (
                 checkpoints_by_stream["default"].value
                 if "default" in checkpoints_by_stream
@@ -181,9 +205,12 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
             safe_error = _redact_error(exc, secrets)
             connection = await session.get(SourceConnection, connection_id)
             if connection is not None:
+                from lifelog_sdk.connectors import ConnectorAuthError
+
                 needs_reauthorization = (
-                    isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code in {401, 403}
+                    isinstance(exc, ConnectorAuthError)
+                    or (isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code in {401, 403})
                 )
                 connection.status = "disconnected" if needs_reauthorization else "error"
                 connection.last_sync_error = str(safe_error)

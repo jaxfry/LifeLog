@@ -1,4 +1,8 @@
-"""Fake-only for now: refuses to emit synthetic data unless config.sim_mode=true is explicit."""
+"""Fake-only for now: refuses to emit synthetic data unless config.sim_mode=true is explicit.
+
+The OAuth broker (app.services.oauth_broker) can obtain/store a read-only
+Spotify token via BYO client id, but no real Spotify poller exists yet.
+"""
 
 from typing import Any
 
