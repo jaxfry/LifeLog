@@ -269,7 +269,13 @@ async def test_wake_brief_defaults_compact_full_still_available(
     assert brief["open_commitments"], "due lines must survive the compact default"
     assert "pending_inbox_count" in brief
     wake_tokens = brief["budget"]["approx_tokens"]
-    assert wake_tokens <= 225, brief
+    # Megaloop c4/AP: this fixture (3 due today + 3 tomorrow) is the
+    # shape that overflowed tomorrow at the old 900-char cap and held
+    # due recall at 0.71-0.95. The gate is median <=300 tok; a heavy
+    # morning may spend up to that ceiling to name tomorrow whole.
+    assert wake_tokens <= 300, brief
+    named = [e["title"] for e in brief["open_commitments"]]
+    assert sum("Homework item" in t for t in named) >= 6, brief
 
     morning = await async_client.get(
         "/api/v1/clients/brief?moment=morning", headers=headers)
