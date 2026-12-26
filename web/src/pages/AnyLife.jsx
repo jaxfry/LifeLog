@@ -1,0 +1,438 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
+import {
+  anylifeAPI, capturesAPI, openLoopsAPI, personalDayAPI,
+} from '../services/api';
+
+// Any-life surface (cycle 4 impl V). The machinery — personal day,
+// commitment shapes, attribution, open loops, voice ratification —
+// existed behind APIs with no owner-visible surface. This page shows
+// each proposal with its evidence and lets the owner ratify or correct
+// in one tap. Nothing here applies itself: a proposal changes nothing
+// until the owner says yes, and subject "walls" are labelled as the
+// groundwork they are, not a partition that does not exist yet.
+
+const LOOP_KINDS = {
+  waiting_on_them: 'Waiting on them',
+  owe_reply: 'You owe a reply',
+  owe_deliverable: 'You said you’d send something',
+  owed_to_me: 'They said they’d send something',
+  confirmed_watch: 'Watching',
+  inferred_gap: 'Something may be missing',
+};
+
+function shapeLine(item) {
+  const state = item.shape_state || {};
+  const shape = item.shape || {};
+  if (shape.type === 'interval') {
+    const every = shape.every_minutes >= 1440
+      ? `every ${Math.round(shape.every_minutes / 1440)} day(s)`
+      : shape.every_minutes >= 60
+        ? `every ${Math.round(shape.every_minutes / 60)} hour(s)`
+        : `every ${shape.every_minutes} minutes`;
+    return state.state === 'unknown'
+      ? `${every} · last done unknown, so no schedule is invented`
+      : `${every} · ${state.state.replaceAll('_', ' ')}`
+        + (state.minutes_since_last != null
+          ? ` · ${state.minutes_since_last} min since last done` : '');
+  }
+  if (shape.type === 'threshold') {
+    return `${shape.metric} ${shape.comparator === 'lte' ? '≤' : '≥'} `
+      + `${shape.threshold_value}${shape.unit ? ` ${shape.unit}` : ''} · `
+      + (state.current_value == null
+        ? 'current value not observed yet'
+        : `now ${state.current_value} · ${state.state.replaceAll('_', ' ')}`);
+  }
+  if (shape.type === 'owed_to_me') {
+    const amount = shape.amount != null
+      ? `${shape.currency ? `${shape.currency} ` : '$'}${shape.amount}` : '';
+    return `${shape.counterparty} owes you ${amount} · `
+      + `${state.state.replaceAll('_', ' ')}`
+      + (state.days_late ? ` · ${state.days_late} day(s) late` : '')
+      + ' · sent is not paid';
+  }
+  if (shape.type === 'window') {
+    return `sometime ${String(shape.window_start || '').slice(0, 10)} → `
+      + `${String(shape.window_end || '').slice(0, 10)} · `
+      + state.state.replaceAll('_', ' ');
+  }
+  return state.state || shape.type || '';
+}
+
+function proposalLine(proposal) {
+  return shapeLine({ shape: proposal.shape, shape_state: { state: 'proposed' } });
+}
+
+function PersonalDaySection({ data, invalidate }) {
+  const [correction, setCorrection] = useState('');
+  const [note, setNote] = useState('');
+  const propose = useMutation({
+    mutationFn: personalDayAPI.propose,
+    onSuccess: (result) => {
+      setNote(result.proposal
+        ? 'Here’s what I inferred. Nothing changes until you say yes.'
+        : 'Not enough evidence yet to propose a day boundary.');
+      invalidate();
+    },
+  });
+  const ratify = useMutation({
+    mutationFn: (body) => personalDayAPI.ratify(body),
+    onSuccess: () => { setNote('Your day now starts at that boundary.'); invalidate(); },
+  });
+  const clear = useMutation({
+    mutationFn: personalDayAPI.clear,
+    onSuccess: () => { setNote('Back to calendar days.'); invalidate(); },
+  });
+  const { current, anchor, proposal } = data;
+  return <section className="memory-card space-y-3" aria-label="Your personal day">
+    <h2 className="section-title">Your day</h2>
+    <p className="text-sm text-stone-700">
+      {anchor
+        ? <>Your day starts at <strong>{current.boundary_time}</strong> ({data.timezone}),
+          so “today” is the day that began then — currently labelled {current.label}.</>
+        : <>Days currently follow the calendar (midnight, {data.timezone}).
+          If you sleep or work across midnight, I can infer your real boundary.</>}
+    </p>
+    {proposal && <div className="rounded-xl bg-teal-50 border border-teal-200 p-4 space-y-2">
+      <p className="text-sm text-teal-950">
+        I think your day starts around <strong>{proposal.boundary_time}</strong>
+        {proposal.sleep_start && proposal.sleep_end
+          ? <> and you sleep roughly {proposal.sleep_start}–{proposal.sleep_end}</> : null}
+        {proposal.confidence != null
+          ? <> (confidence {Math.round(proposal.confidence * 100)}%)</> : null}.
+      </p>
+      {proposal.evidence && <p className="text-xs text-teal-900">
+        Evidence: {Array.isArray(proposal.evidence)
+          ? proposal.evidence.join('; ') : String(proposal.evidence)}
+      </p>}
+      <p className="text-xs text-teal-900">
+        This is only a proposal — briefs and reminders keep the current
+        boundary until you ratify it.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-primary" disabled={ratify.isPending}
+          onClick={() => ratify.mutate({})}>Yes, that’s my day</button>
+        <label className="text-sm text-stone-700">
+          Or correct it:{' '}
+          <input type="time" className="input-field w-auto" value={correction}
+            onChange={(event) => setCorrection(event.target.value)}
+            aria-label="Correct day boundary" />
+        </label>
+        <button type="button" className="btn-secondary"
+          disabled={!correction || ratify.isPending}
+          onClick={() => ratify.mutate({ boundary_time: correction })}>
+          Use this boundary
+        </button>
+      </div>
+    </div>}
+    <div className="flex flex-wrap gap-2">
+      <button type="button" className="btn-secondary" disabled={propose.isPending}
+        onClick={() => propose.mutate()}>
+        {propose.isPending ? 'Looking…' : 'Look for my day pattern'}
+      </button>
+      {anchor && <button type="button" className="quiet-button"
+        disabled={clear.isPending} onClick={() => clear.mutate()}>
+        Use calendar days instead
+      </button>}
+    </div>
+    {note && <p role="status" className="text-sm text-stone-600">{note}</p>}
+    {(propose.isError || ratify.isError || clear.isError) && (
+      <p role="alert" className="text-sm text-rose-700">
+        That didn’t save. Nothing was changed; try again.
+      </p>)}
+  </section>;
+}
+
+function ShapesSection({ data, invalidate }) {
+  const [proposals, setProposals] = useState(null);
+  const scan = useMutation({
+    mutationFn: () => anylifeAPI.scanShapeProposals(),
+    onSuccess: (result) => setProposals(result.proposals || []),
+  });
+  const accept = useMutation({
+    mutationFn: (proposal) => anylifeAPI.acceptShapeProposal(
+      proposal.capture_id, proposal.proposal_key),
+    onSuccess: (_result, proposal) => {
+      setProposals((current) => (current || [])
+        .filter((item) => item.proposal_key !== proposal.proposal_key));
+      invalidate();
+    },
+  });
+  return <section className="memory-card space-y-3" aria-label="Commitment shapes">
+    <h2 className="section-title">Commitments that aren’t just due dates</h2>
+    {data.shaped.length === 0
+      ? <p className="text-sm text-stone-600">
+          None yet. Recurring rhythms, thresholds, windows and money owed
+          to you can live here instead of being squeezed into a due date.
+          {data.plain_due_count > 0
+            ? ` (${data.plain_due_count} ordinary due-date item(s) are on Things to do.)`
+            : ''}
+        </p>
+      : <ul className="space-y-2">
+          {data.shaped.map((item) => <li key={item.id}
+            className="rounded-xl border border-stone-200 p-3">
+            <p className="text-sm font-medium text-stone-900">{item.title}</p>
+            <p className="text-sm text-stone-600">{shapeLine(item)}</p>
+            {item.subject?.kind === 'other' && (
+              <p className="text-xs text-stone-500">
+                About {item.subject.label || 'someone else'}, not you.
+              </p>)}
+            {item.shape?.inferred && (
+              <p className="text-xs text-stone-500">
+                Shape inferred from your capture; you ratified it.
+              </p>)}
+          </li>)}
+        </ul>}
+    <button type="button" className="btn-secondary" disabled={scan.isPending}
+      onClick={() => scan.mutate()}>
+      {scan.isPending ? 'Reading captures…' : 'Look in my captures for these'}
+    </button>
+    {scan.isError && <p role="alert" className="text-sm text-rose-700">
+      Couldn’t scan captures. Nothing was created.</p>}
+    {proposals !== null && (proposals.length === 0
+      ? <p role="status" className="text-sm text-stone-600">
+          Nothing explicit found. I only propose a shape when your own
+          words state it (“every 3 hours”, “owes me $450”, …).</p>
+      : <ul className="space-y-2" aria-label="Shape proposals">
+          {proposals.map((proposal) => <li key={proposal.proposal_key}
+            className="rounded-xl bg-amber-50 border border-amber-200 p-3 space-y-1">
+            <p className="text-sm font-medium text-stone-900">{proposal.title}</p>
+            <p className="text-sm text-stone-700">{proposalLine(proposal)}</p>
+            <p className="text-xs text-stone-600">
+              From your capture: “{proposal.evidence}”
+              {' '}· confidence {Math.round(proposal.confidence * 100)}%
+            </p>
+            <button type="button" className="btn-primary" disabled={accept.isPending}
+              onClick={() => accept.mutate(proposal)}>
+              Yes, track it like that
+            </button>
+          </li>)}
+        </ul>)}
+    {accept.isError && <p role="alert" className="text-sm text-rose-700">
+      That proposal no longer matches the capture, so nothing was created.
+      Scan again.</p>}
+  </section>;
+}
+
+function OpenLoopsSection({ loops, invalidate }) {
+  const [draftNote, setDraftNote] = useState('');
+  const act = useMutation({
+    mutationFn: ({ id, action }) => {
+      if (action === 'ratify') return openLoopsAPI.ratify(id);
+      if (action === 'drop') return openLoopsAPI.drop(id);
+      if (action === 'done') return openLoopsAPI.done(id);
+      if (action === 'snooze') {
+        return openLoopsAPI.snooze(
+          id, new Date(Date.now() + 24 * 3600 * 1000).toISOString());
+      }
+      return openLoopsAPI.draft(id);
+    },
+    onSuccess: invalidate,
+  });
+  const approve = useMutation({
+    mutationFn: (id) => openLoopsAPI.approveDraft(id),
+    onSuccess: (result) => {
+      setDraftNote(result.instruction
+        || 'Draft is yours to send — LifeLog never sends it for you.');
+      invalidate();
+    },
+  });
+  return <section className="memory-card space-y-3" aria-label="Open loops">
+    <h2 className="section-title">Open loops</h2>
+    {loops.length === 0
+      ? <p className="text-sm text-stone-600">
+          Nothing is hanging open. When a thread goes quiet past its usual
+          rhythm, or you promise something in writing, it can appear here —
+          as a proposal first, never as a fact.</p>
+      : <ul className="space-y-2">
+          {loops.map((loop) => <li key={loop.id}
+            className="rounded-xl border border-stone-200 p-3 space-y-1">
+            <p className="text-sm font-medium text-stone-900">
+              {LOOP_KINDS[loop.kind] || loop.kind}
+              {loop.counterparty ? ` · ${loop.counterparty}` : ''}
+              {' '}<span className="text-xs font-normal text-stone-500">
+                {loop.state === 'proposed' ? 'proposed — not confirmed' : loop.state}
+              </span>
+            </p>
+            <p className="text-sm text-stone-700">{loop.title}</p>
+            {loop.why_now && <p className="text-xs text-stone-600">
+              Why now: {loop.why_now}</p>}
+            {(loop.evidence || []).slice(0, 2).map((item, index) => (
+              <p key={index} className="text-xs text-stone-500">
+                “{item.quote || item.text || ''}”</p>))}
+            {loop.closure_state === 'proposed' && (
+              <p className="text-xs text-amber-800">
+                Something suggests this closed. Confirm done?</p>)}
+            {loop.draft_text && <div className="rounded-lg bg-stone-50 p-3">
+              <p className="text-sm whitespace-pre-wrap">{loop.draft_text}</p>
+              <button type="button" className="btn-secondary mt-2"
+                disabled={approve.isPending}
+                onClick={() => approve.mutate(loop.id)}>
+                Approve draft (you send it)
+              </button>
+            </div>}
+            <div className="flex flex-wrap gap-2 pt-1">
+              {loop.state === 'proposed' && (
+                <button type="button" className="btn-primary" disabled={act.isPending}
+                  onClick={() => act.mutate({ id: loop.id, action: 'ratify' })}>
+                  Yes, that’s open</button>)}
+              <button type="button" className="btn-secondary" disabled={act.isPending}
+                onClick={() => act.mutate({ id: loop.id, action: 'done' })}>Done</button>
+              <button type="button" className="quiet-button" disabled={act.isPending}
+                onClick={() => act.mutate({ id: loop.id, action: 'snooze' })}>
+                Snooze a day</button>
+              <button type="button" className="quiet-button" disabled={act.isPending}
+                onClick={() => act.mutate({ id: loop.id, action: 'draft' })}>
+                Draft a follow-up</button>
+              <button type="button" className="quiet-button" disabled={act.isPending}
+                onClick={() => act.mutate({ id: loop.id, action: 'drop' })}>
+                Not a loop</button>
+            </div>
+          </li>)}
+        </ul>}
+    {draftNote && <p role="status" className="text-sm text-stone-600">{draftNote}</p>}
+    {(act.isError || approve.isError) && (
+      <p role="alert" className="text-sm text-rose-700">
+        That didn’t save. The loop is unchanged.</p>)}
+  </section>;
+}
+
+function AttributionSection({ queue, invalidate }) {
+  const correct = useMutation({
+    mutationFn: ({ id, value }) => capturesAPI.correctAttribution(id, value),
+    onSuccess: invalidate,
+  });
+  return <section className="memory-card space-y-3" aria-label="Who is this about">
+    <h2 className="section-title">Who is this from, and about?</h2>
+    {queue.length === 0
+      ? <p className="text-sm text-stone-600">
+          Nothing ambiguous. When a capture might be someone else’s — a
+          shared device, a partner logging for the baby — it waits here
+          instead of quietly becoming a fact about you.</p>
+      : <ul className="space-y-2">
+          {queue.map((item) => <li key={item.capture_id}
+            className="rounded-xl border border-stone-200 p-3 space-y-1">
+            <p className="text-sm text-stone-800">
+              {item.snippet || '(no text)'} </p>
+            <p className="text-xs text-stone-500">
+              Currently: from {item.actor_label || item.actor_kind},
+              about {item.subject_label || item.subject_kind}
+              {item.attribution_confidence != null
+                ? ` · ${Math.round(item.attribution_confidence * 100)}% sure` : ''}
+              {' '}· <Link className="underline" to={`/captures/${item.capture_id}`}>
+                open capture</Link>
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary"
+                disabled={correct.isPending}
+                onClick={() => correct.mutate({ id: item.capture_id, value: {
+                  actor_kind: 'owner', subject_kind: 'self' } })}>
+                Mine, about me</button>
+              <button type="button" className="btn-secondary"
+                disabled={correct.isPending}
+                onClick={() => correct.mutate({ id: item.capture_id, value: {
+                  actor_kind: 'other' } })}>
+                Someone else’s</button>
+              <button type="button" className="quiet-button"
+                disabled={correct.isPending}
+                onClick={() => correct.mutate({ id: item.capture_id, value: {
+                  actor_kind: 'unknown', subject_kind: 'unknown' } })}>
+                Not sure — keep it quarantined</button>
+            </div>
+          </li>)}
+        </ul>}
+    {correct.isError && <p role="alert" className="text-sm text-rose-700">
+      Correction didn’t save.</p>}
+  </section>;
+}
+
+function VoiceAndWallsSection({ voice, walls }) {
+  return <>
+    <section className="memory-card space-y-3" aria-label="Voice ratification">
+      <h2 className="section-title">Voice ratification</h2>
+      {voice.any_active_ratify_grant
+        ? <p className="text-sm text-stone-700">
+            A voice client may ask you at most {voice.max_questions_per_day}{' '}
+            question a day, and only about reversible things.
+            {' '}{voice.pending_voice_ratifiable} item(s) could be asked about.
+            {voice.last_answer
+              ? ` Last answer: ${voice.last_answer.action.replace('ratified_', '')}.`
+              : ' No voice answers yet.'}
+          </p>
+        : <p className="text-sm text-stone-700">
+            No voice client currently has permission to ask ratification
+            questions. Grant “ratify” to a clock or voice client under{' '}
+            <Link className="underline" to="/settings?tab=clients">
+              Connected Apps</Link> if you want one question at wake.</p>}
+      <ul className="text-sm text-stone-600 space-y-1">
+        {voice.ratify_grants.map((grant) => <li key={grant.id}>
+          {grant.name} — {grant.active ? 'active' : 'revoked or expired'}
+          {' '}· {grant.scope === 'whole_life' ? 'whole life' : 'scoped areas'}
+        </li>)}
+      </ul>
+      <p className="text-xs text-stone-500">{voice.never_by_voice}</p>
+    </section>
+    <section className="memory-card space-y-3" aria-label="Subjects and walls">
+      <h2 className="section-title">People this is about</h2>
+      {walls.subjects.length === 0
+        ? <p className="text-sm text-stone-600">Only you so far.</p>
+        : <ul className="text-sm text-stone-700 space-y-1">
+            {walls.subjects.map((subject) => (
+              <li key={`${subject.kind}-${subject.label || ''}`}>
+                {subject.label || (subject.kind === 'self' ? 'You' : subject.kind)}
+                {' '}· {subject.captures} capture(s)
+                {subject.commitments ? ` · ${subject.commitments} commitment(s)` : ''}
+                {subject.quarantined_captures
+                  ? ` · ${subject.quarantined_captures} quarantined from your brief`
+                  : ''}
+              </li>))}
+          </ul>}
+      <div className="rounded-xl bg-stone-50 border border-stone-200 p-3 space-y-1">
+        <p className="text-sm font-medium text-stone-800">
+          Honest state: subject walls are groundwork, not built yet.</p>
+        <p className="text-xs text-stone-600">
+          Enforced today: {walls.enforced_today.join('; ')}.</p>
+        <p className="text-xs text-stone-600">
+          Not built: {walls.not_built.join('; ')}. Until those exist,
+          another person here is a label with quarantine — not a separate
+          partition with its own grants or brief.</p>
+      </div>
+    </section>
+  </>;
+}
+
+export default function AnyLife() {
+  const client = useQueryClient();
+  const surface = useQuery({
+    queryKey: ['anylife-surface'], queryFn: anylifeAPI.surface,
+  });
+  const invalidate = () => client.invalidateQueries(
+    { queryKey: ['anylife-surface'] });
+  if (surface.isLoading) {
+    return <p role="status" className="text-stone-500">Loading your day…</p>;
+  }
+  if (surface.isError) {
+    return <p role="alert" className="text-rose-700">
+      Couldn’t load this view.{' '}
+      <button type="button" className="underline"
+        onClick={() => surface.refetch()}>Try again</button></p>;
+  }
+  const data = surface.data;
+  return <div className="max-w-4xl mx-auto space-y-6">
+    <header className="space-y-2">
+      <p className="eyebrow">Any life, not just school-shaped</p>
+      <h1 className="page-title">Your day, your loops</h1>
+      <p className="text-sm text-stone-600">
+        LifeLog infers the shape of your life and proposes; you ratify or
+        correct in one tap. Silence is fine — unconfirmed things stay
+        tentative and change nothing.
+      </p>
+    </header>
+    <PersonalDaySection data={data.personal_day} invalidate={invalidate} />
+    <ShapesSection data={data.commitments} invalidate={invalidate} />
+    <OpenLoopsSection loops={data.open_loops} invalidate={invalidate} />
+    <AttributionSection queue={data.attribution_queue} invalidate={invalidate} />
+    <VoiceAndWallsSection voice={data.voice_ratify} walls={data.subject_walls} />
+  </div>;
+}

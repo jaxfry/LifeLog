@@ -27,6 +27,7 @@ const MemoryDetail = lazy(() => import('./pages/MemoryDetail'));
 const MemorySearch = lazy(() => import('./pages/MemorySearch'));
 const CaptureDetail = lazy(() => import('./pages/CaptureDetail'));
 const LifeMap = lazy(() => import('./pages/LifeMap'));
+const AnyLife = lazy(() => import('./pages/AnyLife'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -115,6 +116,7 @@ function App() {
             <Route path="/work" element={<ProtectedRoute><Layout><Dashboard workOnly /></Layout></ProtectedRoute>} />
             <Route path="/life-areas" element={<ProtectedRoute><Layout><LifeAreas /></Layout></ProtectedRoute>} />
             <Route path="/inbox" element={<ProtectedRoute><Layout><Inbox /></Layout></ProtectedRoute>} />
+            <Route path="/any-life" element={<ProtectedRoute><Layout><AnyLife /></Layout></ProtectedRoute>} />
             <Route path="/school/*" element={<ProtectedRoute><Layout><School /></Layout></ProtectedRoute>} />
             <Route
               path="/files"

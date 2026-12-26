@@ -91,6 +91,9 @@ const Layout = ({ children }) => {
     { name: 'Your life map', path: '/life-map', icon: Heart },
     { name: 'Timeline', path: '/timeline', icon: Clock },
     { name: 'Inbox', path: '/inbox', icon: Inbox },
+    // Integration-4 (T x V): V's any-life surface joins the closed
+    // "More" disclosure; T's four primary doors and no-count Inbox win.
+    { name: 'Your day & loops', path: '/any-life', icon: Clock },
     ...(features.data?.school ? [{ name: 'School', path: '/school', icon: GraduationCap }] : []),
     { name: 'Search your life', path: '/search', icon: Search },
     { name: 'Life Areas', path: '/life-areas', icon: Layers3 },

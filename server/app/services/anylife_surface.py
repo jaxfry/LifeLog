@@ -1,0 +1,377 @@
+"""Owner-facing any-life surface: one honest view over impl C/D/E machinery.
+
+Cycle 4 impl V. Personal-day proposals, commitment shapes, attribution,
+open loops and voice ratification all existed as API/service machinery
+with no web surface, so for the owner they effectively did not exist.
+This aggregator is read-only and owner-scoped; every mutation still goes
+through the original endpoints (personal-day PUT, attribution PATCH,
+open-loop ratify/drop/..., shape-proposal accept below), so there is no
+second decision path.
+
+Subject "walls" are reported as what they are: groundwork. Attribution
+labels + brief/personal-day quarantine exist; subject-scoped grants,
+briefs, consent and cross-partition enforcement do not, and the payload
+says so instead of implying a wall that is not built.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.models.captures import Capture
+from app.models.client_grants import ClientAccessGrant
+from app.models.context import ReviewItem
+from app.models.files import Commitment
+from app.models.open_loops import OpenLoop
+from app.models.planning import PlanningProfile
+from app.services import open_loops as loops_svc
+from app.services.commitment_shapes import normalize_shape_columns, shape_state
+from app.services.personal_day import anchor_config, resolve_personal_day
+from app.services.proposals import MAX_QUESTIONS_PER_DAY, RATIFIABLE_KINDS
+from app.services.shape_extraction import extract_shape_proposals, proposal_key
+
+_SCAN_CAPTURE_LIMIT = 50
+_QUEUE_LIMIT = 20
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.replace(tzinfo=UTC).isoformat() if value else None
+
+
+async def _profile(session: AsyncSession, user_id: uuid.UUID) -> PlanningProfile | None:
+    return (await session.execute(
+        select(PlanningProfile).where(PlanningProfile.owner_user_id == user_id)
+    )).scalars().first()
+
+
+def _personal_day(profile: PlanningProfile | None, now: datetime) -> dict[str, Any]:
+    config = anchor_config(profile.data if profile else None)
+    timezone_name = profile.timezone if profile else "UTC"
+    return {
+        "timezone": timezone_name,
+        "anchor": config,
+        "proposal": (profile.data or {}).get("personal_day_proposal")
+        if profile else None,
+        "current": resolve_personal_day(now, timezone_name, config).as_dict(),
+        # A proposal changes nothing until ratified; say it in the payload
+        # so no client has to guess.
+        "proposal_applied": False,
+    }
+
+
+async def _shaped_commitments(
+    session: AsyncSession, user_id: uuid.UUID, now: datetime,
+) -> dict[str, Any]:
+    rows = list((await session.execute(
+        select(Commitment).where(
+            Commitment.owner_user_id == user_id,
+            col(Commitment.status).in_(("suggested", "planned", "in_progress")),
+        ).order_by(col(Commitment.created_at).desc()).limit(200)
+    )).scalars())
+    shaped, plain = [], 0
+    for row in rows:
+        state = shape_state(row.data, due_at=row.due_at,
+                            not_before=row.not_before, now=now)
+        if state is None:
+            plain += 1
+            continue
+        shaped.append({
+            "id": str(row.id),
+            "title": row.title,
+            "status": row.status,
+            "shape": (row.data or {}).get("shape"),
+            "shape_state": state,
+            "subject": (row.data or {}).get("subject"),
+            "due_at": _iso(row.due_at),
+            "not_before": _iso(row.not_before),
+        })
+    return {"shaped": shaped, "plain_due_count": plain}
+
+
+async def _open_loops(session: AsyncSession, user_id: uuid.UUID) -> list[dict[str, Any]]:
+    rows = list((await session.execute(
+        select(OpenLoop).where(
+            OpenLoop.owner_user_id == user_id,
+            col(OpenLoop.state).in_(loops_svc.OPEN_STATES),
+        ).order_by(col(OpenLoop.opened_at))
+    )).scalars())
+    return [{
+        "id": str(loop.id), "kind": loop.kind, "state": loop.state,
+        "origin": loop.origin, "title": loop.title,
+        "counterparty": loop.counterparty_label or loop.counterparty_key,
+        "why_now": loop.why_now, "evidence": loop.evidence or [],
+        "confidence": loop.confidence, "opened_at": _iso(loop.opened_at),
+        "due_at": _iso(loop.due_at), "closure_state": loop.closure_state,
+        "draft_state": loop.draft_state, "draft_text": loop.draft_text,
+    } for loop in rows]
+
+
+def _needs_attribution_check(capture: Capture) -> bool:
+    if capture.actor_kind != "owner" or capture.subject_kind == "unknown":
+        return True
+    if capture.attribution_source == "inferred":
+        return True
+    return (capture.attribution_confidence is not None
+            and capture.attribution_confidence < 0.6)
+
+
+async def _subjects_and_queue(
+    session: AsyncSession, user_id: uuid.UUID,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    captures = list((await session.execute(
+        select(Capture).where(Capture.user_id == user_id)
+        .order_by(col(Capture.captured_at).desc()).limit(1000)
+    )).scalars())
+    commitments = list((await session.execute(
+        select(Commitment).where(Commitment.owner_user_id == user_id).limit(1000)
+    )).scalars())
+
+    subjects: dict[tuple[str, str | None], dict[str, Any]] = {}
+
+    def bucket(kind: str, label: str | None) -> dict[str, Any]:
+        key = (kind, (label or "").strip() or None)
+        return subjects.setdefault(key, {
+            "kind": kind, "label": key[1], "captures": 0,
+            "commitments": 0, "quarantined_captures": 0,
+            # Honest wall state: a label + quarantine, not a partition.
+            "wall": "label_only",
+        })
+
+    queue: list[dict[str, Any]] = []
+    for capture in captures:
+        entry = bucket(capture.subject_kind or "unknown", capture.subject_label)
+        entry["captures"] += 1
+        if capture.actor_kind != "owner":
+            entry["quarantined_captures"] += 1
+        if _needs_attribution_check(capture) and len(queue) < _QUEUE_LIMIT:
+            queue.append({
+                "capture_id": str(capture.id),
+                "kind": capture.kind,
+                "captured_at": _iso(capture.captured_at),
+                "snippet": " ".join((capture.text_content or
+                                     capture.intent or "").split())[:160],
+                "actor_kind": capture.actor_kind,
+                "actor_label": capture.actor_label,
+                "subject_kind": capture.subject_kind,
+                "subject_label": capture.subject_label,
+                "attribution_source": capture.attribution_source,
+                "attribution_confidence": capture.attribution_confidence,
+            })
+    for commitment in commitments:
+        subject = (commitment.data or {}).get("subject") or {}
+        if subject.get("kind") and subject["kind"] != "self":
+            bucket(str(subject["kind"]), subject.get("label"))["commitments"] += 1
+
+    walls = {
+        "state": "groundwork_only",
+        "enforced_today": [
+            "other/unknown-actor captures are quarantined from the brief "
+            "and from personal-day activity inference",
+            "owner attribution corrections are explicit and stick",
+        ],
+        "not_built": [
+            "subject-scoped grants or briefs",
+            "household/proxy consent model",
+            "cross-partition leak enforcement for claims/entities",
+            "end-of-subject (bereavement/exit) path",
+        ],
+        "subjects": sorted(subjects.values(),
+                           key=lambda s: (-s["captures"], s["kind"],
+                                          s["label"] or "")),
+    }
+    return walls, queue
+
+
+async def _voice_status(
+    session: AsyncSession, user_id: uuid.UUID, now: datetime,
+) -> dict[str, Any]:
+    from app.models.ownership import AgentAuditEvent
+
+    grants = list((await session.execute(
+        select(ClientAccessGrant).where(
+            ClientAccessGrant.owner_user_id == user_id)
+    )).scalars())
+    ratify_grants = []
+    for grant in grants:
+        if "ratify" not in (grant.capabilities or []):
+            continue
+        active = bool(grant.is_active and grant.revoked_at is None
+                      and (grant.expires_at is None or grant.expires_at > now))
+        ratify_grants.append({
+            "id": str(grant.id), "name": grant.name, "active": active,
+            "scope": "whole_life" if grant.scope_all_areas else "scoped_areas",
+            "last_used_at": _iso(grant.last_used_at),
+            "expires_at": _iso(grant.expires_at),
+        })
+
+    pending = list((await session.execute(
+        select(ReviewItem.kind).where(
+            ReviewItem.user_id == user_id,
+            ReviewItem.status == "pending",
+            col(ReviewItem.kind).in_(RATIFIABLE_KINDS),
+        )
+    )).scalars())
+    answers = list((await session.execute(
+        select(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == user_id,
+            col(AgentAuditEvent.action).like("ratified_%"),
+            AgentAuditEvent.created_at >= now - timedelta(days=2),
+        ).order_by(col(AgentAuditEvent.created_at).desc()).limit(20)
+    )).scalars())
+    today = now.date()
+    answered_today = sum(1 for row in answers
+                         if row.created_at.date() == today)
+    return {
+        "ratify_grants": ratify_grants,
+        "any_active_ratify_grant": any(g["active"] for g in ratify_grants),
+        "pending_voice_ratifiable": len(pending),
+        "pending_by_kind": dict(Counter(pending)),
+        "max_questions_per_day": MAX_QUESTIONS_PER_DAY,
+        "answered_today_utc": answered_today,
+        "last_answer": ({
+            "action": answers[0].action,
+            "at": _iso(answers[0].created_at),
+        } if answers else None),
+        "never_by_voice": (
+            "Identity/consequential structure and sensitive-tier items are "
+            "never ratified by voice; they stay on screen."
+        ),
+    }
+
+
+async def anylife_surface(
+    session: AsyncSession, user_id: uuid.UUID,
+) -> dict[str, Any]:
+    now = _now()
+    profile = await _profile(session, user_id)
+    walls, queue = await _subjects_and_queue(session, user_id)
+    return {
+        "personal_day": _personal_day(profile, now),
+        "commitments": await _shaped_commitments(session, user_id, now),
+        "open_loops": await _open_loops(session, user_id),
+        "attribution_queue": queue,
+        "subject_walls": walls,
+        "voice_ratify": await _voice_status(session, user_id, now),
+    }
+
+
+async def scan_shape_proposals(
+    session: AsyncSession, user_id: uuid.UUID,
+    capture_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    """Extract shape proposals from recent owner-actor text captures.
+
+    Other/unknown-actor captures are quarantined here too: someone else's
+    words must not mint obligations for the owner. Already-accepted
+    proposals (same idempotency key on a commitment) are filtered out.
+    """
+    query = select(Capture).where(
+        Capture.user_id == user_id, Capture.actor_kind == "owner",
+        col(Capture.text_content).is_not(None),
+    )
+    if capture_id is not None:
+        query = query.where(Capture.id == capture_id)
+    captures = list((await session.execute(
+        query.order_by(col(Capture.captured_at).desc())
+        .limit(_SCAN_CAPTURE_LIMIT)
+    )).scalars())
+
+    existing_keys = {
+        str((row.data or {}).get("shape_proposal_key"))
+        for row in (await session.execute(
+            select(Commitment).where(Commitment.owner_user_id == user_id)
+        )).scalars()
+        if (row.data or {}).get("shape_proposal_key")
+    }
+
+    proposals: list[dict[str, Any]] = []
+    for capture in captures:
+        for proposal in extract_shape_proposals(capture.text_content):
+            key = proposal_key(capture.id, proposal["shape"],
+                               proposal["evidence"])
+            if key in existing_keys:
+                continue
+            proposals.append({
+                **proposal,
+                "capture_id": str(capture.id),
+                "captured_at": _iso(capture.captured_at),
+                "subject": {"kind": capture.subject_kind,
+                            "label": capture.subject_label},
+                "proposal_key": key,
+            })
+    return proposals
+
+
+async def accept_shape_proposal(
+    session: AsyncSession, user_id: uuid.UUID, *,
+    capture_id: uuid.UUID, proposal_key_value: str,
+) -> tuple[Commitment, bool]:
+    """Ratify one extracted proposal. Returns (commitment, created).
+
+    The client names a proposal by key only; the shape is re-extracted
+    from the capture server-side, so nothing the capture does not support
+    can be created through this path. Re-accepting is idempotent.
+    """
+    capture = await session.get(Capture, capture_id)
+    if capture is None or capture.user_id != user_id:
+        raise LookupError("Capture not found")
+    if capture.actor_kind != "owner":
+        raise ValueError(
+            "This capture is attributed to someone else; correct its "
+            "attribution before turning it into your commitment.")
+    match = next(
+        (p for p in extract_shape_proposals(capture.text_content)
+         if proposal_key(capture.id, p["shape"], p["evidence"])
+         == proposal_key_value),
+        None,
+    )
+    if match is None:
+        raise ValueError(
+            "That proposal no longer matches this capture's text; "
+            "scan again and ratify what is actually there.")
+
+    existing = next(
+        (row for row in (await session.execute(
+            select(Commitment).where(Commitment.owner_user_id == user_id)
+        )).scalars()
+         if (row.data or {}).get("shape_proposal_key") == proposal_key_value),
+        None,
+    )
+    if existing is not None:
+        return existing, False
+
+    shape = dict(match["shape"])
+    due_at, not_before, shape = normalize_shape_columns(
+        shape, due_at=None, not_before=None, now=_now())
+    commitment = Commitment(
+        owner_user_id=user_id,
+        title=match["title"],
+        description=f"From your capture: “{match['evidence']}”",
+        status="planned",
+        due_at=due_at,
+        not_before=not_before,
+        confidence=match["confidence"],
+        data={
+            "shape": shape,
+            "subject": {"kind": capture.subject_kind,
+                        "label": capture.subject_label},
+            "shape_proposal_key": proposal_key_value,
+            "shape_source_capture_id": str(capture.id),
+            "shape_evidence": match["evidence"],
+            "shape_ratified_at": _now().isoformat(),
+        },
+    )
+    session.add(commitment)
+    await session.commit()
+    await session.refresh(commitment)
+    return commitment, True
