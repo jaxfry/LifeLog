@@ -66,6 +66,8 @@ async def issue_grant(
     mode: str | None = None,
     tier: str = "foreground",
     max_response_chars: int | None = None,
+    subject_ids: list[uuid.UUID] | None = None,
+    scope_all_subjects: bool = False,
 ) -> tuple[ClientAccessGrant, str]:
     clean_name = name.strip()
     if not clean_name or len(clean_name) > 120:
@@ -125,6 +127,11 @@ async def issue_grant(
             raise ValueError("One or more selected Life Areas were not found or are inactive.")
         normalized_area_ids = [str(identifier) for identifier in requested]
 
+    from app.services.subjects import validate_subject_ids_for_grant
+
+    normalized_subject_ids = await validate_subject_ids_for_grant(
+        session, owner_user_id=owner_user_id, subject_ids=subject_ids,
+        scope_all_subjects=scope_all_subjects)
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     now = _utcnow()
     grant = ClientAccessGrant(
@@ -143,6 +150,8 @@ async def issue_grant(
         mode=mode,
         tier=tier,
         max_response_chars=max_response_chars,
+        subject_ids=normalized_subject_ids,
+        scope_all_subjects=scope_all_subjects,
         is_active=True,
         expires_at=now + timedelta(days=expires_in_days),
         created_at=now,

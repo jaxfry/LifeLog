@@ -499,6 +499,30 @@ async def compile_context_brief(
     if err:
         return {"error": err}
 
+    # Subject walls (megaloop Y): a subject-scoped grant, or any grant
+    # once proxy partition content exists, reads through the walled
+    # compiler. Legacy grants are self-only; they must not absorb a
+    # proxy partition into the whole-life brief. No walls -> untouched.
+    from app.services.subjects import resolve_grant_subjects, walls_active
+
+    subject_scope, subject_err = await resolve_grant_subjects(session, grant)
+    if subject_err or subject_scope is None:
+        return {"error": subject_err or "Subject scope denied."}
+    if subject_scope.explicit or await walls_active(session, grant.owner_user_id):
+        from app.services.subject_brief import compile_subject_brief
+
+        walled = await compile_subject_brief(
+            session, grant, subject_scope, areas=areas, moment=moment,
+            max_chars=max_chars, now=now)
+        if (await get_attention_settings(session, grant.owner_user_id)).level == AttentionLevel.OFF:
+            walled.update({"silent": True, "open_commitments": [],
+                           "recent_captures": [],
+                           "summary": {"overdue_count": 0,
+                                       "total_open_commitments": 0,
+                                       "recent_captures_count": 0},
+                           "counts": {"open_commitments": 0, "overdue": 0}})
+        return walled
+
     owner = grant.owner_user_id
     # Owner-local calendar: due buckets follow the owner's date, not UTC's
     # (UTC is already tomorrow on a Vancouver evening). An explicit caller
@@ -1725,6 +1749,20 @@ async def _dispatch_tool(
     if err:
         return {"error": err}, True
 
+    from app.services.subjects import (
+        resolve_grant_subjects,
+        row_partition_allowed,
+        walls_active,
+    )
+
+    subject_scope, subject_err = await resolve_grant_subjects(session, grant)
+    if subject_err or subject_scope is None:
+        return {"error": subject_err or "Subject scope denied."}, True
+    walls = await walls_active(session, grant.owner_user_id)
+    # Fail-closed filtering applies whenever this grant may not read
+    # every open partition and partitioned content exists.
+    wall_filter = walls and not subject_scope.all_subjects
+
     owner = grant.owner_user_id
 
     if name == "lifelog_context_brief":
@@ -1792,6 +1830,20 @@ async def _dispatch_tool(
                 if prev is None or float(hit.get("score") or 0) > float(prev.get("score") or 0):
                     best_by_key[key] = hit
         merged_hits = sorted(best_by_key.values(), key=lambda h: float(h.get("score") or 0), reverse=True)
+        if wall_filter:
+            kept_hits = []
+            for hit in merged_hits:
+                try:
+                    hit_id = uuid.UUID(str(hit.get("source_id")))
+                except (ValueError, TypeError):
+                    continue
+                allowed = await row_partition_allowed(
+                    session, owner_user_id=owner, scope=subject_scope,
+                    source_type=hit.get("source_type"), source_id=hit_id)
+                # Untagged source types fail closed behind a wall.
+                if allowed:
+                    kept_hits.append(hit)
+            merged_hits = kept_hits
         from app.services.context import scope_coverage
 
         return {"hits": merged_hits[:limit], "total_returned": len(merged_hits[:limit]),
@@ -1803,6 +1855,20 @@ async def _dispatch_tool(
             limit = max(1, min(30, int(arguments.get("limit") or 12)))
         except (ValueError, TypeError):
             return {"error": "Valid source_id UUID and integer limit are required."}, True
+        if wall_filter:
+            # Partition-tagged source must be in scope; untagged
+            # evidence (claims/docs) fails closed behind a wall.
+            from app.models.files import Commitment as _Commitment
+            from app.models.ingest import Event as _Event
+
+            probe = None
+            for _model in (Capture, _Event, _Commitment):
+                probe = await session.get(_model, source_id)
+                if probe is not None:
+                    break
+            if probe is None or not subject_scope.allows_row(
+                    probe.subject_id, getattr(probe, "subject_kind", None)):
+                return {"error": "No authorized evidence found for that source_id."}, True
         results = await _run_across_areas(
             session,
             owner_user_id=owner,
@@ -1892,6 +1958,18 @@ async def _dispatch_tool(
                     continue
                 seen_ids.add(item["id"])
                 merged.append(item)
+        if wall_filter:
+            kept = []
+            for item in merged:
+                try:
+                    item_id = uuid.UUID(str(item["id"]))
+                except (ValueError, TypeError):
+                    continue
+                if await row_partition_allowed(
+                        session, owner_user_id=owner, scope=subject_scope,
+                        source_type="commitment", source_id=item_id):
+                    kept.append(item)
+            merged = kept
         merged.sort(key=lambda item: (item.get("due_date") or "9999-12-31",
                                       item.get("due_at") or "", item["title"].casefold(), item["id"]))
         from app.services.context import scope_coverage
@@ -1900,12 +1978,24 @@ async def _dispatch_tool(
             "scope_coverage": scope_coverage(areas),
             "deadlines": merged[:limit],
             "truncated": truncated or len(merged) > limit,
-            "total_matching": sum(int(res.get("total_matching") or 0) for res in results),
-            "dateless_count": sum(int(res.get("dateless_count") or 0) for res in results),
-            "needs_review_count": sum(int(res.get("needs_review_count") or 0) for res in results),
+            # Behind a wall, counts come from the filtered set only --
+            # unfiltered totals would leak other partitions' sizes.
+            "total_matching": len(merged) if wall_filter else sum(
+                int(res.get("total_matching") or 0) for res in results),
+            "dateless_count": (
+                sum(1 for i in merged if not i.get("due_at") and not i.get("due_date"))
+                if wall_filter else sum(int(res.get("dateless_count") or 0) for res in results)),
+            "needs_review_count": 0 if wall_filter else sum(
+                int(res.get("needs_review_count") or 0) for res in results),
         }, False
 
     if name == "lifelog_timeline":
+        if wall_filter:
+            # Timeline aggregates mix partitions and carry no subject
+            # tag; deny rather than leak across the wall.
+            return {"error": (
+                "Timeline is unavailable to subject-scoped grants while "
+                "subject partitions hold content.")}, True
         try:
             start_at = _parse_optional_datetime(arguments.get("start_at"))
             end_at = _parse_optional_datetime(arguments.get("end_at"))
@@ -1933,6 +2023,10 @@ async def _dispatch_tool(
         return result, False
 
     if name == "lifelog_user_context":
+        if not subject_scope.include_self_null:
+            return {"error": (
+                "User context belongs to the owner-self partition and is "
+                "outside this grant's subject scope.")}, True
         tool_args = {}
         if arguments.get("kind"):
             tool_args["kind"] = str(arguments["kind"])
@@ -1976,8 +2070,44 @@ async def _dispatch_tool(
             hints["source_url"] = str(arguments["source_url"]).strip()[:2000]
         if arguments.get("source_app"):
             hints["source_app"] = str(arguments["source_app"]).strip()[:120]
+        # Subject wall: a subject-scoped grant writes into its own
+        # partition, never silently into owner-self (or vice versa).
+        write_subject_id: uuid.UUID | None = None
+        write_subject_kind = "self"
+        write_subject_label: str | None = None
+        requested_subject = arguments.get("subject_id")
+        non_self_allowed = [
+            sid for sid in subject_scope.allowed_ids]
+        if requested_subject:
+            try:
+                write_subject_id = uuid.UUID(str(requested_subject))
+            except (ValueError, TypeError):
+                return {"error": "Invalid subject_id UUID."}, True
+            if write_subject_id not in subject_scope.allowed_ids:
+                return {"error": "subject_id is outside this grant's subject scope."}, True
+        elif subject_scope.explicit and not subject_scope.include_self_null:
+            if len(non_self_allowed) != 1:
+                return {"error": (
+                    "This grant spans multiple subjects; pass subject_id "
+                    "to say whose partition this note belongs to.")}, True
+            write_subject_id = non_self_allowed[0]
+        if write_subject_id is not None:
+            from app.services.subjects import get_subject
+
+            write_subject = await get_subject(session, owner, write_subject_id)
+            if write_subject is None:
+                return {"error": "Subject not found."}, True
+            if write_subject.kind != "self":
+                write_subject_kind = "other"
+                write_subject_label = write_subject.display_name
+            else:
+                write_subject_id = write_subject.id
         capture = Capture(
             user_id=owner,
+            subject_id=write_subject_id,
+            subject_kind=write_subject_kind,
+            subject_label=write_subject_label,
+            attribution_source="explicit" if write_subject_id else "default",
             kind="note",
             text_content=text[:20000],
             status="ready",
@@ -2043,6 +2173,39 @@ async def _dispatch_tool(
         if not summary or not action_type:
             return {"error": "summary and action_type are required."}, True
         action["type"] = action_type
+        # Subject wall on proposals: targeting another partition's
+        # commitment is denied even when area scope would allow it, and
+        # a subject-scoped grant's new commitments land in its partition.
+        if action_type in {"set_reminder", "reschedule_commitment", "cancel_commitment"} \
+                and action.get("commitment_id"):
+            try:
+                target_id = uuid.UUID(str(action["commitment_id"]))
+            except (ValueError, TypeError):
+                return {"error": "Invalid commitment_id in action payload."}, True
+            if not await row_partition_allowed(
+                    session, owner_user_id=owner, scope=subject_scope,
+                    source_type="commitment", source_id=target_id):
+                return {"error": "Target commitment is outside this grant's subject scope."}, True
+        if action_type == "save_user_context" and not subject_scope.include_self_null:
+            return {"error": (
+                "User context belongs to the owner-self partition and is "
+                "outside this grant's subject scope.")}, True
+        if action_type == "create_commitment":
+            requested_subject = action.get("subject_id") or arguments.get("subject_id")
+            if requested_subject:
+                try:
+                    parsed_subject = uuid.UUID(str(requested_subject))
+                except (ValueError, TypeError):
+                    return {"error": "Invalid subject_id in action payload."}, True
+                if parsed_subject not in subject_scope.allowed_ids:
+                    return {"error": "subject_id is outside this grant's subject scope."}, True
+                action["subject_id"] = str(parsed_subject)
+            elif subject_scope.explicit and not subject_scope.include_self_null:
+                if len(subject_scope.allowed_ids) != 1:
+                    return {"error": (
+                        "This grant spans multiple subjects; pass subject_id "
+                        "in the action to say whose commitment this is.")}, True
+                action["subject_id"] = str(next(iter(subject_scope.allowed_ids)))
         target_area = requested_area or (areas[0] if areas is not None else None)
         if areas is not None:
             # Enforce grant scope: prevent cross-area writes or mutations of out-of-scope commitments.

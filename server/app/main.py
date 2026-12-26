@@ -38,6 +38,7 @@ from app.api import (
     proposals,
     search,
     sources,
+    subjects,
     summaries,
     timeline,
     workload,
@@ -445,6 +446,7 @@ app.include_router(kernel.router, prefix="/api/v1/kernel", tags=["kernel"])
 app.include_router(life_areas.router, prefix="/api/v1", tags=["life-areas"])
 app.include_router(captures.router, prefix="/api/v1", tags=["captures"])
 app.include_router(sources.router, prefix="/api/v1", tags=["sources"])
+app.include_router(subjects.router, prefix="/api/v1", tags=["subjects"])
 if settings.SCHOOL_ENABLED:
     from app.api import school
 

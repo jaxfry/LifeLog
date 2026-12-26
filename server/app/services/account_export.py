@@ -774,6 +774,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "actor_label": cap.actor_label,
             "subject_kind": cap.subject_kind,
             "subject_label": cap.subject_label,
+            "subject_id": str(cap.subject_id) if cap.subject_id else None,
             "attribution_confidence": cap.attribution_confidence,
             "attribution_source": cap.attribution_source,
             "created_at": cap.created_at.isoformat(),

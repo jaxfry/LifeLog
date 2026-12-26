@@ -2374,8 +2374,18 @@ async def _create_commitment(
         data["fulfillment_action"] = action["fulfillment_action"]
     if reminder_fields:
         data["explicit_reminder_requested"] = True
+    subject_id = None
+    if action.get("subject_id"):
+        from app.services.subjects import require_open_subject
+
+        # Consent is re-checked at ratification time, not proposal time:
+        # a subject sealed in between must not gain new commitments.
+        subject = await require_open_subject(
+            session, owner_user_id, uuid.UUID(str(action["subject_id"])))
+        subject_id = subject.id
     record = Commitment(
         owner_user_id=owner_user_id,
+        subject_id=subject_id,
         title=title[:500],
         description=str(action["description"]).strip()[:4000] if action.get("description") else None,
         status="planned",

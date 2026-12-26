@@ -117,6 +117,7 @@ class Commitment(SQLModel, table=True):
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     owner_user_id: UUID | None = Field(default=None, foreign_key="users.id", index=True)
+    subject_id: UUID | None = Field(default=None, foreign_key="subjects.id", index=True)
     title: str = Field(nullable=False, index=True)
     description: str | None = None
     status: str = Field(default="suggested", nullable=False, index=True)
