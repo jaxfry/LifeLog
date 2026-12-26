@@ -60,6 +60,9 @@ class MemoryPolicy(SQLModel, table=True):
     __tablename__ = "memory_policies"
     __table_args__ = (
         UniqueConstraint("user_id", "target_type", "target_id", name="uq_memory_policy_target"),
+        # Restriction-seed enumeration for bulk lineage verdicts (impl-x).
+        Index("ix_memory_policies_user_visibility", "user_id", "visibility"),
+        Index("ix_memory_policies_user_sensitivity", "user_id", "sensitivity"),
         CheckConstraint(
             "visibility IN ('global','selected_areas','private')",
             name="ck_memory_policies_visibility",
@@ -75,6 +78,24 @@ class MemoryPolicy(SQLModel, table=True):
     sensitivity: str | None = Field(default=None, index=True)
     reason: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+    updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
+class LineageEpoch(SQLModel, table=True):
+    """Per-owner restriction epoch, bumped by DB triggers (migration 055).
+
+    Bulk lineage verdicts cache the restriction seed set keyed by this
+    epoch; any policy/capture/event/dependency mutation that can change
+    the seed set bumps it, so a cached seed set is never stale. No row
+    means no such mutation since the migration.
+    """
+
+    __tablename__ = "lineage_epochs"
+
+    owner_user_id: uuid.UUID = Field(
+        foreign_key="users.id", primary_key=True, nullable=False,
+    )
+    epoch: int = Field(default=0, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
 
