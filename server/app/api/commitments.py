@@ -55,6 +55,15 @@ async def _with_stale_retry(session: AsyncSession, operation, *, attempts: int =
 CommitmentStatus = Literal["suggested", "planned", "in_progress", "completed", "cancelled"]
 
 
+class SubjectRef(BaseModel):
+    """Who a commitment is about, when it is not (only) the owner."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["self", "other", "unknown"] = "self"
+    label: str | None = Field(default=None, max_length=200)
+
+
 class CommitmentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -65,6 +74,14 @@ class CommitmentCreate(BaseModel):
     not_before: datetime | None = None
     data: dict = Field(default_factory=dict)
     fulfillment_action: Literal["submit", "send", "pay", "deliver"] | None = None
+    # Typed commitment shape (interval/window/threshold/owed_to_me/due),
+    # validated by app.services.commitment_shapes; rides data["shape"].
+    shape: dict | None = None
+    subject: SubjectRef | None = None
+    time_semantics: Literal[
+        "instant", "wall_clock_in_place", "wall_clock_follows_me",
+        "date_only", "interval",
+    ] | None = None
 
 
 class NoteActionPolicy(BaseModel):
@@ -153,6 +170,12 @@ class CommitmentUpdate(BaseModel):
     due_date: date | None = None
     deadline_timezone: str | None = Field(default=None, max_length=100)
     not_before: datetime | None = None
+    shape: dict | None = None
+    subject: SubjectRef | None = None
+    time_semantics: Literal[
+        "instant", "wall_clock_in_place", "wall_clock_follows_me",
+        "date_only", "interval",
+    ] | None = None
 
 
 class CommitmentOutcome(BaseModel):
@@ -235,6 +258,42 @@ class FocusFinish(BaseModel):
     suggestion_helpful: bool | None = None
 
 
+def _apply_shape_fields(
+    commitment: Commitment,
+    *,
+    shape: dict | None,
+    subject: SubjectRef | None,
+    time_semantics: str | None,
+) -> None:
+    """Validate + fold typed shape/subject/time-semantics into data."""
+    from app.services.commitment_shapes import (
+        normalize_shape_columns,
+        validate_shape,
+    )
+
+    data = dict(commitment.data or {})
+    if shape is not None:
+        try:
+            validated = validate_shape(shape)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        due_at, not_before, validated = normalize_shape_columns(
+            validated,
+            due_at=commitment.due_at,
+            not_before=commitment.not_before,
+            now=_utcnow(),
+        )
+        commitment.due_at, commitment.not_before = due_at, not_before
+        data["shape"] = validated
+        if validated["type"] == "interval" and time_semantics is None:
+            data.setdefault("time_semantics", "interval")
+    if subject is not None:
+        data["subject"] = {"kind": subject.kind, "label": subject.label}
+    if time_semantics is not None:
+        data["time_semantics"] = time_semantics
+    commitment.data = data
+
+
 @router.get("/commitments", response_model=list[Commitment])
 async def list_commitments(
     status_filter: CommitmentStatus | None = None,
@@ -268,6 +327,10 @@ async def create_commitment(
         due_at=_normalize_dt(body.due_at),
         not_before=_normalize_dt(body.not_before),
         data={**body.data, "fulfillment_action": body.fulfillment_action or body.data.get("fulfillment_action")},
+    )
+    _apply_shape_fields(
+        commitment, shape=body.shape, subject=body.subject,
+        time_semantics=body.time_semantics,
     )
     _validate_window(commitment)
     db_session.add(commitment)
@@ -373,7 +436,8 @@ async def update_commitment(
                            "date_candidates": [body.due_at.date().isoformat()] if body.due_at else [],
                            "date_reason": "date edited by user" if body.due_at else "date cleared by user"}
     for key, value in updates.items():
-        if key in {"due_date", "deadline_timezone"}:
+        if key in {"due_date", "deadline_timezone", "shape", "subject",
+                   "time_semantics"}:
             continue
         if key in {"due_at", "not_before"}:
             value = _normalize_dt(value)
@@ -393,6 +457,15 @@ async def update_commitment(
         record_outcome(commitment, "finished", _utcnow())
     elif body.status is not None and body.status != "completed":
         commitment.completed_at = None
+    if "shape" in updates or "subject" in updates or "time_semantics" in updates:
+        _apply_shape_fields(
+            commitment,
+            shape=body.shape if "shape" in updates else None,
+            subject=body.subject if "subject" in updates else None,
+            time_semantics=(
+                body.time_semantics if "time_semantics" in updates else None
+            ),
+        )
     commitment.updated_at = _utcnow()
     _validate_window(commitment)
     await record_schedule_change(db_session, commitment, previous_due_at, previous_not_before,
@@ -610,10 +683,15 @@ async def record_commitment_progress(
         observed_at=_normalize_dt(body.observed_at) or _utcnow(),
     )
     db_session.add(progress)
+    from app.services.commitment_shapes import apply_progress
+
+    commitment.data = apply_progress(commitment.data or {}, progress.observed_at)
     if commitment.status in {"suggested", "planned"}:
         commitment.status = "in_progress"
-        commitment.updated_at = _utcnow()
-        db_session.add(commitment)
+    commitment.updated_at = _utcnow()
+    db_session.add(commitment)
+    await db_session.flush()
+    await _sync_notification(db_session, commitment)
     await db_session.commit()
     await db_session.refresh(progress)
     return progress
@@ -1552,7 +1630,8 @@ async def put_planning_profile(
     profile = profile or PlanningProfile(owner_user_id=current_user.id, timezone=body.timezone)
     values = body.model_dump()
     values["data"] = {**profile.data, **body.data}
-    for controlled in ("note_action_policy", "deadline_reminder"):
+    for controlled in ("note_action_policy", "deadline_reminder",
+                       "personal_day", "personal_day_proposal"):
         if controlled in profile.data:
             values["data"][controlled] = profile.data[controlled]
         else:
@@ -1564,6 +1643,140 @@ async def put_planning_profile(
     await db_session.commit()
     await db_session.refresh(profile)
     return profile
+
+
+class PersonalDayWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    boundary_time: str | None = Field(default=None, max_length=5)
+    sleep_start: str | None = Field(default=None, max_length=5)
+    sleep_end: str | None = Field(default=None, max_length=5)
+    digest_offset_minutes: int | None = Field(default=None, ge=0, le=720)
+    segments: list[dict] = Field(default_factory=list)
+    timezone: str = Field(default="UTC", max_length=80)
+
+
+def _personal_day_view(profile: PlanningProfile | None) -> dict:
+    from app.services.personal_day import anchor_config, resolve_personal_day
+
+    config = anchor_config(profile.data if profile else None)
+    timezone_name = profile.timezone if profile else "UTC"
+    current = resolve_personal_day(_utcnow(), timezone_name, config)
+    return {
+        "timezone": timezone_name,
+        "anchor": config,
+        "proposal": (profile.data or {}).get("personal_day_proposal")
+        if profile else None,
+        "current": current.as_dict(),
+    }
+
+
+@router.get("/planning/personal-day")
+async def get_personal_day(
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Current personal day, ratified anchor, and any pending proposal."""
+    profile = await get_planning_profile(db_session, current_user)
+    return _personal_day_view(profile)
+
+
+@router.post("/planning/personal-day/propose")
+async def propose_personal_day_endpoint(
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Infer a day anchor from evidence and store it as a proposal.
+
+    Proposing changes nothing: brief/digest keep the current anchor
+    (or calendar) until the owner ratifies via PUT .../personal-day.
+    """
+    from app.services.personal_day import propose_personal_day
+
+    proposal = await propose_personal_day(db_session, current_user.id)
+    profile = await get_planning_profile(db_session, current_user)
+    if proposal is None:
+        return {**_personal_day_view(profile), "proposal": None,
+                "reason": "not enough evidence yet"}
+    profile = profile or PlanningProfile(
+        owner_user_id=current_user.id, timezone="UTC",
+    )
+    profile.data = {**profile.data, "personal_day_proposal": proposal.as_dict()}
+    profile.updated_at = _utcnow()
+    db_session.add(profile)
+    await db_session.commit()
+    return _personal_day_view(profile)
+
+
+@router.put("/planning/personal-day")
+async def put_personal_day(
+    body: PersonalDayWrite,
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Ratify a personal-day anchor (one tap: accept proposal or correct it).
+
+    With an empty body, ratifies the stored proposal as-is. The anchor
+    then drives brief bucketing, digest timing, proactive cap window,
+    escalation day, and sleep-window reminder protection.
+    """
+    from zoneinfo import ZoneInfo
+
+    from app.services.personal_day import validate_anchor_payload
+
+    profile = await get_planning_profile(db_session, current_user)
+    payload = body.model_dump(exclude={"timezone"})
+    if not payload.get("boundary_time") and not payload.get("segments"):
+        proposal = (profile.data or {}).get("personal_day_proposal") if profile else None
+        if not proposal:
+            raise HTTPException(
+                status_code=422,
+                detail="boundary_time is required (no stored proposal to ratify)",
+            )
+        payload = {
+            key: proposal.get(key)
+            for key in ("boundary_time", "sleep_start", "sleep_end",
+                        "confidence", "evidence")
+        }
+    try:
+        config = validate_anchor_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        ZoneInfo(body.timezone)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid timezone") from exc
+    profile = profile or PlanningProfile(
+        owner_user_id=current_user.id, timezone=body.timezone,
+    )
+    if profile.timezone != body.timezone and body.timezone != "UTC":
+        profile.timezone = body.timezone
+    config["ratified_at"] = _utcnow().isoformat()
+    data = {**profile.data, "personal_day": config}
+    data.pop("personal_day_proposal", None)
+    profile.data = data
+    profile.updated_at = _utcnow()
+    db_session.add(profile)
+    await db_session.commit()
+    return _personal_day_view(profile)
+
+
+@router.delete("/planning/personal-day")
+async def delete_personal_day(
+    db_session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Clear the anchor: back to calendar-day bucketing everywhere."""
+    profile = await get_planning_profile(db_session, current_user)
+    if profile is not None:
+        data = dict(profile.data or {})
+        data.pop("personal_day", None)
+        data.pop("personal_day_proposal", None)
+        profile.data = data
+        profile.updated_at = _utcnow()
+        db_session.add(profile)
+        await db_session.commit()
+    return _personal_day_view(profile)
 
 
 @router.get("/planning/availability", response_model=list[AvailabilityWindow])

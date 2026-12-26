@@ -450,9 +450,17 @@ async def compile_context_brief(
     # (UTC is already tomorrow on a Vancouver evening). An explicit caller
     # timezone wins, then the planning profile, then the latest capture's
     # timezone, then UTC; invalid names fall through, never crash.
-    profile_tz = await session.scalar(
-        select(PlanningProfile.timezone).where(PlanningProfile.owner_user_id == owner)
-    )
+    profile_row = (
+        await session.execute(
+            select(PlanningProfile.timezone, PlanningProfile.data).where(
+                PlanningProfile.owner_user_id == owner,
+            )
+        )
+    ).first()
+    profile_tz = profile_row[0] if profile_row else None
+    from app.services.personal_day import anchor_config as _anchor_config
+
+    personal_anchor = _anchor_config(profile_row[1] if profile_row else None)
     capture_tz = None
     if not timezone and not profile_tz:
         capture_tz = await session.scalar(
@@ -536,7 +544,17 @@ async def compile_context_brief(
     decided_claim_ids = (
         await decided_obligation_claim_ids(session, owner) if mode != "compact" else set()
     )
-    today = now.replace(tzinfo=UTC).astimezone(owner_tz).date()
+    from app.services.personal_day import (
+        personal_day_label as _personal_label,
+    )
+    from app.services.personal_day import (
+        resolve_personal_day as _resolve_personal,
+    )
+
+    # "Today" is the owner's personal day (wake-to-wake) when anchored;
+    # unanchored, boundary 00:00 makes this the legacy calendar date.
+    personal_today = _resolve_personal(now, resolved_tz_name, personal_anchor)
+    today = personal_today.label
     # Whole-life sections that are per-area services (declared context,
     # calendar, answered questions, threads) run for global plus every
     # active Life Area and dedupe, so selected-area content is not
@@ -596,7 +614,8 @@ async def compile_context_brief(
 
     commitment_rows = list((await session.execute(select(
         Commitment.id, Commitment.title, Commitment.description,
-        Commitment.status, Commitment.due_at, Commitment.data,
+        Commitment.status, Commitment.due_at, Commitment.not_before,
+        Commitment.data,
     ).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
@@ -647,6 +666,32 @@ async def compile_context_brief(
         elif data.get("date_needs_review") or data.get("requires_review"):
             reason = f"couldn't resolve the date ({phrase})" if phrase else "needs review"
         capture_ids = data.get("capture_ids") or []
+        # Exact dues bucket by personal-day label when anchored: a
+        # night-shift "tonight" at 03:00 tomorrow-calendar is due today.
+        # Date-only dues keep their stated date. Displayed due_date stays
+        # the deadline-local date either way.
+        bucket_date = due_date
+        if personal_anchor is not None and item.due_at is not None:
+            bucket_date = _personal_label(item.due_at, resolved_tz_name, personal_anchor)
+        from app.services.commitment_shapes import shape_state as _shape_state
+
+        shaped = _shape_state(
+            data, due_at=item.due_at, not_before=item.not_before, now=now,
+        )
+        bucket = due_bucket(bucket_date, today)
+        protected = is_protected_due(bucket_date, now=now, today=today)
+        if shaped is not None:
+            # Shaped commitments surface on their own state, not only a
+            # due date: interval due / threshold crossed / invoice late
+            # are today's business even with no due_at on the spine.
+            if shaped["state"] in {"overdue", "late"}:
+                bucket, protected = "overdue", True
+            elif shaped["state"] in {"due", "closing"}:
+                bucket, protected = "due_today", True
+            elif shaped["state"] == "due_soon" and bucket in {"later", "dateless"}:
+                bucket, protected = "due_tomorrow", True
+            elif shaped["state"] == "open" and bucket == "dateless":
+                bucket = "due_today"
         entry: dict[str, Any] = {
             "id": str(item.id),
             "title": item.title,
@@ -657,11 +702,13 @@ async def compile_context_brief(
             "source_ref": str(capture_ids[0]) if capture_ids else str(item.id),
             "salience": round(
                 commitment_salience(
-                    due_date=due_date, now=now, needs_review=bool(reason), today=today,
+                    due_date=bucket_date, now=now, needs_review=bool(reason), today=today,
                 ), 3,
             ),
-            "protected": is_protected_due(due_date, now=now, today=today) and reason is None,
-            "bucket": due_bucket(due_date, today),
+            "protected": protected and reason is None,
+            "bucket": bucket,
+            **({"shape_state": shaped} if shaped is not None else {}),
+            **({"subject": data["subject"]} if isinstance(data.get("subject"), dict) else {}),
         }
         # Urgency tags (origin contract): exact-time deadlines already past
         # today are overdue even though their calendar bucket is due_today.
@@ -669,8 +716,8 @@ async def compile_context_brief(
             entry, now=now, local_today=today, fallback_tz=resolved_tz_name,
         )
         entry["urgency"] = _urgency
-        entry["is_overdue"] = _overdue
-        entry["is_due_today"] = _due_today
+        entry["is_overdue"] = _overdue or entry["bucket"] == "overdue"
+        entry["is_due_today"] = _due_today or entry["bucket"] == "due_today"
         if reason is not None:
             # Honesty: flagged obligations are review items, never headlines.
             needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
@@ -725,6 +772,9 @@ async def compile_context_brief(
         areas=brief_areas,
         fn=lambda aid: calendar_events_for_day(
             session, owner_user_id=owner, area_id=aid, current=now, zone=user_zone,
+            day_start_utc=personal_today.start_utc if personal_anchor else None,
+            day_end_utc=personal_today.end_utc if personal_anchor else None,
+            day_label=today if personal_anchor else None,
         ),
     ):
         for ev in cal_rows:
@@ -914,6 +964,11 @@ async def compile_context_brief(
             privacy = cap.privacy or {}
             if privacy.get("excluded") or privacy.get("suppress_from_brief"):
                 continue
+            # Shared-device quarantine: a capture attributed to someone
+            # else (or unattributed) is not the owner's recent activity.
+            # It stays searchable and correctable, never briefed as theirs.
+            if cap.actor_kind != "owner":
+                continue
             salience = capture_salience(cap.captured_at, now=now, has_intent=bool(cap.intent))
             if salience < CAPTURE_SALIENCE_FLOOR:
                 continue
@@ -929,6 +984,9 @@ async def compile_context_brief(
                     "captured_at": cap.captured_at.isoformat(),
                     "snippet": snippet[:220],
                     "salience": round(salience, 3),
+                    **({"subject": {"kind": cap.subject_kind,
+                                     "label": cap.subject_label}}
+                       if cap.subject_kind != "self" else {}),
                 }
             )
         recent_captures.sort(key=lambda e: -e["salience"])
@@ -1365,6 +1423,7 @@ async def compile_context_brief(
         "scope": scope_label,
         "scope_coverage": coverage,
         "timezone": resolved_tz_name,
+        "personal_day": personal_today.as_dict(),
         "truncated": truncated,
         "capabilities": list(grant.capabilities or []),
         "headline": headline,

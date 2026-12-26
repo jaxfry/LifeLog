@@ -73,6 +73,14 @@ class NoteCaptureCreate(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=200)
     source_connection_id: uuid.UUID | None = None
     life_area_ids: list[uuid.UUID] = Field(default_factory=list)
+    # Actor/subject attribution (subject != owner groundwork). Omitted =
+    # owner/self default; shared-device captures say other/unknown and
+    # are quarantined from inference and briefs until attributed.
+    actor_kind: Literal["owner", "other", "unknown"] | None = None
+    actor_label: str | None = Field(default=None, max_length=200)
+    subject_kind: Literal["self", "other", "unknown"] | None = None
+    subject_label: str | None = Field(default=None, max_length=200)
+    attribution_confidence: float | None = Field(default=None, ge=0, le=1)
 
 
 class CaptureDraftCreate(BaseModel):
@@ -87,6 +95,14 @@ class CaptureDraftCreate(BaseModel):
     idempotency_key: str | None = Field(default=None, max_length=200)
     source_connection_id: uuid.UUID | None = None
     life_area_ids: list[uuid.UUID] = Field(default_factory=list)
+    # Actor/subject attribution (subject != owner groundwork). Omitted =
+    # owner/self default; shared-device captures say other/unknown and
+    # are quarantined from inference and briefs until attributed.
+    actor_kind: Literal["owner", "other", "unknown"] | None = None
+    actor_label: str | None = Field(default=None, max_length=200)
+    subject_kind: Literal["self", "other", "unknown"] | None = None
+    subject_label: str | None = Field(default=None, max_length=200)
+    attribution_confidence: float | None = Field(default=None, ge=0, le=1)
     expected_artifacts: int | None = Field(default=None, ge=1, le=500)
 
 
@@ -276,6 +292,11 @@ async def _new_capture(
     device_id: str | None = None,
     life_area_ids: list[uuid.UUID] | None = None,
     text_content: str | None = None,
+    actor_kind: str | None = None,
+    actor_label: str | None = None,
+    subject_kind: str | None = None,
+    subject_label: str | None = None,
+    attribution_confidence: float | None = None,
 ) -> tuple[Capture, bool]:
     await _validate_connection(session, source_connection_id, user)
     for observer in capture_hooks.observers:
@@ -329,6 +350,15 @@ async def _new_capture(
         idempotency_key=idempotency_key,
         source_connection_id=source_connection_id,
         text_content=text_content,
+        actor_kind=actor_kind or "owner",
+        actor_label=actor_label,
+        subject_kind=subject_kind or "self",
+        subject_label=subject_label,
+        attribution_confidence=attribution_confidence,
+        attribution_source=(
+            "explicit" if actor_kind is not None or subject_kind is not None
+            else "default"
+        ),
     )
     session.add(capture)
     await session.flush()
@@ -414,6 +444,11 @@ async def create_note_capture(
         device_id=actor.device.id if actor.device else None,
         life_area_ids=body.life_area_ids,
         text_content=body.text,
+        actor_kind=body.actor_kind,
+        actor_label=body.actor_label,
+        subject_kind=body.subject_kind,
+        subject_label=body.subject_label,
+        attribution_confidence=body.attribution_confidence,
     )
     from app.services.context import capture_processable
 
@@ -515,6 +550,11 @@ async def create_capture_draft(
         source_connection_id=body.source_connection_id,
         device_id=actor.device.id if actor.device else None,
         life_area_ids=body.life_area_ids,
+        actor_kind=body.actor_kind,
+        actor_label=body.actor_label,
+        subject_kind=body.subject_kind,
+        subject_label=body.subject_label,
+        attribution_confidence=body.attribution_confidence,
     )
     if created:
         await session.commit()
@@ -834,6 +874,41 @@ async def update_capture_brief_visibility(
     """Mute or unmute a capture from ambient briefs without deleting or hiding it from search."""
     capture = await _owned_capture(session, capture_id, actor.user)
     capture.privacy = {**(capture.privacy or {}), "suppress_from_brief": body.suppress_from_brief}
+    capture.updated_at = _now()
+    session.add(capture)
+    await session.commit()
+    return await _detail(session, capture)
+
+
+class AttributionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor_kind: Literal["owner", "other", "unknown"] | None = None
+    actor_label: str | None = Field(default=None, max_length=200)
+    subject_kind: Literal["self", "other", "unknown"] | None = None
+    subject_label: str | None = Field(default=None, max_length=200)
+
+
+@router.patch("/captures/{capture_id}/attribution", response_model=CaptureDetail)
+async def update_capture_attribution(
+    capture_id: uuid.UUID,
+    body: AttributionUpdate,
+    session: AsyncSession = Depends(get_session),
+    actor: CaptureActor = Depends(get_capture_actor),
+) -> CaptureDetail:
+    """Correct who a capture is from/about; the correction sticks.
+
+    One-tap ratification for shared-device ambiguity ("these look like
+    someone else — yours?"): explicit owner correction outranks any
+    inferred attribution and re-scopes brief/inference quarantine.
+    """
+    capture = await _owned_capture(session, capture_id, actor.user)
+    updates = body.model_dump(exclude_unset=True)
+    for key, value in updates.items():
+        if value is not None:
+            setattr(capture, key, value)
+    capture.attribution_source = "explicit"
+    capture.attribution_confidence = 1.0
     capture.updated_at = _now()
     session.add(capture)
     await session.commit()

@@ -24,6 +24,27 @@ from app.services.retrieval import upsert_search_document
 logger = get_logger(__name__)
 
 
+
+
+def _attribution(data: dict) -> dict:
+    """Actor/subject fields from a normalized event payload, if stated.
+
+    Sources that know who acted (shared scale profile, speaker voice ID)
+    say so in data; anything unstated stays unknown, never assumed owner.
+    """
+    actor_kind = data.get("actor_kind")
+    subject_kind = data.get("subject_kind")
+    return {
+        "actor_kind": actor_kind if actor_kind in {"owner", "other", "unknown"} else "unknown",
+        "actor_label": str(data["actor_label"])[:200] if data.get("actor_label") else None,
+        "subject_kind": subject_kind if subject_kind in {"self", "other", "unknown"} else "unknown",
+        "subject_label": str(data["subject_label"])[:200] if data.get("subject_label") else None,
+        "attribution_source": (
+            "explicit" if actor_kind in {"owner", "other", "unknown"}
+            or subject_kind in {"self", "other", "unknown"} else "default"
+        ),
+    }
+
 async def process_log(session: AsyncSession, log_id: UUID, *, managed: bool = False) -> list[Event]:
     """
     Loads a RawLog, runs the extension processor, and saves Events.
@@ -63,7 +84,7 @@ async def process_log(session: AsyncSession, log_id: UUID, *, managed: bool = Fa
                     continue
                 occurred_at = _parse_event_time(data.get("start_time"), log.received_at)
                 note = Event(owner_user_id=owner_user_id, source_log_id=log.id, event_type="note",
-                             start_time=occurred_at, data=data,
+                             start_time=occurred_at, data=data, **_attribution(data),
                              logical_date=get_logical_date(occurred_at, log.client_timezone or "UTC"))
                 session.add(note)
                 await session.flush()
@@ -124,6 +145,7 @@ async def process_log(session: AsyncSession, log_id: UUID, *, managed: bool = Fa
                 ),
                 processing_version=1,
                 confidence=1.0 if start_time_iso else 0.7,
+                **_attribution(data),
             )
             session.add(event)
             created_events.append(event)

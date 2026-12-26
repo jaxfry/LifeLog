@@ -18,6 +18,25 @@ def record_outcome(commitment: Commitment, state: str, at: datetime, *, verified
     """Separate preparation, delivery reports, and independently verified fulfillment."""
     if state not in {"finished", "submitted", "delivered", "paid", "fulfilled"}:
         raise ValueError("Unknown commitment outcome")
+    from app.services.commitment_shapes import shape_of
+
+    shape = shape_of(commitment.data)
+    if shape and shape["type"] == "owed_to_me" and state == "paid":
+        receipt = {"state": state, "observed_at": at.isoformat(),
+                   "verified": verified,
+                   "reported_by": "source" if verified else "user"}
+        commitment.data = {
+            **commitment.data,
+            "shape": {**shape, "state": "paid", "paid_at": at.isoformat()},
+            "work_state": "finished", "fulfillment_pending": False,
+            "completion_verification": receipt,
+            "completion_history": [
+                *(commitment.data.get("completion_history") or []), receipt],
+        }
+        commitment.status = "completed"
+        commitment.completed_at = at
+        commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
+        return
     action = (commitment.data or {}).get("fulfillment_action")
     delivered_states = {"submit": "submitted", "send": "delivered", "deliver": "delivered", "pay": "paid"}
     if action and state not in {"finished", "fulfilled", delivered_states.get(action)}:
@@ -121,6 +140,18 @@ def reminder_time(commitment: Commitment) -> datetime | None:
     if data.get("reminder_disabled"):
         return None
     explicit_at = data.get("reminder_at")
+    if not explicit_at:
+        from app.services.commitment_shapes import shape_reminder
+
+        handled, shaped_instant = shape_reminder(
+            data, due_at=commitment.due_at, not_before=commitment.not_before,
+        )
+        if handled:
+            if shaped_instant is not None and commitment.not_before is not None:
+                shaped_instant = max(shaped_instant, commitment.not_before) \
+                    if (data.get("shape") or {}).get("type") != "window" \
+                    else shaped_instant
+            return shaped_instant
     if explicit_at:
         parsed = datetime.fromisoformat(str(explicit_at).replace("Z", "+00:00"))
         scheduled = parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
@@ -356,9 +387,22 @@ def _reminder_keys(commitment: Commitment) -> tuple[str, list[str]]:
     """Idempotency key(s) for the commitment's current deadline reminder."""
     data = commitment.data or {}
     due_day = data.get("due_date") or data.get("due_local_date")
-    deadline_key = commitment.due_at.isoformat() if commitment.due_at else (
+    shape = data.get("shape") if isinstance(data.get("shape"), dict) else {}
+    # Shaped cycles key on their cycle anchor: an interval reminder that
+    # already fired must not block the next cycle's reminder, and a
+    # threshold re-crossing is a new reminder, not a duplicate.
+    cycle_anchor = {
+        "interval": shape.get("last_done_at"),
+        "threshold": shape.get("crossed_at"),
+        "window": shape.get("window_start"),
+    }.get(str(shape.get("type")))
+    deadline_key = (
+        f"shape:{shape.get('type')}:{cycle_anchor}"
+        if cycle_anchor else
+        commitment.due_at.isoformat() if commitment.due_at else (
         f"date:{due_day}:{data.get('deadline_timezone') or 'UTC'}"
         if due_day else f"explicit:{data.get('reminder_at')}"
+        )
     )
     timing_parts = []
     if data.get("reminder_at"):
@@ -546,6 +590,18 @@ async def ensure_due_reminder(
             day = local.date() - timedelta(days=1 if start > end and current < end else 0)
             scheduled = (datetime.combine(day, start, tzinfo=zone) - timedelta(minutes=1))
             scheduled = scheduled.astimezone(UTC).replace(tzinfo=None)
+    # Personal-day anchor: a reminder must never land in the owner's
+    # sleep window (post-night-shift 09:00 buzz = uninstall). Wake time
+    # wins when it precedes the deadline; otherwise just before sleep.
+    if profile is not None:
+        from app.services.personal_day import anchor_config, shift_out_of_sleep
+
+        anchor = anchor_config(profile.data)
+        if anchor is not None:
+            scheduled, _sleep_reason = shift_out_of_sleep(
+                scheduled, profile.timezone, anchor,
+                deadline_utc=deadline_boundary(commitment),
+            )
     # Late accept / backlog: the reminder time already passed but the user
     # just took responsibility for the work. Remind immediately (deferred to
     # the end of quiet hours when the deadline allows) instead of scheduling
@@ -561,6 +617,17 @@ async def ensure_due_reminder(
         catch_up = True
         original_scheduled = scheduled
         scheduled = now
+        if profile is not None:
+            # Catch-up must not buzz inside anchored sleep either.
+            from app.services.personal_day import anchor_config, shift_out_of_sleep
+
+            anchor = anchor_config(profile.data)
+            if anchor is not None:
+                scheduled, _sleep_reason = shift_out_of_sleep(
+                    scheduled, profile.timezone, anchor, deadline_utc=boundary,
+                )
+                if scheduled < now:
+                    scheduled = now
         if quiet.get("start") and quiet.get("end") and profile:
             zone = ZoneInfo(profile.timezone)
             local_now = now.replace(tzinfo=UTC).astimezone(zone)

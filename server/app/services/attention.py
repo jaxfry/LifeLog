@@ -623,6 +623,41 @@ async def proactive_defer_time(
     else:
         target = datetime.combine(moment.date() + timedelta(days=1), time(9), tzinfo=zone)
     return target.astimezone(UTC).replace(tzinfo=None)
+async def _digest_schedule(
+    session: AsyncSession, owner_user_id: uuid.UUID, settings: AttentionSettings,
+) -> tuple[datetime, str]:
+    """Next digest instant + idempotency day label.
+
+    With a ratified personal-day anchor the digest follows the owner's
+    wake (start-of-day + offset) and is keyed by personal-day label, so
+    a night-shift owner's digest never lands mid-sleep or mid-shift at
+    a calendar 18:00. Without an anchor, legacy calendar behaviour.
+    """
+    from app.services.personal_day import (
+        anchor_config,
+        next_digest_instant,
+        shift_out_of_sleep,
+    )
+
+    profile = await _profile(session, owner_user_id)
+    timezone_name = profile.timezone if profile else "UTC"
+    config = anchor_config(profile.data if profile else None)
+    if config is not None:
+        scheduled, label = next_digest_instant(_now(), timezone_name, config)
+        scheduled, _reason = shift_out_of_sleep(scheduled, timezone_name, config)
+        return scheduled, label.isoformat()
+    zone = ZoneInfo(timezone_name)
+    local_now = _now().replace(tzinfo=UTC).astimezone(zone)
+    digest_local = datetime.combine(local_now.date(), time(settings.digest_hour), tzinfo=zone)
+    if digest_local <= local_now:
+        digest_local += timedelta(days=1)
+    scheduled = _respect_quiet_hours(
+        digest_local.astimezone(UTC).replace(tzinfo=None),
+        timezone_name=timezone_name,
+        quiet_hours=profile.quiet_hours if profile else {},
+    )
+    delivery_date = scheduled.replace(tzinfo=UTC).astimezone(zone).date()
+    return scheduled, delivery_date.isoformat()
 
 
 async def _existing_proactive(
@@ -635,19 +670,8 @@ async def _existing_proactive(
     if kind == "attention_consequence":
         key = f"attention-consequence:{finding.source_type}:{finding.source_id}"
     else:
-        profile = await _profile(session, owner_user_id)
-        zone = ZoneInfo(profile.timezone if profile else "UTC")
-        local_now = _now().replace(tzinfo=UTC).astimezone(zone)
-        digest_local = datetime.combine(local_now.date(), time(settings.digest_hour), tzinfo=zone)
-        if digest_local <= local_now:
-            digest_local += timedelta(days=1)
-        scheduled = _respect_quiet_hours(
-            digest_local.astimezone(UTC).replace(tzinfo=None),
-            timezone_name=profile.timezone if profile else "UTC",
-            quiet_hours=profile.quiet_hours if profile else {},
-        )
-        delivery_date = scheduled.replace(tzinfo=UTC).astimezone(zone).date()
-        key = f"attention-digest:{owner_user_id}:{delivery_date.isoformat()}"
+        _scheduled, label = await _digest_schedule(session, owner_user_id, settings)
+        key = f"attention-digest:{owner_user_id}:{label}"
     return (
         await session.execute(
             select(Notification).where(Notification.idempotency_key == key)
@@ -656,17 +680,21 @@ async def _existing_proactive(
 
 
 async def _proactive_created_today(session: AsyncSession, owner_user_id: uuid.UUID) -> int:
-    """Count today's proactive creations in the owner's local day."""
+    """Count proactive creations in the owner's current personal day."""
     from sqlalchemy import func
 
     from app.models.ownership import AgentAuditEvent
 
     profile = await _profile(session, owner_user_id)
-    zone = ZoneInfo(profile.timezone if profile else "UTC")
-    local_now = _now().replace(tzinfo=UTC).astimezone(zone)
-    day_start = datetime.combine(local_now.date(), time.min, tzinfo=zone)
-    start_utc = day_start.astimezone(UTC).replace(tzinfo=None)
-    end_utc = (day_start + timedelta(days=1)).astimezone(UTC).replace(tzinfo=None)
+    # Cap window is the personal day when anchored (wake-to-wake), else
+    # the legacy owner-local calendar day (boundary 00:00 = same thing).
+    from app.services.personal_day import anchor_config, resolve_personal_day
+
+    personal = resolve_personal_day(
+        _now(), profile.timezone if profile else "UTC",
+        anchor_config(profile.data if profile else None),
+    )
+    start_utc, end_utc = personal.start_utc, personal.end_utc
     count = (
         await session.execute(
             select(func.count()).select_from(AgentAuditEvent).where(
@@ -915,6 +943,12 @@ async def _interrupt_notification(
         timezone_name=profile.timezone if profile else "UTC",
         quiet_hours=profile.quiet_hours if profile else {},
     )
+    from app.services.personal_day import anchor_config, shift_out_of_sleep
+
+    scheduled, _reason = shift_out_of_sleep(
+        scheduled, profile.timezone if profile else "UTC",
+        anchor_config(profile.data if profile else None),
+    )
     notification = Notification(
         owner_user_id=owner_user_id,
         kind="attention_consequence",
@@ -939,21 +973,8 @@ async def _digest_notification(
     settings: AttentionSettings,
     finding: AttentionFinding,
 ) -> Notification:
-    profile = await _profile(session, owner_user_id)
-    timezone_name = profile.timezone if profile else "UTC"
-    zone = ZoneInfo(timezone_name)
-    now = _now()
-    local_now = now.replace(tzinfo=UTC).astimezone(zone)
-    digest_local = datetime.combine(local_now.date(), time(settings.digest_hour), tzinfo=zone)
-    if digest_local <= local_now:
-        digest_local += timedelta(days=1)
-    scheduled = _respect_quiet_hours(
-        digest_local.astimezone(UTC).replace(tzinfo=None),
-        timezone_name=timezone_name,
-        quiet_hours=profile.quiet_hours if profile else {},
-    )
-    delivery_date = scheduled.replace(tzinfo=UTC).astimezone(zone).date()
-    idempotency_key = f"attention-digest:{owner_user_id}:{delivery_date.isoformat()}"
+    scheduled, label = await _digest_schedule(session, owner_user_id, settings)
+    idempotency_key = f"attention-digest:{owner_user_id}:{label}"
     existing = (
         await session.execute(
             select(Notification).where(Notification.idempotency_key == idempotency_key)

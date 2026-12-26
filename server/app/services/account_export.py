@@ -618,6 +618,12 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "context_hints": cap.context_hints,
             "privacy": cap.privacy,
             "classification": cap.classification,
+            "actor_kind": cap.actor_kind,
+            "actor_label": cap.actor_label,
+            "subject_kind": cap.subject_kind,
+            "subject_label": cap.subject_label,
+            "attribution_confidence": cap.attribution_confidence,
+            "attribution_source": cap.attribution_source,
             "created_at": cap.created_at.isoformat(),
             "life_areas": area_links_by_capture.get(str(cap.id), []),
         }
