@@ -1,3 +1,7 @@
+# School is an optional domain (composition.py): registering its tables
+# must not make the core import school. I registered them for
+# create_all/drill completeness; keep that only when school is enabled.
+from app.core.config import settings as _settings
 from app.models.accounting import AIBudgetReservation, AIUsage
 from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
@@ -54,28 +58,25 @@ from app.models.planning import (
 )
 from app.models.processing import DailySummary, Session, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, ProcessingFailure, SearchDocument
-from app.models.school import (
-    AcademicSourceLink,
-    AcademicSubmission,
-    AcademicSubmissionState,
-    AcademicTerm,
-    AcademicWork,
-    ClassMeeting,
-    CourseMeetingPattern,
-    CourseSection,
-    LearningObjective,
-    MasteryObservation,
-)
+
+if _settings.SCHOOL_ENABLED:
+    from app.models.school import (
+        AcademicSourceLink,
+        AcademicSubmission,
+        AcademicSubmissionState,
+        AcademicTerm,
+        AcademicWork,
+        ClassMeeting,
+        CourseMeetingPattern,
+        CourseSection,
+        LearningObjective,
+        MasteryObservation,
+    )
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord, SourceSecret
 
 __all__ = [
     "AIBudgetReservation",
     "AIUsage",
-    "AcademicSourceLink",
-    "AcademicSubmission",
-    "AcademicSubmissionState",
-    "AcademicTerm",
-    "AcademicWork",
     "AgentAuditEvent",
     "AskLedgerEntry",
     "AttentionPolicy",
@@ -85,7 +86,6 @@ __all__ = [
     "CaptureArtifact",
     "CaptureTombstone",
     "ClaimEvidence",
-    "ClassMeeting",
     "ClientAccessGrant",
     "Commitment",
     "CommitmentProgress",
@@ -93,8 +93,6 @@ __all__ = [
     "ContextLink",
     "Conversation",
     "ConversationTurn",
-    "CourseMeetingPattern",
-    "CourseSection",
     "DailySummary",
     "DerivationAttempt",
     "DerivationRun",
@@ -115,9 +113,7 @@ __all__ = [
     "ForgetTombstone",
     "InferenceRule",
     "InferredStructure",
-    "LearningObjective",
     "LifeArea",
-    "MasteryObservation",
     "Measurement",
     "MembershipAssignment",
     "MemoryClaim",
@@ -159,3 +155,17 @@ __all__ = [
     "WorkSession",
     "WorkflowOutbox",
 ]
+
+if _settings.SCHOOL_ENABLED:
+    __all__ += [
+        "AcademicSourceLink",
+        "AcademicSubmission",
+        "AcademicSubmissionState",
+        "AcademicTerm",
+        "AcademicWork",
+        "ClassMeeting",
+        "CourseMeetingPattern",
+        "CourseSection",
+        "LearningObjective",
+        "MasteryObservation",
+    ]
