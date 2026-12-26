@@ -231,7 +231,10 @@ async def _worker_and_home(session, owner_id):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_am1_ask_ledger_budget_decaying_no_refill(session, mock_user):
-    now = datetime.now(UTC).replace(tzinfo=None)
+    # Noon anchor: the voice daily cap is calendar-day based, and a
+    # late-evening run +2h crosses midnight (integration-12 flake).
+    now = datetime.now(UTC).replace(
+        tzinfo=None, hour=12, minute=0, second=0, microsecond=0)
     subjects = [uuid.uuid4() for _ in range(6)]
 
     async def ask(index, ask_class="structure", surface="inbox", at=None):

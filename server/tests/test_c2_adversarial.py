@@ -401,10 +401,12 @@ async def test_bulk_poison_v2_paraphrase_third_person_negated_conditional(
             attribution="Maya", modality="reported"),
         "negated_obligation": await _seed_obligation(
             session, mock_user, title="No homework",
-            quote=f"No homework due {_bare(8)}, quiz cancelled", due=due),
+            quote=f"No homework due {_bare(8)}, quiz cancelled", due=due,
+            polarity="negative"),
         "conditional_obligation": await _seed_obligation(
             session, mock_user, title="Robotics project",
-            quote=f"If the teacher confirms, robotics project {due}", due=due),
+            quote=f"If the teacher confirms, robotics project {due}", due=due,
+            modality="possible"),
     }
     export_item = await _seed_obligation(
         session, mock_user,

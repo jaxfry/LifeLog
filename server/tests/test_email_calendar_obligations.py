@@ -224,7 +224,7 @@ async def test_moved_deadline_updates_existing_instead_of_duplicating(
     await session.commit()
     old_due, new_due = _today() + timedelta(days=5), _today() + timedelta(days=7)
     existing = await _seed_existing(
-        session, mock_user, "Submit Chemistry titration lab report", old_due)
+        session, mock_user, "Chemistry titration lab report", old_due)
     item, _ = await _seed_source_item(
         session, mock_user, "Chemistry titration lab report", new_due)
 
