@@ -36,6 +36,9 @@ class LoopOut(BaseModel):
     resolution_label: str | None
     draft_state: str
     draft_text: str | None
+    # explicit = owner verdict; auto_applied_mechanical /
+    # structured_confirmed are never labeled user-ratified.
+    ratification: str = "proposed"
 
 
 class LabelRequest(BaseModel):
@@ -65,6 +68,7 @@ def _out(loop: OpenLoop) -> LoopOut:
         resolution_label=loop.resolution_label,
         draft_state=loop.draft_state,
         draft_text=loop.draft_text,
+        ratification=svc.ratification_provenance(loop),
     )
 
 
@@ -92,8 +96,43 @@ async def list_open_loops(
         query = query.where(OpenLoop.state == state)
     else:
         query = query.where(col(OpenLoop.state).in_(svc.OPEN_STATES))
-    loops = await session.scalars(query.order_by(col(OpenLoop.opened_at)))
-    return [_out(loop) for loop in loops]
+    loops = list(await session.scalars(query.order_by(col(OpenLoop.opened_at))))
+    # The ratification queue is an ask surface: proposed loops charge the
+    # one AskLedger before visibility (due-soon proposals are logged but
+    # never budget-denied); tracked loops are statements, always shown.
+    from datetime import UTC as _UTC
+    from datetime import datetime as _datetime
+
+    from app.services.amendments import (
+        DUE_ESCALATION_WINDOW,
+        charge_subject_ask,
+        record_existing_ask,
+    )
+
+    now = _datetime.now(_UTC).replace(tzinfo=None)
+    visible = []
+    for loop in loops:
+        if loop.state != "proposed":
+            visible.append(loop)
+            continue
+        if loop.due_at is not None and loop.due_at <= now + DUE_ESCALATION_WINDOW:
+            await record_existing_ask(
+                session, user.id, ask_class="commitment",
+                subject_type="open_loop", subject_id=loop.id,
+                surface="inbox", surfaced_at=now,
+                value_score=float(loop.confidence or 0.0),
+            )
+            visible.append(loop)
+            continue
+        _entry, reason = await charge_subject_ask(
+            session, user.id, ask_class="commitment",
+            subject_type="open_loop", subject_id=loop.id, surface="inbox",
+            value_score=float(loop.confidence or 0.0), now=now,
+        )
+        if reason is None:
+            visible.append(loop)
+    await session.commit()
+    return [_out(loop) for loop in visible]
 
 
 @router.post("/open-loops/{loop_id}/ratify")

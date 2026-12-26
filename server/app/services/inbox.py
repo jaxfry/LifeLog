@@ -71,6 +71,13 @@ async def upsert_review_item(
     item.updated_at = _now()
     session.add(item)
     await session.flush()
+    # AMENDMENTS-1 §1 (megaloop O): commitment/conflict/merge asks charge
+    # the one AskLedger before they are visible. Over budget (and not a
+    # due-escalation carve-out) the item stays pending but ask_deferred,
+    # and the Inbox list keeps it invisible until budget frees.
+    from app.services.amendments import charge_review_item_ask
+
+    await charge_review_item_ask(session, item)
     return item
 
 
@@ -1189,6 +1196,13 @@ async def bulk_accept_confident(
         ordered_ids = list(dict.fromkeys(item_ids))
     else:
         ordered_ids = [item.id for item in sorted(found.values(), key=lambda row: row.created_at)]
+    # Ask-budget gate: bulk accept must never accept a card the budget
+    # kept invisible. Due-soon obligations charge exempt and proceed.
+    from app.services.amendments import charge_review_item_ask
+
+    for item in found.values():
+        if item.kind == "source_obligation" and item.status == "pending":
+            await charge_review_item_ask(session, item)
     previews = await obligation_previews(
         session, [found[item_id] for item_id in ordered_ids if item_id in found],
     )
@@ -1205,9 +1219,12 @@ async def bulk_accept_confident(
         else:
             preview = previews.get(item_id) or {}
             moved = preview.get("moved_deadline") or {}
+            reasons = _bulk_reasons(preview)
+            if (item.payload or {}).get("ask_deferred"):
+                reasons = [*reasons, "ask_budget_deferred"]
             plan.append({
                 "item_id": item_id,
-                "reasons": _bulk_reasons(preview),
+                "reasons": reasons,
                 "flags": preview.get("flags") or [],
                 "score": preview.get("interpretation_confidence")
                 if preview.get("interpretation_confidence") is not None
@@ -2197,6 +2214,20 @@ async def decide_review_item(
     session.add(item)
     session.add(ReviewDecision(review_item_id=item.id, decision=decision, value=value))
     await session.flush()
+    # Close the ask-ledger row this verdict answers (§1); answering does
+    # not refill the rolling budget windows.
+    from app.services.amendments import record_ask_verdict, review_ask_class
+
+    if review_ask_class(item) is not None:
+        verdict = (
+            "ratified" if item.status == "accepted"
+            else "rejected" if item.status == "rejected"
+            else "deferred"
+        )
+        await record_ask_verdict(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, verdict=verdict,
+        )
     if item.kind in {"source_obligation", "note_actions"} and item.capture_id:
         # Tracking this capture's obligation retires its abstention hint.
         from app.services.abstention import resolve_abstention

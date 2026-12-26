@@ -3,9 +3,14 @@
 Design law (megaloop steal/google.md §2/§3/§7 + vision/PRINCIPLES.md):
 
 - Deterministic kinds (waiting_on_them, owe_reply, confirmed_watch) are
-  thread/state queries. They may auto-ratify above strict thresholds and
-  auto-close on deterministic closure evidence from *any* stream — the
-  cross-stream closure Gmail Nudges structurally cannot do.
+  thread/state queries. Under AMENDMENTS-1 they are *auto-applied
+  mechanical* state (reversible, labeled, one-tap droppable), never
+  user-ratified: ``data["ratification"]`` records
+  ``auto_applied_mechanical`` / ``structured_confirmed`` vs ``explicit``
+  (the owner's keep verdict), and no surface may call the former
+  ratified-by-user. They auto-close on deterministic closure evidence
+  from *any* stream — the cross-stream closure Gmail Nudges
+  structurally cannot do.
 - Extracted kinds (owe_deliverable, owed_to_me, inferred_gap) come from
   model/heuristic extraction over message text. Extraction output is a
   proposal, never a fact (commitment extraction tops out ~86% precision):
@@ -276,7 +281,8 @@ def detect_thread_loops(messages: list[MessageEvent], *, now: datetime) -> list[
     """waiting_on_them / owe_reply from last-message direction + age + ask.
 
     No semantics beyond a deterministic ask pattern: that is what makes
-    these query-grade and safe to auto-ratify. Machine/list/cc-only/muted
+    these query-grade and safe to auto-apply mechanically (not ratify).
+    Machine/list/cc-only/muted
     mail is filtered before detection (cost and precision).
     """
     now = _naive(now)
@@ -342,9 +348,12 @@ def detect_thread_loops(messages: list[MessageEvent], *, now: datetime) -> list[
                 cadence_baseline_hours=cadence,
                 why_now=why,
                 data={"thread_key": thread, "stream": last.stream,
-                      "threshold_hours": threshold, "age_hours": round(age_hours, 1)},
+                      "threshold_hours": threshold, "age_hours": round(age_hours, 1),
+                      "ratification": "auto_applied_mechanical"},
                 # Deterministic + ask + aged past a cadence-relative bar:
-                # auto-ratified, visibly, one-tap droppable (P4.3 narrow rule).
+                # auto-applied mechanical state, visibly, one-tap droppable.
+                # State name stays "ratified" for storage compat; the
+                # ratification provenance above is the semantic truth.
                 initial_state="ratified",
             )
         )
@@ -705,12 +714,15 @@ async def _sync_watch(
                if over_cap else "")
         ),
         data={"watch_key": watch.watch_key, "watch_state": watch.state,
-              "state_changed": watch.state == "changed"},
+              "state_changed": watch.state == "changed",
+              "ratification": "structured_confirmed"},
         initial_state="proposed" if over_cap else "ratified",
     )
     loop = await _upsert(session, owner, candidate, result)
     if loop is not None and loop.state == "proposed" and active_count < MAX_ACTIVE_WATCHES:
-        loop.state = "ratified"  # a watch slot freed since it was proposed
+        # A watch slot freed: structured-confirmed state applies. This is
+        # not a user ratification verdict and is never labeled as one.
+        loop.state = "ratified"
         session.add(loop)
     if loop is not None and watch.state == "changed":
         loop.data = {**(loop.data or {}), "state_changed": True,
@@ -730,14 +742,38 @@ async def _get_owned(session: AsyncSession, owner: uuid.UUID, loop_id: uuid.UUID
     return loop
 
 
+def ratification_provenance(loop: OpenLoop) -> str:
+    """How this loop came to be tracked; only "explicit" is a user verdict."""
+    provenance = (loop.data or {}).get("ratification")
+    if provenance:
+        return str(provenance)
+    if loop.state == "proposed":
+        return "proposed"
+    return "auto_applied_mechanical" if loop.origin == "deterministic" else "structured_confirmed"
+
+
+async def _close_ask_verdict(
+    session: AsyncSession, owner: uuid.UUID, loop: OpenLoop, verdict: str
+) -> None:
+    from app.services.amendments import record_ask_verdict
+
+    await record_ask_verdict(
+        session, owner, subject_type="open_loop", subject_id=loop.id,
+        verdict=verdict, ask_class="commitment",
+    )
+
+
 async def ratify(session: AsyncSession, owner: uuid.UUID, loop_id: uuid.UUID) -> OpenLoop:
     loop = await _get_owned(session, owner, loop_id)
     if loop.state in {"closed", "dropped"}:
         raise ValueError(f"cannot ratify a {loop.state} loop")
     loop.state = "ratified"
     loop.snoozed_until = None
+    loop.data = {**(loop.data or {}), "ratification": "explicit",
+                 "ratified_at": _utcnow().isoformat()}
     loop.updated_at = _utcnow()
     session.add(loop)
+    await _close_ask_verdict(session, owner, loop, "ratified")
     await session.commit()
     return loop
 
@@ -755,6 +791,7 @@ async def drop(
     loop.closed_at = _utcnow()
     loop.updated_at = _utcnow()
     session.add(loop)
+    await _close_ask_verdict(session, owner, loop, "rejected")
     await session.commit()
     return loop
 
@@ -795,6 +832,7 @@ async def snooze(
         loop.snoozed_until = _naive(until)
     loop.updated_at = _utcnow()
     session.add(loop)
+    await _close_ask_verdict(session, owner, loop, "deferred")
     await session.commit()
     return loop
 
@@ -825,8 +863,9 @@ def eligible_surface(
     """Highest rung this loop may use right now, or None for silence.
 
     Precision bars per rung:
-    - brief (pull): proposed extracted loops allowed above 0.40 — the user
-      came to triage, errors are cheap, and ratification happens here.
+    - brief (pull): proposed extracted loops above 0.40 may surface only
+      as proposal-only asks charged to the AskLedger (brief_open_loops);
+      never as tracked facts, never push/cue/voice.
     - cue: ratified only, and only when the counterparty is in context.
     - push: ratified, budget remains, not already brief/push-surfaced
       today, and a trigger (deadline within lead, watch state change, or
@@ -915,17 +954,26 @@ def _brief_rank(loop: OpenLoop, now: datetime) -> tuple:
 
 async def brief_open_loops(
     session: AsyncSession, owner: uuid.UUID, *, now: datetime | None = None, limit: int = 5
-) -> tuple[list[dict[str, Any]], int]:
-    """Pull-surface slice for the moment brief. Returns (items, total_open).
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Pull-surface slice for the moment brief.
 
-    Proposed extracted loops appear labeled as proposals with their quote —
-    the brief is the ratification queue. Items carry why-now + evidence +
-    next step; a nudge without an action is anxiety delivery.
+    Returns (items, total_tracked, proposal_pending_count).
+
+    AMENDMENTS-1 (megaloop O): a proposed loop is never briefed as a
+    tracked fact. It may appear only as a clearly proposal-only ask --
+    ``proposal_only`` true, title hedged, next step keep-or-drop -- and
+    only after charging the one AskLedger (commitment class, brief
+    surface); over budget it is withheld and survives only in the
+    neutral ``proposal_pending_count``. A proposed loop due within the
+    due-escalation window is logged but never budget-denied, so a real
+    deadline is not starved by the ask cap. Tracked (explicit /
+    auto-applied mechanical / structured) loops are statements, not
+    asks, and carry their ratification provenance.
     """
     now = _naive(now or _utcnow())
     settings = await get_attention_settings(session, owner)
     if settings.level == AttentionLevel.OFF.value:
-        return [], 0
+        return [], 0, 0
     loops = list(
         await session.scalars(
             select(OpenLoop).where(
@@ -939,15 +987,58 @@ async def brief_open_loops(
         if eligible_surface(loop, now=now, attention_level=settings.level) is not None
     ]
     eligible.sort(key=lambda loop: _brief_rank(loop, now))
+    from app.services.amendments import (
+        DUE_ESCALATION_WINDOW,
+        charge_subject_ask,
+        record_existing_ask,
+    )
+
     items: list[dict[str, Any]] = []
-    for loop in eligible[:limit]:
+    tracked_total = 0
+    proposal_pending = 0
+    charged_new = False
+    for loop in eligible:
+        proposal = loop.state == "proposed"
+        if proposal:
+            proposal_pending += 1
+            if len(items) >= limit:
+                continue
+            due_escalation = (
+                loop.due_at is not None
+                and loop.due_at <= now + DUE_ESCALATION_WINDOW
+            )
+            if due_escalation:
+                entry = await record_existing_ask(
+                    session, owner, ask_class="commitment",
+                    subject_type="open_loop", subject_id=loop.id,
+                    surface="brief", surfaced_at=now,
+                    value_score=float(loop.confidence or 0.0),
+                )
+                reason = None
+            else:
+                entry, reason = await charge_subject_ask(
+                    session, owner, ask_class="commitment",
+                    subject_type="open_loop", subject_id=loop.id,
+                    surface="brief",
+                    value_score=float(loop.confidence or 0.0), now=now,
+                )
+            if reason is not None:
+                continue  # withheld; neutral count only, no title leak
+            charged_new = charged_new or entry is not None
+        else:
+            tracked_total += 1
+            if len(items) >= limit:
+                continue
         quote = (loop.evidence or [{}])[0].get("quote", "")
         items.append(
             {
                 "id": str(loop.id),
                 "kind": loop.kind,
                 "state": loop.state,
-                "title": loop.title,
+                "title": (
+                    f"Proposal only, not tracked yet: {loop.title}"
+                    if proposal else loop.title
+                ),
                 "counterparty": loop.counterparty_label or loop.counterparty_key,
                 "why_now": loop.why_now,
                 "evidence_quote": quote[:240],
@@ -955,14 +1046,20 @@ async def brief_open_loops(
                 "age_days": round((now - loop.opened_at).total_seconds() / 86400, 1),
                 "closure_proposed": loop.closure_state == "proposed",
                 "next_step": (
-                    "Looks handled elsewhere — confirm done?"
+                    "Proposal only — keep it to start tracking, or drop it."
+                    if proposal
+                    else "Looks handled elsewhere — confirm done?"
                     if loop.closure_state == "proposed"
                     else _NEXT_STEP.get(loop.kind, "Keep or drop?")
                 ),
-                "proposal": loop.state == "proposed",
+                "proposal": proposal,
+                "proposal_only": proposal,
+                "ratification": ratification_provenance(loop),
             }
         )
-    return items, len(eligible)
+    if charged_new:
+        await session.commit()
+    return items, tracked_total, proposal_pending
 
 
 _DRAFT_TEMPLATES = {

@@ -34,11 +34,11 @@ from app.services.inference import (
 from app.services.inference_wiring import (
     brief_structure_payload,
     consume_inference_dirty_scopes,
-    life_map,
     request_inference,
     run_nightly_inference,
 )
 from app.services.mcp_server import compile_context_brief
+from app.services.onboarding import build_life_map
 from app.services.tools import execute_tool
 
 BASE = datetime(2026, 1, 5, 0, 0)  # Monday
@@ -414,7 +414,7 @@ async def test_life_map_draft_coverage_evidence(session, mock_user, async_client
     await run_inference(session, owner_user_id=mock_user.id)
     await session.commit()
 
-    result = await life_map(session, mock_user.id)
+    result = await build_life_map(session, mock_user.id)
     assert result["draft"] is True
     assert "draft" in result["title"]
     assert "I can see:" in result["coverage"]["line"]
@@ -427,17 +427,22 @@ async def test_life_map_draft_coverage_evidence(session, mock_user, async_client
     assert proposed and proposed[0]["choices"]
     assert any(entry["evidence"] for entry in entries)
 
-    response = await async_client.get("/api/v1/inference/life-map")
+    # One life-map endpoint (megaloop O): /lifemap is canonical, the
+    # former J route is gone, and the payload carries both shapes.
+    response = await async_client.get("/api/v1/lifemap")
     assert response.status_code == 200
     body = response.json()
     assert body["coverage"]["line"] == result["coverage"]["line"]
     assert body["counts"]["structures"] == result["counts"]["structures"]
+    assert body["claims"] and body["groups"]
+    gone = await async_client.get("/api/v1/inference/life-map")
+    assert gone.status_code == 404
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_life_map_empty_is_honest(session, mock_user):
-    result = await life_map(session, mock_user.id)
+    result = await build_life_map(session, mock_user.id)
     assert result["counts"]["structures"] == 0
     assert "don't know enough" in result["title"]
     assert "can't see any streams" in result["coverage"]["line"]

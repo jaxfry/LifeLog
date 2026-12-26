@@ -1444,15 +1444,22 @@ async def compile_context_brief(
     # extracted loops ride here labeled, never as push.
     open_loop_items: list[dict[str, Any]] = []
     open_loop_count = 0
+    open_loop_proposal_count = 0
     if whole_life:
         from app.services.open_loops import brief_open_loops
 
-        open_loop_items, open_loop_count = await brief_open_loops(
-            session, owner, now=now, limit=5
-        )
-        if open_loop_count:
+        (
+            open_loop_items, open_loop_count, open_loop_proposal_count,
+        ) = await brief_open_loops(session, owner, now=now, limit=5)
+        tracked = [i for i in open_loop_items if not i.get("proposal_only")]
+        if open_loop_count and tracked:
             noun = "open loop" if open_loop_count == 1 else "open loops"
-            highlights.append(f"{open_loop_count} {noun} — {open_loop_items[0]['title']}")
+            highlights.append(f"{open_loop_count} {noun} — {tracked[0]['title']}")
+        if open_loop_proposal_count:
+            # Neutral count only: a proposal title is never a brief fact.
+            noun = "proposal" if open_loop_proposal_count == 1 else "proposals"
+            highlights.append(
+                f"{open_loop_proposal_count} follow-up {noun} to review")
 
     # Inferred structure (impl J): ratified only, descriptive lines.
     # Proposed/dormant structure is never briefed as present-tense fact;
@@ -1507,6 +1514,7 @@ async def compile_context_brief(
         "active_threads": active_threads[:5],
         "open_loops": open_loop_items,
         "open_loop_count": open_loop_count,
+        "open_loop_proposal_count": open_loop_proposal_count,
         "structures": structure_items,
         "structure_count": len(structure_items),
         "recent_captures": recent_captures,

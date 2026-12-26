@@ -2,9 +2,10 @@
 
 The life map is a *view* over inference that already exists
 (``InferredStructure``), user-authored context the user already gave
-(``UserContext``), and legacy manual Life Areas. It writes nothing and
+(``UserContext``), and legacy manual Life Areas. It defines nothing and
 defines no taxonomy: sentences are system-written, confidence is words,
-proposals are capped at the day-1 budget of 3, and sensitive-category
+proposals are capped at the day-1 budget of 3 and charged to the one
+AskLedger before they show, and sensitive-category
 structures are withheld from the payload entirely (onboarding spec
 section 6: never proposed/briefed/pushed/granted by default).
 
@@ -131,40 +132,78 @@ def _claim_payload(structure: InferredStructure) -> dict:
 
 
 async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dict:
-    """Draft life map: inferred clusters + claims + honest coverage."""
+    """The one draft life map (megaloop O consolidation).
+
+    Canonical payload for ``GET /lifemap``: K claims/clusters/proposals
+    plus the former J groups/evidence/stream-coverage, over one
+    sensitive-gated visible set. Proposal asks shown here charge the
+    one AskLedger (structure class, map surface) before visibility;
+    over budget a proposal stays a hedged claim with no ask attached.
+    """
     structures = list((
         await session.execute(
             select(InferredStructure)
             .where(
                 InferredStructure.owner_user_id == owner_user_id,
                 col(InferredStructure.state).in_(
-                    ("candidate", "proposed", "ratified", "dormant")
+                    ("candidate", "proposed", "ratified", "dormant", "ended")
                 ),
-                InferredStructure.existence_confidence >= VISIBLE_THRESHOLD,
             )
             .order_by(col(InferredStructure.existence_confidence).desc())
         )
     ).scalars().all())
+    structures = [
+        s for s in structures
+        if s.state in {"ratified", "dormant", "ended"}
+        or s.existence_confidence >= VISIBLE_THRESHOLD
+    ]
     from app.services.amendments import sensitive_consent
 
     consent = await sensitive_consent(session, owner_user_id)
     visible = [s for s in structures if not is_sensitive(s, consent)]
     withheld = len(structures) - len(visible)
 
-    claims = [_claim_payload(s) for s in visible]
+    claim_structures = [s for s in visible if s.state != "ended"]
+    claims = [_claim_payload(s) for s in claim_structures]
     # Only state=proposed is an ask: a candidate is below its H propose
     # threshold (0.70, consequential 0.80) and stays a hedged guess in
     # claims, never a ratification ask. Quiet-list/snoozed stay unasked.
-    proposals = [
-        _claim_payload(s) for s in visible
+    # Each ask shown charges the AskLedger first (H wins over the K
+    # day-1 cap of 3: cold structure budget is <=1/day, <=2/7d). An
+    # already-outstanding Inbox ask for the same structure is the same
+    # ask and is not charged twice.
+    from app.services.amendments import charge_subject_ask
+
+    eligible_proposals = [
+        s for s in visible
         if s.state == "proposed"
         and s.existence_confidence >= PROPOSAL_THRESHOLD
         and not (s.pattern or {}).get("quiet_list_only")
     ][:DAY1_PROPOSAL_BUDGET]
+    proposals = []
+    proposal_denials: list[str] = []
+    for structure in eligible_proposals:
+        _entry, reason = await charge_subject_ask(
+            session, owner_user_id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=structure.id,
+            surface="map",
+            value_score=float(structure.existence_confidence or 0.0),
+        )
+        if reason is not None:
+            proposal_denials.append(reason)
+            continue
+        payload = _claim_payload(structure)
+        payload["choices"] = [
+            "ratify", "wrong_kind", "rename", "not_real", "defer",
+            "dont_infer_kind",
+        ]
+        proposals.append(payload)
+    if proposals:
+        await session.commit()
 
     # Inferred clusters replace authored Life Areas as the scoping unit.
     clusters: dict[str, dict] = {}
-    for structure in visible:
+    for structure in claim_structures:
         cluster = clusters.setdefault(structure.kind, {
             "kind": structure.kind,
             "label": structure.kind.replace("_", " "),
@@ -220,14 +259,22 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
             "deadlines from those aren't here yet."
         )
 
+    from app.services.inference_wiring import life_map_groups
+
+    grouped = await life_map_groups(session, owner_user_id, visible)
     return {
+        "title": grouped["title"],
         "draft": True,
         "thin": not claims,
+        "groups": grouped["groups"],
+        "counts": grouped["counts"],
         "claims": claims,
         "proposals": proposals,
         "proposal_budget": {
             "max_asks": DAY1_PROPOSAL_BUDGET,
             "shown": len(proposals),
+            "withheld_by_ask_budget": len(proposal_denials),
+            "denial_reasons": sorted(set(proposal_denials)),
             "note": "That's all I'll ask today. Ignoring is fine.",
         },
         "clusters": sorted(clusters.values(), key=lambda c: c["label"]),
@@ -247,6 +294,14 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
             "capture_count": capture_count,
             "sources": [s.name for s in sources],
             "sentence": coverage_sentence,
+            # Former J stream coverage, same payload now.
+            "line": grouped["coverage"]["line"],
+            "seen": grouped["coverage"]["seen"],
+            "missing": grouped["coverage"]["missing"],
+            "event_count": grouped["coverage"]["event_count"],
+            "distinct_days": grouped["coverage"]["distinct_days"],
+            "earliest_event_at": grouped["coverage"]["earliest_event_at"],
+            "latest_event_at": grouped["coverage"]["latest_event_at"],
         },
         "withheld_sensitive_count": withheld,
     }

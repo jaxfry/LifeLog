@@ -313,41 +313,29 @@ def _map_sentence(structure: InferredStructure) -> str:
     return f"Guess: {line} might be {kind_text}"
 
 
-async def life_map(
+async def life_map_groups(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
+    visible: list[InferredStructure],
     *,
     evidence_per_structure: int = 3,
 ) -> dict:
-    """The draft life map: grouped sentences, coverage line, evidence refs.
+    """Grouped sentences + stream coverage for the one life map.
 
-    Confidence is words, never a bare %. Thin evidence says so plainly
-    instead of faking completeness. Owner-scoped; proposed structures
-    appear here (the owner's own review surface) hedged as guesses, which
-    is exactly what the brief payload must never do.
+    Megaloop O consolidation: there is exactly one life-map endpoint
+    (``GET /lifemap``, services/onboarding.build_life_map). This helper
+    supplies the former J payload's groups/evidence/coverage over the
+    caller's already sensitive-gated visible set, so the stricter gate
+    wins everywhere. Confidence is words, never a bare %.
     """
-    structures = list((
-        await session.execute(
-            select(InferredStructure)
-            .where(InferredStructure.owner_user_id == owner_user_id)
-            .order_by(
-                col(InferredStructure.existence_confidence).desc(),
-                col(InferredStructure.created_at).asc(),
-            )
-        )
-    ).scalars().all())
+    # Defense in depth (integration-3, N x O): caller gates, but re-apply
+    # the label-fallback sensitive gate here so no future caller can leak
+    # a renamed-into-sensitive structure through the map groups.
     from app.services.amendments import sensitive_consent
 
     consent = await sensitive_consent(session, owner_user_id)
-    visible = [
-        s for s in structures
-        if s.state not in _MAP_EXCLUDED_STATES
-        and (s.state in {"ratified", "dormant", "ended"}
-             or s.existence_confidence >= 0.40)
-        # Sensitive gate (H): non-consented categories never render,
-        # even on the owner's draft map.
-        and not _sensitive_without_consent(s, consent)
-    ]
+    visible = [s for s in visible if not _sensitive_without_consent(s, consent)]
+    structures = visible
 
     evidence_by_structure: dict[uuid.UUID, list[dict]] = {}
     if visible:

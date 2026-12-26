@@ -659,6 +659,23 @@ def _claim_title(claim: MemoryClaim) -> str:
     ).strip()
 
 
+async def _charge_claim_ask(session: AsyncSession, item: ReviewItem, claim: MemoryClaim) -> None:
+    """Ledger-charge a commitment/conflict ask at creation (megaloop O).
+
+    A commitment claim's deadline rides in its value; stamp it on the
+    payload so the due-escalation carve-out can see it.
+    """
+    value = claim.value or {}
+    due = value.get("due_at") or value.get("due_date")
+    if due and not (item.payload or {}).get("due_at"):
+        item.payload = {**(item.payload or {}), "due_at": str(due)}
+        session.add(item)
+        await session.flush()
+    from app.services.amendments import charge_review_item_ask
+
+    await charge_review_item_ask(session, item)
+
+
 async def _review_confirmation(
     session: AsyncSession,
     claim: MemoryClaim,
@@ -711,6 +728,7 @@ async def _review_confirmation(
         )
         session.add(item)
         await session.flush()
+        await _charge_claim_ask(session, item, claim)
         return item
     if item.status == "pending":
         item.kind = "claim_confirmation"
@@ -727,6 +745,7 @@ async def _review_confirmation(
         item.priority = "high" if claim.kind == "commitment" else "normal"
         session.add(item)
         await session.flush()
+        await _charge_claim_ask(session, item, claim)
     return item
 
 
@@ -785,6 +804,9 @@ async def _review_conflict(
         }
         session.add(item)
         await session.flush()
+    await _charge_claim_ask(session, item, claim)
+    if (item.payload or {}).get("ask_deferred"):
+        return item  # over ask budget: no digest surfacing either (§1)
     from app.services.attention import surface_claim_conflict
 
     await surface_claim_conflict(session, claim, review_item_id=item.id)

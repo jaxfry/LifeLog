@@ -46,9 +46,11 @@ async def test_life_map_budget_sensitive_gate_and_clusters(session, mock_user):
     await session.commit()
 
     life_map = await build_life_map(session, mock_user.id)
-    # Day-1 budget: at most 3 proposal asks, however much is eligible.
-    assert len(life_map["proposals"]) == 3
+    # H wins over the K day-1 cap: map asks charge the one AskLedger, and
+    # the cold structure budget is <=1/day, so 1 of 3 eligible asks shows.
+    assert len(life_map["proposals"]) == 1
     assert life_map["proposal_budget"]["max_asks"] == 3
+    assert life_map["proposal_budget"]["withheld_by_ask_budget"] == 2
     # Sensitive structure withheld; sub-0.40 invisible; ratified shown.
     labels = [c["label"] for c in life_map["claims"]]
     assert "Clinic visits" not in labels

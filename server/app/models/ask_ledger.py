@@ -18,7 +18,7 @@ def _utcnow() -> datetime:
 
 
 ASK_CLASSES = ("structure", "merge_split", "dormant_reask", "commitment", "scope")
-ASK_SURFACES = ("inbox", "brief", "voice_wake", "voice_session", "push", "digest")
+ASK_SURFACES = ("inbox", "brief", "voice_wake", "voice_session", "push", "digest", "map")
 ASK_VERDICTS = (
     "ratified", "corrected", "rejected", "deferred", "ignored",
     "expired", "suppressed",
@@ -36,7 +36,7 @@ class AskLedgerEntry(SQLModel, table=True):
         ),
         CheckConstraint(
             "surface IN ('inbox','brief','voice_wake','voice_session',"
-            "'push','digest')",
+            "'push','digest','map')",
             name="ck_ask_ledger_surface",
         ),
         CheckConstraint(
