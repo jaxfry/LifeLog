@@ -47,7 +47,14 @@ async def ingest(
             # Durable processing intent already committed with the original.
             pass
 
+    # Client clock divergence is recorded (client_timestamp + received_at
+    # are both stored) and flagged here, never rejected: a skewed device
+    # clock re-dates every event it sends, and silence hid that.
+    from app.services.reminder_reliability import clock_skew
+
+    skew_flag, skew_seconds = clock_skew(raw_log.client_timestamp, raw_log.received_at)
     return JSONResponse(
         status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
-        content={"status": "created" if created else "duplicate", "id": str(raw_log.id)},
+        content={"status": "created" if created else "duplicate", "id": str(raw_log.id),
+                 "clock_skew": skew_flag, "clock_skew_seconds": skew_seconds},
     )

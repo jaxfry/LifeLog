@@ -17,10 +17,11 @@ from app.services.commitments import can_keep_as_memory, earliest_commitments
 from app.services.context import (
     disclosure_clause,
     get_owned_area,
+    has_restrictions,
     scope_coverage,
     scoped_target_ids,
     scoped_targets_query,
-    target_visible,
+    visible_targets,
 )
 from app.services.planning_inputs import collect_inputs
 
@@ -94,15 +95,29 @@ async def calendar_events_for_day(
             and_(Event.end_time.is_not(None), Event.end_time > query_start),
             Event.start_time >= query_start,
         ),
-        disclosure_clause(owner_user_id, "event", Event.id, area_id,
-                          include_selected_areas=include_selected_areas and area_id is None),
     )
+    if await has_restrictions(
+        session, owner_user_id, area_id,
+        include_selected_areas=include_selected_areas and area_id is None,
+    ):
+        statement = statement.where(
+            disclosure_clause(owner_user_id, "event", Event.id, area_id,
+                              include_selected_areas=include_selected_areas
+                              and area_id is None))
     if area_id is not None:
         statement = statement.where(
             Event.id.in_(scoped_targets_query(area_id=area_id, user_id=owner_user_id, target_type="event"))
         )
     statement = statement.order_by(Event.start_time, Event.id)
     rows = list((await session.execute(statement)).scalars())
+    visible_events = {
+        identifier for _kind, identifier in await visible_targets(
+            session, user_id=owner_user_id,
+            targets=[("event", ev.id) for ev in rows],
+            area_ids=[area_id] if area_id is not None else None,
+            include_selected_areas=include_selected_areas and area_id is None,
+        )
+    }
     events: list[dict] = []
     for ev in rows:
         data = ev.data or {}
@@ -127,14 +142,7 @@ async def calendar_events_for_day(
                 )
             ):
                 continue
-        if not await target_visible(
-            session,
-            user_id=owner_user_id,
-            target_type="event",
-            target_id=ev.id,
-            area_id=area_id,
-            include_selected_areas=include_selected_areas and area_id is None,
-        ):
+        if ev.id not in visible_events:
             continue
         title = str(data.get("title") or data.get("summary") or "Calendar event").strip() or "Calendar event"
         raw_location = data.get("location")
@@ -171,9 +179,13 @@ async def current_workload(
     statement = select(Commitment).where(
         Commitment.owner_user_id == owner_user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
-        disclosure_clause(owner_user_id, "commitment", Commitment.id, area_id,
-                          include_selected_areas=whole_life),
     )
+    if await has_restrictions(
+        session, owner_user_id, area_id, include_selected_areas=whole_life,
+    ):
+        statement = statement.where(
+            disclosure_clause(owner_user_id, "commitment", Commitment.id, area_id,
+                              include_selected_areas=whole_life))
     if area_id is not None:
         if await get_owned_area(session, area_id, owner_user_id) is None:
             raise ValueError("Unknown Life Area")
@@ -181,10 +193,15 @@ async def current_workload(
         statement = statement.where(Commitment.id.in_(visible))
     rows, count = await earliest_commitments(session, statement, limit=500)
     truncated = count > len(rows)
-    rows = [record for record in rows if await target_visible(
-        session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
-        include_selected_areas=whole_life,
-    )]
+    visible_ids = {
+        identifier for _kind, identifier in await visible_targets(
+            session, user_id=owner_user_id,
+            targets=[("commitment", record.id) for record in rows],
+            area_ids=[area_id] if area_id is not None else None,
+            include_selected_areas=whole_life,
+        )
+    }
+    rows = [record for record in rows if record.id in visible_ids]
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
 
     patterns = await load_suppression_patterns(session, owner_user_id)
@@ -409,10 +426,16 @@ async def current_workload(
     pending = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id, ReviewItem.status == "pending",
     ).order_by(ReviewItem.consequential.desc(), ReviewItem.created_at, ReviewItem.id))).scalars())
-    pending = [item for item in pending if item.capture_id is None or await target_visible(
-        session, user_id=owner_user_id, target_type="capture", target_id=item.capture_id, area_id=area_id,
-        include_selected_areas=whole_life,
-    )]
+    visible_captures = {
+        identifier for _kind, identifier in await visible_targets(
+            session, user_id=owner_user_id,
+            targets=[("capture", item.capture_id) for item in pending if item.capture_id],
+            area_ids=[area_id] if area_id is not None else None,
+            include_selected_areas=whole_life,
+        )
+    }
+    pending = [item for item in pending
+               if item.capture_id is None or item.capture_id in visible_captures]
     # Whole-life pending decisions include area-tagged items (the tag
     # names an area whole life already covers), matching the brief.
     kept_pending = []

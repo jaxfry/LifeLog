@@ -85,6 +85,20 @@ REMINDER_STATES = ("awaiting_phone_sync", "synced_to_phone", "missed",
 CLOCK_SKEW_FLAG = timedelta(minutes=5)
 
 
+def clock_skew(claimed: datetime | None, received_at: datetime) -> tuple[bool, int | None]:
+    """(flagged, signed seconds) for a client-claimed time vs server receipt.
+
+    Same contract as fired reports, applied to capture/ingest timestamps:
+    skew is recorded and flagged, never rejected — a phone clock running
+    ahead must not lose the capture, but a future ``captured_at`` silently
+    re-dating obligations is exactly the failure the flag exists to name.
+    """
+    if claimed is None:
+        return False, None
+    seconds = int((claimed - received_at).total_seconds())
+    return abs(seconds) > CLOCK_SKEW_FLAG.total_seconds(), seconds
+
+
 def classify_client(client_id: str | None, client_kind: str | None = None) -> str:
     """Provenance of an acking client: ``phone``, ``web`` or ``unknown``.
 

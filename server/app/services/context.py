@@ -107,11 +107,23 @@ def scope_coverage(area_ids: list[uuid.UUID] | None) -> dict:
     }
 
 
-async def has_restrictions(session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None) -> bool:
-    restriction = MemoryPolicy.visibility != "global" if area is None else or_(
-        MemoryPolicy.visibility == "private", and_(MemoryPolicy.visibility == "selected_areas",
-            ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area}"')),
-    )
+async def has_restrictions(
+    session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None,
+    *, include_selected_areas: bool = False,
+) -> bool:
+    """Whether any policy could block in this scope (disclosure CTE gate).
+
+    Whole life with ``include_selected_areas``: selected-area policies do
+    not restrict, only private/excluded do — matching disclosure_clause.
+    """
+    if area is None and include_selected_areas:
+        restriction = MemoryPolicy.visibility == "private"
+    else:
+        restriction = MemoryPolicy.visibility != "global" if area is None else or_(
+            MemoryPolicy.visibility == "private",
+            and_(MemoryPolicy.visibility == "selected_areas",
+                 ~cast(MemoryPolicy.allowed_area_ids, String).contains(f'"{area}"')),
+        )
     return await session.scalar(select(MemoryPolicy.id).where(
         MemoryPolicy.user_id == owner, or_(restriction, MemoryPolicy.sensitivity == "excluded"),
     ).limit(1)) is not None
@@ -399,7 +411,15 @@ async def _lineage_blockers(
     user_id: uuid.UUID,
     roots: list[tuple[str, uuid.UUID]],
 ) -> tuple[set, dict, dict, dict]:
-    """Upstream closure + blockers: (blocked_all, selected_allowed, policies, node_roots)."""
+    """Upstream closure + blockers: (blocked_all, selected_allowed, policies, node_roots).
+
+    Column-only selects throughout: this runs over every candidate in
+    brief/search/chat recall, and full ORM rows (capture text, policy
+    reasons, dependency payloads) were its dominant cost, ahead of the
+    queries themselves.
+    """
+    from types import SimpleNamespace
+
     from app.models.captures import Capture
     from app.models.ingest import Event
     from app.models.intelligence import MemoryDependency
@@ -416,16 +436,19 @@ async def _lineage_blockers(
         edges = []
         for start in range(0, len(frontier_ids), 400):
             chunk = frontier_ids[start:start + 400]
-            edges.extend((await session.execute(select(MemoryDependency).where(
+            edges.extend((await session.execute(select(
+                MemoryDependency.source_type, MemoryDependency.source_id,
+                MemoryDependency.target_type, MemoryDependency.target_id,
+            ).where(
                 MemoryDependency.owner_user_id == user_id,
                 MemoryDependency.target_id.in_(chunk),
-            ))).scalars())
+            ))).all())
         next_frontier: dict[tuple[str, uuid.UUID], set[tuple[str, uuid.UUID]]] = {}
-        for edge in edges:
-            target = (edge.target_type, edge.target_id)
+        for source_type, source_id, target_type, target_id in edges:
+            target = (target_type, target_id)
             if target not in frontier:
                 continue
-            source = (edge.source_type, edge.source_id)
+            source = (source_type, source_id)
             delta = frontier[target] - node_roots.get(source, set())
             if not delta:
                 continue
@@ -435,27 +458,42 @@ async def _lineage_blockers(
 
     nodes = list(node_roots)
     node_ids = [identifier for _kind, identifier in nodes]
-    policies: dict[tuple[str, uuid.UUID], MemoryPolicy] = {}
-    captures: dict[uuid.UUID, Capture] = {}
-    superseded_events: set[uuid.UUID] = set()
+    policies: dict[tuple[str, uuid.UUID], SimpleNamespace] = {}
     for start in range(0, len(node_ids), 400):
         chunk = node_ids[start:start + 400]
-        for policy in (await session.execute(select(MemoryPolicy).where(
-            MemoryPolicy.user_id == user_id, MemoryPolicy.target_id.in_(chunk),
-        ))).scalars():
-            if (policy.target_type, policy.target_id) in node_roots:
-                policies[(policy.target_type, policy.target_id)] = policy
-        capture_ids = [i for kind, i in nodes if kind == "capture" and i in set(chunk)]
-        if capture_ids:
-            for capture in (await session.execute(
-                select(Capture).where(Capture.id.in_(capture_ids))
-            )).scalars():
-                captures[capture.id] = capture
-        event_ids = [i for kind, i in nodes if kind == "event" and i in set(chunk)]
-        if event_ids:
-            superseded_events.update((await session.execute(select(Event.id).where(
-                Event.id.in_(event_ids), Event.is_superseded == True,
-            ))).scalars())
+        for target_type, target_id, visibility, sensitivity, allowed in (
+            await session.execute(select(
+                MemoryPolicy.target_type, MemoryPolicy.target_id,
+                MemoryPolicy.visibility, MemoryPolicy.sensitivity,
+                MemoryPolicy.allowed_area_ids,
+            ).where(
+                MemoryPolicy.user_id == user_id, MemoryPolicy.target_id.in_(chunk),
+            ))
+        ).all():
+            if (target_type, target_id) in node_roots:
+                policies[(target_type, target_id)] = SimpleNamespace(
+                    visibility=visibility, sensitivity=sensitivity,
+                    allowed_area_ids=allowed,
+                )
+    captures: dict[uuid.UUID, SimpleNamespace] = {}
+    capture_ids = [i for kind, i in nodes if kind == "capture"]
+    for start in range(0, len(capture_ids), 400):
+        chunk = capture_ids[start:start + 400]
+        for capture_id, capture_user, privacy, status in (
+            await session.execute(select(
+                Capture.id, Capture.user_id, Capture.privacy, Capture.status,
+            ).where(Capture.id.in_(chunk)))
+        ).all():
+            captures[capture_id] = SimpleNamespace(
+                user_id=capture_user, privacy=privacy, status=status,
+            )
+    superseded_events: set[uuid.UUID] = set()
+    event_ids = [i for kind, i in nodes if kind == "event"]
+    for start in range(0, len(event_ids), 400):
+        chunk = event_ids[start:start + 400]
+        superseded_events.update((await session.execute(select(Event.id).where(
+            Event.id.in_(chunk), Event.is_superseded == True,
+        ))).scalars())
 
     blocked_all: set[tuple[str, uuid.UUID]] = set()
     # root -> intersection of selected_areas allowances upstream (incl. self)
@@ -505,9 +543,19 @@ async def visible_targets(
     roots = list(dict.fromkeys(targets))
     if not roots:
         return set()
-    blocked_all, selected_allowed, policies, node_roots = await _lineage_blockers(
-        session, user_id=user_id, roots=roots,
+    blockers = await _lineage_blockers(session, user_id=user_id, roots=roots)
+    return await _visible_from_blockers(
+        session, user_id=user_id, roots=roots, blockers=blockers,
+        area_ids=area_ids, include_selected_areas=include_selected_areas,
     )
+
+
+async def _visible_from_blockers(
+    session: AsyncSession, *, user_id: uuid.UUID,
+    roots: list[tuple[str, uuid.UUID]], blockers: tuple,
+    area_ids: list[uuid.UUID] | None, include_selected_areas: bool = False,
+) -> set[tuple[str, uuid.UUID]]:
+    blocked_all, selected_allowed, policies, node_roots = blockers
     if area_ids is None:
         if include_selected_areas:
             # Whole life (owner surface or scope_all_areas grant):
@@ -533,12 +581,14 @@ async def visible_targets(
     root_ids = [identifier for _kind, identifier in roots]
     for start in range(0, len(root_ids), 400):
         chunk = root_ids[start:start + 400]
-        for link in (await session.execute(select(ContextLink).where(
+        for link_type, link_target, link_area in (await session.execute(select(
+            ContextLink.target_type, ContextLink.target_id, ContextLink.life_area_id,
+        ).where(
             ContextLink.life_area_id.in_(list(active_areas)),
             ContextLink.target_id.in_(chunk),
-        ))).scalars():
-            if (link.target_type, link.target_id) in node_roots:
-                linked.setdefault((link.target_type, link.target_id), set()).add(link.life_area_id)
+        ))).all():
+            if (link_type, link_target) in node_roots:
+                linked.setdefault((link_type, link_target), set()).add(link_area)
 
     visible: set[tuple[str, uuid.UUID]] = set()
     for root in roots:
@@ -580,9 +630,14 @@ async def blocked_targets(
     roots = list(dict.fromkeys(targets))
     if not roots:
         return set()
-    blocked_all, selected_allowed, _policies, _nodes = await _lineage_blockers(
-        session, user_id=user_id, roots=roots,
-    )
+    blockers = await _lineage_blockers(session, user_id=user_id, roots=roots)
+    return _blocked_from_blockers(blockers, area_ids=area_ids)
+
+
+def _blocked_from_blockers(
+    blockers: tuple, *, area_ids: list[uuid.UUID] | None,
+) -> set[tuple[str, uuid.UUID]]:
+    blocked_all, selected_allowed, _policies, _nodes = blockers
     blocked = set(blocked_all)
     for root, allowed in selected_allowed.items():
         if area_ids is None and include_selected_areas:
@@ -590,6 +645,28 @@ async def blocked_targets(
         if area_ids is None or not ({str(a) for a in area_ids} & allowed):
             blocked.add(root)
     return blocked
+
+
+async def visible_and_blocked_targets(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    targets: list[tuple[str, uuid.UUID]],
+    area_ids: list[uuid.UUID] | None,
+) -> tuple[set[tuple[str, uuid.UUID]], set[tuple[str, uuid.UUID]]]:
+    """``visible_targets`` + ``blocked_targets`` over one lineage walk.
+
+    The brief needs both verdicts for the same Inbox anchors; walking the
+    upstream closure twice was pure duplicate cost.
+    """
+    roots = list(dict.fromkeys(targets))
+    if not roots:
+        return set(), set()
+    blockers = await _lineage_blockers(session, user_id=user_id, roots=roots)
+    visible = await _visible_from_blockers(
+        session, user_id=user_id, roots=roots, blockers=blockers, area_ids=area_ids,
+    )
+    return visible, _blocked_from_blockers(blockers, area_ids=area_ids)
 
 
 async def lineage_permits(

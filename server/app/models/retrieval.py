@@ -19,6 +19,10 @@ class SearchDocument(SQLModel, table=True):
     __table_args__ = (
         UniqueConstraint("source_type", "source_id", "version", name="uq_search_document_source_version"),
         Index("ix_search_documents_current_type", "is_superseded", "source_type"),
+        # Owner-scoped recall: without this the planner walks every
+        # non-superseded document (all owners) before filtering by owner.
+        Index("ix_search_documents_owner_current", "owner_user_id", "is_superseded",
+              "source_type", "occurred_at"),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)

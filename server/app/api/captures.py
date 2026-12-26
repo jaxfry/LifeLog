@@ -141,6 +141,11 @@ class CaptureDetail(BaseModel):
     # created. ``duplicate_of_capture_id`` links the original.
     duplicate: bool = False
     duplicate_of_capture_id: uuid.UUID | None = None
+    # Client clock ahead of the server at capture time (captured_at in the
+    # future): recorded and flagged, never rejected. Past captured_at is
+    # ordinary offline/backfill and is not skew.
+    clock_skew: bool = False
+    clock_skew_seconds: int | None = None
 
 
 class ManualObligation(BaseModel):
@@ -213,7 +218,17 @@ async def _detail(session: AsyncSession, capture: Capture) -> CaptureDetail:
     pending = await pending_obligations(session, [capture])
     failures = await pending_failures(session, [capture.id])
     failure = failures.get(capture.id)
+    from app.services.reminder_reliability import clock_skew as _clock_skew
+
+    stamped = (capture.context_hints or {}).get("clock_skew") or {}
+    if isinstance(stamped, dict) and stamped.get("seconds") is not None:
+        skew_flag, skew_seconds = True, int(stamped["seconds"])
+    else:
+        skew_flag, skew_seconds = _clock_skew(capture.captured_at, capture.created_at)
+        if skew_seconds is not None and skew_seconds <= 0:
+            skew_flag, skew_seconds = False, None
     return CaptureDetail(capture=capture, artifacts=files, jobs=list(jobs),
+                         clock_skew=skew_flag, clock_skew_seconds=skew_seconds,
                          processing=processing_summary(
                              capture, list(jobs), progress.get(capture.id),
                              pending_review=capture.id in pending,
@@ -289,6 +304,19 @@ async def _new_capture(
             if text_content is not None and existing.text_content != text_content:
                 raise HTTPException(status_code=409, detail="Idempotency key belongs to different original text")
             return existing, False
+    # Future captured_at = client clock skew. Stamp it server-side (the
+    # key is server-owned: a client-supplied value is never trusted) so
+    # the flag survives and is queryable; the capture itself is kept.
+    from app.services.reminder_reliability import clock_skew as _clock_skew
+
+    hints = {k: v for k, v in (context_hints or {}).items() if k != "clock_skew"}
+    received_at = _now()
+    skew_flag, skew_seconds = _clock_skew(_normalize_dt(captured_at), received_at)
+    if skew_flag and skew_seconds is not None and skew_seconds > 0:
+        hints["clock_skew"] = {
+            "seconds": skew_seconds,
+            "received_at": received_at.isoformat(),
+        }
     capture = Capture(
         user_id=user.id,
         device_id=device_id,
@@ -296,7 +324,7 @@ async def _new_capture(
         captured_at=_normalize_dt(captured_at),
         timezone=timezone,
         intent=intent,
-        context_hints=context_hints,
+        context_hints=hints,
         privacy=privacy,
         idempotency_key=idempotency_key,
         source_connection_id=source_connection_id,
