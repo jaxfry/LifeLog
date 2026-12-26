@@ -1079,6 +1079,13 @@ async def _dismiss_notification_once(
         notification.dismissed_at = _utcnow()
         record_event(notification, "dismissed")
         db_session.add(notification)
+        from app.services.attention import PROACTIVE_KINDS, apply_proactive_label
+
+        if notification.kind in PROACTIVE_KINDS and not (
+            (notification.payload or {}).get("label")
+        ):
+            # Terminal feedback label (§9) + topic cooldown on dismissal.
+            await apply_proactive_label(db_session, notification, "dismissed")
         await db_session.commit()
         await db_session.refresh(notification)
     return notification
@@ -1447,6 +1454,21 @@ async def _snooze_notification_once(
                 status_code=409,
                 detail="Commitment is closed; snoozing would alert for finished work",
             )
+    from app.services.attention import PROACTIVE_KINDS
+
+    is_proactive = notification.kind in PROACTIVE_KINDS
+    proactive_payload = dict(notification.payload or {}) if is_proactive else {}
+    if is_proactive and int(proactive_payload.get("defer_count") or 0) >= 1:
+        # Second defer suppresses (§4.4): drop to pull, start topic cooldown.
+        # Explicit reminders keep unlimited snooze — the owner asked for those.
+        from app.services.attention import defer_proactive
+
+        suppressed, _ = await defer_proactive(
+            db_session, notification, until=snooze_until,
+        )
+        await db_session.commit()
+        await db_session.refresh(suppressed)
+        return suppressed
     provenance = await resolve_ack_provenance(
         db_session, owner_id, client_id=body.client_id,
         client_kind=body.client_kind, device_api_key=x_api_key,
@@ -1462,11 +1484,28 @@ async def _snooze_notification_once(
         body=notification.body,
         scheduled_for=snooze_until,
         deep_link=notification.deep_link,
-        payload={"delivery": {"snooze_of": str(notification.id)}},
+        payload={
+            "delivery": {"snooze_of": str(notification.id)},
+            **({
+                "defer_count": 1,
+                "label": "deferred",
+                "why_now": proactive_payload.get("why_now"),
+                "priority": proactive_payload.get("priority"),
+                "topic_key": proactive_payload.get("topic_key"),
+                "expires_at": proactive_payload.get("expires_at"),
+                "items": proactive_payload.get("items"),
+            } if is_proactive else {}),
+        },
     )
     mark_scheduled(snoozed, at=now)
     db_session.add(snoozed)
     await db_session.flush()
+    if is_proactive:
+        notification.payload = {
+            **proactive_payload, "defer_count": 1, "label": "deferred",
+            "deferred_until": snooze_until.isoformat(),
+        }
+        db_session.add(notification)
     record_event(notification, "snoozed", at=now,
                  client_id=provenance["client_id"],
                  client_kind=provenance["kind"],

@@ -42,7 +42,7 @@ class ClientGrantCreate(BaseModel):
     client_type: Literal["mcp", "assistant", "device", "custom"] = "mcp"
     scope_all_areas: bool = False
     area_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
-    capabilities: list[Literal["read", "capture", "propose"]] = Field(default_factory=lambda: ["read"])
+    capabilities: list[Literal["read", "capture", "propose", "ratify"]] = Field(default_factory=lambda: ["read"])
     expires_in_days: int | None = Field(default=30, ge=1, le=3650)
 
 

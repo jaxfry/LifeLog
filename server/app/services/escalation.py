@@ -188,6 +188,53 @@ async def _proactive_created_on(
     return int(count or 0)
 
 
+
+def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[str, Any]:
+    """Digest payload with P1 why-now citations (§5), one per item + bundle."""
+    items = []
+    for entry in entries:
+        expires = min(now + timedelta(hours=48), now + ESCALATION_WINDOW)
+        items.append({
+            "review_item_id": entry["review_item_id"],
+            "capture_id": entry["capture_id"],
+            "title": entry["title"],
+            "due_date": entry["due_date"],
+            "bucket": entry["bucket"],
+            "priority": "P1",
+            "topic_key": f"review_item:{entry['review_item_id']}",
+            "label": None,
+            "why_now": {
+                "trigger": "unaccepted_due",
+                "source_refs": [{"type": "review_item", "id": entry["review_item_id"]}],
+                "observed_at": now.replace(tzinfo=UTC).isoformat(),
+                "deadline": entry["due_date"],
+                "gate": {"tier": "T2", "priority": "P1",
+                         "consequential": True, "verified": False},
+                "spoken": "it is due soon and not yet accepted",
+                "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+            },
+            "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+        })
+    return {
+        "items": items,
+        "priority": "P1",
+        "label": None,
+        "why_now": {
+            "trigger": "unaccepted_due",
+            "source_refs": [
+                {"type": "review_item", "id": e["review_item_id"]} for e in entries
+            ],
+            "observed_at": now.replace(tzinfo=UTC).isoformat(),
+            "deadline": entries[0]["due_date"] if entries else None,
+            "gate": {"tier": "T2", "priority": "P1",
+                     "consequential": True, "verified": False},
+            "spoken": "unaccepted deadlines are due within 48 hours",
+            "expires_at": (now + timedelta(hours=48)).replace(tzinfo=UTC).isoformat(),
+        },
+        "expires_at": (now + timedelta(hours=48)).replace(tzinfo=UTC).isoformat(),
+    }
+
+
 async def sweep_inbox_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -243,16 +290,33 @@ async def sweep_inbox_escalations(
     ))).scalars().first()
 
     if existing is None:
+        from app.services.attention import preempt_pending_digest, weekly_cap_for
+
         created_today = await _proactive_created_on(
             session, owner_user_id, day_start_utc=day_start_utc,
         )
-        if created_today >= settings.proactive_daily_cap:
-            await _audit_suppressed_once(
-                session, owner_user_id, cap=settings.proactive_daily_cap,
-                day_start_utc=day_start_utc,
+        weekly_created = await _proactive_created_since(
+            session, owner_user_id, since=moment - timedelta(days=7),
+        )
+        daily_full = created_today >= settings.proactive_daily_cap
+        weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
+        if daily_full or weekly_full:
+            # Escalation is P1 (§4.3): a still-pending non-P1 digest yields
+            # its slot rather than blocking an unaccepted deadline.
+            preempted = settings.proactive_daily_cap > 0 and await preempt_pending_digest(
+                session, owner_user_id,
             )
-            result["suppressed_reason"] = "proactive_cap"
-            return result
+            if not preempted:
+                await _audit_suppressed_once(
+                    session, owner_user_id, cap=settings.proactive_daily_cap,
+                    day_start_utc=day_start_utc,
+                    reason="weekly_cap" if weekly_full and not daily_full
+                    else "proactive_cap",
+                )
+                result["suppressed_reason"] = (
+                    "weekly_cap" if weekly_full and not daily_full else "proactive_cap"
+                )
+                return result
 
     body = "; ".join(
         f"{entry['title']} due {entry['due_date']} (not yet accepted)"
@@ -260,16 +324,7 @@ async def sweep_inbox_escalations(
     )
     if len(entries) > 5:
         body += f"; +{len(entries) - 5} more in your Inbox"
-    payload_items = [
-        {
-            "review_item_id": entry["review_item_id"],
-            "capture_id": entry["capture_id"],
-            "title": entry["title"],
-            "due_date": entry["due_date"],
-            "bucket": entry["bucket"],
-        }
-        for entry in entries
-    ]
+    payload = escalation_payload(entries, now=moment)
     title = (
         f"{len(entries)} unaccepted deadline{'s' if len(entries) != 1 else ''} "
         "need you in your Inbox"
@@ -282,7 +337,7 @@ async def sweep_inbox_escalations(
             return result
         existing.title = title
         existing.body = body
-        existing.payload = {"items": payload_items}
+        existing.payload = payload
         session.add(existing)
         await session.flush()
         await record_audit(
@@ -290,6 +345,7 @@ async def sweep_inbox_escalations(
             action="proactive_appended", target_type="notification",
             target_id=existing.id,
             detail={"kind": NOTIFICATION_KIND, "count": len(entries),
+                    "priority": "P1", "trigger": "unaccepted_due",
                     "cap": settings.proactive_daily_cap},
         )
         result["notification_id"] = str(existing.id)
@@ -305,7 +361,7 @@ async def sweep_inbox_escalations(
         body=body,
         scheduled_for=moment,
         deep_link="lifelog://inbox",
-        payload={"items": payload_items},
+        payload=payload,
     )
     session.add(notification)
     await session.flush()
@@ -314,15 +370,33 @@ async def sweep_inbox_escalations(
         action="proactive_created", target_type="notification",
         target_id=notification.id,
         detail={"kind": NOTIFICATION_KIND, "count": len(entries),
+                "priority": "P1", "trigger": "unaccepted_due",
                 "cap": settings.proactive_daily_cap},
     )
     result["notification_id"] = str(notification.id)
     return result
 
 
+async def _proactive_created_since(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, since: datetime,
+) -> int:
+    from sqlalchemy import func
+
+    from app.models.ownership import AgentAuditEvent
+
+    count = await session.scalar(
+        select(func.count()).select_from(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == owner_user_id,
+            AgentAuditEvent.action == "proactive_created",
+            AgentAuditEvent.created_at >= since,
+        )
+    )
+    return int(count or 0)
+
+
 async def _audit_suppressed_once(
     session: AsyncSession, owner_user_id: uuid.UUID, *,
-    cap: int, day_start_utc: datetime,
+    cap: int, day_start_utc: datetime, reason: str = "proactive_cap",
 ) -> None:
     """One suppression audit per day — sweeps run on a cadence, not per nag."""
     from app.models.ownership import AgentAuditEvent
@@ -339,7 +413,8 @@ async def _audit_suppressed_once(
     await record_audit(
         session, owner_user_id=owner_user_id, actor_type="proactive",
         action="proactive_suppressed",
-        detail={"kind": NOTIFICATION_KIND, "cap": cap},
+        detail={"kind": NOTIFICATION_KIND, "cap": cap, "priority": "P1",
+                "reason": reason},
     )
 
 
@@ -376,7 +451,7 @@ async def prune_escalation_digests(
             ]
         if len(kept) == len(items):
             continue
-        notice.payload = {"items": kept}
+        notice.payload = {**(notice.payload or {}), "items": kept}
         if kept:
             notice.title = (
                 f"{len(kept)} unaccepted deadline{'s' if len(kept) != 1 else ''} "
