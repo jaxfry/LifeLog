@@ -80,7 +80,7 @@ const Layout = ({ children }) => {
   const navItems = [
     { name: 'Today', path: '/', icon: LayoutDashboard },
     { name: 'Memories', path: '/memory', icon: Network },
-    { name: 'About Me', path: '/about-me', icon: Heart },
+    { name: 'Your life map', path: '/life-map', icon: Heart },
     { name: 'Timeline', path: '/timeline', icon: Clock },
     { name: 'Ask LifeLog', path: '/ai-insights', icon: Sparkles },
     { name: 'Capture', path: '/captures', icon: Camera },

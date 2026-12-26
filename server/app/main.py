@@ -32,6 +32,7 @@ from app.api import (
     kernel,
     life_areas,
     mcp,
+    onboarding,
     open_loops,
     proposals,
     search,
@@ -420,6 +421,7 @@ app.include_router(brief.router, prefix="/api/v1", tags=["brief"])
 app.include_router(open_loops.router, prefix="/api/v1", tags=["open-loops"])
 app.include_router(mcp.router, prefix="/api/v1", tags=["mcp"])
 app.include_router(proposals.router, prefix="/api/v1", tags=["proposals"])
+app.include_router(onboarding.router, prefix="/api/v1", tags=["onboarding"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["ingestion"])
 app.include_router(timeline.router, prefix="/api/v1", tags=["timeline"])

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, Loader2 } from 'lucide-react';
@@ -12,6 +12,7 @@ import { EvidenceDetails } from './MemoryCards';
 const waiting = new Set(['pending', 'running', 'queued', 'processing']);
 
 export default function CaptureUnderstanding({ id, areaId = null, compact = false }) {
+  const [verdict, setVerdict] = useState(null);
   const client = useQueryClient();
   const detail = useQuery({ queryKey: ['capture-status', id], queryFn: () => capturesAPI.get(id),
     enabled: !!id, refetchInterval: query => waiting.has(query.state.data?.processing?.understanding) ? 1500 : false });
@@ -54,6 +55,17 @@ export default function CaptureUnderstanding({ id, areaId = null, compact = fals
       </>}
     </div>)}
     {!!reviews.length && <Link to={`/inbox?review=${reviews[0]}`} className="inline-block mt-3 text-sm font-medium text-teal-900 underline">Review {reviews.length === 1 ? 'a question' : `${reviews.length} questions`} about this →</Link>}
+    {!active && (work.length > 0 || items.length > 0) && (
+      verdict === 'right'
+        ? <p role="status" className="mt-4 text-sm text-teal-900">Going with this. You can change anything later from the item itself.</p>
+        : <div className="mt-4 flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-primary text-sm" onClick={() => setVerdict('right')}>Looks right</button>
+            {reviews.length
+              ? <Link className="btn-secondary text-sm" to={`/inbox?review=${reviews[0]}`}>Something's wrong</Link>
+              : <Link className="btn-secondary text-sm" to={`/captures/${id}${areaId ? `?area=${areaId}` : ''}`}>Something's wrong</Link>}
+            <span className="text-xs text-stone-500">Or just close this — I'll go with it, and reminders will say where they came from.</span>
+          </div>
+    )}
     {understanding.data?.completion_unmatched && <p className="mt-3 text-sm">I couldn’t tell which task you finished. <Link className="underline" to="/work">Choose it from your list</Link></p>}
     {active && <p className="text-sm text-stone-600 mt-2">Connecting this with your memory. This will continue in the background.</p>}
     {incomplete && <p role="status" className="text-sm text-amber-800 mt-2">

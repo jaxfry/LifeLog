@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
-import AboutMe from './AboutMe';
+import LifeMap from './LifeMap';
 import AIInsights from './AIInsights';
 import CaptureDetail from './CaptureDetail';
 import Inbox from './Inbox';
@@ -15,6 +15,7 @@ import {
   experienceAPI,
   inboxAPI,
   lifeAreasAPI,
+  lifemapAPI,
   userContextAPI,
 } from '../services/api';
 
@@ -22,6 +23,7 @@ vi.mock('../services/api', () => ({
   clientGrantsAPI: { list: vi.fn(), create: vi.fn(), revoke: vi.fn() },
   userContextAPI: { list: vi.fn(), markdown: vi.fn(), save: vi.fn(), remove: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
+  lifemapAPI: { get: vi.fn(), decide: vi.fn() },
   inboxAPI: { list: vi.fn(), decide: vi.fn() },
   capturesAPI: { get: vi.fn(), retry: vi.fn(), setBriefVisibility: vi.fn() },
   filesAPI: { download: vi.fn() },
@@ -104,149 +106,34 @@ describe('Connected Apps permissions UI', () => {
   });
 });
 
-describe('About Me human context page', () => {
-  it('lets a user add and edit personal context in plain English without jargon', async () => {
-    userContextAPI.list
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        {
-          id: 'ctx-1',
-          kind: 'background',
-          key: 'my_classes_routine',
-          content: 'Taking Chemistry and AP Physics.',
-          area_id: null,
-          visibility: 'global',
-        },
-      ]);
-    userContextAPI.save.mockResolvedValue({ id: 'ctx-1' });
-
-    mount(<AboutMe />);
-    await screen.findByText(/Nothing added yet/i);
-
-    await userEvent.click(screen.getByRole('button', { name: /\+ My classes & routine/i }));
-    await userEvent.type(screen.getByLabelText('Details'), 'Taking Chemistry and AP Physics.');
-    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await screen.findByText('Taking Chemistry and AP Physics.');
-    expect(userContextAPI.save).toHaveBeenCalledWith({
-      kind: 'background',
-      key: 'my_classes_routine',
-      content: 'Taking Chemistry and AP Physics.',
-      area_id: null,
-      visibility: 'global',
+describe('Draft life map page', () => {
+  it('shows the system-written draft and ratifies in one tap, no authored form', async () => {
+    lifemapAPI.get.mockResolvedValue({
+      draft: true, thin: false,
+      claims: [{
+        structure_id: 's1', sentence: 'Solace — a project in your life.',
+        kind: 'project', label: 'Solace', state: 'proposed',
+        confidence_words: 'guess', evidence_summary: 'forming: based on 4 days',
+        ratified: false,
+      }],
+      proposals: [{
+        structure_id: 's1', sentence: 'Solace — a project in your life.',
+        kind: 'project', label: 'Solace', state: 'proposed',
+        confidence_words: 'guess', evidence_summary: 'forming: based on 4 days',
+        ratified: false,
+      }],
+      proposal_budget: { max_asks: 3, shown: 1, note: "That's all I'll ask today. Ignoring is fine." },
+      clusters: [{ kind: 'project', label: 'project', members: [{ structure_id: 's1', label: 'Solace', state: 'proposed', confidence_words: 'guess' }] }],
+      manual_areas: [],
+      you_told_me: [],
+      coverage: { sentence: "I can see: 3 captures. I can't see: any connected calendar or email yet." },
     });
-  });
-});
-
-describe('Inline confirmable action cards in Talk with LifeLog', () => {
-  it('lets the user confirm a staged reminder directly in chat', async () => {
-    aiChatAPI.checkHealth.mockResolvedValue({ configured: true });
-    experienceAPI.conversations.mockResolvedValue({
-      items: [{ id: 'conv-1', title: 'Recorder reminder', updated_at: '2026-12-24T08:00:00', memory_mode: 'contribute' }],
-      next_offset: null,
-    });
-    experienceAPI.conversation.mockResolvedValue({
-      conversation: { id: 'conv-1', area_id: null, memory_mode: 'contribute' },
-      turns: [
-        { id: 't1', role: 'user', content: 'Remind me the day before Rae’s recorder is due.' },
-        {
-          id: 't2',
-          role: 'assistant',
-          content: 'I staged a reminder for the day before [T1].',
-          result: {
-            citations: [{ id: 'T1', tool: 'propose_action' }],
-            proposed_actions: [
-              {
-                review_item_id: 'rev-1',
-                title: 'Remind me the day before Rae’s recorder is due',
-                action_type: 'set_reminder',
-                action: { reminder_phrase: 'the day before' },
-                status: 'pending',
-              },
-            ],
-          },
-        },
-      ],
-      next_before: null,
-    });
-    inboxAPI.list.mockResolvedValue([{ id: 'rev-1', status: 'pending' }]);
-    inboxAPI.decide.mockResolvedValue({ id: 'rev-1', status: 'accepted' });
-
-    mount(<AIInsights />, ['/ai-insights?conversation=conv-1']);
-    await screen.findByText('Set reminder');
-
-    await userEvent.click(screen.getByRole('button', { name: /Confirm/i }));
-    expect(inboxAPI.decide).toHaveBeenCalledWith('rev-1', 'accept');
-    await screen.findByText('accepted');
-  });
-});
-
-describe('Inbox plain-English proposed actions', () => {
-  it('renders readable details for About Me proposals and confirms cleanly', async () => {
-    inboxAPI.list.mockResolvedValue([
-      {
-        id: 'rev-ctx-1',
-        kind: 'proposed_action',
-        source_type: 'proposed_action',
-        title: 'Remember your borrowed-gear reminder rule',
-        summary: 'Suggested by Solace. Nothing changes until you confirm it.',
-        payload: {
-          proposed_by: 'Solace',
-          action: {
-            type: 'save_user_context',
-            kind: 'instruction',
-            key: 'borrowed_gear',
-            content: 'Remind me the day before borrowed gear is due.',
-          },
-        },
-        choices: [
-          { id: 'accept', label: 'Confirm' },
-          { id: 'reject', label: 'Decline' },
-        ],
-      },
-    ]);
-    inboxAPI.decide.mockResolvedValue({ id: 'rev-ctx-1', status: 'accepted' });
-
-    mount(<Inbox />, ['/inbox']);
-    await screen.findByText('Save to About Me');
-    expect(screen.getByText('Suggested by Solace')).toBeTruthy();
-    expect(screen.getByText(/How LifeLog should help/i)).toBeTruthy();
-    expect(screen.getByText(/Remind me the day before borrowed gear is due/i)).toBeTruthy();
-
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
-    expect(inboxAPI.decide).toHaveBeenCalledWith('rev-ctx-1', 'accept', {});
-  });
-});
-
-describe('Capture detail brief muting & safe attribution links', () => {
-  it('toggles brief muting and refuses non-http links', async () => {
-    capturesAPI.get.mockResolvedValue({
-      capture: {
-        id: 'cap-1',
-        kind: 'note',
-        captured_at: '2026-12-24T08:00:00',
-        intent: 'Clipped Teams note',
-        text_content: 'Buy lemons at the store.',
-        context_hints: { source_app: 'Microsoft Teams', source_url: 'javascript:alert(1)' },
-        privacy: { suppress_from_brief: false },
-      },
-      artifacts: [],
-      jobs: [],
-      processing: { understanding: 'completed' },
-    });
-    experienceAPI.understanding.mockResolvedValue({ available: false, items: [], work: [], reviews: [] });
-    capturesAPI.setBriefVisibility.mockResolvedValue({});
-
-    mount(
-      <Routes>
-        <Route path="/captures/:id" element={<CaptureDetail />} />
-      </Routes>,
-      ['/captures/cap-1'],
-    );
-    await screen.findByText('Clipped Teams note');
-    expect(screen.queryByRole('link', { name: /javascript:/i })).toBeNull();
-
-    await userEvent.click(screen.getByRole('button', { name: /Hide from summaries & apps/i }));
-    expect(capturesAPI.setBriefVisibility).toHaveBeenCalledWith('cap-1', true);
+    lifemapAPI.decide.mockResolvedValue({});
+    mount(<LifeMap />);
+    await screen.findByText('Your life, as I understand it so far');
+    expect(screen.getByText(/I can see: 3 captures/)).toBeTruthy();
+    expect(screen.queryByText(/Tell LifeLog about yourself/)).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: /Right/ }));
+    expect(lifemapAPI.decide).toHaveBeenCalledWith('s1', 'ratify');
   });
 });

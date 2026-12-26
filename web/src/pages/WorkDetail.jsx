@@ -57,7 +57,7 @@ export default function WorkDetail() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="font-semibold text-stone-900">Reminder</h2>
         {current?.reminder_at ?
-          <span className="text-sm text-teal-800">{formatDate(current.reminder_at, 'MMM d, yyyy · p')}{current.reminder_default === 'instructions' ? ' · From About Me' : current.reminder_default ? ' · From your settings' : ''}</span>
+          <span className="text-sm text-teal-800">{formatDate(current.reminder_at, 'MMM d, yyyy · p')}{current.reminder_default === 'instructions' ? ' · From what you told LifeLog' : current.reminder_default ? ' · From your settings' : ''}</span>
           : current?.reminder_disabled ? <span className="text-sm text-stone-500">Off</span>
           : current ? <span className="text-sm text-stone-500">No upcoming reminder</span> : null}
       </div>

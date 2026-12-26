@@ -9,7 +9,7 @@ const PERMISSION_OPTIONS = [
   {
     id: 'read',
     label: 'See what I share',
-    detail: 'Read memories, upcoming deadlines, and About Me within your chosen areas.',
+    detail: 'Read memories, upcoming deadlines, and your life map within your chosen areas.',
   },
   {
     id: 'capture',

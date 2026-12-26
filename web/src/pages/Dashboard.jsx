@@ -206,16 +206,16 @@ export default function Dashboard({ workOnly = false }) {
     {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && !calendarToday.length && (
       <div className="rounded-2xl border border-stone-200/80 bg-white/80 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-sm text-stone-600 leading-relaxed">
-          Save a thought, photo, voice note, or question above. If you write “Where did I put my passport?”, a later note can bring the answer back here automatically.
+          Photograph or say something you'd otherwise have to remember. If you ask “Where did I put my passport?”, a later note can bring the answer back here automatically.
         </p>
-        <Link to="/about-me" className="text-sm font-medium text-teal-800 hover:underline shrink-0">
-          Tell LifeLog about yourself →
+        <Link to="/life-map" className="text-sm font-medium text-teal-800 hover:underline shrink-0">
+          Your life, as I understand it so far →
         </Link>
       </div>
     )}
+    <CaptureComposer today hero />
     <div className="grid gap-7 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-10">
       <div className="contents lg:block lg:min-w-0 lg:space-y-8">
-        <CaptureComposer today />
         <ReturnPoints query={threads} />
         <section className="order-2 min-w-0">
           <div className="flex items-center justify-between mb-4">

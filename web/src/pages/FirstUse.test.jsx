@@ -98,12 +98,34 @@ describe('First use without setup', () => {
     expect(capturesAPI.createNote.mock.calls[0][0]).toMatchObject({ text: note, privacy: { process: true, visibility: 'global' } });
     expect(schoolAPI.terms).not.toHaveBeenCalled();
   });
+  it('hero capture photographs and saves with zero fields; receipt ratifies', async () => {
+    const user = userEvent.setup();
+    capturesAPI.createFiles.mockResolvedValue({ capture: { id: 'board' } });
+    experienceAPI.understanding.mockResolvedValue({
+      available: true, has_more: false, reviews: [],
+      items: [{ claim_id: 'c1', kind: 'commitment', statement: 'Physics problem set due Friday', quote: 'PS due Fri', thread_id: 't1' }],
+      work: [],
+    });
+    const { container } = view(<Dashboard />);
+    expect(screen.getByRole('button', { name: /Photograph it/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Say it/ })).toBeTruthy();
+    const photo = new File(['jpg'], 'board.jpg', { type: 'image/jpeg' });
+    await user.upload(container.querySelector('input[capture="environment"]'), photo);
+    await waitFor(() => expect(capturesAPI.createFiles).toHaveBeenCalledTimes(1));
+    expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({
+      kind: 'photo', files: [photo], lifeAreaIds: [],
+      privacy: { visibility: 'global' },
+    });
+    await screen.findByText('Physics problem set due Friday');
+    await user.click(screen.getByRole('button', { name: 'Looks right' }));
+    await screen.findByText(/Going with this/);
+  });
   it('honors save-only choice and retains text on failure', async () => {
     const user = userEvent.setup();
     capturesAPI.createNote.mockRejectedValue(new Error('offline'));
     view(<Dashboard />);
     await user.type(screen.getByLabelText('Add something to your life log'), 'Keep this thought');
-    await user.click(screen.getByText(/Whole-life memory/));
+    await user.click(screen.getByText('Options'));
     await user.click(screen.getByRole('checkbox'));
     await user.click(screen.getByRole('button', { name: 'Remember' }));
     await screen.findByRole('alert');
@@ -189,7 +211,7 @@ describe('First use without setup', () => {
     const file = new File(['report'], 'report.pdf', { type: 'application/pdf' });
     fireEvent.drop(input, { dataTransfer: { files: [file, new File(['x'], 'remove.txt')] } });
     await user.click(screen.getByRole('button', { name: 'Remove remove.txt' }));
-    await user.click(screen.getByText(/Whole-life memory/));
+    await user.click(screen.getByText('Options'));
     await user.click(screen.getByRole('checkbox'));
     expect(capturesAPI.createFiles).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Remember' }));
@@ -204,18 +226,21 @@ describe('First use without setup', () => {
     expect(input.value).toBe('');
     expect(screen.queryByText('report.pdf')).toBeNull();
   });
-  it('waits for explicit confirmation on the full capture page', async () => {
+  it('captures on the full capture page with no mode, area, or privacy picker', async () => {
     const user = userEvent.setup();
     capturesAPI.createFiles.mockResolvedValue({ capture: { id: 'file' } });
     const { container } = view(<Captures />);
-    await user.click(screen.getByRole('button', { name: 'Add files' }));
-    const file = new File(['a'], 'private.txt');
+    expect(screen.queryByLabelText(/Privacy/)).toBeNull();
+    expect(screen.queryByText(/Life Areas/)).toBeNull();
+    const file = new File(['a'], 'board.png', { type: 'image/png' });
     await user.upload(container.querySelector('input[type=file]'), file);
-    await user.selectOptions(screen.getByLabelText(/Privacy/), 'private');
     expect(capturesAPI.createFiles).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Save files' }));
     await screen.findByText('Saved to your life log');
-    expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({ files: [file], privacy: { visibility: 'private' } });
+    expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({
+      files: [file], kind: 'photo', lifeAreaIds: [],
+      privacy: { visibility: 'global', allowed_area_ids: [] },
+    });
   });
   it('opens a fresh evidence question without sending it or resuming a previous chat', async () => {
     summariesAPI.getSummaryByDate.mockResolvedValue({ summary_text: 'Reading', episodes: [{ title: 'Project review', entry_ids: ['entry-1'] }] });
@@ -277,7 +302,8 @@ describe('Coming back to a memory', () => {
     expect(screen.queryByText('Exam draft')).toBeNull();
     await userEvent.click(screen.getByRole('link', { name: 'Ask about this' }));
     await screen.findByText(lead.quote);
-    expect(screen.getByLabelText('Conversation scope').disabled).toBe(true);
+    expect(screen.queryByLabelText('Conversation scope')).toBeNull();
+    expect(screen.queryByLabelText('Conversation memory')).toBeNull();
     expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(aiChatAPI.sendMessage.mock.calls[0][0].anchorId).toBe('later'));
