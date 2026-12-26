@@ -627,19 +627,34 @@ def render_compact(
                 kept.append(entry)
         due = kept
     due = sorted(due, key=lambda e: 0 if _exact_today(e) else 1)
-    protected_today = sum(
+    # Megaloop c4: due recall 0.71-0.95 at 197-222 token medians — the
+    # brief had gate headroom (300 tok) it never spent. The adaptive
+    # trigger counted only overdue+today, so a morning whose load was
+    # due-tomorrow lines stayed at the 900-char cap and trim popped
+    # tomorrow whole (overflow due_tomorrow 1-3) while recent-overdue
+    # and later provisional lines stayed named. Tomorrow is protected
+    # load exactly like today: count it (and one provisional line,
+    # ~170 chars with its ref) toward raising the cap toward the
+    # 1200-char ceiling. Briefs that already fit 900 are unchanged,
+    # so the median only moves on mornings that were dropping due
+    # lines.
+    protected_load = sum(
         1 for entry in due
         if entry.get("protected")
-        and _entry_bucket(entry, today) in {"overdue", "due_today"}
+        and _entry_bucket(entry, today)
+        in {"overdue", "due_today", "due_tomorrow"}
     )
     effective_max = max_chars
     # Calendar lines are part of the spoken morning; a heavy day (protected
     # obligations + today's events) raises the adaptive cap the same way,
     # but never past the ~300-token speakable ceiling: past that, counted
     # overflow beats a 430-token brief with mangled titles (c2 median).
-    heavy_today = protected_today + len(calendar_today or [])
-    if adaptive and max_chars >= 900 and heavy_today > 5:
-        effective_max = min(1200, max(max_chars, 900 + 100 * (heavy_today - 5)))
+    heavy_today = (
+        protected_load + len(calendar_today or [])
+        + (1 if unaccepted_due else 0)
+    )
+    if adaptive and max_chars >= 900 and heavy_today > 4:
+        effective_max = min(1200, max(max_chars, 900 + 130 * (heavy_today - 4)))
     # Obligations keep the full brief's key in every mode/budget: a client
     # that asked for max_chars=500 must not silently lose open_commitments
     # to a shape switch (harness BRIEF-trimming caught exactly that).
@@ -889,11 +904,45 @@ def render_compact(
                     return True
         return False
 
-    # Tomorrow, then recent-overdue names yield whole (counted) before
-    # any due-today title is shortened — and before tomorrow titles are
-    # shortened either: "+2 more due tomorrow" beats stubs (c2).
+    # Admission rank is today > tomorrow > recent overdue > later, and
+    # trim must not undo it (c4: tomorrow popped while recent-overdue
+    # and a later provisional line stayed named). Later/dateless lines
+    # anywhere in the list yield first, then provisional lines not due
+    # within 48h (count + overflow stay — escalation honesty), then
+    # the oldest recent-overdue names. Only then does tomorrow yield,
+    # whole and counted, before any due-today title is shortened —
+    # and before tomorrow titles are shortened either: "+2 more due
+    # tomorrow" beats stubs (c2).
     while _trim_size() > limit and _pop_worst_open(
-            ("due_tomorrow", "overdue_recent")):
+            ("dateless", "later", "later_soon")):
+        pass
+    while _trim_size() > limit and brief.get("unaccepted_due"):
+        provisional = brief["unaccepted_due"]
+        idx = next(
+            (i for i in range(len(provisional) - 1, -1, -1)
+             if _entry_bucket(provisional[i], today)
+             not in {"overdue", "due_today", "due_tomorrow"}),
+            None,
+        )
+        if idx is None:
+            break
+        provisional.pop(idx)
+        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
+        sync_overflow()
+    # Oldest recent-overdue first: display order is due-ascending, so
+    # the first recent-overdue line is the stalest actionable name.
+    while _trim_size() > limit and today is not None:
+        idx = next(
+            (i for i, entry in enumerate(brief["open_commitments"])
+             if obligation_group(entry, today) == "overdue_recent"),
+            None,
+        )
+        if idx is None:
+            break
+        brief["open_commitments"].pop(idx)
+        counts["overdue"] = counts.get("overdue", 0) + 1
+        sync_overflow()
+    while _trim_size() > limit and _pop_worst_open(("due_tomorrow",)):
         pass
     # Shortening is the last resort, and at speakable budgets it never
     # touches due-today/tomorrow titles. Floor 20 keeps a recognizable
