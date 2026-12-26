@@ -1029,11 +1029,15 @@ async def find_obligation_match(
     """Best existing open commitment this title may restate, with grade.
 
     Returns {record, match: confident|uncertain, similarity} or None.
-    Confident = exact normalized title, or content-token Jaccard >= 0.8
-    with >= 3 shared tokens, identical numeric tokens (problem set 7 is
-    never problem set 8), and a unique best candidate. Anything weaker
-    but plausible (>= 0.55, >= 2 shared) is uncertain. Candidates are
-    owner- and Life-Area-visibility scoped exactly like confirm.
+    Confident = exact normalized title only, unique (BO/BJ: title
+    similarity is simultaneously too strong and too weak — same-title
+    distinct obligations and implicit renames both break it).
+    Anything similar but non-exact (Jaccard >= 0.55, >= 2 shared,
+    abbreviation rename) is an uncertain candidate pair: kept
+    separate, flagged possible-duplicate, adjudicated nightly by
+    the model with both evidence quotes, merged only by the user.
+    Candidates are owner- and Life-Area-visibility scoped exactly
+    like confirm.
     """
     from app.services.context import target_visible
 
@@ -1117,14 +1121,10 @@ async def find_obligation_match(
                 "similarity": 1.0}
     best_similarity, best = scored[0]
     exact = commitment_identity_tokens(best.title) == commitment_identity_tokens(title)
-    shared = _content_tokens(best.title) & _content_tokens(title)
-    unique = len(scored) == 1 or scored[1][0] < best_similarity - 0.15
-    confident = unique and (
-        exact or (
-            best_similarity >= 0.8 and len(shared) >= 3
-            and _numeric_tokens(best.title) == _numeric_tokens(title)
-        )
-    )
+    # BO: similarity never confers confidence. A unique exact title
+    # is the only deterministic merge; every non-exact resemblance
+    # is a candidate pair for LLM adjudication / user decision.
+    confident = exact and len(exact_matches) == 1
     if confident and area_id is None:
         # An untagged source must not confidently merge into work that
         # lives in a specific Life Area (cross-area false merge); the
@@ -1804,7 +1804,6 @@ async def matching_capture_commitments(
             cited = prior.canonical_target_id
     wanted = commitment_identity_tokens(title)
     matches = []
-    similar: list[tuple[float, Commitment]] = []
     records = (await session.execute(select(Commitment).where(
         Commitment.owner_user_id == capture.user_id,
     ).order_by(Commitment.created_at, Commitment.id))).scalars()
@@ -1821,19 +1820,53 @@ async def matching_capture_commitments(
             continue
         if wanted and commitment_identity_tokens(candidate.title) == wanted:
             matches.append(candidate)
-        elif candidate.status in {"planned", "in_progress"}:
-            similarity = title_similarity(candidate.title, title)
-            shared = _content_tokens(candidate.title) & _content_tokens(title)
-            if similarity >= 0.8 and len(shared) >= 3 \
-                    and _numeric_tokens(candidate.title) == _numeric_tokens(title):
-                similar.append((similarity, candidate))
-    if matches:
-        return matches
-    # Conservative restatement match (e.g. "Chemistry titration lab report"
-    # vs "Submit Chemistry titration lab report"): unique best only. A
-    # changed deadline still goes through review in the caller; this only
-    # prevents a duplicate commitment for the same assignment.
-    similar.sort(key=lambda pair: pair[0], reverse=True)
-    if similar and (len(similar) == 1 or similar[1][0] < similar[0][0] - 0.15):
-        return [similar[0][1]]
-    return []
+    # BO/BJ: no similarity restatement match ("Chemistry titration
+    # lab report" vs "Submit Chemistry titration lab report" may be
+    # one assignment or two). Non-exact resemblance becomes a
+    # possible-duplicate candidate pair for nightly adjudication;
+    # a visible duplicate is fixable, a silent merge deletes a
+    # deadline.
+    return matches
+
+
+# --- Status timeline: cancel / reinstate, last-event-wins (BO/BJ) ----------
+# Cancel is a state machine, not a keyword: cancel-then-reinstated
+# read as cancelled in both BJ packs under keyword status. Every
+# status announcement that reaches a decision is appended to
+# data["status_history"] with its observed_at; a stale announcement
+# (observed before the latest recorded status event) never cards,
+# and a reinstatement after a cancellation reopens tracking only
+# through the user's card verdict.
+
+def status_history(record: Commitment) -> list[dict]:
+    return list((record.data or {}).get("status_history") or [])
+
+
+def append_status_event(
+        record: Commitment, status: str, *, observed_at: str | None,
+        source: str, quote: str | None = None) -> None:
+    history = status_history(record)
+    history.append({
+        "status": status,
+        "observed_at": observed_at,
+        "source": source,
+        "quote": (quote or "")[:280] or None,
+        "recorded_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+    })
+    record.data = {**(record.data or {}), "status_history": history[-50:]}
+
+
+def latest_status_event(record: Commitment) -> dict | None:
+    history = [e for e in status_history(record) if e.get("observed_at")]
+    if not history:
+        return None
+    return max(history, key=lambda e: str(e["observed_at"]))
+
+
+def announcement_is_stale(
+        record: Commitment, observed_at: str | None) -> bool:
+    """True when a newer status event already superseded this one."""
+    if not observed_at:
+        return False
+    latest = latest_status_event(record)
+    return bool(latest and str(observed_at) < str(latest["observed_at"]))

@@ -663,6 +663,10 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         flags.append("cancellation")
         blockers.append("cancellation_decision")
         preview["cancellation"] = item.payload["cancellation"]
+    if (item.payload or {}).get("reinstatement"):
+        flags.append("reinstatement")
+        blockers.append("reinstatement_decision")
+        preview["reinstatement"] = item.payload["reinstatement"]
     crossed = re.search(r"\[crossed out:([^\]]+)\]", preview["quote"] or "", re.I)
     if crossed and phrase and phrase.casefold() in crossed.group(1).casefold():
         flags.append("crossed_out_date")
@@ -1108,6 +1112,177 @@ def closure_candidate(text: str | None) -> tuple[str, str] | None:
     return None
 
 
+# Reinstatement (BO/BJ): cancel is a state machine, last event wins.
+# A cancellation followed by "back on" means current; keyword status
+# read cancel-then-reinstated as cancelled in both BJ packs.
+_REINSTATEMENT_PATTERNS: tuple[re.Pattern, ...] = (
+    re.compile(
+        r"\b(?:reinstated|uncancelled|uncanceled|back\s+on)\s*[:\-—]\s*(.+)$",
+        re.I),
+    re.compile(
+        r"^\s*(?:please\s+note\s*[:\-—]?\s*)?([^.]+?)\s+"
+        r"(?:is|has\s+been)\s+(?:reinstated|uncancelled|uncanceled)\b",
+        re.I),
+    re.compile(r"^\s*([^.]+?)\s+is\s+back\s+on\b", re.I),
+    re.compile(r"^\s*([^.]+?)\s+will\s+go\s+ahead\b", re.I),
+    re.compile(
+        r"^\s*([^.]+?)\s+is\s+no\s+longer\s+(?:cancelled|canceled)\b",
+        re.I),
+)
+
+
+def reinstatement_candidate(text: str | None) -> str | None:
+    """Candidate title for explicit reinstatement language, else None."""
+    if not text:
+        return None
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        for pattern in _REINSTATEMENT_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
+            candidate = _clean_closure_candidate(match.group(1))
+            # "The cancelled X is back on": the closure adjective is
+            # history, not part of the title.
+            candidate = re.sub(
+                r"^(?:the\s+)?(?:cancelled|canceled)\s+", "",
+                candidate, flags=re.I)
+            if len(candidate) >= 3:
+                return candidate
+    return None
+
+
+async def _find_commitment_exact_title(
+    session: AsyncSession, *, owner: uuid.UUID, title: str,
+    capture_id: uuid.UUID | None,
+):
+    """Exact-title commitment in the source capture's partition only."""
+    from app.models.files import Commitment
+    from app.services.commitments import commitment_identity_tokens
+
+    wanted = commitment_identity_tokens(title)
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner,
+    ))).scalars())
+    rows = [r for r in rows
+            if commitment_identity_tokens(r.title) == wanted
+            and not (r.data or {}).get("merged_into")]
+    if capture_id is not None:
+        from app.models.captures import Capture
+
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and capture.user_id == owner:
+            if capture.subject_id is None and (
+                    capture.subject_kind or "self") != "self":
+                return None  # unknown/other unpartitioned: nobody's
+            if capture.subject_id is not None:
+                from app.services.subjects import list_subjects
+
+                self_ids = {
+                    s.id for s in await list_subjects(session, owner)
+                    if s.kind == "self"}
+                if capture.subject_id in self_ids:
+                    rows = [r for r in rows if r.subject_id is None
+                            or r.subject_id in self_ids]
+                else:
+                    rows = [r for r in rows
+                            if r.subject_id == capture.subject_id]
+            else:
+                rows = [r for r in rows if r.subject_id is None]
+    return rows[0] if len(rows) == 1 else None
+
+
+async def _handle_reinstatement(
+    session: AsyncSession, *, owner: uuid.UUID, claim: object,
+    candidate: str, quote: str, area_id: uuid.UUID | None,
+    capture_id: uuid.UUID | None,
+) -> ReviewItem | None:
+    """Last-event-wins reinstatement against tracked work.
+
+    Stale announcement (observed before the latest recorded status
+    event): ignored. Open record + pending cancellation card: the
+    reinstatement supersedes the card, tracking continues, no new
+    ask. Cancelled record: a deliberate reopen card (user decides).
+    """
+    from app.services.commitments import (
+        announcement_is_stale,
+        append_status_event,
+        commitment_local_due_date,
+    )
+
+    record = await _find_commitment_exact_title(
+        session, owner=owner, title=candidate, capture_id=capture_id)
+    if record is None:
+        return None
+    observed_at = (claim.data or {}).get("observed_at")
+    if announcement_is_stale(record, observed_at):
+        return None
+    if record.status in {"planned", "in_progress", "suggested"}:
+        pending = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner,
+            ReviewItem.kind == "source_obligation",
+            ReviewItem.status == "pending",
+            ReviewItem.payload["cancellation"]["commitment_id"].as_string()
+            == str(record.id),
+        ))).scalars())
+        for card in pending:
+            card.status = "dismissed"
+            card.decided_at = _now()
+            card.updated_at = _now()
+            card.payload = {**(card.payload or {}),
+                            "superseded_by_reinstatement": True}
+            session.add(card)
+        append_status_event(
+            record, "reinstated", observed_at=observed_at,
+            source="reinstatement_announcement", quote=quote)
+        record.updated_at = _now()
+        session.add(record)
+        await session.flush()
+        return None
+    if record.status != "cancelled":
+        return None
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        ReviewItem.kind == "source_obligation",
+        ReviewItem.status == "pending",
+        ReviewItem.payload["reinstatement"]["commitment_id"].as_string()
+        == str(record.id),
+    ))).scalars())
+    if pending:
+        return pending[0]
+    item = await upsert_review_item(
+        session, user_id=owner, kind="source_obligation",
+        source_type="memory_claim", source_id=claim.id,
+        title=f"Back on? Reopen tracking: {record.title}",
+        summary=(
+            f"{quote}\nThis was cancelled and is announced back on. "
+            "Accepting reopens tracking and re-arms its reminder; "
+            "rejecting keeps it cancelled."),
+        consequential=True, life_area_id=area_id,
+        capture_id=capture_id,
+        confidence=claim.conclusion_confidence,
+        payload={
+            "claim_id": str(claim.id),
+            "reinstatement": {
+                "commitment_id": str(record.id),
+                "title": record.title,
+                "due_date": commitment_local_due_date(record),
+                "observed_at": observed_at,
+            },
+            "surface_flags": ["reinstatement"],
+        },
+        choices=[{"id": "accept", "label": "Reopen obligation"},
+                 {"id": "reject", "label": "Keep cancelled"}],
+    )
+    from app.services.memory_dependencies import depend
+
+    await depend(session, owner, "memory_claim", claim.id,
+                 "review_item", item.id)
+    return item
+
+
 async def _surface_closure_card(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     verb: str, match: dict, quote: str,
@@ -1154,6 +1329,7 @@ async def _surface_closure_card(
                 "due_date": from_due,
                 "match": match["match"],
                 "similarity": match["similarity"],
+                "observed_at": (claim.data or {}).get("observed_at"),
             },
             "surface_flags": ["cancellation"],
         },
@@ -1187,16 +1363,17 @@ async def _stamp_structure_ended_announcement(
         InferredStructure.owner_user_id == owner,
         InferredStructure.state.in_(["ratified", "proposed", "dormant"]),
     ))).scalars())
+    # BO: exact label only. Containment ("Garden" inside "Community
+    # Garden Association has ended") is similarity; stamping the
+    # wrong structure ended suppresses live structure from the brief.
     best = None
     for structure in structures:
         folded_label = canonical_key(structure.label)
         if len(folded_label) < 4:
             continue
-        if (folded_label in folded_candidate
-                or folded_candidate in folded_label) and (
-                best is None
-                or len(folded_label) > len(canonical_key(best.label))):
+        if folded_label == folded_candidate:
             best = structure
+            break
     if best is None:
         return False
     pattern = dict(best.pattern or {})
@@ -1235,21 +1412,37 @@ async def review_source_obligation_claim(
         # no proposed action; detect it from the statement/quote and
         # surface the same closure card an action-shaped read would.
         claim_data = claim.data or {}
-        closure = closure_candidate(claim_data.get("statement")) or \
-            closure_candidate(claim_data.get("quote"))
-        if closure is None:
-            return None
-        verb, candidate = closure
         resolved_capture_id = capture_id
         if resolved_capture_id is None and claim_data.get("capture_id"):
             try:
                 resolved_capture_id = uuid.UUID(str(claim_data["capture_id"]))
             except ValueError:
                 resolved_capture_id = None
+        # Reinstatement first: "the cancelled X is back on" contains
+        # closure vocabulary but its last event is current (BO/BJ).
+        reinstated = reinstatement_candidate(
+            claim_data.get("statement")) or reinstatement_candidate(
+            claim_data.get("quote"))
+        if reinstated is not None:
+            return await _handle_reinstatement(
+                session, owner=owner, claim=claim, candidate=reinstated,
+                quote=str(claim_data.get("quote")
+                          or claim_data.get("statement") or ""),
+                area_id=area_id, capture_id=resolved_capture_id)
+        closure = closure_candidate(claim_data.get("statement")) or \
+            closure_candidate(claim_data.get("quote"))
+        if closure is None:
+            return None
+        verb, candidate = closure
         match = await find_obligation_match(
             session, owner=owner, title=candidate, area_id=area_id,
             source_capture_id=resolved_capture_id)
         if match is not None and match["match"] in {"confident", "uncertain"}:
+            from app.services.commitments import announcement_is_stale
+
+            if announcement_is_stale(
+                    match["record"], claim_data.get("observed_at")):
+                return None  # superseded by a newer status event
             return await _surface_closure_card(
                 session, owner=owner, claim=claim, verb=verb, match=match,
                 quote=str(claim_data.get("quote")
@@ -1348,6 +1541,17 @@ async def review_source_obligation_claim(
         action.get("intent") == "completed"
         or action.get("operation") in {"finished", "cancelled", "canceled"}
     )
+    # Reinstatement governs over closure vocabulary in the same quote
+    # (last event wins): reopen/supersede instead of cancelling.
+    reinstated = reinstatement_candidate(quote) or \
+        reinstatement_candidate(_title_text)
+    if reinstated is not None:
+        handled = await _handle_reinstatement(
+            session, owner=owner, claim=claim, candidate=reinstated,
+            quote=quote, area_id=area_id,
+            capture_id=resolved_capture_id)
+        if handled is not None or cancellation_language:
+            return handled
     if cancellation_language or (completion_read and not action.get("due_expression")):
         # The verbatim quote governs what is closing, not the reader's
         # proposed title: sim c3 nurse's cancellation quote named the
@@ -1399,6 +1603,11 @@ async def review_source_obligation_claim(
                 session, owner=owner, title=action["title"], area_id=area_id,
                 source_capture_id=resolved_capture_id)
         if match is not None and match["match"] in {"confident", "uncertain"}:
+            from app.services.commitments import announcement_is_stale
+
+            if announcement_is_stale(
+                    match["record"], (claim.data or {}).get("observed_at")):
+                return None  # a newer status event already won
             verb = "Cancelled" if cancellation_language else "Done"
             return await _surface_closure_card(
                 session, owner=owner, claim=claim, verb=verb, match=match,
@@ -1900,34 +2109,17 @@ async def bulk_triage(
 def _titles_cover(accepted_title: str, pending_title: str) -> bool:
     """A dated/accepted title covers a pending card for the same work.
 
-    Exact identity, initials rename (PS7), high similarity, or one
-    title's content tokens containing the other's ("Final project"
-    covers the dateless "Final project part 1 outline" split-board card).
-    Conflicting numbers on both sides never cover (PS7 != PS8).
+    BO/BJ: exact identity only. Dismissing a pending card is a merge
+    by another name — similarity/containment/rename resemblance
+    ("Final project" vs "Final project part 1 outline", PS7 vs
+    Problem set 7) may be distinct work, so those cards stay pending
+    as candidate pairs for adjudication instead of being silently
+    retired.
     """
-    from app.services.commitments import (
-        _content_tokens,
-        _numeric_tokens,
-        commitment_identity_tokens,
-        rename_match,
-        title_similarity,
-    )
+    from app.services.commitments import commitment_identity_tokens
 
-    if commitment_identity_tokens(accepted_title) == commitment_identity_tokens(pending_title):
-        return True
-    if rename_match(accepted_title, pending_title):
-        return True
-    accepted_numbers = _numeric_tokens(accepted_title)
-    pending_numbers = _numeric_tokens(pending_title)
-    if accepted_numbers and pending_numbers and accepted_numbers != pending_numbers:
-        return False
-    if title_similarity(accepted_title, pending_title) >= 0.8:
-        return True
-    accepted_tokens = _content_tokens(accepted_title)
-    pending_tokens = _content_tokens(pending_title)
-    shared = accepted_tokens & pending_tokens
-    return len(shared) >= 2 and (
-        accepted_tokens <= pending_tokens or pending_tokens <= accepted_tokens)
+    return commitment_identity_tokens(accepted_title) == \
+        commitment_identity_tokens(pending_title)
 
 
 async def _dismiss_pending_cards_for_title(
@@ -2096,6 +2288,25 @@ async def decide_review_item(
             item.status = "dismissed"
         else:
             raise ValueError("Device binding cards are acknowledged or dismissed")
+    elif item.kind in {"structure_merge", "commitment_merge",
+                       "identity_conflict"}:
+        # BO adjudication cards: model proposed, user decides. The
+        # handler merges / records known-different / resolves the
+        # first-class conflict state and closes the ask row.
+        from app.services.merge_adjudication import decide_merge_card
+
+        item.status = await decide_merge_card(session, item, decision)
+    elif item.kind == "inferred_structure" \
+            and item.source_type == "model_layer":
+        # BF/BO model-layer card: source_id is a packet-hash uuid,
+        # not a structure. Accept ratifies/creates the structure,
+        # reject feeds the correction ledger.
+        from app.services.model_layer import decide_model_card
+
+        await decide_model_card(session, item, decision)
+        item.status = (
+            "accepted" if decision == "accept"
+            else "rejected" if decision == "reject" else "dismissed")
     elif item.kind == "inferred_structure":
         # One code path, two surfaces: Inbox card and /inference decision
         # both land in decide_structure, which writes the durable
@@ -2648,12 +2859,20 @@ async def decide_review_item(
                 await require_open_subject(
                     session, item.user_id, record.subject_id)
             if record.status not in {"completed", "cancelled"}:
+                from app.services.commitments import append_status_event
+
                 record.status = "cancelled"
                 record.data = {
                     **(record.data or {}),
                     "cancelled_via_review_item": str(item.id),
                     "cancellation_quote": item.summary,
                 }
+                append_status_event(
+                    record, "cancelled",
+                    observed_at=(item.payload.get("cancellation") or {})
+                    .get("observed_at") or _now().isoformat(),
+                    source="cancellation_card_accepted",
+                    quote=item.summary)
                 record.updated_at = _now()
                 session.add(record)
                 await session.flush()
@@ -2664,6 +2883,40 @@ async def decide_review_item(
             await _mark_obligation_decision(session, item, "accepted")
             await _dismiss_pending_cards_for_title(
                 session, item, record.title, reason="cancelled")
+        elif decision == "accept" and (item.payload or {}).get("reinstatement"):
+            if value:
+                raise ValueError("Corrections do not apply to a reinstatement")
+            from app.models.files import Commitment
+            from app.services.commitments import (
+                append_status_event,
+                ensure_due_reminder,
+            )
+
+            target_id = uuid.UUID(
+                str(item.payload["reinstatement"]["commitment_id"]))
+            record = await session.get(Commitment, target_id)
+            if record is None or record.owner_user_id != item.user_id:
+                raise ValueError("Commitment no longer exists")
+            if record.subject_id is not None:
+                from app.services.subjects import require_open_subject
+
+                await require_open_subject(
+                    session, item.user_id, record.subject_id)
+            if record.status == "cancelled":
+                record.status = "planned"
+                append_status_event(
+                    record, "reinstated",
+                    observed_at=(item.payload.get("reinstatement") or {})
+                    .get("observed_at") or _now().isoformat(),
+                    source="reinstatement_card_accepted",
+                    quote=item.summary)
+                record.updated_at = _now()
+                session.add(record)
+                await session.flush()
+                await ensure_due_reminder(session, record)
+            item.payload = {**item.payload, "commitment_id": str(record.id)}
+            item.status = "accepted"
+            await _mark_obligation_decision(session, item, "accepted")
         elif decision == "accept":
             value = dict(value)
             acknowledged = bool(value.pop("acknowledge_pending_conflict", False))

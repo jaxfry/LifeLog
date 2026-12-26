@@ -1,0 +1,256 @@
+"""Nightly adjudication wiring (megaloop BO): BF end-to-end.
+
+BF shipped the model layer with no scheduler and no evidence-source
+adapter ("callers must supply EvidenceItems"). This module is that
+caller:
+
+- evidence adapter: owner events + note captures -> EvidenceItems,
+  carrying subject_id, subject_kind and partition_state from the
+  subjects wall so the packet builder can fail closed pre-egress
+  (unknown lineage quarantined, sealed/revoked/ended/pending
+  partitions dropped, other subjects out of scope). Raw GPS never
+  egresses: location events contribute their place label only.
+- L2 seed: current deterministic structures become candidate hints
+  (candidates_from_deterministic), seeded with the distrust warning
+  BC arm B was measured with.
+- merge candidate pairs from merge_adjudication ride the same
+  packet; verdicts are applied as user-decided cards / conflict
+  state / durable splits, never auto-merges.
+- scheduler entry: run_model_nightly_all_owners, gated by
+  MODEL_NIGHTLY_ENABLED; no configured model = stub abstains
+  (no queue spam, no silent structure invention).
+"""
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.core.config import settings
+from app.core.logger import get_logger
+from app.models.captures import Capture
+from app.models.inference import InferredStructure, StructureEvidence
+from app.models.ingest import Event
+from app.services.merge_adjudication import (
+    all_candidate_pairs,
+    apply_merge_verdicts,
+)
+from app.services.model_layer import (
+    DeepSeekModelClient,
+    EvidenceItem,
+    ModelClient,
+    StubModelClient,
+    build_evidence_packet,
+    candidates_from_deterministic,
+    collect_corrections,
+    run_nightly,
+)
+
+logger = get_logger(__name__)
+
+EVIDENCE_WINDOW_DAYS = 30
+MAX_EVIDENCE_ITEMS = 400
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def default_model_client() -> ModelClient:
+    """Real cheap model when configured; abstaining stub otherwise."""
+    if getattr(settings, "DEEPSEEK_API_KEY", None):
+        return DeepSeekModelClient()
+    return StubModelClient()
+
+
+async def _partition_states(
+        session: AsyncSession, owner_id: uuid.UUID) -> dict[str, str]:
+    """subject_id -> packet partition_state from consent status."""
+    from app.services.subjects import list_subjects
+
+    states = {}
+    for subject in await list_subjects(session, owner_id):
+        states[str(subject.id)] = (
+            "open" if subject.consent_status == "granted"
+            else subject.consent_status)  # pending|revoked|ended seal
+    return states
+
+
+def _event_text(event: Event, source_kind: str) -> str:
+    data = event.data or {}
+    if source_kind in {"gps", "location"}:
+        # Raw GPS never egresses (LLM-AUDIT row 8): place label only.
+        place = data.get("place_name") or data.get("location") \
+            or data.get("place") or ""
+        return f"at {place}" if place else ""
+    parts = []
+    for key in ("title", "subject", "name", "text", "body", "summary",
+                "description", "app", "place_name", "location"):
+        value = data.get(key)
+        if value and str(value).strip():
+            parts.append(str(value).strip())
+    return " — ".join(dict.fromkeys(parts))[:600]
+
+
+async def collect_evidence_items(
+        session: AsyncSession, owner_id: uuid.UUID,
+        *, now: datetime | None = None,
+        window_days: int = EVIDENCE_WINDOW_DAYS) -> list[EvidenceItem]:
+    """Events + note captures as packet evidence, walls intact.
+
+    Every row keeps its subject_kind/subject_id/partition_state so
+    build_evidence_packet — not this adapter — makes the fail-closed
+    egress decision and counts exclusions. Self scope only: proxy
+    partitions wait for per-subject adjudication, exactly as
+    deterministic inference treats them.
+    """
+    from app.services.context import capture_processable
+    from app.services.inference_signals import source_kind_for
+
+    moment = now or _now()
+    since = moment - timedelta(days=window_days)
+    partitions = await _partition_states(session, owner_id)
+    items: list[EvidenceItem] = []
+
+    events = list((await session.execute(
+        select(Event).where(
+            Event.owner_user_id == owner_id,
+            col(Event.is_superseded).is_(False),
+            Event.start_time >= since,
+        ).order_by(col(Event.start_time).asc())
+    )).scalars())
+    for event in events:
+        source_kind = source_kind_for(event)
+        text = _event_text(event, source_kind)
+        if not text:
+            continue
+        items.append(EvidenceItem(
+            source_ref=f"event:{event.id}",
+            text=text,
+            source_kind=source_kind,
+            subject_id=str(event.subject_id) if event.subject_id else None,
+            subject_kind=event.subject_kind or "unknown",
+            partition_state=partitions.get(
+                str(event.subject_id), "open") if event.subject_id
+            else "open",
+            occurred_at=event.start_time.date().isoformat(),
+        ))
+
+    captures = list((await session.execute(
+        select(Capture).where(
+            Capture.user_id == owner_id,
+            Capture.kind == "note",
+            col(Capture.text_content).is_not(None),
+            Capture.captured_at >= since,
+        ).order_by(col(Capture.captured_at).asc())
+    )).scalars())
+    for capture in captures:
+        if not capture_processable(capture):
+            continue
+        items.append(EvidenceItem(
+            source_ref=f"capture:{capture.id}",
+            text=(capture.text_content or "")[:600],
+            source_kind="capture",
+            subject_id=str(capture.subject_id)
+            if capture.subject_id else None,
+            subject_kind=capture.subject_kind or "unknown",
+            partition_state=partitions.get(
+                str(capture.subject_id), "open") if capture.subject_id
+            else "open",
+            occurred_at=capture.captured_at.date().isoformat(),
+        ))
+    items.sort(key=lambda i: i.occurred_at or "")
+    return items[-MAX_EVIDENCE_ITEMS:]
+
+
+async def l2_seed_candidates(
+        session: AsyncSession, owner_id: uuid.UUID) -> list:
+    """Deterministic structures as unverified L2 seed hints (BC arm B)."""
+    rows = list((await session.execute(select(InferredStructure).where(
+        InferredStructure.owner_user_id == owner_id,
+        col(InferredStructure.state).in_(
+            ["candidate", "proposed", "dormant", "ratified"]),
+    ).order_by(col(InferredStructure.existence_confidence).desc())
+    )).scalars())[:60]
+    evidence_refs: dict[uuid.UUID, list[str]] = {}
+    if rows:
+        evidence = list((await session.execute(
+            select(StructureEvidence).where(
+                col(StructureEvidence.structure_id).in_(
+                    [r.id for r in rows]))
+        )).scalars())
+        for row in evidence:
+            if row.target_type in {"event", "capture"}:
+                evidence_refs.setdefault(row.structure_id, []).append(
+                    f"{row.target_type}:{row.target_id}")
+    return candidates_from_deterministic([{
+        "id": str(r.id), "kind": r.kind, "label": r.label,
+        "evidence_refs": evidence_refs.get(r.id, [])[:8],
+        "count": r.evidence_day_count,
+        "source_kinds": list(r.source_kinds or []),
+    } for r in rows])
+
+
+async def run_model_nightly_for_owner(
+        session: AsyncSession, owner_id: uuid.UUID,
+        *, client: ModelClient | None = None,
+        now: datetime | None = None) -> dict:
+    """One owner's nightly adjudication: packet -> model -> cards."""
+    moment = now or _now()
+    model_client = client or default_model_client()
+    items = await collect_evidence_items(session, owner_id, now=moment)
+    seeds = await l2_seed_candidates(session, owner_id)
+    corrections = await collect_corrections(session, owner_id)
+    pairs = await all_candidate_pairs(session, owner_id)
+    packet = build_evidence_packet(
+        items, scope_subject_id=None, candidates=seeds,
+        corrections=corrections,
+        merge_pairs=[pair for _key, pair, _records in pairs],
+        remote=model_client.remote)
+    result = await run_nightly(
+        session, owner_id, packet, model_client, now=moment)
+    if result["status"] != "complete":
+        return {**result, "pairs": len(pairs),
+                "evidence_items": len(packet.items),
+                "excluded": packet.excluded}
+    applied = await apply_merge_verdicts(
+        session, owner_id, pairs, result.pop("merge_verdicts", []),
+        model_snapshot=result.get("model_snapshot") or {}, now=moment)
+    return {**result, **applied, "pairs": len(pairs),
+            "evidence_items": len(packet.items),
+            "excluded": packet.excluded}
+
+
+async def run_model_nightly_all_owners(
+        session: AsyncSession, *, client: ModelClient | None = None,
+        now: datetime | None = None) -> dict:
+    """Scheduler entry: every owner with events, failures isolated."""
+    if client is None and not getattr(
+            settings, "MODEL_NIGHTLY_ENABLED", False):
+        return {"enabled": False, "owners": 0, "failed": 0, "results": {}}
+    moment = now or _now()
+    owner_ids = list((await session.execute(
+        select(Event.owner_user_id)
+        .where(col(Event.owner_user_id).is_not(None)).distinct()
+    )).scalars())
+    results: dict[str, dict] = {}
+    failed = 0
+    for owner_id in owner_ids:
+        try:
+            result = await run_model_nightly_for_owner(
+                session, owner_id, client=client, now=moment)
+            # Verdict objects are not JSON; keep counts only.
+            results[str(owner_id)] = {
+                k: v for k, v in result.items()
+                if isinstance(v, (str, int, float, bool, dict, list))
+                and k not in {"demoted", "rejected", "abstentions",
+                              "merge_rejected"}}
+            await session.commit()
+        except Exception:
+            logger.exception(
+                "Nightly adjudication failed for owner %s", owner_id)
+            await session.rollback()
+            failed += 1
+    return {"enabled": True, "owners": len(owner_ids),
+            "failed": failed, "results": results}

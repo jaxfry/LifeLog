@@ -801,6 +801,11 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
     "shape_proposal": "commitment",
     "entity_merge": "merge_split",
     "entity_resolution": "merge_split",
+    # BO adjudication cards (charged at creation with model/prompt
+    # calibration snapshot; mapped here so verdicts close the row).
+    "structure_merge": "merge_split",
+    "commitment_merge": "merge_split",
+    "identity_conflict": "merge_split",
 }
 _BATCHED_REVIEW_KINDS = frozenset({"source_obligation", "note_actions"})
 DUE_ESCALATION_WINDOW = timedelta(hours=72)

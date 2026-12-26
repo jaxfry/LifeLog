@@ -1,0 +1,672 @@
+"""Merge adjudication (megaloop BO, from BJ + LLM-AUDIT rows 7/9/10).
+
+The architecture BJ licensed: deterministic code generates candidate
+pairs and pre-merges only exact identity; the nightly model
+adjudicates every non-exact merge (same / different / conflict /
+abstain); merges themselves stay user-decided consequential cards.
+Similarity — Jaccard, containment, token-subset, same-phrase,
+same-label — appears in this module only as a reason a pair exists,
+never as a decision.
+
+Conflict is first-class: a conflict verdict writes an open
+``identity_conflict`` state onto both records and cards it; the
+system can sit in conflict until the user resolves it, instead of
+last-write-wins silently picking a due date or a status.
+
+A "different" verdict (model, certain/likely) or a user rejection
+writes a durable known-different constraint so the pair is never
+re-flagged; abstain / possible / guessing change nothing.
+"""
+
+import hashlib
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.models.context import ReviewItem
+from app.models.files import Commitment
+from app.models.inference import InferredStructure, UserConstraint
+from app.services.model_layer import MergePair, MergeVerdict
+
+MERGE_CARD_KINDS = {
+    "structure": "structure_merge",
+    "person": "structure_merge",
+    "routine": "structure_merge",
+    "place": "structure_merge",
+    "project": "structure_merge",
+    "circle": "structure_merge",
+    "commitment": "commitment_merge",
+    "entity": "entity_merge",
+}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def pair_key(pair_kind: str, left_id: object, right_id: object) -> str:
+    ids = sorted((str(left_id), str(right_id)))
+    return f"{pair_kind}:{ids[0]}:{ids[1]}"
+
+
+def _pair_id(key: str) -> str:
+    return "pair-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+async def known_different_keys(
+        session: AsyncSession, owner_id: uuid.UUID) -> set[str]:
+    rows = list((await session.execute(select(UserConstraint).where(
+        UserConstraint.owner_user_id == owner_id,
+        UserConstraint.constraint_type == "split",
+        col(UserConstraint.active).is_(True),
+    ))).scalars())
+    keys = {
+        str((r.payload or {}).get("pair_key"))
+        for r in rows if (r.payload or {}).get("pair_key")
+    }
+    # A user-rejected merge/conflict card is also known-different.
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        col(ReviewItem.kind).in_(
+            ["structure_merge", "commitment_merge", "identity_conflict"]),
+        ReviewItem.status == "rejected",
+    ))).scalars())
+    keys |= {
+        str((c.payload or {}).get("pair_key"))
+        for c in cards if (c.payload or {}).get("pair_key")
+    }
+    return keys
+
+
+async def record_known_different(
+        session: AsyncSession, owner_id: uuid.UUID, key: str,
+        *, decided_by: str, note: str = "") -> None:
+    existing = await known_different_keys(session, owner_id)
+    if key in existing:
+        return
+    session.add(UserConstraint(
+        owner_user_id=owner_id, constraint_type="split",
+        payload={"pair_key": key, "verdict": "different",
+                 "decided_by": decided_by, "note": note[:200]},
+        fingerprint=hashlib.sha256(key.encode()).hexdigest(),
+        active=True))
+    await session.flush()
+
+
+# --------------------------------------------------------------------------
+# Candidate pair generation (deterministic, similarity = flag only)
+# --------------------------------------------------------------------------
+
+def _tokens(text: str) -> set[str]:
+    import re
+
+    return {t for t in re.findall(r"[a-z0-9]+", str(text).casefold())
+            if len(t) >= 2}
+
+
+def _structure_side(s: InferredStructure) -> dict:
+    pattern = s.pattern or {}
+    side = {
+        "label": s.label, "kind": s.kind, "detector": s.detector,
+        "state": s.state,
+        "evidence_days": s.evidence_day_count,
+        "source_kinds": list(s.source_kinds or []),
+    }
+    for key in ("semantic_phrase", "routine_signature", "place_key",
+                "anchor_phrase", "anchor_token", "person",
+                "median_start_hour", "weekday_fraction"):
+        if pattern.get(key) is not None:
+            side[key] = pattern[key]
+    if pattern.get("person_forms"):
+        side["person_forms"] = [str(f) for f in pattern["person_forms"]][:6]
+    if pattern.get("people"):
+        side["members"] = [str(p) for p in pattern["people"]][:8]
+    return side
+
+
+def _structure_pair_reason(
+        a: InferredStructure, b: InferredStructure) -> tuple[str, float] | None:
+    from app.services.inference import (
+        _normalized_label,
+        _project_containment_dup,
+    )
+
+    pa, pb = a.pattern or {}, b.pattern or {}
+    for pattern, other in ((pa, b), (pb, a)):
+        mark = pattern.get("merge_candidate") or {}
+        if mark.get("with_structure_id") == str(other.id):
+            return str(mark.get("reason") or "merge_candidate"), \
+                float(mark.get("similarity") or 0.5)
+    if a.detector != b.detector:
+        # Routine contained in a project/org is a duplicate-hat pair.
+        mark = pa.get("merge_candidate") or pb.get("merge_candidate") or {}
+        if mark:
+            return str(mark.get("reason") or "contained"), \
+                float(mark.get("similarity") or 0.5)
+        return None
+    if a.detector == "person":
+        tokens_a, tokens_b = _tokens(a.label), _tokens(b.label)
+        if tokens_a and tokens_b and (
+                tokens_a < tokens_b or tokens_b < tokens_a):
+            return "person_name_subset", \
+                len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+        import difflib
+
+        ratio = difflib.SequenceMatcher(
+            None, a.label.casefold(), b.label.casefold()).ratio()
+        if ratio >= 0.82:
+            return "person_name_near_identical", ratio
+        forms_a = {str(f).casefold() for f in pa.get("person_forms") or []}
+        forms_b = {str(f).casefold() for f in pb.get("person_forms") or []}
+        if forms_a & forms_b:
+            return "person_shared_name_form", 0.7
+        return None
+    if a.detector == "place":
+        label_a, label_b = a.label.casefold(), b.label.casefold()
+        if label_a != label_b and (label_a in label_b or label_b in label_a):
+            # Chain branches: "Bean Cafe on Main" vs "Bean Cafe".
+            return "place_name_containment", 0.6
+        return None
+    if a.detector == "project":
+        words_a = set(str(pa.get("anchor_phrase")
+                          or pa.get("anchor_token") or "").split())
+        words_b = set(str(pb.get("anchor_phrase")
+                          or pb.get("anchor_token") or "").split())
+        if _project_containment_dup(words_a, words_b):
+            return "project_containment", 0.7
+    if a.detector == "person_circle":
+        members_a = {str(p) for p in pa.get("people") or []}
+        members_b = {str(p) for p in pb.get("people") or []}
+        if members_a and members_b:
+            jaccard = len(members_a & members_b) / len(members_a | members_b)
+            if jaccard >= 0.5:
+                return "circle_member_jaccard", jaccard
+        return None
+    if a.detector == "routine" and pa.get("semantic_phrase") and \
+            pa.get("semantic_phrase") == pb.get("semantic_phrase"):
+        return "same_routine_phrase", 0.7
+    if _normalized_label(a.label) == _normalized_label(b.label):
+        return "same_label", 0.8
+    tokens_a, tokens_b = _tokens(a.label), _tokens(b.label)
+    if tokens_a and tokens_b:
+        jaccard = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+        if jaccard >= 0.5:
+            return "label_token_jaccard", jaccard
+    return None
+
+
+async def structure_candidate_pairs(
+        session: AsyncSession, owner_id: uuid.UUID,
+        *, limit: int = 25) -> list[tuple[str, MergePair, tuple]]:
+    rows = list((await session.execute(select(InferredStructure).where(
+        InferredStructure.owner_user_id == owner_id,
+        col(InferredStructure.state).in_(
+            ["candidate", "proposed", "dormant", "ratified", "withdrawn"]),
+    ))).scalars())
+    known = await known_different_keys(session, owner_id)
+    out: list[tuple[str, MergePair, tuple]] = []
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            found = _structure_pair_reason(a, b)
+            if found is None:
+                continue
+            reason, similarity = found
+            kind = {"person": "person", "routine": "routine",
+                    "place": "place", "project": "project",
+                    "person_circle": "circle"}.get(a.detector, "structure")
+            key = pair_key(kind, a.id, b.id)
+            if key in known:
+                continue
+            out.append((key, MergePair(
+                pair_id=_pair_id(key), pair_kind=kind,
+                left=_structure_side(a), right=_structure_side(b),
+                reason=reason, similarity=round(similarity, 3),
+            ), (a, b)))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _commitment_side(c: Commitment) -> dict:
+    data = c.data or {}
+    return {
+        "title": c.title, "status": c.status,
+        "due_date": data.get("due_date") or data.get("due_local_date"),
+        "context": str(data.get("action_context")
+                       or c.description or "")[:160],
+    }
+
+
+async def commitment_candidate_pairs(
+        session: AsyncSession, owner_id: uuid.UUID,
+        *, limit: int = 25) -> list[tuple[str, MergePair, tuple]]:
+    from app.services.commitments import (
+        commitment_identity_tokens,
+        status_history,
+        title_similarity,
+    )
+
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_id,
+        col(Commitment.status).in_(
+            ["suggested", "planned", "in_progress", "cancelled"]),
+    ))).scalars())
+    rows = [r for r in rows
+            if not (r.data or {}).get("merged_into")
+            and not (r.data or {}).get("source_withdrawn")]
+    known = await known_different_keys(session, owner_id)
+    out: list[tuple[str, MergePair, tuple]] = []
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            if a.subject_id != b.subject_id:
+                continue  # walls: never pair across partitions
+            exact = commitment_identity_tokens(a.title) == \
+                commitment_identity_tokens(b.title)
+            similarity = title_similarity(a.title, b.title)
+            possible = str((a.data or {}).get("possible_duplicate_of")) \
+                == str(b.id) or str(
+                    (b.data or {}).get("possible_duplicate_of")) == str(a.id)
+            if exact:
+                # Two existing records, one exact title: rename/move,
+                # conflict, or same-title distinct work. Adjudicate.
+                reason = "same_title_two_records"
+            elif possible:
+                reason = "possible_duplicate_flag"
+            elif similarity >= 0.55:
+                reason = "title_similarity"
+            else:
+                continue
+            key = pair_key("commitment", a.id, b.id)
+            if key in known:
+                continue
+            timeline = tuple(sorted(
+                [{**e, "side": "left"} for e in status_history(a)]
+                + [{**e, "side": "right"} for e in status_history(b)],
+                key=lambda e: str(e.get("observed_at") or "")))
+            refs = tuple(
+                f"capture:{cid}"
+                for c in (a, b)
+                for cid in ((c.data or {}).get("capture_ids") or [])[:3])
+            out.append((key, MergePair(
+                pair_id=_pair_id(key), pair_kind="commitment",
+                left=_commitment_side(a), right=_commitment_side(b),
+                reason=reason, similarity=round(similarity, 3),
+                evidence_refs=refs, status_timeline=timeline,
+            ), (a, b)))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+async def entity_candidate_pairs(
+        session: AsyncSession, owner_id: uuid.UUID,
+        *, limit: int = 15) -> list[tuple[str, MergePair, tuple]]:
+    """Non-exact entity lookalikes (exact canonical keys stay T0/user)."""
+    import difflib
+
+    from app.models.kernel import Entity
+
+    rows = list((await session.execute(select(Entity).where(
+        Entity.owner_user_id == owner_id,
+        col(Entity.is_superseded).is_(False),
+    ).limit(2000))).scalars())
+    known = await known_different_keys(session, owner_id)
+    out: list[tuple[str, MergePair, tuple]] = []
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            if a.entity_type != b.entity_type or not a.name or not b.name:
+                continue
+            if a.canonical_key and a.canonical_key == b.canonical_key:
+                continue  # exact: existing entity_merge card path
+            tokens_a, tokens_b = _tokens(a.name), _tokens(b.name)
+            containment = bool(tokens_a and tokens_b and (
+                tokens_a < tokens_b or tokens_b < tokens_a))
+            ratio = difflib.SequenceMatcher(
+                None, a.name.casefold(), b.name.casefold()).ratio()
+            if not containment and ratio < 0.82:
+                continue
+            key = pair_key("entity", a.id, b.id)
+            if key in known:
+                continue
+            out.append((key, MergePair(
+                pair_id=_pair_id(key), pair_kind="entity",
+                left={"label": a.name, "kind": a.entity_type},
+                right={"label": b.name, "kind": b.entity_type},
+                reason="name_containment" if containment else "name_similarity",
+                similarity=round(ratio, 3),
+            ), (a, b)))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+async def all_candidate_pairs(
+        session: AsyncSession, owner_id: uuid.UUID,
+) -> list[tuple[str, MergePair, tuple]]:
+    pairs: list[tuple[str, MergePair, tuple]] = []
+    pairs += await commitment_candidate_pairs(session, owner_id)
+    pairs += await structure_candidate_pairs(session, owner_id)
+    pairs += await entity_candidate_pairs(session, owner_id)
+    return pairs[:40]
+
+
+# --------------------------------------------------------------------------
+# Applying verdicts
+# --------------------------------------------------------------------------
+
+async def _card(
+        session: AsyncSession, owner_id: uuid.UUID, *, kind: str,
+        key: str, title: str, summary: str, payload: dict,
+        choices: list[dict], model_snapshot: dict, verdict: MergeVerdict,
+        now: datetime | None = None) -> ReviewItem | None:
+    """Idempotent consequential card, ask-ledger charged with snapshot."""
+    from app.services.amendments import check_and_record_ask
+
+    moment = now or _now()
+    source_id = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"merge-adjudication:{key}:{kind}")
+    existing = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.source_type == "merge_adjudication",
+        ReviewItem.source_id == source_id))).scalars().first()
+    if existing is not None:
+        return None  # already asked or decided; never re-ask
+    item = ReviewItem(
+        user_id=owner_id, kind=kind, source_type="merge_adjudication",
+        source_id=source_id, title=title, summary=summary,
+        consequential=True,
+        payload={**payload, "pair_key": key,
+                 "adjudication": {
+                     "verdict": verdict.verdict,
+                     "confidence_word": verdict.confidence,
+                     "status": verdict.status,
+                     "note": verdict.note,
+                     "evidence_refs": verdict.evidence_refs,
+                     "source_refs": verdict.source_refs,
+                     "model_snapshot": model_snapshot,
+                 },
+                 "auto_apply": False,
+                 "decision_authority": "user_only"},
+        choices=choices)
+    session.add(item)
+    await session.flush()
+    entry, reason = await check_and_record_ask(
+        session, owner_id, ask_class="merge_split",
+        subject_type="review_item", subject_id=item.id, surface="inbox",
+        batch_id=uuid.uuid5(uuid.NAMESPACE_URL,
+                            str(model_snapshot.get("packet_hash") or key)),
+        now=moment,
+        snapshot={"kind": verdict.pair_kind,
+                  "confidence_word": verdict.confidence,
+                  "verdict": verdict.verdict,
+                  "provider": model_snapshot.get("provider"),
+                  "model": model_snapshot.get("model"),
+                  "prompt_version": model_snapshot.get("prompt_version"),
+                  "prompt_hash": model_snapshot.get("prompt_hash"),
+                  "packet_hash": model_snapshot.get("packet_hash")})
+    if entry is None:
+        item.payload = {**item.payload,
+                        "ask_deferred": {"reason": reason,
+                                         "at": moment.isoformat()}}
+        session.add(item)
+        await session.flush()
+    return item
+
+
+def _set_conflict_state(record, key: str, other_id, verdict) -> None:
+    state = {
+        "pair_key": key, "with_id": str(other_id), "status": "open",
+        "verdict_status": verdict.status, "note": verdict.note,
+        "since": _now().isoformat(),
+    }
+    if isinstance(record, Commitment):
+        record.data = {**(record.data or {}), "identity_conflict": state}
+    else:
+        record.pattern = {**(record.pattern or {}),
+                          "identity_conflict": state}
+    record.updated_at = _now()
+
+
+def _clear_conflict_state(record) -> None:
+    if isinstance(record, Commitment):
+        data = dict(record.data or {})
+        if "identity_conflict" in data:
+            data["identity_conflict"] = {
+                **data["identity_conflict"], "status": "resolved",
+                "resolved_at": _now().isoformat()}
+            record.data = data
+    else:
+        pattern = dict(record.pattern or {})
+        if "identity_conflict" in pattern:
+            pattern["identity_conflict"] = {
+                **pattern["identity_conflict"], "status": "resolved",
+                "resolved_at": _now().isoformat()}
+            record.pattern = pattern
+    record.updated_at = _now()
+
+
+async def apply_merge_verdicts(
+        session: AsyncSession, owner_id: uuid.UUID,
+        pairs: list[tuple[str, MergePair, tuple]],
+        verdicts: list[MergeVerdict], *, model_snapshot: dict,
+        now: datetime | None = None) -> dict:
+    """Same -> user merge card; conflict -> first-class conflict card +
+    state; different -> durable split; abstain/low-word -> nothing."""
+    by_pair_id = {pair.pair_id: (key, pair, records)
+                  for key, pair, records in pairs}
+    counts = {"merge_cards": 0, "conflict_cards": 0, "different": 0,
+              "abstained": 0, "skipped": 0}
+    for verdict in verdicts:
+        found = by_pair_id.get(verdict.pair_id)
+        if found is None:
+            counts["skipped"] += 1
+            continue
+        key, pair, (left, right) = found
+        if not verdict.actionable:
+            counts["abstained"] += 1
+            continue
+        left_label = str(pair.left.get("label")
+                         or pair.left.get("title") or "one record")
+        right_label = str(pair.right.get("label")
+                          or pair.right.get("title") or "another record")
+        if verdict.verdict == "different":
+            await record_known_different(
+                session, owner_id, key, decided_by="model",
+                note=verdict.note)
+            for record in (left, right):
+                if isinstance(record, InferredStructure):
+                    pattern = dict(record.pattern or {})
+                    pattern.pop("merge_candidate", None)
+                    pattern["merge_adjudication"] = {
+                        "verdict": "different", "pair_key": key,
+                        "confidence_word": verdict.confidence,
+                        "model_snapshot": model_snapshot}
+                    record.pattern = pattern
+                    record.updated_at = _now()
+                    session.add(record)
+                elif isinstance(record, Commitment):
+                    data = dict(record.data or {})
+                    if str(data.get("possible_duplicate_of")) in {
+                            str(left.id), str(right.id)}:
+                        data.pop("possible_duplicate_of", None)
+                        data.pop("possible_duplicate_similarity", None)
+                        record.data = data
+                        record.updated_at = _now()
+                        session.add(record)
+            counts["different"] += 1
+            continue
+        payload = {
+            "pair_kind": verdict.pair_kind,
+            "left_id": str(left.id), "right_id": str(right.id),
+            "left_label": left_label, "right_label": right_label,
+            "reason": pair.reason, "similarity": pair.similarity,
+        }
+        if verdict.verdict == "conflict":
+            for record, other in ((left, right), (right, left)):
+                if isinstance(record, (Commitment, InferredStructure)):
+                    _set_conflict_state(record, key, other.id, verdict)
+                    session.add(record)
+            item = await _card(
+                session, owner_id, kind="identity_conflict", key=key,
+                title=f"Conflicting records: {left_label} / {right_label}",
+                summary=(
+                    f"These look like one thing whose records disagree"
+                    f"{f' ({verdict.note})' if verdict.note else ''}. "
+                    "Nothing was merged or overwritten; keep both, "
+                    "merge them, or decide later."),
+                payload=payload,
+                choices=[{"id": "keep_both", "label": "Keep both separate"},
+                         {"id": "merge", "label": "Merge into one"},
+                         {"id": "defer", "label": "Not now"}],
+                model_snapshot=model_snapshot, verdict=verdict, now=now)
+            counts["conflict_cards"] += int(item is not None)
+            continue
+        # same: a merge proposal the user decides, never auto-applied.
+        kind = MERGE_CARD_KINDS.get(verdict.pair_kind, "structure_merge")
+        if kind == "entity_merge":
+            payload = {**payload, "survivor_id": str(left.id),
+                       "merged_id": str(right.id),
+                       "survivor_name": left_label,
+                       "merged_name": right_label,
+                       "matched": f"llm_adjudicated:{pair.reason}"}
+        item = await _card(
+            session, owner_id, kind=kind, key=key,
+            title=f'Are "{left_label}" and "{right_label}" the same?',
+            summary=(
+                f"Nightly adjudication says these are one thing"
+                f"{f' ({verdict.note})' if verdict.note else ''}. "
+                "Merging is your call; rejecting keeps both and "
+                "stops this pair being flagged."),
+            payload=payload,
+            choices=[{"id": "accept", "label": "Merge"},
+                     {"id": "reject", "label": "Keep separate"},
+                     {"id": "defer", "label": "Not now"}],
+            model_snapshot=model_snapshot, verdict=verdict, now=now)
+        counts["merge_cards"] += int(item is not None)
+    await session.flush()
+    return counts
+
+
+# --------------------------------------------------------------------------
+# User decisions on adjudication cards (called from inbox decide)
+# --------------------------------------------------------------------------
+
+async def _records_for_item(session, item: ReviewItem):
+    payload = item.payload or {}
+    pair_kind = str(payload.get("pair_kind") or "")
+    model = Commitment if pair_kind == "commitment" else InferredStructure
+    left = await session.get(model, uuid.UUID(str(payload["left_id"])))
+    right = await session.get(model, uuid.UUID(str(payload["right_id"])))
+    if left is None or right is None:
+        raise ValueError("One side of this pair no longer exists")
+    owner = getattr(left, "owner_user_id", None)
+    if owner != item.user_id or getattr(right, "owner_user_id", None) \
+            != item.user_id:
+        raise ValueError("Pair does not belong to this owner")
+    return pair_kind, left, right
+
+
+async def _merge_commitments(session, item, left, right) -> None:
+    from app.services.commitments import (
+        append_status_event,
+        ensure_due_reminder,
+    )
+
+    adjudication = (item.payload or {}).get("adjudication") or {}
+    # Survivor: the open record, else the earlier-created one.
+    open_sides = [c for c in (left, right)
+                  if c.status in {"suggested", "planned", "in_progress"}]
+    survivor = open_sides[0] if open_sides else left
+    weaker = right if survivor is left else left
+    weaker.superseded_by = survivor.id
+    weaker.status = "cancelled"
+    weaker.data = {**(weaker.data or {}), "merged_into": str(survivor.id),
+                   "merged_via_review_item": str(item.id)}
+    append_status_event(
+        weaker, "merged", observed_at=_now().isoformat(),
+        source="user_merge_decision")
+    survivor.data = {
+        **(survivor.data or {}),
+        "merged_from": sorted(set(
+            (survivor.data or {}).get("merged_from") or [])
+            | {str(weaker.id)}),
+        "capture_ids": sorted(set(
+            (survivor.data or {}).get("capture_ids") or [])
+            | set((weaker.data or {}).get("capture_ids") or [])),
+    }
+    if adjudication.get("status") == "cancelled":
+        # Last event wins, as adjudicated and user-confirmed: the
+        # merged obligation is cancelled, not resurrected.
+        survivor.status = "cancelled"
+        append_status_event(
+            survivor, "cancelled", observed_at=_now().isoformat(),
+            source="user_merge_decision")
+    _clear_conflict_state(survivor)
+    _clear_conflict_state(weaker)
+    survivor.updated_at = weaker.updated_at = _now()
+    session.add(survivor)
+    session.add(weaker)
+    await session.flush()
+    await ensure_due_reminder(session, weaker)
+    await ensure_due_reminder(session, survivor)
+
+
+async def _merge_structures(session, item, left, right) -> None:
+    from app.services.inference import decide_structure
+
+    # Survivor: ratified/dormant first, then more evidence days.
+    rank = {"ratified": 3, "dormant": 2, "proposed": 1, "candidate": 0}
+    survivor, weaker = sorted(
+        (left, right),
+        key=lambda s: (rank.get(s.state, 0), s.evidence_day_count),
+        reverse=True)
+    _clear_conflict_state(survivor)
+    session.add(survivor)
+    await decide_structure(
+        session, owner_user_id=item.user_id, structure_id=weaker.id,
+        decision="merge", value={"into_structure_id": str(survivor.id)},
+        review_item_id=item.id)
+
+
+async def decide_merge_card(
+        session: AsyncSession, item: ReviewItem, decision: str) -> str:
+    """Apply accept/reject/defer (or keep_both/merge) and return status."""
+    from app.services.amendments import record_ask_verdict
+
+    payload = item.payload or {}
+    key = str(payload.get("pair_key") or "")
+    pair_kind, left, right = await _records_for_item(session, item)
+    if decision in {"defer", "dismiss", "not_now"}:
+        await record_ask_verdict(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, verdict="deferred")
+        return "dismissed"
+    if decision in {"reject", "keep_both"}:
+        await record_known_different(
+            session, item.user_id, key, decided_by="user")
+        for record in (left, right):
+            _clear_conflict_state(record)
+            if isinstance(record, InferredStructure):
+                pattern = dict(record.pattern or {})
+                pattern.pop("merge_candidate", None)
+                pattern["merge_adjudication"] = {
+                    "verdict": "different", "pair_key": key,
+                    "decided_by": "user"}
+                record.pattern = pattern
+            session.add(record)
+        await record_ask_verdict(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, verdict="rejected")
+        return "rejected"
+    if decision in {"accept", "merge"}:
+        if pair_kind == "commitment":
+            await _merge_commitments(session, item, left, right)
+        else:
+            await _merge_structures(session, item, left, right)
+        await record_ask_verdict(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, verdict="ratified")
+        return "accepted"
+    raise ValueError(f"Unknown merge decision: {decision!r}")
