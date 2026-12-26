@@ -514,6 +514,9 @@ async def test_wake_script_order_question_last_and_budget() -> None:
     assert script.startswith("Missed reminder: Dentist form")
     assert script.endswith("Looks like work is the lab report — right?")
     assert script.index("Due today") < script.index("9am")
+    # AB: named provisional deadlines are loud; pending is a neutral
+    # trailing count only.
+    assert "possible deadline(s), not confirmed" in script
     assert "3 items waiting for confirmation in Inbox" in script
     assert "couldn't be read, so there may be more" in script
     assert estimate_seconds(script) <= 90

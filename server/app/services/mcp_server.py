@@ -611,6 +611,7 @@ async def compile_context_brief(
             "pending_inbox_count": 0,
             "unaccepted_due": [],
             "unaccepted_due_count": 0,
+            "provisional_obligation_count": 0,
             "unreadable_captures": 0,
             "needs_review_count": 0,
             "counts": {"open_commitments": 0, "needs_review": 0, "overdue": 0,
@@ -1278,7 +1279,8 @@ async def compile_context_brief(
         pending_inbox_count += 1
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
-        if row.kind == "source_obligation":
+        if row.kind in {"source_obligation", "claim_confirmation",
+                        "commitment_acceptance"}:
             scoped_obligation_ids.append(row.id)
 
     # 7a. Ignored-Inbox escalation: an unaccepted obligation due within
@@ -1287,18 +1289,18 @@ async def compile_context_brief(
     # preview accept uses. Read-only: priority/digest live in the sweep.
     unaccepted_due: list[dict[str, Any]] = []
     if scoped_obligation_ids:
-        from app.services.escalation import escalation_entries
-        from app.services.inbox import obligation_previews
+        from app.services.escalation import provisional_entries_for_items
 
         obligation_items = list((await session.execute(
             select(ReviewItem).where(col(ReviewItem.id).in_(scoped_obligation_ids))
         )).scalars())
-        previews = await obligation_previews(
-            session, obligation_items, now=now, include_moved=False,
-        )
+        # Provisional obligations (AB): named hedged in the brief
+        # without ratification -- no commitment is created and silence
+        # ratifies nothing, least of all identity/structure items,
+        # which are never in this set.
         unaccepted_due = [
-            entry for entry in escalation_entries(
-                obligation_items, previews, now=now, today=today,
+            entry for entry in await provisional_entries_for_items(
+                session, obligation_items, now=now, today=today,
             )
             if not matches_suppression(entry["title"], patterns)
         ]
@@ -1493,6 +1495,8 @@ async def compile_context_brief(
         highlights.append(missed["message"])
     for entry in unaccepted_shown[:2]:
         when = "was due" if entry["bucket"] == "overdue" else "due"
+        # AB hedge in the owner's language (Z catalog): provisional,
+        # not "accept it or no reminder will fire".
         highlights.append(msg(
             language, "not_accepted", title=entry["title"],
             when=msg(language, "when_overdue" if when == "was due"
@@ -1524,9 +1528,12 @@ async def compile_context_brief(
     if more_q > 0:
         highlights.append(msg(language, "more_answered", n=more_q))
 
-    if pending_inbox_count > 0:
-        highlights.append(msg(
-            language, "pending_inbox", n=pending_inbox_count))
+    # Inbox pending is not loud (AB): the exact count stays in
+    # pending_inbox_count/summary for honesty, but a pile of unopened
+    # cards is not a headline/highlight/spoken line. What is loud is a
+    # named provisional deadline above (and its digest reminder);
+    # counting pending as "loud" is how an ignorer looked covered
+    # while getting no value (RESULTS-c2 #1).
 
     if not today_lines:
         if upcoming_items:
@@ -1661,6 +1668,7 @@ async def compile_context_brief(
         "abstention_count": abstention_count,
         "unaccepted_due": unaccepted_shown,
         "unaccepted_due_count": unaccepted_due_count,
+        "provisional_obligation_count": unaccepted_due_count,
         "unreadable_captures": unreadable_captures,
         "needs_review_count": needs_review_total,
         "counts": counts,

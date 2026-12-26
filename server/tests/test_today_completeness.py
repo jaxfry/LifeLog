@@ -355,7 +355,10 @@ async def test_compile_context_brief_shows_all_today_items_calendar_overflow_pri
     for title in ("Overdue task 1", "Overdue task 2", "Due today task 1", "Due today task 2", "Due today task 3"):
         assert any(title in line for line in brief["highlights"]), f"Missing {title} in {brief['highlights']}"
     assert "+ 2 more scheduled or due today" in brief["highlights"]
-    assert "3 items waiting for confirmation in Inbox" in brief["highlights"]
+    # AB: pending count is exact metadata, not a loud highlight.
+    assert brief["pending_inbox_count"] == 3
+    assert not any("waiting for confirmation" in line
+                   for line in brief["highlights"])
     assert "+ 2 more upcoming" in brief["highlights"]
     # Privacy & cancellation checks
     for forbidden in ("Cancelled standup", "Superseded call", "Secret therapy session"):

@@ -98,8 +98,7 @@ _CATALOG: dict[str, dict[str, Any]] = {
             "other": "{n} follow-up proposals to review",
         },
         "not_accepted": (
-            "Not yet accepted: {title} {when} {due} "
-            "— accept it in your Inbox or no reminder will fire"
+            "Possible deadline (not confirmed): {title} {when} {due}"
         ),
         "when_overdue": "was due",
         "when_due": "due",
@@ -186,9 +185,7 @@ _CATALOG: dict[str, dict[str, Any]] = {
             "other": "{n} propositions de suivi à vérifier",
         },
         "not_accepted": (
-            "Pas encore accepté : {title} {when} {due} "
-            "— acceptez-le dans votre boîte de réception, sinon aucun "
-            "rappel ne sonnera"
+            "Échéance possible (non confirmée) : {title} {when} {due}"
         ),
         "when_overdue": "était à faire le",
         "when_due": "à faire le",
