@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Search } from 'lucide-react';
@@ -9,12 +10,25 @@ export default function MemorySearch() {
   const q = params.get('q') || '';
   const area = params.get('area') || '';
   const navigate = useNavigate();
+  const [draft, setDraft] = useState(q);
+  const timer = useRef(null);
+  // Search as he types; the URL follows (replace, so Back still
+  // leaves the page instead of walking every keystroke).
+  useEffect(() => { setDraft(q); }, [q]);
+  const type = (value) => {
+    setDraft(value);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      const next = value.trim();
+      setParams(next ? { q: next, ...(area ? { area } : {}) }
+        : (area ? { area } : {}), { replace: true });
+    }, 300);
+  };
   const search = useQuery({ queryKey: ['memory-search', q, area], queryFn: () => experienceAPI.search(q, area || null), enabled: !!q.trim() });
   return <div className="max-w-4xl mx-auto space-y-7">
     <header><p className="eyebrow">Across your life</p><h1 className="page-title mt-2">Find a memory</h1><p className="page-description">Search recorded moments, documents, conversations, and what LifeLog has learned from them.</p></header>
-    <form className="flex flex-wrap gap-3" onSubmit={event => { event.preventDefault(); const draft = event.currentTarget.elements.q.value.trim(); if (draft) setParams({ q: draft, ...(area ? { area } : {}) }); }}>
-      <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" aria-label="Search your life" key={q} name="q" required defaultValue={q} placeholder="A project, a phrase, a place, something you read…" /></div>
-      <button className="btn-primary" type="submit">Search</button>
+    <form className="flex flex-wrap gap-3" role="search" onSubmit={event => event.preventDefault()}>
+      <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" aria-label="Search your life" name="q" value={draft} autoFocus={!q} onChange={event => type(event.target.value)} placeholder="A project, a phrase, a place, something you read…" /></div>
     </form>
     {q && <button className="quiet-button" onClick={() => navigate('/ai-insights?new=1', { state: { draft: `Help me find and make sense of what I remember about ${q}.`, areaId: area || null } })}>Explore “{q}” with LifeLog →</button>}
     {search.isFetching && <p role="status">Searching your memory…</p>}

@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowUpRight, Calendar, Search } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -42,7 +42,40 @@ function formatCalendarTime(item) {
 
 export default function Dashboard({ workOnly = false }) {
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
   const searchInput = useRef(null);
+  const client = useQueryClient();
+  // Search as he types (item 29): no press-to-search on the front
+  // door. Enter still opens the full results page.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+  const liveSearch = useQuery({
+    queryKey: ['memory-search-live', debouncedSearch],
+    queryFn: () => experienceAPI.search(debouncedSearch, null),
+    enabled: !workOnly && debouncedSearch.length >= 2
+      && typeof experienceAPI.search === 'function',
+  });
+  // Suggested start acts in place (item 28): begin, record, or finish
+  // from the card that suggests it — no hop to the task page first.
+  const [startNote, setStartNote] = useState('');
+  const actOnNext = useMutation({
+    mutationFn: ({ id, action }) => action === 'start'
+      ? personalAPI.startFocus({ commitment_id: id, planned_minutes: 15 })
+      : action === 'worked'
+        ? personalAPI.progress(id, { note: 'Worked on it' })
+        : personalAPI.outcome(id, 'finished'),
+    onSuccess: (_value, { action }) => {
+      setStartNote(action === 'start'
+        ? 'Started. Finish whenever — LifeLog remembers that you did.'
+        : action === 'worked' ? 'Noted — you worked on it.'
+          : 'Done. LifeLog will stop reminding you about it.');
+      client.invalidateQueries({ queryKey: ['current-work'] });
+      client.invalidateQueries({ queryKey: ['active-focus'] });
+    },
+  });
   const navigate = useNavigate();
   useEffect(() => {
     if (workOnly) return undefined;
@@ -104,7 +137,23 @@ export default function Dashboard({ workOnly = false }) {
       {next.reason && <p className="text-sm text-teal-100 mt-3">{next.reason}</p>}
       {suggested?.fulfillment_pending && <p className="text-sm text-teal-100 mt-2">Delivery or submission still needs confirmation.</p>}
       {(suggested?.due_at || suggested?.due_date || suggested?.data?.due_date) && <p className="text-sm text-teal-100 mt-1">{dueLabel(suggested)}</p>}
-      <Link className="inline-flex items-center gap-2 mt-5 text-sm font-medium" to={`/work/${next.commitment_id}`}>Open task <ArrowUpRight size={16} /></Link>
+      <div className="flex flex-wrap items-center gap-2 mt-5">
+        <button type="button" disabled={actOnNext.isPending}
+          onClick={() => actOnNext.mutate({ id: next.commitment_id, action: 'start' })}
+          className="rounded-xl bg-white text-teal-900 px-4 py-2 text-sm font-semibold disabled:opacity-60">
+          Start now</button>
+        <button type="button" disabled={actOnNext.isPending}
+          onClick={() => actOnNext.mutate({ id: next.commitment_id, action: 'worked' })}
+          className="rounded-xl border border-teal-200/60 px-4 py-2 text-sm font-medium disabled:opacity-60">
+          I worked on it</button>
+        <button type="button" disabled={actOnNext.isPending}
+          onClick={() => actOnNext.mutate({ id: next.commitment_id, action: 'finished' })}
+          className="rounded-xl border border-teal-200/60 px-4 py-2 text-sm font-medium disabled:opacity-60">
+          Done</button>
+        <Link className="inline-flex items-center gap-2 px-2 py-2 text-sm font-medium" to={`/work/${next.commitment_id}`}>Open task <ArrowUpRight size={16} /></Link>
+      </div>
+      {startNote && <p role="status" className="text-sm text-teal-100 mt-3">{startNote}</p>}
+      {actOnNext.isError && <p role="alert" className="text-sm text-rose-200 mt-3">Could not save that. Please try again.</p>}
     </article>}
     {workload.isLoading ? <p className="text-sm text-stone-500">Loading your work…</p> : workload.error ? <p role="alert" className="text-sm text-rose-700">Could not load your work. <button className="underline" onClick={() => workload.refetch()}>Try again</button></p> : <WorkItems items={visibleTasks} />}
     {hiddenTaskCount > 0 && <Link className="inline-block text-sm font-medium text-teal-800 hover:underline" to="/work">+ {hiddenTaskCount} more upcoming →</Link>}
@@ -118,25 +167,56 @@ export default function Dashboard({ workOnly = false }) {
         <p className="eyebrow">{greetingForHour(new Date().getHours())} · {formatDate(new Date(), 'EEEE, MMMM d')}</p>
         <h1 className="page-title mt-1">Today</h1>
       </div>
+      <div className="relative w-full sm:w-80 lg:w-96">
       <form role="search" onSubmit={event => {
         event.preventDefault();
         if (search.trim()) navigate(`/search?q=${encodeURIComponent(search.trim())}`);
-      }} className="flex w-full sm:w-80 lg:w-96 items-center gap-3 rounded-xl border border-stone-200 bg-white px-4 py-2 focus-within:ring-2 focus-within:ring-teal-600">
+      }} className="flex items-center gap-3 rounded-xl border border-stone-200 bg-white px-4 py-2 focus-within:ring-2 focus-within:ring-teal-600">
         <Search size={18} className="text-stone-500 shrink-0" />
         <input ref={searchInput} className="flex-1 min-w-0 py-1 outline-none bg-transparent" aria-label="Search your life"
-          placeholder="Search your memories" value={search} onChange={event => setSearch(event.target.value)} />
-        {search.trim() ? <button className="text-sm text-teal-800 font-medium">Search</button>
-          : <kbd className="hidden sm:block rounded border border-stone-200 px-2 text-xs text-stone-500">/</kbd>}
+          placeholder="Search your memories" value={search}
+          onFocus={() => setSearchOpen(true)}
+          onBlur={() => setTimeout(() => setSearchOpen(false), 150)}
+          onKeyDown={event => { if (event.key === 'Escape') setSearchOpen(false); }}
+          onChange={event => { setSearch(event.target.value); setSearchOpen(true); }} />
+        {!search.trim() && <kbd className="hidden sm:block rounded border border-stone-200 px-2 text-xs text-stone-500">/</kbd>}
       </form>
+      {searchOpen && debouncedSearch.length >= 2 && (
+        <div className="absolute z-20 mt-2 w-full rounded-xl border border-stone-200 bg-white shadow-lg overflow-hidden" role="listbox" aria-label="Search results">
+          {liveSearch.isFetching && <p role="status" className="px-4 py-3 text-sm text-stone-500">Searching your memory…</p>}
+          {liveSearch.isSuccess && !liveSearch.data.hits.length && (
+            <p className="px-4 py-3 text-sm text-stone-500">No matching memories yet.</p>)}
+          {liveSearch.data?.hits.slice(0, 6).map(hit => (
+            <Link key={`${hit.source_type}:${hit.source_id}`}
+              className="block px-4 py-3 hover:bg-stone-50 border-b border-stone-100 last:border-0"
+              to={hit.source_type === 'memory_claim'
+                ? `/memory/claim:${hit.source_id}`
+                : hit.source_type === 'capture'
+                  ? `/captures/${hit.source_id}`
+                  : `/search?q=${encodeURIComponent(debouncedSearch)}`}>
+              <span className="block text-sm font-medium text-stone-900 truncate">{hit.title || 'Memory'}</span>
+              <span className="block text-xs text-stone-500 truncate mt-0.5">{hit.content}</span>
+            </Link>))}
+          {liveSearch.data?.hits.length > 0 && (
+            <Link className="block px-4 py-2.5 text-sm font-medium text-teal-800 hover:bg-stone-50"
+              to={`/search?q=${encodeURIComponent(debouncedSearch)}`}>
+              See all results →</Link>)}
+        </div>)}
+      </div>
     </header>
     {threads.isSuccess && !threads.data.items.length && !tasks.length && !decision && !calendarToday.length && (
       <div className="rounded-2xl border border-stone-200/80 bg-white/80 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-2xl text-sm text-stone-600 leading-relaxed">
-          Photograph or say something you'd otherwise have to remember. If you ask “Where did I put my passport?”, a later note can bring the answer back here automatically.
+          Photograph or say something you'd otherwise have to remember — or connect your calendar or mail and I will learn your days from what's already there. If you ask “Where did I put my passport?”, a later note can bring the answer back here automatically.
         </p>
-        <Link to="/life-map" className="text-sm font-medium text-teal-800 hover:underline shrink-0">
-          Your life, as I understand it so far →
-        </Link>
+        <span className="flex flex-wrap gap-x-5 gap-y-1 shrink-0">
+          <Link to="/sources" className="text-sm font-medium text-teal-800 hover:underline">
+            Connect your calendar or mail →
+          </Link>
+          <Link to="/life-map" className="text-sm font-medium text-teal-800 hover:underline">
+            Your life, as I understand it so far →
+          </Link>
+        </span>
       </div>
     )}
     <CaptureComposer today hero />

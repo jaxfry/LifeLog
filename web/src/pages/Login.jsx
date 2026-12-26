@@ -34,7 +34,11 @@ const Login = () => {
             <LogIn className="text-teal-600" size={32} />
           </div>
           <h1 className="text-3xl font-bold text-stone-900 mb-2">Welcome to LifeLog</h1>
-          <p className="text-stone-600">Your memories, plans and everyday life.</p>
+          <p className="text-stone-600">
+            Photograph or say the things you'd otherwise have to
+            remember. LifeLog holds them, and brings them back when
+            they matter.
+          </p>
         </div>
 
         {error && (
@@ -55,6 +59,8 @@ const Login = () => {
               onChange={(e) => setUsername(e.target.value)}
               className="input-field"
               placeholder="Enter your username"
+              autoComplete="username"
+              autoFocus
               required
               disabled={loading}
             />
@@ -71,6 +77,7 @@ const Login = () => {
               onChange={(e) => setPassword(e.target.value)}
               className="input-field"
               placeholder="Enter your password"
+              autoComplete="current-password"
               required
               disabled={loading}
             />
@@ -86,7 +93,11 @@ const Login = () => {
         </form>
 
         <div className="mt-6 text-center text-sm text-stone-600">
-          <p>Use the account created for your LifeLog installation.</p>
+          <p>
+            First time here? Your account was created when this LifeLog
+            was set up — sign in with that username and password, and
+            Today will walk you in. Nothing else to configure.
+          </p>
         </div>
       </div>
     </div>
