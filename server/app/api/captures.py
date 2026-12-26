@@ -81,6 +81,9 @@ class NoteCaptureCreate(BaseModel):
     subject_kind: Literal["self", "other", "unknown"] | None = None
     subject_label: str | None = Field(default=None, max_length=200)
     attribution_confidence: float | None = Field(default=None, ge=0, le=1)
+    # Subject partition: capture lands in this subject's wall
+    # (consent must be recorded); omitted = owner-self.
+    subject_id: uuid.UUID | None = None
 
 
 class CaptureDraftCreate(BaseModel):
@@ -103,6 +106,9 @@ class CaptureDraftCreate(BaseModel):
     subject_kind: Literal["self", "other", "unknown"] | None = None
     subject_label: str | None = Field(default=None, max_length=200)
     attribution_confidence: float | None = Field(default=None, ge=0, le=1)
+    # Subject partition: capture lands in this subject's wall
+    # (consent must be recorded); omitted = owner-self.
+    subject_id: uuid.UUID | None = None
     expected_artifacts: int | None = Field(default=None, ge=1, le=500)
 
 
@@ -329,6 +335,7 @@ async def _new_capture(
     subject_kind: str | None = None,
     subject_label: str | None = None,
     attribution_confidence: float | None = None,
+    subject_id: uuid.UUID | None = None,
     server_hints: dict | None = None,
 ) -> tuple[Capture, bool]:
     if device_id is not None and source_connection_id is not None:
@@ -387,8 +394,19 @@ async def _new_capture(
             "seconds": skew_seconds,
             "received_at": received_at.isoformat(),
         }
+    if subject_id is not None:
+        from app.services.subjects import require_open_subject
+
+        try:
+            partition = await require_open_subject(session, user.id, subject_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if partition.kind != "self":
+            subject_kind = "other"
+            subject_label = partition.display_name
     capture = Capture(
         user_id=user.id,
+        subject_id=subject_id,
         device_id=device_id,
         kind=kind,
         captured_at=_normalize_dt(captured_at),
@@ -498,6 +516,7 @@ async def create_note_capture(
         subject_kind=body.subject_kind,
         subject_label=body.subject_label,
         attribution_confidence=body.attribution_confidence,
+        subject_id=body.subject_id,
     )
     from app.services.context import capture_processable
 
@@ -604,6 +623,7 @@ async def create_capture_draft(
         subject_kind=body.subject_kind,
         subject_label=body.subject_label,
         attribution_confidence=body.attribution_confidence,
+        subject_id=body.subject_id,
     )
     if created:
         await session.commit()
@@ -950,6 +970,7 @@ class AttributionUpdate(BaseModel):
     actor_label: str | None = Field(default=None, max_length=200)
     subject_kind: Literal["self", "other", "unknown"] | None = None
     subject_label: str | None = Field(default=None, max_length=200)
+    subject_id: uuid.UUID | None = None
 
 
 @router.patch("/captures/{capture_id}/attribution", response_model=CaptureDetail)
@@ -969,6 +990,18 @@ async def update_capture_attribution(
     """
     capture = await _owned_capture(session, capture_id, actor.user)
     updates = body.model_dump(exclude_unset=True)
+    if "subject_id" in updates:
+        # Moving partitions goes through the wall service so search
+        # projections follow and consent is checked.
+        from app.services.subjects import assign_row
+
+        try:
+            await assign_row(
+                session, owner_user_id=actor.user.id, target_type="capture",
+                target_id=capture.id, subject_id=updates.pop("subject_id"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await session.refresh(capture)
     for key, value in updates.items():
         if value is not None:
             setattr(capture, key, value)

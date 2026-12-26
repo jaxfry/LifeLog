@@ -73,6 +73,7 @@ if _settings.SCHOOL_ENABLED:
         MasteryObservation,
     )
 from app.models.sources import SourceCheckpoint, SourceConnection, SourceRecord, SourceSecret
+from app.models.subjects import Subject
 
 __all__ = [
     "AIBudgetReservation",
@@ -145,6 +146,7 @@ __all__ = [
     "SourceRecord",
     "SourceSecret",
     "StructureEvidence",
+    "Subject",
     "SuppressedTopic",
     "SystemConfig",
     "TimelineEntry",

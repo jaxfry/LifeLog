@@ -72,6 +72,10 @@ class Capture(SQLModel, table=True):
     subject_label: str | None = None
     attribution_confidence: float | None = None
     attribution_source: str = Field(default="default", nullable=False)
+    # Subject partition (megaloop Y): NULL = owner self partition;
+    # a proxy subject id walls this row off from self-scoped grants.
+    subject_id: uuid.UUID | None = Field(
+        default=None, foreign_key="subjects.id", index=True)
     status: str = Field(default="received", nullable=False, index=True)
     processing_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)

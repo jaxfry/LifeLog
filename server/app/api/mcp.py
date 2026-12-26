@@ -56,6 +56,9 @@ class ClientGrantCreate(BaseModel):
     mode: Literal["read", "propose", "act"] | None = None
     tier: Literal["foreground", "background"] = "foreground"
     max_response_chars: int | None = Field(default=None, ge=400, le=200000)
+    # Subject walls: empty + not all = owner-self partition only.
+    subject_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
+    scope_all_subjects: bool = False
 
 
 class ClientGrantView(BaseModel):
@@ -73,6 +76,8 @@ class ClientGrantView(BaseModel):
     mode: str
     tier: str
     max_response_chars: int | None
+    subject_ids: list[str]
+    scope_all_subjects: bool
     is_active: bool
     expires_at: datetime | None
     revoked_at: datetime | None
@@ -103,6 +108,8 @@ def _view(grant: ClientAccessGrant) -> ClientGrantView:
         mode=grant.mode,
         tier=grant.tier,
         max_response_chars=grant.max_response_chars,
+        subject_ids=list(grant.subject_ids or []),
+        scope_all_subjects=grant.scope_all_subjects,
         is_active=grant.is_active,
         expires_at=grant.expires_at,
         revoked_at=grant.revoked_at,
@@ -148,9 +155,9 @@ async def create_client_grant(
     current_user: User = Depends(get_current_user),
     step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
 ) -> ClientGrantIssued:
-    if body.scope_all_areas:
-        # Whole-life access is the highest-blast-radius grant: a stolen
-        # session token alone must not mint one.
+    if body.scope_all_areas or body.scope_all_subjects:
+        # Whole-life / all-subjects access is the highest-blast-radius
+        # grant: a stolen session token alone must not mint one.
         require_step_up(current_user, step_up_password,
                         action="create a whole-life access grant")
     try:
@@ -170,6 +177,8 @@ async def create_client_grant(
             mode=body.mode,
             tier=body.tier,
             max_response_chars=body.max_response_chars,
+            subject_ids=list(body.subject_ids),
+            scope_all_subjects=body.scope_all_subjects,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -249,6 +258,8 @@ async def mcp_metadata(
                 "id": str(grant.id),
                 "name": grant.name,
                 "scope_all_areas": grant.scope_all_areas,
+                "subject_ids": list(grant.subject_ids or []),
+                "scope_all_subjects": grant.scope_all_subjects,
                 "area_ids": list(grant.area_ids or []),
                 "capabilities": list(grant.capabilities or []),
                 "stream_types": list(grant.stream_types or []),

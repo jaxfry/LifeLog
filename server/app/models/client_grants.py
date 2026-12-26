@@ -43,6 +43,11 @@ class ClientAccessGrant(SQLModel, table=True):
     mode: str = Field(default="act", max_length=20, nullable=False)
     tier: str = Field(default="foreground", max_length=20, nullable=False)
     max_response_chars: int | None = Field(default=None, nullable=True)
+    # Subject walls (megaloop Y): empty subject_ids + not all-subjects =
+    # owner self partition ONLY (legacy grants must not gain proxy
+    # partitions retroactively). All-subjects is explicit + step-up.
+    subject_ids: list[str] = Field(default_factory=list, sa_column=Column(JSONB, nullable=False))
+    scope_all_subjects: bool = Field(default=False, nullable=False)
     is_active: bool = Field(default=True, nullable=False)
     expires_at: datetime | None = Field(default=None, nullable=True)
     revoked_at: datetime | None = Field(default=None, nullable=True)

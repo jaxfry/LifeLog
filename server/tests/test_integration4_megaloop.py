@@ -44,9 +44,11 @@ def test_migration_chain_single_head_behind_o_054():
     assert revisions["055"] == ("055_ask_ledger_snapshot.py", "054")
     # Integration-5 (impl-x lineage perf) renumbered 055->056 behind U.
     assert revisions["056"] == ("056_lineage_perf.py", "055")
+    # Integration-6 (impl-y subject partitions) renumbered 056->057 behind X.
+    assert revisions["057"] == ("057_subject_partitions.py", "056")
     downs = {down for _, down in revisions.values() if down}
     heads = sorted(set(revisions) - downs)
-    assert heads == ["056"], f"expected single head 056, got {heads}"
+    assert heads == ["057"], f"expected single head 057, got {heads}"
 
 
 @pytest.mark.asyncio

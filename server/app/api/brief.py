@@ -24,6 +24,7 @@ class GrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     area_id: uuid.UUID
     question_id: uuid.UUID
+    subject_id: uuid.UUID | None = None
 
 
 class GrantInfo(GrantRequest):
@@ -37,6 +38,7 @@ class IssuedGrant(GrantInfo):
 
 def _info(grant: BriefGrant) -> GrantInfo:
     return GrantInfo(id=grant.id, area_id=grant.area_id, question_id=grant.question_id,
+                     subject_id=grant.subject_id,
                      expires_at=grant.expires_at.replace(tzinfo=UTC))
 
 
@@ -46,7 +48,8 @@ async def issue_grant(
     request: Request, response: Response, body: GrantRequest,
     session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
 ) -> IssuedGrant:
-    issued = await brief.issue(session, owner=user.id, area=body.area_id, question=body.question_id)
+    issued = await brief.issue(session, owner=user.id, area=body.area_id,
+                               question=body.question_id, subject=body.subject_id)
     if issued is None:
         raise HTTPException(status_code=404, detail="No shareable question note in this area")
     grant, token = issued

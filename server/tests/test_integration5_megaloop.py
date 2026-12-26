@@ -26,7 +26,7 @@ VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 NOW = datetime.now(UTC).replace(tzinfo=None)
 
 
-def test_migration_chain_single_head_056_behind_u_055():
+def test_migration_chain_single_head_057_behind_u_055():
     revisions = {}
     for path in VERSIONS.glob("*.py"):
         text = path.read_text()
@@ -42,9 +42,11 @@ def test_migration_chain_single_head_056_behind_u_055():
     assert revisions["054"][0] == "054_ask_ledger_map_surface.py"
     assert revisions["055"] == ("055_ask_ledger_snapshot.py", "054")
     assert revisions["056"] == ("056_lineage_perf.py", "055")
+    # Integration-6 (impl-y subject partitions) renumbered 056->057 behind X.
+    assert revisions["057"] == ("057_subject_partitions.py", "056")
     downs = {down for _, down in revisions.values() if down}
     heads = sorted(set(revisions) - downs)
-    assert heads == ["056"], f"expected single head 056, got {heads}"
+    assert heads == ["057"], f"expected single head 057, got {heads}"
 
 
 @pytest.mark.asyncio

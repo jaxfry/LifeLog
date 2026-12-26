@@ -96,6 +96,7 @@ async def upsert_search_document(
     version: int = 1,
     metadata: dict | None = None,
     generate_embedding: bool = False,
+    subject_id: uuid.UUID | None = None,
 ) -> SearchDocument:
     """Write the rebuildable retrieval projection without owning source truth."""
     existing = (
@@ -124,6 +125,23 @@ async def upsert_search_document(
     if raw_owner is not None:
         document.owner_user_id = uuid.UUID(str(raw_owner))
     document.content = content
+    # Subject wall: projection inherits the source row's partition so
+    # search cannot surface a proxy capture to a self-scoped grant.
+    if subject_id is not None:
+        document.subject_id = subject_id
+    elif source_type in ("capture", "event", "commitment"):
+        from app.models.captures import Capture as _Capture
+        from app.models.files import Commitment as _Commitment
+        from app.models.ingest import Event as _Event
+        _model = {"capture": _Capture, "event": _Event,
+                  "commitment": _Commitment}[source_type]
+        _source = await session.get(_model, source_id)
+        if _source is not None:
+            document.subject_id = _source.subject_id
+            if document.owner_user_id is None:
+                document.owner_user_id = getattr(
+                    _source, 'user_id', None) or getattr(
+                    _source, 'owner_user_id', None)
     document.occurred_at = occurred_at
     document.logical_date = logical_date
     document.metadata_ = {**(document.metadata_ or {}), **metadata}

@@ -93,6 +93,8 @@ class Event(SQLModel, table=True):
     subject_label: str | None = None
     attribution_confidence: float | None = None
     attribution_source: str = Field(default="default", nullable=False)
+    subject_id: uuid.UUID | None = Field(
+        default=None, foreign_key="subjects.id", index=True)
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
 
     session: Optional["Session"] = Relationship(back_populates="events")

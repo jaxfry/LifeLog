@@ -18,6 +18,9 @@ class BriefGrant(SQLModel, table=True):
     owner_user_id: uuid.UUID = Field(foreign_key="users.id", ondelete="CASCADE", index=True)
     area_id: uuid.UUID = Field(foreign_key="life_areas.id", ondelete="CASCADE")
     question_id: uuid.UUID = Field(foreign_key="captures.id", ondelete="CASCADE", index=True)
+    # Subject partition this brief may read; NULL = owner self only.
+    subject_id: uuid.UUID | None = Field(
+        default=None, foreign_key="subjects.id", ondelete="CASCADE", index=True)
     token_hash: str = Field(unique=True, index=True)
     created_at: datetime = Field(default_factory=_utcnow)
     expires_at: datetime

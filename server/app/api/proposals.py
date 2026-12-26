@@ -57,6 +57,20 @@ async def _ratify_grant(
     area_ids, error = await resolve_grant_areas(session, grant)
     if error:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=error)
+    # Subject walls (megaloop Y): review items carry no subject tag yet,
+    # so a spoken proposal cannot be proven to sit in this grant's
+    # partition. Fail closed while walls hold content, unless the grant
+    # explicitly spans all subjects.
+    from app.services.subjects import resolve_grant_subjects, walls_active
+
+    _scope, subject_error = await resolve_grant_subjects(session, grant)
+    if subject_error:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=subject_error)
+    if not grant.scope_all_subjects and await walls_active(session, grant.owner_user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Spoken proposals are unavailable while subject partitions "
+                   "hold content (proposals are not subject-tagged yet).")
     return grant, area_ids
 
 
