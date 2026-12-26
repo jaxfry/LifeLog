@@ -305,3 +305,222 @@ async def resolve_abstention(session: AsyncSession, capture_id: uuid.UUID) -> bo
     session.add(item)
     await session.flush()
     return True
+
+
+# --- Per-line coverage -------------------------------------------------------
+# The abstention guard only fires on zero tracked, so partial omission
+# (reader drops/merges one of two board lines) was structurally invisible.
+# Deterministic check: every obligation-like transcript line must be
+# covered by a distinct proposal; uncovered lines surface as one hint
+# naming them, even when sibling obligations landed fine.
+
+COVERAGE_SOURCE_TYPE = "capture_coverage"
+
+_LINE_STOPWORDS = frozenset({
+    "due", "by", "on", "at", "the", "a", "an", "for", "to", "of", "in",
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december", "jan", "feb",
+    "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri",
+    "sat", "sun", "tomorrow", "tmrw", "today", "tonight", "am", "pm", "eod",
+})
+
+
+def _line_tokens(text: str | None) -> set[str]:
+    return {
+        token for token in re.findall(r"[a-z0-9]+", (text or "").casefold())
+        if token not in _LINE_STOPWORDS and not token.isdigit()
+    }
+
+
+def _normalized_line(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def uncovered_obligation_lines(
+    text: str | None, proposals: list[dict],
+) -> list[str]:
+    """Obligation-like lines no proposal covers (one proposal, one line)."""
+    if not text:
+        return []
+    lines = [
+        line.strip(" \t•*-–—") for line in text.splitlines()
+        if len(line.strip()) >= 8 and obligation_like(line.strip())
+    ]
+    if not lines:
+        return []
+    scored: list[tuple[float, int, int]] = []
+    for line_index, line in enumerate(lines):
+        line_tokens = _line_tokens(line)
+        for proposal_index, proposal in enumerate(proposals):
+            quote = str(proposal.get("quote") or "")
+            title_tokens = _line_tokens(str(proposal.get("title") or ""))
+            score = 0.0
+            if _normalized_line(line) and _normalized_line(line) in _normalized_line(quote):
+                score += 3.0
+            if title_tokens and line_tokens:
+                overlap = len(title_tokens & line_tokens)
+                score += 2.0 * overlap / max(len(title_tokens), 1)
+            due = str(proposal.get("due_expression") or "").casefold()
+            if due and due in line.casefold():
+                score += 1.0
+            if score >= 1.0:
+                scored.append((score, line_index, proposal_index))
+    covered_lines: set[int] = set()
+    used_proposals: set[int] = set()
+    for _score, line_index, proposal_index in sorted(scored, reverse=True):
+        if line_index in covered_lines or proposal_index in used_proposals:
+            continue
+        covered_lines.add(line_index)
+        used_proposals.add(proposal_index)
+    return [line for index, line in enumerate(lines) if index not in covered_lines]
+
+
+async def surface_coverage_hint(
+    session: AsyncSession,
+    capture: Capture,
+    *,
+    text: str | None,
+    proposals: list[dict],
+) -> ReviewItem | None:
+    """One hint naming dated lines with no obligation; resolves when covered."""
+    from app.services.context import capture_processable
+
+    if capture.user_id is None or not capture_processable(capture) or not text:
+        return None
+    # Already-surfaced/tracked work for this capture covers its lines too,
+    # so a re-read or rephoto does not re-nag for accepted obligations.
+    known = list(proposals)
+    surfaced = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == capture.user_id,
+        ReviewItem.capture_id == capture.id,
+        ReviewItem.kind == "source_obligation",
+    ))).scalars()
+    for row in surfaced:
+        title = re.sub(
+            r"^(?:Track this obligation\?|Check the photo before tracking:)\s*",
+            "", row.title or "",
+        )
+        known.append({"title": title, "quote": (row.summary or "").splitlines()[0]
+                      if row.summary else ""})
+    commitments = (await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == capture.user_id,
+        Commitment.status.in_(("suggested", "planned", "in_progress", "completed")),
+    ))).scalars()
+    for record in commitments:
+        data = record.data or {}
+        linked = [str(value) for value in data.get("capture_ids") or []]
+        if str(capture.id) in linked or str(data.get("capture_id") or "") == str(capture.id):
+            known.append({"title": record.title, "quote": record.title})
+    uncovered = uncovered_obligation_lines(text, known)
+    item = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == capture.user_id,
+        ReviewItem.source_type == COVERAGE_SOURCE_TYPE,
+        ReviewItem.source_id == capture.id,
+    ))).scalars().first()
+    if not uncovered:
+        if item is not None and item.status == "pending":
+            item.status = "accepted"
+            item.decided_at = _now()
+            item.updated_at = _now()
+            item.payload = {**(item.payload or {}), "resolved_by": "covered",
+                            "uncovered_lines": []}
+            session.add(item)
+            await session.flush()
+        return None
+    signature = hashlib.sha256(
+        "\n".join(sorted(uncovered)).encode("utf-8")).hexdigest()[:16]
+    if item is not None and item.status != "pending" \
+            and (item.payload or {}).get("coverage_signature") == signature:
+        return item  # owner already decided on exactly these lines
+    if item is None:
+        item = ReviewItem(
+            user_id=capture.user_id, kind=ABSTENTION_KIND,
+            source_type=COVERAGE_SOURCE_TYPE, source_id=capture.id,
+            capture_id=capture.id, title="Some lines may not be tracked — check?",
+        )
+    item.kind = ABSTENTION_KIND
+    item.title = "Some lines may not be tracked — check?"
+    item.summary = (
+        "These lines look like obligations but nothing was tracked for them:\n"
+        + "\n".join(f"• {line}" for line in uncovered)
+        + "\nType in what's owed, or dismiss if there's nothing to track."
+    )
+    item.choices = list(ABSTENTION_CHOICES)
+    item.consequential = False
+    item.priority = "low"
+    item.capture_id = capture.id
+    item.status = "pending"
+    item.decided_at = None
+    if item.expires_at is None or item.expires_at < _now():
+        item.expires_at = _now() + timedelta(days=ABSTENTION_TTL_DAYS)
+    item.payload = {
+        **(item.payload or {}),
+        "capture_id": str(capture.id),
+        "uncovered_lines": uncovered,
+        "coverage_signature": signature,
+        "manual_entry_endpoint": f"/api/v1/captures/{capture.id}/manual-obligations",
+        "last_seen_at": _now().isoformat(),
+    }
+    item.updated_at = _now()
+    session.add(item)
+    await session.flush()
+    return item
+
+
+async def capture_ids_for_scope(session: AsyncSession, scope: object) -> list[uuid.UUID]:
+    """Captures behind a scope, including photo evidence_document refs.
+
+    Board-photo scopes reference only evidence documents (no capture ref,
+    no text_content), which is why the abstention guard never fired for
+    the homework-photo loop.
+    """
+    from app.models.evidence import EvidenceDocument
+
+    capture_ids: list[uuid.UUID] = []
+    for ref in getattr(scope, "source_refs", None) or []:
+        try:
+            ref_id = uuid.UUID(str(ref.get("id")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if ref.get("type") == "capture":
+            capture_ids.append(ref_id)
+        elif ref.get("type") == "evidence_document":
+            document = await session.get(EvidenceDocument, ref_id)
+            if document is not None and document.capture_id is not None:
+                capture_ids.append(document.capture_id)
+    return list(dict.fromkeys(capture_ids))
+
+
+async def surface_abstention_for_scope(
+    session: AsyncSession,
+    scope: object,
+    *,
+    tracked_by_capture: dict[uuid.UUID, int],
+    text_by_capture: dict[uuid.UUID, str | None],
+    proposals_by_capture: dict[uuid.UUID, list[dict]] | None = None,
+) -> list[ReviewItem]:
+    """Abstention + per-line coverage for every capture behind a scope."""
+    items: list[ReviewItem] = []
+    for capture_id in await capture_ids_for_scope(session, scope):
+        capture = await session.get(Capture, capture_id)
+        if capture is None or capture.user_id != getattr(scope, "owner_user_id", None):
+            continue
+        text = text_by_capture.get(capture_id)
+        item = await maybe_surface_abstention(
+            session, capture,
+            tracked_count=tracked_by_capture.get(capture_id, 0), text=text,
+        )
+        if item is not None and item.status == "pending":
+            # Zero-tracked abstention already names the problem; a second
+            # coverage hint for the same lines would be duplicate nagging.
+            items.append(item)
+            continue
+        coverage = await surface_coverage_hint(
+            session, capture, text=text or capture.text_content,
+            proposals=(proposals_by_capture or {}).get(capture_id, []),
+        )
+        if coverage is not None and coverage.status == "pending":
+            items.append(coverage)
+    return items
