@@ -214,19 +214,27 @@ async def partition_visible(
 ) -> bool:
     """Sealed/unknown subject partitions stay out of recall evidence.
 
-    Only partition-tagged source types can be checked row-wise; derived
-    types (claims/readings/summaries) carry no subject tag yet, so while
-    any wall holds content they fail closed like the walled brief does.
-    Shared by voice ask, the chat pre-model gate, and the model's search
-    tool so no ask surface can quote what another must not speak.
+    AS x AY: derived types (claims/readings/open-loops) are now
+    subject-tagged (AY migration 059), so a provably-self derived row
+    stays visible while a proxy partition exists, a sealed partition's
+    row stays hidden, and unknown-lineage rows fail closed while any
+    wall holds content. Untagged types (summaries) still fail closed
+    while any wall holds content. Shared by voice ask, the chat
+    pre-model gate, and the model's search tool so no ask surface can
+    quote what another must not speak.
     """
     from app.models.captures import Capture
+    from app.models.claims import MemoryClaim
     from app.models.files import Commitment
     from app.models.ingest import Event
+    from app.models.intelligence import MemoryReading
+    from app.models.open_loops import OpenLoop
     from app.services.subjects import get_subject, subject_is_open, walls_active
 
     model = {"capture": Capture, "event": Event,
-             "commitment": Commitment}.get(source_type)
+             "commitment": Commitment, "memory_claim": MemoryClaim,
+             "memory_reading": MemoryReading,
+             "open_loop": OpenLoop}.get(source_type)
     if model is None:
         return not await walls_active(session, owner_user_id)
     try:
@@ -239,4 +247,9 @@ async def partition_visible(
     if row.subject_id is not None:
         subject = await get_subject(session, owner_user_id, row.subject_id)
         return subject is not None and subject_is_open(subject)
-    return getattr(row, "subject_kind", "self") == "self"
+    kind = getattr(row, "subject_kind", "self")
+    if kind == "self":
+        return True
+    # other-without-partition / unknown lineage: quarantined while
+    # any wall exists to leak across; speakable only wall-free.
+    return not await walls_active(session, owner_user_id)

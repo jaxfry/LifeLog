@@ -65,6 +65,13 @@ class OpenLoop(SQLModel, table=True):
     owner_user_id: uuid.UUID = Field(
         foreign_key="users.id", nullable=False, index=True, ondelete="CASCADE"
     )
+    # Subject partition tag (AY): subject_id = proxy partition,
+    # NULL+kind=self = owner-self, NULL+kind=unknown = quarantined
+    # (derived before tagging / mixed lineage; fails closed behind
+    # walls, never assumed self).
+    subject_id: uuid.UUID | None = Field(
+        default=None, foreign_key="subjects.id", index=True)
+    subject_kind: str = Field(default="unknown", nullable=False, index=True)
     kind: str = Field(nullable=False, index=True)
     # proposed | ratified | snoozed | closed | dropped | suppressed
     state: str = Field(default="proposed", nullable=False, index=True)

@@ -131,6 +131,12 @@ async def list_inbox(
         # Unaccepted deadlines approaching due rise to high priority and
         # surface one capped digest — ignoring the Inbox cannot lose them.
         await sweep_inbox_escalations(session, user.id)
+        # Sealed partitions: pending cards from a subject sealed after
+        # surfacing are retired+scrubbed before anything renders, so
+        # consent withdrawal never leaves titles in the owner Inbox.
+        from app.services.subjects import retire_review_items_for_sealed_subjects
+
+        await retire_review_items_for_sealed_subjects(session, user.id)
         await session.commit()
     statement = select(ReviewItem).where(ReviewItem.user_id == user.id)
     if capture_id is not None:

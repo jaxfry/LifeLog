@@ -343,6 +343,9 @@ async def read_conversation_turn(
     )
     session.add(reading)
     await session.flush()
+    from app.services.subjects import tag_reading
+
+    await tag_reading(session, reading)
 
     from app.services.memory_dependencies import depend
 

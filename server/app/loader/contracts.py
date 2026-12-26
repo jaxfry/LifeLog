@@ -102,6 +102,13 @@ class ExtensionManifest(BaseModel):
         Literal["collector", "normalizer", "artifact_source", "notification_channel"]
     ] = Field(default_factory=lambda: ["normalizer"])
     permissions: list[Literal["network", "filesystem", "notifications"]] = Field(default_factory=list)
+    # Capability-scoped secret access (AY): when declared, the runtime
+    # hands the poller ONLY these keys from its connection's secrets.
+    # Empty = legacy (all of this connection's non-reserved secrets,
+    # still never another connection's). Declare it to shrink blast
+    # radius; a key the adapter needs but did not declare fails loudly
+    # as a missing-secret poll error, never silently widened.
+    secret_keys: list[str] = Field(default_factory=list, max_length=32)
     scheduler_cron: str | None = None
     # Adapters that poll on their own cadence (Gmail/Calendar/Spotify)
     # declare it here; a connection created without an explicit cron
@@ -115,6 +122,16 @@ class ExtensionManifest(BaseModel):
     ontology_entity_types: list[OntologyEntityTypeDefinition] = Field(default_factory=list)
     ontology_predicates: list[OntologyPredicateDefinition] = Field(default_factory=list)
     life_areas: list[LifeAreaDefinition] = Field(default_factory=list)
+
+    @field_validator("secret_keys")
+    @classmethod
+    def validate_secret_keys(cls, value: list[str]) -> list[str]:
+        import re
+
+        for key in value:
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
+                raise ValueError(f"invalid secret key name {key!r}")
+        return list(dict.fromkeys(value))
 
     @field_validator("scheduler_cron", "poll_cadence_hint")
     @classmethod

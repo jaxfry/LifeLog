@@ -89,6 +89,13 @@ class MemoryReading(SQLModel, table=True):
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     owner_user_id: uuid.UUID = Field(foreign_key="users.id", nullable=False, index=True)
+    # Subject partition tag (AY): subject_id = proxy partition,
+    # NULL+kind=self = owner-self, NULL+kind=unknown = quarantined
+    # (derived before tagging / mixed lineage; fails closed behind
+    # walls, never assumed self).
+    subject_id: uuid.UUID | None = Field(
+        default=None, foreign_key="subjects.id", index=True)
+    subject_kind: str = Field(default="unknown", nullable=False, index=True)
     source_type: str = Field(nullable=False, index=True)
     source_id: uuid.UUID = Field(nullable=False, index=True)
     capture_id: uuid.UUID | None = Field(default=None, foreign_key="captures.id", index=True)

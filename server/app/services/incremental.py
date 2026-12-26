@@ -1672,6 +1672,8 @@ async def _apply_proposals(
             }), coverage={"scope_id": str(scope.id), "complete": not local_ocr, "semantic_completeness": "unverified"})
         session.add(reading)
         await session.flush()
+        from app.services.subjects import tag_reading
+        await tag_reading(session, reading)
         for source_kind, source_id in [("evidence_span", span.id), ("dirty_scope", scope.id),
                                        *deps.dependencies]:
             await depend(session, deps.owner, source_kind, source_id, "memory_reading", reading.id)

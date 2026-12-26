@@ -964,6 +964,7 @@ async def apply_reading_review(
     session.add(reading)
     await session.flush()
 
+
 async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
     """Read a preserved note into a versioned, grounded interpretation."""
     from app.core.lifecycle_lock import lock_memory
@@ -1078,6 +1079,9 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
     )
     session.add(reading)
     await session.flush()
+    from app.services.subjects import tag_reading
+
+    await tag_reading(session, reading)
 
     # Any context disclosed to the reader can influence its interpretation.
     from app.services.memory_dependencies import depend

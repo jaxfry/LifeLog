@@ -473,6 +473,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "draft_staged_at": loop.draft_staged_at.isoformat() if loop.draft_staged_at else None,
             "draft_state": loop.draft_state,
             "data": loop.data,
+            "subject_id": str(loop.subject_id) if loop.subject_id else None,
+            "subject_kind": loop.subject_kind,
             "created_at": loop.created_at.isoformat(),
             "updated_at": loop.updated_at.isoformat(),
         }
@@ -887,6 +889,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
                     str(claim.canonical_target_id) if claim.canonical_target_id else None
                 ),
                 "learned_at": claim.learned_at.isoformat(),
+                "subject_id": str(claim.subject_id) if claim.subject_id else None,
+                "subject_kind": claim.subject_kind,
                 "data": claim.data,
             }
             for claim in claims

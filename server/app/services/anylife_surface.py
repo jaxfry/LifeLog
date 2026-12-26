@@ -10,8 +10,8 @@ second decision path.
 
 Subject walls (megaloop Y) are real partitions with recorded consent;
 the payload reports the partitions and consent states as they are, plus
-what is still not subject-tagged (claims/threads), instead of implying
-more wall than exists.
+what is still not subject-tagged, instead of implying more wall
+than exists.
 """
 
 from __future__ import annotations
@@ -222,8 +222,6 @@ async def _subjects_and_queue(
             "owner attribution corrections are explicit and stick",
         ],
         "not_built": [
-            "subject tagging for derived claims/threads/open-loops "
-            "(they fail closed behind walls instead)",
             "web/iOS subject management UI (the API is the surface)",
         ],
         "partitions": [{
