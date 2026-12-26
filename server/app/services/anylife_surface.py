@@ -39,6 +39,37 @@ from app.services.shape_extraction import extract_shape_proposals, proposal_key
 _SCAN_CAPTURE_LIMIT = 50
 _QUEUE_LIMIT = 20
 
+# Shape proposals as Inbox asks (megaloop AA): capture processing
+# surfaces each extracted proposal as one ReviewItem; dismissing it
+# leaves that item as the tombstone, so reprocessing/rescanning never
+# resurrects a proposal the owner already said no to.
+SHAPE_REVIEW_KIND = "shape_proposal"
+SHAPE_SOURCE_TYPE = "shape_proposal"
+_SHAPE_NAMESPACE = uuid.UUID("6f1e2b3c-4d5a-4b6c-8d7e-9f0a1b2c3d4e")
+_TOMBSTONE_STATUSES = ("dismissed", "rejected")
+
+
+def shape_source_id(proposal_key_value: str) -> uuid.UUID:
+    """Deterministic ReviewItem source id for one proposal key."""
+    return uuid.uuid5(_SHAPE_NAMESPACE, proposal_key_value)
+
+
+async def _shape_review_item(
+    session: AsyncSession, user_id: uuid.UUID, proposal_key_value: str,
+) -> ReviewItem | None:
+    item = (await session.execute(
+        select(ReviewItem).where(
+            ReviewItem.user_id == user_id,
+            ReviewItem.source_type == SHAPE_SOURCE_TYPE,
+            ReviewItem.source_id == shape_source_id(proposal_key_value),
+        )
+    )).scalars().first()
+    if item is not None:
+        # Tombstone checks must read committed status, not a stale
+        # identity-map copy from before another session decided it.
+        await session.refresh(item)
+    return item
+
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
@@ -305,7 +336,9 @@ async def scan_shape_proposals(
 
     Other/unknown-actor captures are quarantined here too: someone else's
     words must not mint obligations for the owner. Already-accepted
-    proposals (same idempotency key on a commitment) are filtered out.
+    proposals (same idempotency key on a commitment) and dismissed ones
+    (ReviewItem tombstone, megaloop AA) are filtered out, so a proposal
+    the owner dismissed never reappears on the next scan.
     """
     query = select(Capture).where(
         Capture.user_id == user_id, Capture.actor_kind == "owner",
@@ -326,12 +359,24 @@ async def scan_shape_proposals(
         if (row.data or {}).get("shape_proposal_key")
     }
 
+    tombstoned_keys = {
+        str((row.payload or {}).get("proposal_key"))
+        for row in (await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == user_id,
+                ReviewItem.kind == SHAPE_REVIEW_KIND,
+                col(ReviewItem.status).in_(_TOMBSTONE_STATUSES),
+            )
+        )).scalars()
+        if (row.payload or {}).get("proposal_key")
+    }
+
     proposals: list[dict[str, Any]] = []
     for capture in captures:
         for proposal in extract_shape_proposals(capture.text_content):
             key = proposal_key(capture.id, proposal["shape"],
                                proposal["evidence"])
-            if key in existing_keys:
+            if key in existing_keys or key in tombstoned_keys:
                 continue
             proposals.append({
                 **proposal,
@@ -347,6 +392,7 @@ async def scan_shape_proposals(
 async def accept_shape_proposal(
     session: AsyncSession, user_id: uuid.UUID, *,
     capture_id: uuid.UUID, proposal_key_value: str,
+    commit: bool = True,
 ) -> tuple[Commitment, bool]:
     """Ratify one extracted proposal. Returns (commitment, created).
 
@@ -379,7 +425,15 @@ async def accept_shape_proposal(
          if (row.data or {}).get("shape_proposal_key") == proposal_key_value),
         None,
     )
+    item = await _shape_review_item(session, user_id, proposal_key_value)
+    if item is not None and item.status in _TOMBSTONE_STATUSES:
+        raise ValueError(
+            "You dismissed this proposal; it stays dismissed. "
+            "Capture it again if you want it tracked.")
     if existing is not None:
+        await _resolve_shape_item(session, item, existing)
+        if commit:
+            await session.commit()
         return existing, False
 
     shape = dict(match["shape"])
@@ -404,6 +458,150 @@ async def accept_shape_proposal(
         },
     )
     session.add(commitment)
-    await session.commit()
-    await session.refresh(commitment)
+    await session.flush()
+    await _resolve_shape_item(session, item, commitment)
+    if commit:
+        await session.commit()
+        await session.refresh(commitment)
     return commitment, True
+
+
+async def _resolve_shape_item(
+    session: AsyncSession, item: ReviewItem | None,
+    commitment: Commitment,
+) -> None:
+    """Accepting anywhere retires the pending Inbox card for it."""
+    if item is None or item.status != "pending":
+        return
+    item.status = "accepted"
+    item.decided_at = _now()
+    item.updated_at = _now()
+    item.payload = {**(item.payload or {}),
+                    "commitment_id": str(commitment.id)}
+    session.add(item)
+    await session.flush()
+
+
+async def surface_shape_proposals(
+    session: AsyncSession, capture: Capture,
+) -> list[ReviewItem]:
+    """Capture-processing hook: extracted shapes arrive in the Inbox.
+
+    Idempotent per proposal key: a pending card is returned as-is, a
+    dismissed/rejected card is a tombstone and is never resurrected,
+    and an already-accepted proposal creates nothing. Other-actor
+    captures stay quarantined. Caller commits. Ask-ledger charging
+    happens inside ``upsert_review_item`` (commitment class), so an
+    over-budget proposal stays pending-but-invisible, not lost.
+    """
+    if capture.actor_kind != "owner" or not capture.text_content:
+        return []
+    from app.services.inbox import upsert_review_item
+
+    accepted_keys = {
+        str((row.data or {}).get("shape_proposal_key"))
+        for row in (await session.execute(
+            select(Commitment).where(
+                Commitment.owner_user_id == capture.user_id)
+        )).scalars()
+        if (row.data or {}).get("shape_proposal_key")
+    }
+    surfaced: list[ReviewItem] = []
+    for proposal in extract_shape_proposals(capture.text_content):
+        key = proposal_key(capture.id, proposal["shape"],
+                           proposal["evidence"])
+        if key in accepted_keys:
+            continue
+        existing = await _shape_review_item(session, capture.user_id, key)
+        if existing is not None:
+            if existing.status == "pending":
+                surfaced.append(existing)
+            continue  # tombstone / accepted: never resurrect
+        shape_type = str(proposal["shape"].get("type") or "shape")
+        item = await upsert_review_item(
+            session,
+            user_id=capture.user_id,
+            kind=SHAPE_REVIEW_KIND,
+            source_type=SHAPE_SOURCE_TYPE,
+            source_id=shape_source_id(key),
+            title=f"Track this {shape_type.replace('_', ' ')}? "
+                  f"{proposal['title']}",
+            summary=proposal["evidence"],
+            payload={
+                "proposal_key": key,
+                "capture_id": str(capture.id),
+                "shape": proposal["shape"],
+                "evidence": proposal["evidence"],
+                "proposal_title": proposal["title"],
+                "subject": {"kind": capture.subject_kind,
+                            "label": capture.subject_label},
+            },
+            confidence=proposal["confidence"],
+            choices=[
+                {"id": "accept", "label": "Track it"},
+                {"id": "dismiss", "label": "Dismiss"},
+            ],
+            capture_id=capture.id,
+        )
+        surfaced.append(item)
+    return surfaced
+
+
+async def dismiss_shape_proposal(
+    session: AsyncSession, user_id: uuid.UUID, *,
+    capture_id: uuid.UUID, proposal_key_value: str,
+) -> ReviewItem:
+    """Dismiss one proposal and leave a tombstone (caller commits).
+
+    Works whether or not capture processing already surfaced an Inbox
+    card: dismissing from the scan UI writes the same tombstone, so
+    neither rescan nor reprocessing brings the proposal back.
+    """
+    capture = await session.get(Capture, capture_id)
+    if capture is None or capture.user_id != user_id:
+        raise LookupError("Capture not found")
+    match = next(
+        (p for p in extract_shape_proposals(capture.text_content)
+         if proposal_key(capture.id, p["shape"], p["evidence"])
+         == proposal_key_value),
+        None,
+    )
+    if match is None:
+        raise ValueError(
+            "That proposal no longer matches this capture's text; "
+            "scan again and dismiss what is actually there.")
+    item = await _shape_review_item(session, user_id, proposal_key_value)
+    if item is not None and item.status == "accepted":
+        raise ValueError(
+            "This proposal was already accepted and is being tracked; "
+            "cancel the commitment instead of dismissing the proposal.")
+    if item is None:
+        item = ReviewItem(
+            user_id=user_id,
+            kind=SHAPE_REVIEW_KIND,
+            source_type=SHAPE_SOURCE_TYPE,
+            source_id=shape_source_id(proposal_key_value),
+            title=f"Track this? {match['title']}",
+            summary=match["evidence"],
+            payload={
+                "proposal_key": proposal_key_value,
+                "capture_id": str(capture.id),
+                "shape": match["shape"],
+                "evidence": match["evidence"],
+                "proposal_title": match["title"],
+            },
+            confidence=match["confidence"],
+            choices=[
+                {"id": "accept", "label": "Track it"},
+                {"id": "dismiss", "label": "Dismiss"},
+            ],
+            capture_id=capture.id,
+        )
+    item.status = "dismissed"
+    item.decided_at = _now()
+    item.updated_at = _now()
+    item.payload = {**(item.payload or {}),
+                    "dismissed_via": "shape_proposal_dismiss"}
+    session.add(item)
+    await session.flush()
+    return item

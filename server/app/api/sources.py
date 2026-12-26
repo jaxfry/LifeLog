@@ -1,14 +1,17 @@
+import html
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.core.database import get_session
 from app.core.dependencies import get_current_user
+from app.core.rate_limit import limiter
 from app.loader.contracts import ExtensionManifest
 from app.models.auth import User
 from app.models.config import Extension
@@ -455,6 +458,111 @@ async def complete_source_oauth(
     await session.commit()
     return result
 
+
+
+def _oauth_callback_page(*, ok: bool, heading: str, message: str,
+                         status_code: int) -> HTMLResponse:
+    """Minimal browser landing page; never echoes code/state/tokens."""
+    body = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>LifeLog connection</title></head>"
+        "<body style=\"font-family:system-ui,sans-serif;margin:3rem auto;"
+        "max-width:32rem;padding:0 1rem;line-height:1.5\">"
+        f"<h1>{html.escape(heading)}</h1><p>{html.escape(message)}</p>"
+        "<p>You can close this tab and return to LifeLog.</p>"
+        "</body></html>"
+    )
+    return HTMLResponse(
+        body, status_code=status_code,
+        headers={
+            "Cache-Control": "private, no-store",
+            # The URL carried code+state; never leak it via Referer.
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+
+@router.get("/sources/{connection_id}/oauth/callback")
+@limiter.limit("30/minute")
+async def browser_source_oauth_callback(
+    connection_id: uuid.UUID,
+    request: Request,
+    code: str | None = Query(default=None, max_length=4000),
+    state: str | None = Query(default=None, max_length=1000),
+    error: str | None = Query(default=None, max_length=200),
+    session: AsyncSession = Depends(get_session),
+) -> HTMLResponse:
+    """Browser redirect target for provider OAuth (megaloop AA).
+
+    No owner JWT: a provider redirect cannot carry one. Authorization
+    rests on the single-use, 10-minute ``state`` minted at start (hash
+    verified in the broker) plus PKCE — the same checks the
+    authenticated POST callback makes. Tokens never appear in the
+    page. Register this URL as the redirect URI at ``oauth/start``
+    (the start response names it as ``browser_callback_path``).
+    """
+    from app.services.oauth_broker import complete_oauth, fail_oauth
+    from lifelog_sdk.connectors import (
+        ConnectorAuthError,
+        ConnectorConfigError,
+        ConnectorRateLimited,
+    )
+
+    connection = await session.get(SourceConnection, connection_id)
+    if connection is None:
+        return _oauth_callback_page(
+            ok=False, heading="Connection not found",
+            message="This connection link is no longer valid. "
+                    "Start connecting again from LifeLog.",
+            status_code=404)
+    if error:
+        try:
+            await fail_oauth(
+                session, connection, state=state or "",
+                provider_error=error)
+        except (ConnectorAuthError, ConnectorConfigError):
+            await session.rollback()
+            return _oauth_callback_page(
+                ok=False, heading="Connection not completed",
+                message="That sign-in link could not be verified. "
+                        "Start connecting again from LifeLog.",
+                status_code=400)
+        await session.commit()
+        return _oauth_callback_page(
+            ok=False, heading="Connection not completed",
+            message="The provider did not grant access, so nothing was "
+                    "connected. You can try again from LifeLog whenever "
+                    "you are ready. If this was a work or school account, "
+                    "check that connecting it is allowed.",
+            status_code=200)
+    if not code or not state:
+        return _oauth_callback_page(
+            ok=False, heading="Connection not completed",
+            message="The provider returned without a sign-in code. "
+                    "Start connecting again from LifeLog.",
+            status_code=400)
+    try:
+        result = await complete_oauth(
+            session, connection, user_id=connection.user_id, code=code,
+            state=state,
+            transport=getattr(request.app.state, "oauth_transport", None))
+    except (ConnectorAuthError, ConnectorConfigError,
+            ConnectorRateLimited) as exc:
+        # Pending-flow consumption persists (no replay), as on POST.
+        await session.commit()
+        return _oauth_callback_page(
+            ok=False, heading="Connection not completed",
+            message=f"{exc} Start connecting again from LifeLog.",
+            status_code=429 if isinstance(exc, ConnectorRateLimited) else 400)
+    await session.commit()
+    provider = str(result.get("provider") or "source").replace("_", " ")
+    return _oauth_callback_page(
+        ok=True, heading="Connected",
+        message=f"Your {provider} connection is ready. LifeLog will "
+                "start reading only what this connection is scoped to, "
+                "and you can disconnect and erase it at any time.",
+        status_code=200)
 
 @router.get("/sources/{connection_id}/oauth/status")
 async def source_oauth_status(

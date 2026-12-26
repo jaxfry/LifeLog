@@ -108,7 +108,20 @@ async def interpret_quick_note(session: AsyncSession, capture: Capture) -> list[
     if not await lineage_permits(session, capture.user_id, "capture", capture.id, None, processing=True):
         return []
     await ensure_capture_text_evidence(session, capture, capture.text_content)
-    return []
+    # Shape extraction (megaloop AA): deterministic proposals from the
+    # owner's own text arrive in the Inbox unprompted instead of
+    # waiting for an on-demand scan. Proposal-only — nothing is
+    # tracked until the owner accepts the card; a dismissed card is a
+    # tombstone reprocessing never resurrects.
+    from app.services.anylife_surface import surface_shape_proposals
+
+    items = await surface_shape_proposals(session, capture)
+    return [
+        {"kind": "shape_proposal", "review_item_id": str(item.id),
+         "proposal_key": (item.payload or {}).get("proposal_key"),
+         "status": item.status}
+        for item in items
+    ]
 
 
 async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: dict) -> None:

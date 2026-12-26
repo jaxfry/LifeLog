@@ -41,6 +41,7 @@ from app.api import (
     subjects,
     summaries,
     timeline,
+    voice,
     workload,
 )
 from app.composition import configure_life_areas
@@ -424,6 +425,7 @@ app.include_router(open_loops.router, prefix="/api/v1", tags=["open-loops"])
 app.include_router(anylife.router, prefix="/api/v1", tags=["anylife"])
 app.include_router(mcp.router, prefix="/api/v1", tags=["mcp"])
 app.include_router(proposals.router, prefix="/api/v1", tags=["proposals"])
+app.include_router(voice.router, prefix="/api/v1", tags=["voice"])
 app.include_router(onboarding.router, prefix="/api/v1", tags=["onboarding"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["ingestion"])
