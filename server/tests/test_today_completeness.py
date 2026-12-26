@@ -155,6 +155,10 @@ async def test_list_deadlines_blocks_private_and_out_of_area_commitments(
     assert fam_res["total_matching"] == 1
     assert fam_res["truncated"] is False
 
+    # Release the test session's transaction (execute_tool holds a Postgres
+    # advisory xact lock) before driving the same tools via the API client.
+    await session.commit()
+
     # Whole-life MCP token never leaks private or selected_areas commitments via lifelog_commitments or brief
     issued = await async_client.post(
         "/api/v1/clients/grants",

@@ -544,17 +544,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func deliverPendingNotifications() async {
+    func deliverPendingNotifications(requestAuthorization: Bool = true) async {
         guard !updatingAlerts else { updateAlertsAgain = true; return }
         updatingAlerts = true
         defer { updatingAlerts = false }
         repeat {
             updateAlertsAgain = false
-            await reconcileAlerts()
+            await reconcileAlerts(requestAuthorization: requestAuthorization)
         } while updateAlertsAgain
     }
 
-    private func reconcileAlerts() async {
+    private func reconcileAlerts(requestAuthorization: Bool = true) async {
         let center = UNUserNotificationCenter.current()
         let identity = experience.connectionID
         let requests = await center.pendingNotificationRequests()
@@ -593,6 +593,13 @@ final class AppModel: ObservableObject {
             reminderWarning = nil
             guard !schedule.isEmpty else { return }
             if await center.notificationSettings().authorizationStatus == .notDetermined {
+                // Background processing cannot present the authorization
+                // prompt; leave alerts unacked (server keeps reporting
+                // awaiting_phone_sync) until the app is opened.
+                guard requestAuthorization else {
+                    reminderWarning = "Allow notifications for LifeLog in iPhone Settings to receive alerts."
+                    return
+                }
                 _ = try await center.requestAuthorization(options: [.alert, .badge, .sound])
             }
             guard await center.notificationSettings().authorizationStatus != .denied else {
@@ -690,7 +697,9 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
                     task.setTaskCompleted(success: false)
                     return
                 }
-                model.syncEngine.handleBackgroundProcessing(processing)
+                model.syncEngine.handleBackgroundProcessing(processing) {
+                    await model.deliverPendingNotifications(requestAuthorization: false)
+                }
             }
         }
         return true

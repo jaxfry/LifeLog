@@ -38,7 +38,7 @@ checkpoint; its recording-first priorities do not define the current daily loop.
 
 ## Local development
 
-LifeLog requires Python 3.12, Node 20+, `uv`, and Docker for PostgreSQL/pgvector and Redis. Copy `.env.example` to `.env` and set a non-default `SECRET_KEY`. Set `VISION_MODEL` (plus a provider key such as `OPENROUTER_API_KEY`) or photos are never read — that failure is loud (Inbox item + `GET /api/v1/health/processing`), but the board-photo loop needs a vision model. See the [experience contract](docs/EXPERIENCE_2026-12-24.md#configuration-required) for required config and known limits (no APNs yet; iOS compile and Postgres migrations 041/042 unverified as of 2026-12-24).
+LifeLog requires Python 3.12, Node 20+, `uv`, and Docker for PostgreSQL/pgvector and Redis. Copy `.env.example` to `.env` and set a non-default `SECRET_KEY`. Set `VISION_MODEL` (plus a provider key such as `OPENROUTER_API_KEY`) or photos are never read — that failure is loud (Inbox item + `GET /api/v1/health/processing`), but the board-photo loop needs a vision model. See the [experience contract](docs/EXPERIENCE_2026-12-24.md#configuration-required) for required config and known limits (no APNs yet; iOS compile unverified; Postgres migrations 041/042 verified on PostgreSQL 16.16 on 2026-12-25).
 
 ```bash
 cd server

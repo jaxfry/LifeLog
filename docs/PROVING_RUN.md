@@ -149,5 +149,6 @@ bug.
 
 Note commit, date, phone/iOS version, and pass/fail per step. Known
 limits that are *not* failures of this run: no APNs (phone must sync),
-migrations 041/042 need a Postgres run, iOS build unverified in CI —
+iOS build unverified in CI (migrations 041/042 were verified on real
+Postgres 2026-12-25) —
 see [EXPERIENCE_2026-12-24.md](EXPERIENCE_2026-12-24.md#known-limits-2026-12-24).

@@ -68,7 +68,26 @@ with due-today present in only 22/41 briefs, pending count stuck at 0).
    obligations never resurface as active threads (the "lemons" guard),
    threads decay with age, and suppressed topics
    (`/api/v1/brief/suppressions`) mute a subject in brief + recall,
-   revocably.
+   revocably. Compact and calm completeness compose (merge of
+   `c55602e`, 2026-12-25): the full brief additionally carries
+   `timezone` (explicit caller zone > planning profile > latest capture
+   > UTC), `calendar_today` (today's non-cancelled, in-scope events),
+   `summary` (exact overdue/due-today/calendar/upcoming/total/answered/
+   pending counts over *all* open commitments, before the shown cap),
+   per-commitment `urgency`/`is_overdue`/`is_due_today` tags, and
+   `truncated` when the shown list or budget counted anything away.
+   Highlights speak missed reminders and unaccepted obligations first,
+   then every overdue/due-today line plus today's remaining calendar,
+   capped at 8 lines with the rest counted ("+N more scheduled or due
+   today"); overflow/needs-review/unreadable/pending counts follow.
+   The compact wake shape stays speakable: it carries slim remaining
+   calendar lines and the timezone, `truncated` only when true, and
+   Solace applies the same 8-line cap at the speech layer. Note
+   `counts` buckets by owner-local calendar date while `summary`
+   overdue is instant-exact, so a deadline earlier today counts as
+   due-today in `counts` and overdue in `summary`. Whole-life
+   `pending_inbox_count` excludes area-tagged items, matching
+   `current_workload`'s `pending_decisions` so brief and Today agree.
 6. **Recall answers exactly, with receipts.** Deadline questions get a
    deterministic, owner-local date-window answer: all matches, total,
    truncated flag, uncertain dates flagged with source refs, dateless
@@ -114,12 +133,16 @@ decide whether the thesis holds:
   scheduling locally.
 - **iOS compile unverified** in this environment; the client contract
   (sync ack, fired report, `client_id`) was reviewed, not built.
-- **Postgres migrations 041/042 unrun** (suppressed topics;
-  agent audit + proactive cap). Tested on SQLite; run
-  `uv run alembic upgrade head` against a staging Postgres before
-  trusting them in the pilot.
-- **Web UI changes untested at runtime** (no `node_modules` in the build
-  VM): pattern-mirroring, diff-reviewed only.
+- **Postgres migrations 041/042 verified** (2026-12-25 audit, real
+  PostgreSQL 16.16 + pgvector): full chain from empty DB to head 042,
+  downgrade/upgrade round-trip, `alembic check` no drift, live API
+  writes to both new tables. One PG-only test failure remains
+  (`test_ops_latency` candidate-count contract is dialect-dependent;
+  exact hit still ranks first).
+- **Web UI builds and tests pass** (2026-12-25 audit: `npm run build`,
+  vitest suite, SPA boots against the migrated backend; one pre-existing
+  lint error in `ConnectedClientsTab.jsx`). No real-browser click-through
+  yet — console errors and visual layout are unverified.
 - Export→restore targets a fresh account (non-empty target is refused);
   restore does not bring back grants/secrets, by design.
 - Compact brief at very small budgets truncates titles before dropping
