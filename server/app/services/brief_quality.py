@@ -232,6 +232,8 @@ async def decided_obligation_claim_ids(
 # Sections dropped, in order, before commitments are touched. Lists are
 # ordered most-salient first, so popping from the end drops the weakest.
 _TRIM_ORDER = (
+    "connector_digests",
+    "connector_headlines",
     "pull_tools",
     "recent_captures",
     "active_threads",

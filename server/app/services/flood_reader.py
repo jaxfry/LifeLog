@@ -118,3 +118,88 @@ def select_reader_events(
             "flood": flood_stats,
         },
     )
+
+
+_HEADLINE_FIELDS = ("subject", "title", "track_name", "name", "media_title",
+                    "game_name", "merchant_clean")
+
+
+def event_headline(event: Any) -> str | None:
+    """One-line label for a connector event: subject/title/track only.
+
+    Bodies, snippets, and descriptions never become headlines -- a brief
+    or timeline line is a pointer to evidence, not a copy of it, and
+    stranger text must not ride into ambient surfaces by that route.
+    """
+    data = event.data or {}
+    for field_name in _HEADLINE_FIELDS:
+        value = data.get(field_name)
+        if isinstance(value, str) and value.strip():
+            headline = value.strip()[:160]
+            if field_name == "track_name" and data.get("artist_name"):
+                headline = f"{headline} — {str(data['artist_name'])[:80]}"
+            return headline
+    return None
+
+
+def connector_activity(
+    events: list[Any], *, headline_cap: int = 8,
+    config: FloodConfig | None = None,
+) -> dict[str, Any] | None:
+    """Flood-selected connector activity for ambient surfaces (brief).
+
+    Reuses :func:`select_reader_events`: flood sessions collapse to
+    digest counts (no bodies, no subjects), passthrough signal events
+    (self-authored, direct mail/mentions, tombstones) surface as
+    headlines with event ids so exact originals stay one search away.
+    Returns ``None`` when the window holds no connector events, so
+    briefs for lives without connectors are unchanged. Caller owns
+    owner/visibility/suppression filtering of ``events``.
+    """
+    connector_events = [
+        event for event in events
+        if event.event_type in CONNECTOR_EVENT_TYPES
+        and event.event_type not in DIGEST_EVENT_TYPES
+    ]
+    if not connector_events:
+        return None
+    selection = select_reader_events(connector_events, config)
+    by_id = {event.id: event for event in connector_events}
+    headlines: list[dict[str, Any]] = []
+    for event_id in selection.passthrough_event_ids:
+        event = by_id[event_id]
+        data = event.data or {}
+        headlines.append({
+            "event_id": str(event.id),
+            "event_type": event.event_type,
+            "source": data.get("source"),
+            "headline": event_headline(event),
+            "authorship": data.get("authorship"),
+            "deleted": bool(data.get("deleted")),
+            "occurred_at": data.get("occurred_at") or data.get("start_time"),
+        })
+    headlines.sort(key=lambda item: str(item["occurred_at"] or ""), reverse=True)
+    digests: list[dict[str, Any]] = []
+    for reader_digest in selection.digests:
+        data = reader_digest.digest["data"]
+        container = data.get("container") or {}
+        digests.append({
+            "source": data.get("source"),
+            "aggregated_type": data.get("aggregated_type"),
+            "event_count": data.get("event_count"),
+            "mention_count": data.get("mention_count"),
+            "authorship_counts": data.get("authorship_counts"),
+            "container": container.get("name") or container.get("id"),
+            "label_counts": data.get("label_counts"),
+            "text_included": False,
+            "member_event_ids": [str(i) for i in reader_digest.member_event_ids],
+        })
+    return {
+        "window_events": len(connector_events),
+        "reader_events": selection.stats["reader_events"],
+        "digested_events": selection.stats["digested_events"],
+        "invalid_provenance_events": selection.stats["invalid_provenance_events"],
+        "headlines": headlines[:headline_cap],
+        "headlines_total": len(headlines),
+        "digests": digests,
+    }

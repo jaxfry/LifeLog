@@ -287,14 +287,46 @@ def _build_evidence_bundle(
     events: list[Event],
     timezones: dict[object, str] | None = None,
 ) -> tuple[str, dict[str, object]]:
-    """Aggregate noisy focus records into compact, traceable evidence."""
+    """Aggregate noisy focus records into compact, traceable evidence.
+
+    Connector events are flood-selected first (megaloop W, reusing
+    select_reader_events): a newsletter/play flood enters the timeline
+    prompt as one digest count line, never as raw bodies -- and
+    passthrough connector events label by headline (subject/title/
+    track), not by dumping event data. Raw Events stay evidence;
+    explicit recall/search is unfiltered.
+    """
+    from app.services.flood_reader import event_headline, select_reader_events
+    from lifelog_sdk.connectors import CONNECTOR_EVENT_TYPES
+
+    connector_events = [e for e in events if e.event_type in CONNECTOR_EVENT_TYPES]
+    selection = select_reader_events(connector_events) if connector_events else None
+    digested_ids = selection.digested_event_ids if selection else set()
     grouped: dict[tuple[str, str], dict[str, Any]] = defaultdict(
         lambda: {"events": [], "seconds": 0.0}
     )
+    if selection:
+        by_id = {event.id: event for event in connector_events}
+        for reader_digest in selection.digests:
+            data = reader_digest.digest["data"]
+            container = data.get("container") or {}
+            where = container.get("name") or container.get("id") or data.get("source")
+            label = (
+                f"{data.get('event_count')} {data.get('aggregated_type')} "
+                f"events via {where} (flood digest, text not included)"
+            )
+            group = grouped[("flood_digest", label.casefold())]
+            group["label"] = label
+            group["events"].extend(by_id[i] for i in reader_digest.member_event_ids)
     for event in events:
-        if event.event_type == "device_status":
+        if event.event_type == "device_status" or event.id in digested_ids:
             continue
-        label = _summarize_event_data(event.data).strip()
+        if event.event_type in CONNECTOR_EVENT_TYPES:
+            label = event_headline(event) or event.event_type
+            if (event.data or {}).get("deleted"):
+                label = f"(deleted) {label}"
+        else:
+            label = _summarize_event_data(event.data).strip()
         if not label:
             continue
         normalized = re.sub(r"\s+", " ", label)
@@ -322,10 +354,13 @@ def _build_evidence_bundle(
         start = to_local_time(first.start_time, timezone).strftime("%H:%M")
         end = to_local_time(last.end_time or last.start_time, timezone).strftime("%H:%M")
         minutes = max(1, round(group["seconds"] / 60))
-        lines.append(
-            f"[{ref}] [{start}-{end}] {group['label']} — {minutes} min across "
-            f"{len(group['events'])} focus records"
-        )
+        if group["label"].endswith("(flood digest, text not included)"):
+            lines.append(f"[{ref}] [{start}-{end}] {group['label']}")
+        else:
+            lines.append(
+                f"[{ref}] [{start}-{end}] {group['label']} — {minutes} min across "
+                f"{len(group['events'])} focus records"
+            )
         evidence_map[ref] = first.id
     return "\n".join(lines), evidence_map
 

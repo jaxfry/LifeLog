@@ -1,22 +1,20 @@
-"""Fake-only for now: refuses to emit synthetic data unless config.sim_mode=true is explicit.
+"""Real Google Calendar poller over the OAuth broker token (read-only).
 
-The OAuth broker (app.services.oauth_broker) can already obtain/store a
-read-only Google Calendar token via BYO client id, but no real calendar
-poller exists yet; a token alone must never make this emit synthetic
-events as if real.
+``config.sim_mode=true`` selects the sim fake explicitly; otherwise the
+broker-stored ``secrets.access_token`` (refreshed by the runtime before
+polling) drives ``lifelog_sdk.oauth_pollers.calendar_poll`` -- per-
+calendar syncToken, changed-only, cancellation tombstones. No token is
+a visible reconnect error, never synthetic events.
 """
 
 from typing import Any
 
-from lifelog_sdk.connectors import ConnectorConfigError
 from lifelog_sdk.fakes import fake_poll
+from lifelog_sdk.oauth_pollers import calendar_poll
 
 
 async def poll(context: dict[str, Any]) -> dict[str, Any]:
     config = context.get("config") or {}
-    if not config.get("sim_mode"):
-        raise ConnectorConfigError(
-            "calendar has no real poller yet (see connectors-design); "
-            "set config.sim_mode=true to run the sim fake explicitly"
-        )
-    return fake_poll("calendar", context)
+    if config.get("sim_mode"):
+        return fake_poll("calendar", context)
+    return calendar_poll(context)
