@@ -15,7 +15,7 @@ Synthetic data only.
 """
 
 import uuid
-from datetime import date, time
+from datetime import date
 
 import pytest
 from sqlmodel import select

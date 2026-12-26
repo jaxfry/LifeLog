@@ -120,7 +120,7 @@ async def generate_daily_summary(
         try:
             story_day = _date.fromisoformat(logical_date)
         except ValueError:
-            story_day = _date.today()
+            story_day = datetime.now(UTC).date()
         entries = [entry for entry in entries if not (
             matches_suppression(entry.activity, patterns)
             or matches_suppression(entry.notes, patterns))]

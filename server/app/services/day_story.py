@@ -12,7 +12,7 @@ commitment/change events must be cited or explicitly dropped.
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import UTC, date, datetime, time
 from typing import Awaitable, Callable
 
 from app.services.brief_quality import matches_suppression
@@ -66,7 +66,7 @@ def prefilter_events(
     excluded by the same lemons_gate brief/push use, so neither the
     LLM story nor the extractive fallback can leak them.
     """
-    moment = Moment(surface="daystory", day=day or date.today(), at=at)
+    moment = Moment(surface="daystory", day=day or datetime.now(UTC).date(), at=at)
     return [
         event for event in events
         if event.text.strip()

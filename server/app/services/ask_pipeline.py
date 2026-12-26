@@ -22,7 +22,7 @@ they are given (BK), so the cap *is* the policy.
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import UTC, date, datetime, time
 from typing import Awaitable, Callable, Literal
 
 from app.services.amendments import BUDGET_CAPS
@@ -223,7 +223,7 @@ async def run_ask_pipeline(
                 schedule_weekdays=candidate.schedule_weekdays,
                 schedule_end=candidate.schedule_end,
                 neighbours=candidate.neighbours),
-            Moment(surface="ask", day=moment_day or date.today(),
+            Moment(surface="ask", day=moment_day or datetime.now(UTC).date(),
                    at=moment_at),
             suppression_patterns=suppression_patterns)
         if not gate.admit:
