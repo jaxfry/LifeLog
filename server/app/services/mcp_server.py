@@ -492,6 +492,7 @@ async def compile_context_brief(
         is_protected_due,
         load_suppression_patterns,
         matches_suppression,
+        named_in_brief,
         obligation_group,
         overflow_line,
         render_compact,
@@ -816,6 +817,15 @@ async def compile_context_brief(
                if shaped is not None and shaped.get("cadence") else {}),
             **({"subject": data["subject"]} if isinstance(data.get("subject"), dict) else {}),
         }
+        # Cached stakes tier (BQ nightly, hash-checked): admission
+        # tiebreak/overflow only. Absent/stale cache = unknown tier =
+        # legacy naming, never silence.
+        from app.services.stakes_gate import stakes_of
+
+        _stakes = stakes_of(
+            data, item.title, due_date.isoformat() if due_date else None)
+        if _stakes is not None:
+            entry["stakes_tier"] = _stakes["tier"]
         # Urgency tags (origin contract): exact-time deadlines already past
         # today are overdue even though their calendar bucket is due_today.
         _urgency, _overdue, _due_today = _classify_commitment_urgency(
@@ -1501,12 +1511,18 @@ async def compile_context_brief(
     # Ancient overdue is counted, not named, in highlights too: naming
     # the pile daily asserts ended facets (c2 lemons) and pushes
     # due-today lines past the 8-line spoken cap.
+    # Naming gate (BQ): status-closed and tier-overflow entries are
+    # counted in summary/overflow, never named in highlights either --
+    # admission must not be undone by the headline path.
     recent_overdue = sorted(
         (e for e in overdue_items
-         if obligation_group(e, today) != "overdue_ancient"),
+         if obligation_group(e, today) != "overdue_ancient"
+         and named_in_brief(e, today)),
         key=lambda e: e.get("due_date") or "", reverse=True,
     )
-    ancient_overdue_count = len(overdue_items) - len(recent_overdue)
+    ancient_overdue_count = sum(
+        1 for e in overdue_items
+        if obligation_group(e, today) == "overdue_ancient")
     today_lines: list[str] = []
     for item in recent_overdue:
         item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
@@ -1585,7 +1601,8 @@ async def compile_context_brief(
 
     if not today_lines:
         if upcoming_items:
-            for item in upcoming_items[:3]:
+            for item in [e for e in upcoming_items
+                         if named_in_brief(e, today)][:3]:
                 item_zone = resolve_zone(item.get("deadline_timezone"), resolved_tz_name)
                 due_txt = item.get("due_date") or (
                     _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
