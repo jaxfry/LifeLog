@@ -342,6 +342,13 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     if not _deadline_is_bound(preview["quote"], preview["deadline_quote"]):
         flags.append("deadline_unbound")
         blockers.append("deadline_unbound")
+    if re.search(
+        r"\b(?:marks|grades|results)\s+posted\b|\bhanded in\b|\balready submitted\b",
+        preview["quote"] or "", re.I,
+    ):
+        # Announcement/completed work promoted to an open obligation.
+        flags.append("completed_or_announcement")
+        blockers.append("completed_or_announcement")
     crossed = re.search(r"\[crossed out:([^\]]+)\]", preview["quote"] or "", re.I)
     if crossed and phrase and phrase.casefold() in crossed.group(1).casefold():
         flags.append("crossed_out_date")

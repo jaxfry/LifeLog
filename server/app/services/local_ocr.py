@@ -89,6 +89,24 @@ def dated_lines(text: str, observed_at: datetime, timezone: str) -> list[tuple[s
         resolution = resolve_obligation_deadline_detailed(
             expression, observed_at=observed_at, timezone_name=timezone, evidence_quote=quote,
         )
+        if resolution.status == "unknown":
+            # Char-class OCR misread in the day ("Jan l5"): map l/I->1,
+            # S->5, O->0 inside number-like tokens. The card is already
+            # low-confidence flagged; quote keeps the verbatim line.
+            mapped = re.sub(
+                r"\b[0-9lIOS]+\b",
+                lambda m: m.group().translate(
+                    str.maketrans({"l": "1", "I": "1", "S": "5", "O": "0"}))
+                if any(c.isdigit() for c in m.group()) else m.group(),
+                expression,
+            )
+            if mapped != expression:
+                retry = resolve_obligation_deadline_detailed(
+                    mapped, observed_at=observed_at, timezone_name=timezone,
+                    evidence_quote=quote,
+                )
+                if retry.status in {"resolved", "past", "ambiguous"}:
+                    expression, resolution = mapped, retry
         if resolution.status in {"resolved", "past", "ambiguous"} and (
             not suffix or resolution.precision == "exact"
         ):

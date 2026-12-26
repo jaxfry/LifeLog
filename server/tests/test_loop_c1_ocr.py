@@ -231,6 +231,9 @@ def test_shorthand_and_char_class_normalization() -> None:
         "EOD", observed_at=anchor, timezone_name=ZONE).due_date == "2027-01-04"
     assert resolve_obligation_deadline_detailed(
         "end of day", observed_at=anchor, timezone_name=ZONE).due_date == "2027-01-04"
+    # Weekday carries EOD: Fri EOD from Monday is Friday, not a conflict.
+    assert resolve_obligation_deadline_detailed(
+        "Fri EOD", observed_at=anchor, timezone_name=ZONE).due_date == "2027-01-08"
     # Reader normalization of a char-class misread is grounded, flagged.
     result = resolve_obligation_deadline_detailed(
         "Jan l5", observed_at=anchor, timezone_name=ZONE,
@@ -253,6 +256,7 @@ def test_dated_lines_shorthand_at_time_and_quiz_on() -> None:
         "Essay draft due EOD",
         "Lab report due Jan 12-14",
         "Movie night on Friday",
+        "Essay draft due Jan l5",
     ]), anchor, ZONE)
     titles = [title for _quote, title, _due in items]
     assert "hwk q.1-10" in titles
@@ -318,6 +322,11 @@ def test_uncovered_lines_omission_merge_and_header() -> None:
         {"title": "Problem set 7",
          "quote": "Problem set 7 due Jan 8\nLab report due Jan 14"}])
     assert uncovered == ["Lab report due Jan 14"]
+    # Hallucinated title on a verbatim quote covers nothing either.
+    uncovered = uncovered_obligation_lines(text, [
+        {"title": "Physics final exam", "quote": "Problem set 7 due Jan 8",
+         "due_expression": "Jan 8"}])
+    assert uncovered == ["Problem set 7 due Jan 8", "Lab report due Jan 14"]
     # Hallucinated title on header quote covers nothing.
     uncovered = uncovered_obligation_lines(text, [
         {"title": "Physics final exam", "quote": "PHYS 12"}])

@@ -278,7 +278,10 @@ def _relative_day(
             return None
         unit_days = 7 if offset.group(2) == "week" else 1
         return anchor.date() + timedelta(days=count * unit_days), "date"
-    if re.search(r"\bend of (?:the )?day\b", value):
+    if re.search(r"\bend of (?:the )?day\b", value) and not re.search(
+        r"\b(" + _WEEKDAY_TOKEN + r")\b", value
+    ):
+        # Bare EOD is today; "Fri EOD" is Friday end-of-day, weekday carries.
         return anchor.date(), "date"
     relative = re.search(r"\b(today|tomorrow|tonight)\b", value)
     if relative:

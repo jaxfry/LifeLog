@@ -40,7 +40,7 @@ ABSTENTION_CHOICES = [
 
 _DATEISH = re.compile(
     r"\b(?:mon|tue|wed|thu|fri|sat|sun)(?:day)?\b"
-    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+[0-9lios]{1,2}\b"
     r"|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"
     r"|\b\d{4}-\d{2}-\d{2}\b"
     r"|\b(?:tomorrow|tmrw|tmrrw|tonight|next week|this week|eod|end of (?:the )?(?:day|week|month))\b",
@@ -327,9 +327,16 @@ _LINE_STOPWORDS = frozenset({
 })
 
 
+_LINE_ABBREVIATIONS = {
+    "hwk": "homework", "q": "question", "rpt": "report", "chem": "chemistry",
+    "phys": "physics", "bio": "biology", "calc": "calculus", "eng": "english",
+}
+
+
 def _line_tokens(text: str | None) -> set[str]:
     return {
-        token for token in re.findall(r"[a-z0-9]+", (text or "").casefold())
+        _LINE_ABBREVIATIONS.get(token, token)
+        for token in re.findall(r"[a-z0-9]+", (text or "").casefold())
         if token not in _LINE_STOPWORDS and not token.isdigit()
     }
 
@@ -356,12 +363,15 @@ def uncovered_obligation_lines(
         for proposal_index, proposal in enumerate(proposals):
             quote = str(proposal.get("quote") or "")
             title_tokens = _line_tokens(str(proposal.get("title") or ""))
-            score = 0.0
+            # Title must share content with the line: a hallucinated title
+            # on a verbatim quote, or a borrowed due date alone, does not
+            # cover the real obligation line.
+            overlap = len(title_tokens & line_tokens)
+            if not overlap:
+                continue
+            score = 2.0 * overlap / max(len(title_tokens), 1)
             if _normalized_line(line) and _normalized_line(line) in _normalized_line(quote):
                 score += 3.0
-            if title_tokens and line_tokens:
-                overlap = len(title_tokens & line_tokens)
-                score += 2.0 * overlap / max(len(title_tokens), 1)
             due = str(proposal.get("due_expression") or "").casefold()
             if due and due in line.casefold():
                 score += 1.0
@@ -392,6 +402,9 @@ async def surface_coverage_hint(
     # Already-surfaced/tracked work for this capture covers its lines too,
     # so a re-read or rephoto does not re-nag for accepted obligations.
     known = list(proposals)
+    proposal_titles = {
+        _normalized_line(str(proposal.get("title") or "")) for proposal in proposals
+    }
     surfaced = (await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == capture.user_id,
         ReviewItem.capture_id == capture.id,
@@ -402,6 +415,8 @@ async def surface_coverage_hint(
             r"^(?:Track this obligation\?|Check the photo before tracking:)\s*",
             "", row.title or "",
         )
+        if _normalized_line(title) in proposal_titles:
+            continue  # same obligation as a this-run proposal, not a second cover
         known.append({"title": title, "quote": (row.summary or "").splitlines()[0]
                       if row.summary else ""})
     commitments = (await session.execute(select(Commitment).where(
@@ -411,7 +426,9 @@ async def surface_coverage_hint(
     for record in commitments:
         data = record.data or {}
         linked = [str(value) for value in data.get("capture_ids") or []]
-        if str(capture.id) in linked or str(data.get("capture_id") or "") == str(capture.id):
+        if (str(capture.id) in linked
+                or str(data.get("capture_id") or "") == str(capture.id)) \
+                and _normalized_line(record.title) not in proposal_titles:
             known.append({"title": record.title, "quote": record.title})
     uncovered = uncovered_obligation_lines(text, known)
     item = (await session.execute(select(ReviewItem).where(
