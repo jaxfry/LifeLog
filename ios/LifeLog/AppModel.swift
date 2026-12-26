@@ -565,7 +565,8 @@ final class AppModel: ObservableObject {
             guard info["lifelog_notification_id"] != nil else { return nil }
             return ScheduledAlert(id: request.identifier, scope: info["lifelog_scope"] as? String,
                                   scheduledAt: info["lifelog_scheduled_at"] as? Double,
-                                  title: content.title, body: content.body, link: info["deep_link"] as? String)
+                                  title: content.title, body: content.body, link: info["deep_link"] as? String,
+                                  category: content.categoryIdentifier)
         }
         let scope = experience.signedIn ? experience.alertScope : nil
         let previousAccount = managed.filter { $0.shouldRemove(scope: scope, retained: nil, now: .now) }
@@ -612,6 +613,7 @@ final class AppModel: ObservableObject {
                 content.title = notification.title
                 content.body = notification.body ?? ""
                 content.sound = .default
+                content.categoryIdentifier = LifeLogNotificationCategory.reminder
                 content.userInfo = [
                     "lifelog_notification_id": notification.id.uuidString,
                     "lifelog_scope": scope,
@@ -627,9 +629,12 @@ final class AppModel: ObservableObject {
                         try await center.add(request)
                     }
                     guard identity == experience.connectionID else { updateAlertsAgain = true; return }
-                    if notification.status == "pending" {
-                        try await api.acknowledgeNotification(notification.id)
-                    }
+                    // Ack every alert scheduled locally, including
+                    // delivered rows re-offered to this install: the
+                    // server tracks acks per client (idempotently), and
+                    // an unacked re-offer would late-fire again on the
+                    // next reconcile.
+                    try await api.acknowledgeNotification(notification.id)
                 } catch {
                     reminderWarning = "Some alerts could not sync. Refresh to retry."
                 }
@@ -682,6 +687,27 @@ extension Notification.Name {
     static let lifeLogDeepLink = Notification.Name("LifeLogDeepLink")
 }
 
+enum LifeLogNotificationCategory {
+    static let reminder = "LIFELOG_REMINDER"
+    static let snooze10 = "LIFELOG_SNOOZE_10"
+    static let snooze60 = "LIFELOG_SNOOZE_60"
+    static let dismiss = "LIFELOG_DISMISS"
+
+    static func register() {
+        let category = UNNotificationCategory(
+            identifier: reminder,
+            actions: [
+                UNNotificationAction(identifier: snooze10, title: "Snooze 10 min", options: []),
+                UNNotificationAction(identifier: snooze60, title: "Snooze 1 hour", options: []),
+                UNNotificationAction(identifier: dismiss, title: "Dismiss", options: [.destructive]),
+            ],
+            intentIdentifiers: [],
+            options: [.customDismissAction]
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category])
+    }
+}
+
 final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
     static var backgroundCompletionHandlers: [String: () -> Void] = [:]
 
@@ -690,6 +716,7 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        LifeLogNotificationCategory.register()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.lifelog.ios.processing", using: nil) { task in
             Task { @MainActor in
                 guard let processing = task as? BGProcessingTask,
@@ -730,6 +757,35 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
     ) {
         defer { completionHandler() }
         reportFired(response.notification)
+        let rawID = response.notification.request.content.userInfo["lifelog_notification_id"] as? String
+        switch response.actionIdentifier {
+        case LifeLogNotificationCategory.snooze10, LifeLogNotificationCategory.snooze60:
+            guard let rawID, let id = UUID(uuidString: rawID) else { return }
+            let minutes = response.actionIdentifier == LifeLogNotificationCategory.snooze10 ? 10 : 60
+            // Idempotent per delivered alert + action: a double-tap or
+            // retry creates one snooze row, a later snooze of the same
+            // alert (new delivery date) creates another.
+            let deliveredAt = Int(response.notification.date.timeIntervalSince1970)
+            Task { @MainActor in
+                guard let model = LifeLogApp.sharedModel, model.experience.signedIn else { return }
+                try? await model.experience.api.snoozeNotification(
+                    id, minutes: minutes,
+                    idempotencyKey: "snooze:\(id.uuidString):\(minutes):\(deliveredAt)")
+                // Reconcile so the snooze alert is scheduled locally now,
+                // not whenever the app next opens.
+                await model.deliverPendingNotifications(requestAuthorization: false)
+            }
+            return
+        case LifeLogNotificationCategory.dismiss, UNNotificationDismissActionIdentifier:
+            guard let rawID, let id = UUID(uuidString: rawID) else { return }
+            Task { @MainActor in
+                guard let model = LifeLogApp.sharedModel, model.experience.signedIn else { return }
+                try? await model.experience.api.dismissNotification(id)
+            }
+            return
+        default:
+            break
+        }
         guard let value = response.notification.request.content.userInfo["deep_link"] as? String,
               let url = URL(string: value) else { return }
         Task { @MainActor in

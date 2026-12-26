@@ -1081,7 +1081,8 @@ async def compile_context_brief(
         (state_condition("missed", now=now), "missed"), else_="awaiting")
     notice_rows = list((await session.execute(select(
         Notification.id, Notification.commitment_id, Notification.title,
-        Notification.scheduled_for, _state_bucket.label("bucket"),
+        Notification.scheduled_for, Notification.payload,
+        _state_bucket.label("bucket"),
     ).where(
         Notification.owner_user_id == grant.owner_user_id,
         Notification.kind.in_(REMINDER_KINDS),
@@ -1108,13 +1109,21 @@ async def compile_context_brief(
     missed_visible = [row for row in visible_rows if row.bucket == "missed"]
     missed_count = len(missed_visible)
     awaiting_sync = sum(1 for row in visible_rows if row.bucket == "awaiting")
+    def _missed_reason(row: Any) -> str:
+        delivery = (row.payload or {}).get("delivery") or {}
+        return "presumed_expired" if delivery.get("synced_at") else "never_synced"
+
     missed_reminders = [{
         "title": row.title[:140],
         "commitment_id": str(row.commitment_id) if row.commitment_id else None,
         "scheduled_for": row.scheduled_for.isoformat(),
+        "missed_reason": _missed_reason(row),
         "message": f"Missed reminder: {row.title} was due to remind you at "
                    f"{row.scheduled_for.replace(tzinfo=UTC).astimezone(owner_tz).strftime('%Y-%m-%d %H:%M %Z')} "
-                   f"but your phone never synced it.",
+                   + ("but no fired report arrived from your phone, so it may "
+                      "never have fired."
+                      if _missed_reason(row) == "presumed_expired"
+                      else "but your phone never synced it."),
     } for row in missed_visible[:3]]
     # Pending must include missed catch-ups the sweep has not created yet:
     # the brief does not sweep, so count the unswept directly (anti-join
@@ -1282,6 +1291,8 @@ async def compile_context_brief(
     brief: dict[str, Any] = {
         "moment": moment,
         "mode": "full",
+        "requested_mode": "full",
+        "shape_switched": False,
         "generated_at": now.isoformat() + "Z",
         "scope": scope_label,
         "timezone": resolved_tz_name,
@@ -1340,6 +1351,10 @@ async def compile_context_brief(
                 calendar_today=compact_calendar, truncated=True,
                 timezone=resolved_tz_name,
                 max_chars=max_chars,
+                shape_switched=True,
+                reminder_sync=reminder_sync,
+                unaccepted_due=unaccepted_shown,
+                unaccepted_due_count=unaccepted_due_count,
             )
             if (
                 len(compact.get("open_commitments", []))
@@ -1372,6 +1387,10 @@ async def compile_context_brief(
         calendar_today=compact_calendar, truncated=True,
         timezone=resolved_tz_name,
         max_chars=max_chars,
+        shape_switched=True,
+        reminder_sync=reminder_sync,
+        unaccepted_due=unaccepted_shown,
+        unaccepted_due_count=unaccepted_due_count,
     )
 
 async def _call_tool(

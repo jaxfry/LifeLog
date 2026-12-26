@@ -380,6 +380,8 @@ def render_compact(
     calendar_today: list[dict[str, Any]] | None = None,
     timezone: str | None = None,
     truncated: bool = False,
+    shape_switched: bool = False,
+    reminder_sync: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -429,6 +431,23 @@ def render_compact(
     brief: dict[str, Any] = {
         "moment": moment,
         "mode": "compact",
+        # A full brief that degraded to compact under budget says so:
+        # a client keying on full-brief fields (reminder_sync,
+        # last_phone_sync_at) must not lose sync state silently just
+        # because the shape switched. Absence = compact was requested.
+        **({
+            "shape_switched": True,
+            "requested_mode": "full",
+            "shape_switch_reason": "budget",
+            # Compact form: sync state survives the shape switch without
+            # blowing the budget that caused it (last_phone_sync_at is
+            # inside reminder_sync, as in the full shape).
+            "reminder_sync": {
+                key: (reminder_sync or {}).get(key)
+                for key in ("last_phone_sync_at", "awaiting_phone_sync_count",
+                            "missed_count")
+            },
+        } if shape_switched else {}),
         "open_commitments": [
             {
                 "title": entry["title"],
@@ -538,36 +557,45 @@ def render_compact(
             )
     sync_overflow()
     limit = effective_max - _budget_reserve(effective_max)
-    while _size(brief) > limit and brief.get("needs_review"):
+
+    def _trim_size() -> int:
+        # "protected" markers are internal trim state, stripped before
+        # return; counting them against the wire budget shortened real
+        # titles to pay for bytes that never ship.
+        markers = sum(
+            1 for entry in brief["open_commitments"] if entry.get("protected"))
+        return _size(brief) - markers * len(', "protected": true')
+
+    while _trim_size() > limit and brief.get("needs_review"):
         brief["needs_review"].pop()
         counts["needs_review"] = counts.get("needs_review", 0) + 1
         sync_overflow()
-    if _size(brief) > limit:
+    if _trim_size() > limit:
         brief.pop("needs_review", None)
-    while _size(brief) > limit and len(brief.get("unaccepted_due") or []) > 1:
+    while _trim_size() > limit and len(brief.get("unaccepted_due") or []) > 1:
         brief["unaccepted_due"].pop()
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
     # Calendar detail yields before obligations; dropped events counted.
-    while _size(brief) > limit and brief.get("calendar_today"):
+    while _trim_size() > limit and brief.get("calendar_today"):
         brief["calendar_today"].pop()
         counts["calendar_today"] = counts.get("calendar_today", 0) + 1
         sync_overflow()
-    while _size(brief) > limit and brief["open_commitments"]:
+    while _trim_size() > limit and brief["open_commitments"]:
         if brief["open_commitments"][-1].get("protected"):
             break
         brief["open_commitments"].pop()
     # Tomorrow names yield before today titles shorten: a counted
     # "+2 more due tomorrow" beats mangling every due-today name to fit
     # tomorrow's lines in (Jan 15 sim shape).
-    while protected_today > 5 and _size(brief) > limit \
+    while protected_today > 5 and _trim_size() > limit \
             and brief["open_commitments"] and \
             _entry_bucket(brief["open_commitments"][-1], today) == "due_tomorrow":
         brief["open_commitments"].pop()
         counts["due_tomorrow"] = counts.get("due_tomorrow", 0) + 1
         sync_overflow()
     # Missed detail yields beyond the first entry; missed_count stays.
-    while _size(brief) > limit and len(brief.get("missed_reminders", [])) > 1:
+    while _trim_size() > limit and len(brief.get("missed_reminders", [])) > 1:
         brief["missed_reminders"].pop()
     # Protected due lines win over redundant counts (~50 chars together;
     # at max_chars=500 counts displaced a commitment in the harness).
@@ -578,16 +606,31 @@ def render_compact(
     # line) never yield — they are the only signal that work waits, a
     # reminder never fired, or more obligations exist than are shown.
     if any(entry.get("protected") for entry in brief["open_commitments"]):
-        if _size(brief) > limit and counts.get("needs_review"):
+        if _trim_size() > limit and counts.get("needs_review"):
             brief.pop("needs_review_count", None)
-        if _size(brief) > limit and pending_inbox_count >= unreadable_captures:
+        if _trim_size() > limit and pending_inbox_count >= unreadable_captures:
             brief.pop("unreadable_captures", None)
-    if _size(brief) > limit:
+    if _trim_size() > limit:
         # The zone name yields before any protected title shortens.
         brief.pop("timezone", None)
-    if _size(brief) > limit:
+    if _trim_size() > limit:
         # So does the truncated flag: overflow counts carry the signal.
         brief.pop("truncated", None)
+    if _trim_size() > limit:
+        # Shape-switch metadata yields before protected due titles do:
+        # reason first, then reminder_sync shrinks to the one field the
+        # compact shape otherwise lacks (missed/awaiting counts are
+        # already top-level), then reminder_sync, then requested_mode.
+        # shape_switched itself never yields — it is the flag.
+        brief.pop("shape_switch_reason", None)
+    if _trim_size() > limit and brief.get("reminder_sync"):
+        brief["reminder_sync"] = {
+            "last_phone_sync_at": brief["reminder_sync"].get("last_phone_sync_at")
+        }
+    if _trim_size() > limit:
+        brief.pop("reminder_sync", None)
+    if _trim_size() > limit:
+        brief.pop("requested_mode", None)
     # Last resort at tiny budgets: shorten titles rather than drop a
     # protected obligation or the last missed reminder.
     titled = lambda: (  # noqa: E731
@@ -601,24 +644,24 @@ def render_compact(
     # there the caller asked for as many protected lines as fit (B9).
     # Heavy mornings shorten harder (12) before any due-today name drops.
     title_floor = (12 if protected_today > 5 else 16) if effective_max >= 700 else 8
-    while _size(brief) > limit and any(
+    while _trim_size() > limit and any(
         len(e["title"]) > title_floor + 1 for e in titled()
     ):
         longest = max(titled(), key=lambda e: len(e["title"]))
         # Strictly shrink every iteration (ellipsis included) or this loops.
         cut = max(title_floor, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
-    while _size(brief) > limit and brief["open_commitments"]:
+    while _trim_size() > limit and brief["open_commitments"]:
         entry = brief["open_commitments"].pop()
         counts[_entry_bucket(entry, today)] = counts.get(_entry_bucket(entry, today), 0) + 1
         sync_overflow()
-    while _size(brief) > limit and brief.get("missed_reminders"):
+    while _trim_size() > limit and brief.get("missed_reminders"):
         brief["missed_reminders"].pop()
-    while _size(brief) > limit and brief.get("unaccepted_due"):
+    while _trim_size() > limit and brief.get("unaccepted_due"):
         brief["unaccepted_due"].pop()
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
-    if _size(brief) > limit:
+    if _trim_size() > limit:
         brief.pop("unaccepted_due", None)
         # The numeric overflow stays; only its spoken line yields.
         brief.pop("overflow_line", None)

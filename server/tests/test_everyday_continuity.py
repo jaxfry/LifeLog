@@ -36,6 +36,9 @@ async def test_phone_reconciles_retime_clear_and_rename(
         assert response.status_code == 200
         return response.json()
 
+    # Phone acks are device-bound: register the install first.
+    await async_client.post("/api/v1/notifications/clients/register",
+        json={"client_id": "ios-test", "client_kind": "phone"})
     async def confirm(identifier: str) -> None:
         if ack:
             assert (await async_client.post(f"{alerts}/{identifier}/delivered",

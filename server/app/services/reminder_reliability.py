@@ -17,8 +17,24 @@ This module makes that gap explicit instead of silent:
   ``PlanningProfile.data["notification_sync"]``.
 - A reminder whose time passes (plus a small grace) without ever being acked
   is ``missed``: it definitely did not fire. One that was acked is
-  ``presumed_fired`` until a client reports ``fired``. Missed reminders are
-  surfaced in the brief and as a high-priority Inbox catch-up item.
+  ``presumed_fired`` until a client reports ``fired`` — but only for
+  ``PRESUMED_FIRED_EXPIRY``: an acked phone that dies before firing would
+  otherwise read presumed-fired forever (silent loss), so with no fired
+  report inside the window it expires to ``missed`` and gets a catch-up.
+  Missed reminders are surfaced in the brief and as a high-priority Inbox
+  catch-up item.
+- Acks are tracked per client (``delivery.client_acks``). The schedule
+  re-offers a delivered, past-due, never-fired alert to a phone client that
+  never acked it (bounded by ``REOFFER_WINDOW``), so a second phone — or a
+  reinstall — late-fires it instead of the acking phone taking it to the
+  grave. A fired report from any client stops re-offering (no duplicates).
+- Phone provenance is device-bound: ``client_kind=phone`` alone proves
+  nothing (any web session can claim it). An ack counts as phone only when
+  bound to a registered ``Device`` record for the owner — strongest with
+  the device's API key presented (``device_bound``), weaker when the
+  claimed ``client_id`` merely matches a registered device (``registered``).
+  Self-declared phone claims are recorded as ``client_ack`` and never move
+  the ledger. Phones register via ``POST /notifications/clients/register``.
 
 There is still no APNs/web push: nothing here can wake a phone that never
 opens the app. What changes is that the system now *says so* — "reminder set,
@@ -39,13 +55,25 @@ from app.models.planning import PlanningProfile
 # late (the phone fires past-due alerts ~1s after scheduling them). Only call
 # it missed once that window has clearly closed.
 MISSED_GRACE = timedelta(minutes=15)
+# How long an acked-but-unreported reminder may read presumed_fired. A
+# phone that fired offline reports on its next reconcile; 48h covers a
+# weekend away from the app, after which "presumed" is no longer honest —
+# the acking phone may be lost/dead and the alert may never have fired.
+PRESUMED_FIRED_EXPIRY = timedelta(hours=48)
+# How long a delivered, past-due, never-fired alert is re-offered to a
+# phone client that never acked it. Bounded so a phone returning after a
+# month does not buzz a week of stale alerts; the missed catch-up in the
+# Inbox/brief carries anything older.
+REOFFER_WINDOW = timedelta(days=7)
 REMINDER_KINDS = ("reminder", "commitment_due", "schoolwork_due")
 _MAX_CLIENTS = 8
 _MAX_EVENTS = 50
-# Ack provenance: only a phone/device client may prove an alert is on the
-# phone. A web (or unidentified) ack is recorded as itself and never sets
-# synced_to_phone / last_phone_sync_at — otherwise any browser ack falsifies
-# the ledger into presumed_fired and the phone can never fetch the alert.
+# Ack provenance: only a device-bound phone client may prove an alert is
+# on the phone. A web, unidentified, or merely self-declared-phone ack is
+# recorded as itself and never sets synced_to_phone / last_phone_sync_at —
+# otherwise any browser ack falsifies the ledger into presumed_fired and
+# the phone can never fetch the alert. ``classify_client`` below only
+# classifies the *claim*; ``resolve_ack_provenance`` decides what counts.
 _PHONE_KINDS = {"phone", "iphone", "ios", "android", "mobile", "device"}
 _PHONE_ID_PREFIXES = ("ios-", "ios_", "iphone", "android-", "android_",
                       "phone-", "phone_", "mobile-", "mobile_")
@@ -106,6 +134,47 @@ def delivery(notification: Notification) -> dict:
     return dict((notification.payload or {}).get("delivery") or {})
 
 
+def _record_client_ack(
+    ledger: dict, moment: datetime, details: dict, *, fired: bool = False,
+) -> None:
+    client_id = details.get("client_id")
+    if not client_id:
+        return
+    acks = dict(ledger.get("client_acks") or {})
+    entry = dict(acks.get(str(client_id)) or {})
+    entry.setdefault("acked_at", moment.isoformat())
+    entry["last_acked_at"] = moment.isoformat()
+    entry["client_kind"] = details.get("client_kind") or "phone"
+    if details.get("provenance"):
+        entry["provenance"] = details["provenance"]
+    if fired:
+        entry["fired_at"] = moment.isoformat()
+    acks[str(client_id)] = entry
+    ledger["client_acks"] = acks
+
+
+def client_acks(notification: Notification) -> dict[str, dict]:
+    """Per-client ack map: which installs provably hold/held this alert.
+
+    Legacy rows predate per-client tracking; their single recorded
+    ``synced_client_id`` counts as that client's ack.
+    """
+    ledger = delivery(notification)
+    acks = {str(k): dict(v or {}) for k, v in (ledger.get("client_acks") or {}).items()}
+    legacy_client = ledger.get("synced_client_id")
+    if legacy_client and str(legacy_client) not in acks:
+        acks[str(legacy_client)] = {
+            "acked_at": ledger.get("synced_at"),
+            "client_kind": ledger.get("synced_client_kind") or "phone",
+            "provenance": ledger.get("synced_provenance") or "legacy",
+        }
+    return acks
+
+
+def client_has_acked(notification: Notification, client_id: str | None) -> bool:
+    return bool(client_id) and str(client_id) in client_acks(notification)
+
+
 def record_event(
     notification: Notification, event: str, *, at: datetime | None = None, **details: object,
 ) -> None:
@@ -122,6 +191,9 @@ def record_event(
         if details.get("client_id"):
             ledger["synced_client_id"] = details["client_id"]
         ledger["synced_client_kind"] = details.get("client_kind") or "phone"
+        if details.get("provenance"):
+            ledger["synced_provenance"] = details["provenance"]
+        _record_client_ack(ledger, moment, details)
     elif event in {"client_ack", "client_fired_claim"}:
         # A non-phone ack/claim: visible in the ledger as itself, but it
         # must never move synced_at/fired_at or the reminder state.
@@ -129,22 +201,53 @@ def record_event(
             "event": event, "at": moment.isoformat(),
             "client_id": details.get("client_id"),
             "client_kind": details.get("client_kind") or "unknown",
+            "provenance": details.get("provenance"),
+            "claimed_client_kind": details.get("claimed_client_kind"),
         }
     elif event == "fired":
-        ledger["fired_at"] = moment.isoformat()
+        # First fire wins the summary fields; a second phone's duplicate
+        # fire is in events/client_acks without rewriting when it fired.
+        ledger.setdefault("fired_at", moment.isoformat())
         if details.get("client_id"):
-            ledger["fired_client_id"] = details["client_id"]
+            ledger.setdefault("fired_client_id", details["client_id"])
         ledger["fired_client_kind"] = details.get("client_kind") or "phone"
+        if details.get("provenance"):
+            ledger["fired_provenance"] = details["provenance"]
         for key in ("fired_received_at", "fired_clock_skew_seconds", "clock_skew"):
             if details.get(key) is not None:
                 ledger[key] = details[key]
+        # Firing implies this client held the alert: per-client ack too,
+        # so re-offer never sends it back to the phone that fired it.
+        _record_client_ack(ledger, moment, details, fired=True)
+    elif event == "fired_after_cancel":
+        # The phone fired a stale copy after the reminder was cancelled/
+        # dismissed (edited, cleared, or completed while it was offline).
+        # The fire was real and user-visible; record it instead of
+        # 409-erasing it. State stays cancelled/dismissed.
+        prior = dict(ledger.get("fired_after_cancel") or {})
+        clients = list(prior.get("client_ids") or [])
+        if details.get("client_id") and details["client_id"] not in clients:
+            clients.append(details["client_id"])
+        ledger["fired_after_cancel"] = {
+            "at": moment.isoformat(),
+            "client_id": details.get("client_id"),
+            "client_ids": clients,
+            "client_kind": details.get("client_kind") or "phone",
+            "provenance": details.get("provenance"),
+            "status_at_report": details.get("status_at_report"),
+            "received_at": details.get("fired_received_at"),
+            "clock_skew": bool(details.get("clock_skew")),
+        }
+        _record_client_ack(ledger, moment, details, fired=True)
     elif event in {"rescheduled", "resync_required"}:
         # The phone holds a stale copy (or none): it must ack again before
-        # anyone claims this reminder is on the phone.
+        # anyone claims this reminder is on the phone. Per-client acks
+        # reset too — every phone must re-ack the new copy.
         for key in ("synced_at", "last_synced_at", "synced_client_id",
-                    "synced_client_kind", "fired_at", "fired_client_id",
-                    "fired_client_kind", "fired_received_at",
-                    "fired_clock_skew_seconds", "clock_skew"):
+                    "synced_client_kind", "synced_provenance", "fired_at",
+                    "fired_client_id", "fired_client_kind", "fired_provenance",
+                    "fired_received_at", "fired_clock_skew_seconds",
+                    "clock_skew", "client_acks"):
             ledger.pop(key, None)
     notification.payload = {**(notification.payload or {}), "delivery": ledger}
 
@@ -216,8 +319,26 @@ def reminder_state(notification: Notification, *, now: datetime | None = None) -
         return "fired"
     synced = synced_at(notification) is not None
     if notification.scheduled_for + MISSED_GRACE <= moment:
-        return "presumed_fired" if synced else "missed"
+        if not synced:
+            return "missed"
+        # Presumed-fired expires: acked, past due, and still no fired
+        # report after the window means the acking phone may have died
+        # before firing. Calling it missed (catch-up + re-offer to other
+        # phones) beats silent permanent loss; a late fired report from
+        # the original phone still closes it as fired.
+        if notification.scheduled_for + PRESUMED_FIRED_EXPIRY <= moment:
+            return "missed"
+        return "presumed_fired"
     return "synced_to_phone" if synced else "awaiting_phone_sync"
+
+
+def missed_reason(
+    notification: Notification, *, now: datetime | None = None,
+) -> str | None:
+    """Why a reminder reads missed: never synced, or presumed expired."""
+    if reminder_state(notification, now=now) != "missed":
+        return None
+    return "presumed_expired" if synced_at(notification) is not None else "never_synced"
 
 
 _STATE_MESSAGES = {
@@ -248,6 +369,14 @@ def ledger_entry(notification: Notification, *, now: datetime | None = None) -> 
         if notification.status in {"cancelled", "dismissed", "failed"}:
             events.append({"event": notification.status, "at": _iso(notification.dismissed_at)})
     state = reminder_state(notification, now=moment)
+    reason = missed_reason(notification, now=moment)
+    message = _STATE_MESSAGES.get(state, state)
+    if reason == "presumed_expired":
+        message = (
+            "Missed reminder: it was synced to a phone, but no fired report "
+            f"arrived within {int(PRESUMED_FIRED_EXPIRY.total_seconds() // 3600)}h "
+            "of its time, so it may never have fired."
+        )
     return {
         "id": str(notification.id),
         "commitment_id": str(notification.commitment_id) if notification.commitment_id else None,
@@ -255,15 +384,20 @@ def ledger_entry(notification: Notification, *, now: datetime | None = None) -> 
         "title": notification.title,
         "status": notification.status,
         "state": state,
-        "message": _STATE_MESSAGES.get(state, state),
+        "missed_reason": reason,
+        "message": message,
         "scheduled_for": _iso(notification.scheduled_for),
         "original_scheduled_for": ledger.get("original_scheduled_for"),
         "created_at": _iso(notification.created_at),
         "synced_at": _iso(synced_at(notification)),
         "synced_client_id": ledger.get("synced_client_id"),
         "synced_client_kind": ledger.get("synced_client_kind"),
+        "synced_provenance": ledger.get("synced_provenance"),
+        "client_acks": client_acks(notification),
         "last_client_ack": ledger.get("last_client_ack"),
         "fired_at": _iso(fired_at(notification)),
+        "fired_after_cancel": ledger.get("fired_after_cancel"),
+        "snooze_of": ledger.get("snooze_of"),
         "fired_received_at": ledger.get("fired_received_at"),
         "fired_clock_skew_seconds": ledger.get("fired_clock_skew_seconds"),
         "clock_skew": bool(ledger.get("clock_skew")),
@@ -335,12 +469,17 @@ def state_condition(state: str, *, now: datetime | None = None):
         return Notification.status == state
     live = Notification.status.in_(["pending", "delivered"])
     past_grace = Notification.scheduled_for <= moment - MISSED_GRACE
+    # Presumed-fired expiry, mirrored from reminder_state: acked + past
+    # due + no fired report for PRESUMED_FIRED_EXPIRY reads missed.
+    presumed_expired = Notification.scheduled_for <= moment - PRESUMED_FIRED_EXPIRY
     if state == "fired":
         return and_(live, _fired_sql())
     if state == "missed":
-        return and_(live, not_(_fired_sql()), not_(_synced_sql()), past_grace)
+        return and_(live, not_(_fired_sql()), past_grace,
+                    or_(not_(_synced_sql()), presumed_expired))
     if state == "presumed_fired":
-        return and_(live, not_(_fired_sql()), _synced_sql(), past_grace)
+        return and_(live, not_(_fired_sql()), _synced_sql(), past_grace,
+                    not_(presumed_expired))
     if state == "synced_to_phone":
         return and_(live, not_(_fired_sql()), _synced_sql(), not_(past_grace))
     if state == "awaiting_phone_sync":
@@ -387,13 +526,22 @@ async def record_client_sync(
     client_kind: str | None = None,
     fetched: bool = False, acked: bool = False, client_acked: bool = False,
     pending_count: int | None = None,
+    provenance: str | None = None,
     at: datetime | None = None,
 ) -> None:
     """Remember when each client last fetched / acked, by provenance.
 
-    ``acked`` is a phone ack (the only kind that may move
-    ``last_phone_sync_at``); ``client_acked`` is a web/unknown ack,
-    recorded distinctly so it is visible but never falsifies phone sync.
+    ``acked`` is a device-bound phone ack (the only kind that may move
+    ``last_phone_sync_at``); ``client_acked`` is a web/unknown/self-declared
+    ack, recorded distinctly so it is visible but never falsifies phone
+    sync. Callers pass the *resolved* kind/provenance (see
+    ``resolve_ack_provenance``), not the client's claim.
+
+    Registry eviction never drops an install that has acked: fetch-only
+    churn (reinstalls that never ack) used to evict the one acking phone,
+    rewriting ``last_phone_sync_at`` to None while reminders still read
+    synced_to_phone. ``last_phone_sync_at`` is also persisted outside the
+    evictable registry as a belt-and-braces record.
     """
     moment = at or utcnow()
     profile = await _profile(session, owner)
@@ -401,6 +549,8 @@ async def record_client_sync(
     key = (client_id or "unknown-client")[:120]
     entry = dict(registry.get(key) or {})
     entry["client_kind"] = classify_client(client_id, client_kind)
+    if provenance:
+        entry["provenance"] = provenance
     if fetched:
         entry["last_schedule_fetch_at"] = moment.isoformat()
         if pending_count is not None:
@@ -412,10 +562,25 @@ async def record_client_sync(
     entry["last_seen_at"] = moment.isoformat()
     registry[key] = entry
     if len(registry) > _MAX_CLIENTS:
-        oldest = sorted(registry, key=lambda k: registry[k].get("last_seen_at") or "")
-        for stale in oldest[: len(registry) - _MAX_CLIENTS]:
+        # Pin every install that ever acked as a phone; evict only
+        # fetch/claim-only entries, oldest first. If pinned installs alone
+        # exceed the cap the registry grows past it — real acking phones
+        # are few, and forgetting one rewrites sync history.
+        evictable = sorted(
+            (k for k in registry if not registry[k].get("last_ack_at")),
+            key=lambda k: registry[k].get("last_seen_at") or "",
+        )
+        for stale in evictable[: len(registry) - _MAX_CLIENTS]:
             registry.pop(stale, None)
-    profile.data = {**(profile.data or {}), "notification_sync": registry}
+    data = {**(profile.data or {}), "notification_sync": registry}
+    if acked:
+        meta = dict(data.get("notification_sync_meta") or {})
+        if moment.isoformat() >= str(meta.get("last_phone_sync_at") or ""):
+            meta["last_phone_sync_at"] = moment.isoformat()
+            meta["last_phone_client_id"] = key
+            meta["last_phone_provenance"] = provenance
+        data["notification_sync_meta"] = meta
+    profile.data = data
     profile.updated_at = moment
     session.add(profile)
 
@@ -425,10 +590,12 @@ async def client_sync_state(session: AsyncSession, owner: uuid.UUID) -> dict:
         select(PlanningProfile).where(PlanningProfile.owner_user_id == owner)
     )
     registry = dict((profile.data or {}).get("notification_sync") or {}) if profile else {}
+    meta = dict((profile.data or {}).get("notification_sync_meta") or {}) if profile else {}
     clients = [
         {"client_id": key,
          "client_kind": classify_client(key, entry.get("client_kind")),
          "is_phone": classify_client(key, entry.get("client_kind")) == "phone",
+         "provenance": entry.get("provenance"),
          "last_schedule_fetch_at": entry.get("last_schedule_fetch_at"),
          "last_ack_at": entry.get("last_ack_at"),
          "last_client_ack_at": entry.get("last_client_ack_at"),
@@ -436,12 +603,150 @@ async def client_sync_state(session: AsyncSession, owner: uuid.UUID) -> dict:
         for key, entry in sorted(registry.items())
     ]
     # Only a phone client's ack is a phone sync; a web ack recorded under
-    # last_ack_at by older code must not keep falsifying this either.
+    # last_ack_at by older code must not keep falsifying this either. The
+    # persisted meta record survives registry eviction/churn.
     acks = [c["last_ack_at"] for c in clients if c["last_ack_at"] and c["is_phone"]]
+    if meta.get("last_phone_sync_at"):
+        acks.append(str(meta["last_phone_sync_at"]))
     fetches = [c["last_schedule_fetch_at"] for c in clients if c["last_schedule_fetch_at"]]
     return {"clients": clients,
             "last_phone_sync_at": max(acks) if acks else None,
+            "last_phone_client_id": meta.get("last_phone_client_id"),
             "last_schedule_fetch_at": max(fetches) if fetches else None}
+
+
+# --- Device-bound provenance --------------------------------------------------
+
+# Device.device_type values that can hold a phone alert. ``None``/empty is
+# a legacy registration that never said; a device-bound key still proves
+# which registered device acked, so it counts — an explicit web/desktop
+# type does not.
+_PHONE_DEVICE_TYPES = _PHONE_KINDS | {"", "smartphone", "cellphone"}
+
+
+def _device_is_phone_capable(device_type: str | None) -> bool:
+    return (device_type or "").strip().casefold() in _PHONE_DEVICE_TYPES
+
+
+async def resolve_ack_provenance(
+    session: AsyncSession, owner: uuid.UUID, *,
+    client_id: str | None, client_kind: str | None = None,
+    device_api_key: str | None = None,
+) -> dict:
+    """Decide what an ack/fired claim actually proves.
+
+    Returns ``kind`` (phone/web/unknown — what may move the ledger),
+    ``provenance`` (device_bound / registered / self_declared / web /
+    unknown / invalid_device_key), the effective ``client_id`` (the
+    registered device id when bound), and the raw claim for the ledger.
+
+    ``client_kind=phone`` alone is insufficient: any authenticated web
+    session can claim it, and did (c2 spoof). Phone credit requires a
+    registered ``Device`` record for this owner — presented API key
+    (``device_bound``, the key only that install holds) or, weaker, a
+    claimed ``client_id`` matching a registered phone device
+    (``registered``; anyone who learns the id could claim it, so it is
+    recorded distinctly). Registration itself is an authenticated-owner
+    act (``POST /notifications/clients/register``), so the trust boundary
+    is explicit device enrollment, not a self-declared string.
+    """
+    from app.core.security import hash_api_key
+    from app.models.auth import Device
+
+    claimed_kind = classify_client(client_id, client_kind)
+    result = {
+        "kind": "unknown",
+        "provenance": "unknown",
+        "client_id": client_id,
+        "claimed_client_id": client_id,
+        "claimed_client_kind": claimed_kind,
+        "device_id": None,
+    }
+    if device_api_key:
+        device = await session.scalar(select(Device).where(
+            Device.api_key_hash == hash_api_key(device_api_key),
+        ))
+        if device is None or not device.is_active or device.user_id != owner:
+            # A presented-but-wrong key proves nothing by itself (it may
+            # be a stale collector key the client sends on every request).
+            # Fall through to the registered-id check — that tier is
+            # available without any key, so this weakens nothing — but
+            # never credit the self-declared claim on the key's behalf.
+            result["invalid_device_key"] = True
+            device = None
+        if device is not None:
+            result["device_id"] = device.id
+            result["client_id"] = device.id
+            result["provenance"] = "device_bound"
+            result["kind"] = "phone" if _device_is_phone_capable(device.device_type) else "web"
+            return result
+    if claimed_kind == "web":
+        result.update(kind="web", provenance="web")
+        return result
+    if client_id:
+        device = await session.get(Device, str(client_id)[:120])
+        if (
+            device is not None and device.is_active and device.user_id == owner
+            and _device_is_phone_capable(device.device_type)
+        ):
+            result.update(kind="phone", provenance="registered",
+                          device_id=device.id, client_id=device.id)
+            return result
+    if claimed_kind == "phone":
+        # Self-declared phone with no registered device behind it: the
+        # c2 spoof shape. Recorded as a claim, credited as nothing.
+        result["provenance"] = "self_declared"
+    return result
+
+
+async def register_notification_client(
+    session: AsyncSession, owner: uuid.UUID, *,
+    client_id: str, client_kind: str | None = None, name: str | None = None,
+    rotate_key: bool = False,
+) -> dict:
+    """Bind a phone install id to a registered Device record for the owner.
+
+    Idempotent for the same owner: re-registering returns the existing
+    record without a key (the install already holds it); ``rotate_key``
+    mints a fresh key and invalidates the old one. A client_id registered
+    to someone else is a conflict, never silently adopted.
+    """
+    import secrets
+
+    from app.core.security import hash_api_key
+    from app.models.auth import Device
+
+    device_id = str(client_id).strip()[:120]
+    if not device_id:
+        raise ValueError("client_id is required")
+    kind = classify_client(device_id, client_kind)
+    device_type = "phone" if kind == "phone" else kind
+    existing = await session.get(Device, device_id)
+    if existing is not None:
+        if existing.user_id != owner:
+            raise ValueError("client_id is already registered to another account")
+        api_key = None
+        if rotate_key or not existing.is_active:
+            api_key = secrets.token_urlsafe(32)
+            existing.api_key_hash = hash_api_key(api_key)
+            existing.is_active = True
+        if name:
+            existing.name = name[:200]
+        existing.device_type = existing.device_type or device_type
+        existing.updated_at = utcnow()
+        session.add(existing)
+        await session.flush()
+        return {"client_id": existing.id, "device_type": existing.device_type,
+                "registered": True, "created": False, "api_key": api_key}
+    api_key = secrets.token_urlsafe(32)
+    device = Device(
+        id=device_id, user_id=owner, name=(name or "Phone")[:200],
+        device_type=device_type, api_key_hash=hash_api_key(api_key),
+    )
+    session.add(device)
+    await session.flush()
+    return {"client_id": device.id, "device_type": device.device_type,
+            "registered": True, "created": True, "api_key": api_key}
 
 
 # --- Missed catch-up ----------------------------------------------------------
@@ -532,19 +837,35 @@ async def _surface_missed(
             due = f" It was due {due_date}."
         elif commitment.due_at:
             due = f" It was due {commitment.due_at.isoformat()}Z."
+    reason = missed_reason(notice)
+    why = (
+        "it was synced to a phone but no fired report arrived, so it may "
+        "never have fired"
+        if reason == "presumed_expired"
+        else "your phone never synced it, so it did not fire"
+    )
     item = await upsert_review_item(
         session, user_id=owner, kind="missed_reminder", source_type="missed_reminder",
         source_id=notice.id, title=f"Missed reminder: {notice.title}",
         summary=(
             f"Missed reminder: {notice.title} was due to remind you at "
-            f"{notice.scheduled_for.isoformat()}Z, but your phone never synced it, "
-            f"so it did not fire.{due}"
+            f"{notice.scheduled_for.isoformat()}Z, but {why}.{due} "
+            # Surface the coupling instead of hiding it: acknowledging
+            # this catch-up keeps the late phone alert; only the explicit
+            # dismiss choice cancels the reminder itself.
+            "\"Got it\" keeps the late alert — your phone will still fire it "
+            "when it next syncs. \"Dismiss reminder too\" cancels that late "
+            "alert as well."
         ),
         payload={"notification_id": str(notice.id),
                  "commitment_id": str(notice.commitment_id) if notice.commitment_id else None,
-                 "scheduled_for": notice.scheduled_for.isoformat()},
+                 "scheduled_for": notice.scheduled_for.isoformat(),
+                 "missed_reason": reason,
+                 "accept_keeps_late_alert": True,
+                 "dismiss_also_dismisses_reminder": True},
         consequential=True, priority="high",
-        choices=[{"id": "accept", "label": "Got it"}, {"id": "dismiss", "label": "Dismiss"}],
+        choices=[{"id": "accept", "label": "Got it (keep late phone alert)"},
+                 {"id": "dismiss", "label": "Dismiss reminder too"}],
     )
     session.add(item)
     await session.flush()

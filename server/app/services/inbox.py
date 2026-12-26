@@ -939,20 +939,25 @@ async def decide_review_item(
             item.kind == "reader_abstention" and decision == "accept"):
         raise ValueError(f"decision must be one of {choice_ids}")
     if item.kind == "missed_reminder" and decision in {"accept", "dismiss"}:
-        # Acknowledging the catch-up retires the stale reminder so a later
-        # phone sync does not buzz it hours late.
+        # Decoupled, and the coupling that remains is explicit in the
+        # item's summary/choice labels: "accept" (Got it) only
+        # acknowledges the catch-up — the reminder stays live so the
+        # phone still late-fires it on next sync. Only "dismiss"
+        # ("Dismiss reminder too") also dismisses the reminder itself.
+        # Previously either decision silently killed the late alert.
         from app.models.files import Notification
         from app.services.reminder_reliability import record_event
 
         item.status = "accepted" if decision == "accept" else "dismissed"
         item.decided_at = _now()
-        notice = await session.get(Notification, item.source_id)
-        if notice is not None and notice.owner_user_id == item.user_id \
-                and notice.status == "pending":
-            notice.status = "dismissed"
-            notice.dismissed_at = _now()
-            record_event(notice, "dismissed", reason="missed_acknowledged")
-            session.add(notice)
+        if decision == "dismiss":
+            notice = await session.get(Notification, item.source_id)
+            if notice is not None and notice.owner_user_id == item.user_id \
+                    and notice.status in {"pending", "delivered"}:
+                notice.status = "dismissed"
+                notice.dismissed_at = _now()
+                record_event(notice, "dismissed", reason="missed_catchup_dismissed")
+                session.add(notice)
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")
