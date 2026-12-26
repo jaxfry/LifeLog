@@ -536,6 +536,13 @@ async def compile_context_brief(
         )
     ).first()
     profile_tz = profile_row[0] if profile_row else None
+    # Per-person language: system-generated brief text renders in the
+    # owner's language; their own titles/quotes pass through verbatim.
+    from app.services.language import msg, resolve_language
+
+    language, language_source = resolve_language(
+        profile_row[1] if profile_row else None,
+    )
     from app.services.personal_day import anchor_config as _anchor_config
 
     personal_anchor = _anchor_config(profile_row[1] if profile_row else None)
@@ -571,9 +578,10 @@ async def compile_context_brief(
             "scope": scope_label,
             "scope_coverage": coverage,
             "timezone": resolved_tz_name,
+            "language": language,
             "silent": True,
             "truncated": False,
-            "reason": "Owner attention policy is off.",
+            "reason": msg(language, "attention_off"),
             "headline": None,
             "highlights": [],
             "summary": {
@@ -741,13 +749,16 @@ async def compile_context_brief(
         phrase = data.get("original_due_phrase")
         reason: str | None = None
         if date_status == "ambiguous" or "ambiguous" in flags:
-            reason = f"date is ambiguous ({phrase})" if phrase else "date is ambiguous"
+            reason = msg(language, "reason_ambiguous_phrase", phrase=phrase) \
+                if phrase else msg(language, "reason_ambiguous")
         elif date_status == "conflict" or "conflict" in flags:
-            reason = f"date conflicts with the board ({phrase})" if phrase else "date conflicts"
+            reason = msg(language, "reason_conflict_phrase", phrase=phrase) \
+                if phrase else msg(language, "reason_conflict")
         elif date_status == "past" or "past" in flags:
-            reason = "date is already past — check if still owed"
+            reason = msg(language, "reason_past")
         elif data.get("date_needs_review") or data.get("requires_review"):
-            reason = f"couldn't resolve the date ({phrase})" if phrase else "needs review"
+            reason = msg(language, "reason_unresolved_phrase", phrase=phrase) \
+                if phrase else msg(language, "reason_unresolved")
         capture_ids = data.get("capture_ids") or []
         # Exact dues bucket by personal-day label when anchored: a
         # night-shift "tonight" at 03:00 tomorrow-calendar is due today.
@@ -784,13 +795,20 @@ async def compile_context_brief(
             "deadline_timezone": data.get("deadline_timezone"),
             "source_ref": str(capture_ids[0]) if capture_ids else str(item.id),
             "salience": round(
-                commitment_salience(
+                # Slow cadences are phase-shaped: an annual thing 20
+                # days out outranks dateless work; one 200 days out
+                # stays dormant instead of nagging all year.
+                shaped["cadence"]["salience"]
+                if shaped is not None and shaped.get("cadence")
+                else commitment_salience(
                     due_date=bucket_date, now=now, needs_review=bool(reason), today=today,
                 ), 3,
             ),
             "protected": protected and reason is None,
             "bucket": bucket,
             **({"shape_state": shaped} if shaped is not None else {}),
+            **({"cadence": shaped["cadence"]}
+               if shaped is not None and shaped.get("cadence") else {}),
             **({"subject": data["subject"]} if isinstance(data.get("subject"), dict) else {}),
         }
         # Urgency tags (origin contract): exact-time deadlines already past
@@ -882,7 +900,8 @@ async def compile_context_brief(
     compact_calendar = [
         {
             "title": ev["title"],
-            "time": "All day" if ev["all_day"] else _format_local_time(ev["start_at"], user_zone),
+            "time": msg(language, "all_day_short") if ev["all_day"]
+            else _format_local_time(ev["start_at"], user_zone),
             **({"location": ev["location"]} if ev.get("location") else {}),
         }
         for ev in remaining_calendar
@@ -1353,12 +1372,15 @@ async def compile_context_brief(
         "commitment_id": str(row.commitment_id) if row.commitment_id else None,
         "scheduled_for": row.scheduled_for.isoformat(),
         "missed_reason": _missed_reason(row),
-        "message": f"Missed reminder: {row.title} was due to remind you at "
-                   f"{row.scheduled_for.replace(tzinfo=UTC).astimezone(owner_tz).strftime('%Y-%m-%d %H:%M %Z')} "
-                   + ("but no fired report arrived from your phone, so it may "
-                      "never have fired."
-                      if _missed_reason(row) == "presumed_expired"
-                      else "but your phone never synced it."),
+        "message": msg(
+            language,
+            "missed_presumed_expired"
+            if _missed_reason(row) == "presumed_expired"
+            else "missed_never_synced",
+            title=row.title,
+            when=row.scheduled_for.replace(tzinfo=UTC).astimezone(
+                owner_tz).strftime("%Y-%m-%d %H:%M %Z"),
+        ),
     } for row in missed_visible[:3]]
     # Pending must include missed catch-ups the sweep has not created yet:
     # the brief does not sweep, so count the unswept directly (anti-join
@@ -1416,6 +1438,7 @@ async def compile_context_brief(
             calendar_today=compact_calendar,
             timezone=resolved_tz_name,
             max_chars=max_chars,
+            language=language,
             scope=scope_label,
         )
 
@@ -1444,19 +1467,23 @@ async def compile_context_brief(
             _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
         )
         today_lines.append(
-            f"Overdue: {item['title']} (due {due_txt})" if due_txt else f"Overdue: {item['title']}"
+            msg(language, "overdue_due", title=item["title"], due=due_txt)
+            if due_txt else msg(language, "overdue_plain", title=item["title"])
         )
     for item in due_today_items:
         if item.get("due_at"):
-            today_lines.append(
-                f"Due today at {_format_local_time(item['due_at'], user_zone)}: {item['title']}"
-            )
+            today_lines.append(msg(
+                language, "due_today_at",
+                time=_format_local_time(item["due_at"], user_zone),
+                title=item["title"],
+            ))
         else:
-            today_lines.append(f"Due today: {item['title']}")
+            today_lines.append(msg(language, "due_today", title=item["title"]))
     for ev in remaining_calendar:
         loc_suffix = f" ({ev['location']})" if ev.get("location") else ""
         if ev["all_day"]:
-            today_lines.append(f"All day: {ev['title']}{loc_suffix}")
+            today_lines.append(
+                msg(language, "all_day", title=ev["title"]) + loc_suffix)
         else:
             today_lines.append(
                 f"{_format_local_time(ev['start_at'], user_zone)} — {ev['title']}{loc_suffix}"
@@ -1466,35 +1493,40 @@ async def compile_context_brief(
         highlights.append(missed["message"])
     for entry in unaccepted_shown[:2]:
         when = "was due" if entry["bucket"] == "overdue" else "due"
-        highlights.append(
-            f"Not yet accepted: {entry['title']} {when} {entry['due_date']} "
-            "— accept it in your Inbox or no reminder will fire"
-        )
+        highlights.append(msg(
+            language, "not_accepted", title=entry["title"],
+            when=msg(language, "when_overdue" if when == "was due"
+                     else "when_due"),
+            due=entry["due_date"],
+        ))
     if len(today_lines) > 8:
         highlights.extend(today_lines[:8])
-        highlights.append(f"+ {len(today_lines) - 8} more scheduled or due today")
+        highlights.append(msg(
+            language, "more_scheduled_today", n=len(today_lines) - 8))
     else:
         highlights.extend(today_lines)
-    line = overflow_line(overflow)
+    line = overflow_line(overflow, language)
     if line:
         highlights.append(line)
     if needs_review_total:
-        noun = "obligation" if needs_review_total == 1 else "obligations"
-        highlights.append(f"{needs_review_total} {noun} need review — date unclear")
+        highlights.append(msg(
+            language, "needs_review_line", n=needs_review_total))
     if unreadable_captures:
-        noun = "photo" if unreadable_captures == 1 else "photos"
-        highlights.append(f"{unreadable_captures} {noun} couldn't be read")
+        highlights.append(msg(
+            language, "unreadable_line", n=unreadable_captures))
     shown_answers = answered_questions[:2]
     for ans in shown_answers:
-        highlights.append(f'Possible answer to "{ans["question"]}": "{ans["quote"]}"')
+        highlights.append(msg(
+            language, "possible_answer",
+            question=ans["question"], quote=ans["quote"]))
     shown_q_ids = {ans.get("question_id") for ans in shown_answers if ans.get("question_id")}
     more_q = max(0, distinct_answered - len(shown_q_ids)) + extra_answered_questions
     if more_q > 0:
-        highlights.append(f"+ {more_q} more answered question{'s' if more_q != 1 else ''}")
+        highlights.append(msg(language, "more_answered", n=more_q))
 
     if pending_inbox_count > 0:
-        noun = "item" if pending_inbox_count == 1 else "items"
-        highlights.append(f"{pending_inbox_count} {noun} waiting for confirmation in Inbox")
+        highlights.append(msg(
+            language, "pending_inbox", n=pending_inbox_count))
 
     if not today_lines:
         if upcoming_items:
@@ -1503,14 +1535,17 @@ async def compile_context_brief(
                 due_txt = item.get("due_date") or (
                     _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
                 )
-                highlights.append(f"{item['title']} (due {due_txt})" if due_txt else item["title"])
+                highlights.append(
+                    msg(language, "upcoming_due", title=item["title"], due=due_txt)
+                    if due_txt else item["title"])
             extra_upcoming = upcoming_count - min(3, len(upcoming_items))
             if extra_upcoming > 0:
-                highlights.append(f"+ {extra_upcoming} more upcoming")
+                highlights.append(msg(language, "more_upcoming", n=extra_upcoming))
         elif not highlights and active_threads:
-            highlights.append(f"Active thread: {active_threads[0]['title']}")
+            highlights.append(msg(
+                language, "active_thread", title=active_threads[0]["title"]))
     elif upcoming_count > 0:
-        highlights.append(f"+ {upcoming_count} more upcoming")
+        highlights.append(msg(language, "more_upcoming", n=upcoming_count))
 
     # Open loops (megaloop D): owner-scoped follow-ups, whole-life grants
     # only — a scoped-area client must not see loops from other streams.
@@ -1527,13 +1562,13 @@ async def compile_context_brief(
         ) = await brief_open_loops(session, owner, now=now, limit=5)
         tracked = [i for i in open_loop_items if not i.get("proposal_only")]
         if open_loop_count and tracked:
-            noun = "open loop" if open_loop_count == 1 else "open loops"
-            highlights.append(f"{open_loop_count} {noun} — {tracked[0]['title']}")
+            highlights.append(msg(
+                language, "open_loops_line", n=open_loop_count,
+                title=tracked[0]["title"]))
         if open_loop_proposal_count:
             # Neutral count only: a proposal title is never a brief fact.
-            noun = "proposal" if open_loop_proposal_count == 1 else "proposals"
-            highlights.append(
-                f"{open_loop_proposal_count} follow-up {noun} to review")
+            highlights.append(msg(
+                language, "followup_proposals", n=open_loop_proposal_count))
 
     # Inferred structure (impl J): ratified only, descriptive lines.
     # Proposed/dormant structure is never briefed as present-tense fact;
@@ -1549,7 +1584,31 @@ async def compile_context_brief(
         if mode != "compact" else []
     )
 
-    headline = highlights[0] if highlights else "All clear — nothing urgent right now."
+    # Slow cadences approaching their next occurrence surface by name
+    # inside their lead window (annual ~29d, decadal ~180d) and stay
+    # dormant outside it — neither buried by age decay nor nagging
+    # all cycle. Overdue/due-today ones already have today lines.
+    cadence_lines = []
+    for item in all_open_commitments:
+        cadence = item.get("cadence") or {}
+        if cadence.get("phase") not in {"approaching", "due"}:
+            continue
+        if item["is_overdue"] or item["is_due_today"]:
+            continue
+        days = max(0, round(float(cadence.get("days_until_next") or 0)))
+        cadence_name = msg(language, f"cadence_{cadence.get('kind')}")
+        cadence_lines.append(
+            msg(language, "cadence_today", title=item["title"],
+                cadence=cadence_name)
+            if days == 0 else
+            msg(language, "cadence_coming", n=days, title=item["title"],
+                cadence=cadence_name)
+        )
+        if len(cadence_lines) >= 2:
+            break
+    highlights.extend(cadence_lines)
+
+    headline = highlights[0] if highlights else msg(language, "all_clear")
 
     summary = {
         "overdue_count": overdue_count,
@@ -1574,6 +1633,8 @@ async def compile_context_brief(
         "scope": scope_label,
         "scope_coverage": coverage,
         "timezone": resolved_tz_name,
+        "language": language,
+        "language_source": language_source,
         "personal_day": personal_today.as_dict(),
         "truncated": truncated,
         "capabilities": list(grant.capabilities or []),
@@ -1603,8 +1664,9 @@ async def compile_context_brief(
         "unreadable_captures": unreadable_captures,
         "needs_review_count": needs_review_total,
         "counts": counts,
-        **({"overflow": overflow, "overflow_line": overflow_line(overflow)}
-           if overflow and overflow_line(overflow) else
+        **({"overflow": overflow,
+            "overflow_line": overflow_line(overflow, language)}
+           if overflow and overflow_line(overflow, language) else
            ({"overflow": overflow} if overflow else {})),
         "missed_reminders": missed_reminders,
         "missed_count": missed_count,
@@ -1642,6 +1704,7 @@ async def compile_context_brief(
                 reminder_sync=reminder_sync,
                 unaccepted_due=unaccepted_shown,
                 unaccepted_due_count=unaccepted_due_count,
+                language=language,
                 scope=scope_label,
             )
             if (
@@ -1679,6 +1742,7 @@ async def compile_context_brief(
         reminder_sync=reminder_sync,
         unaccepted_due=unaccepted_shown,
         unaccepted_due_count=unaccepted_due_count,
+        language=language,
         scope=scope_label,
     )
 

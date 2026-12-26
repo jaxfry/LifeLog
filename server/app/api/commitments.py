@@ -133,8 +133,24 @@ class ReminderDefault(BaseModel):
 async def get_reminder_default(
     session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
 ) -> dict:
+    """The one reminder-timing knob, plus what behaviour has taught.
+
+    ``preset`` is what the owner chose (``standard`` when they never
+    chose); ``learned`` is the timing derived from snoozes/completions/
+    personal day, applied only while no preset has been chosen. PUT a
+    preset to override learning — there is no settings maze behind it.
+    """
     profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
-    return {"preset": profile.data.get("deadline_reminder", "standard") if profile else "standard"}
+    chosen = profile.data.get("deadline_reminder") if profile else None
+    from app.services.reminder_learning import learned_timing_for_owner
+
+    learned = await learned_timing_for_owner(session, user.id, profile=profile)
+    return {
+        "preset": chosen or "standard",
+        "preset_chosen": chosen is not None,
+        "learned": learned.as_dict() if learned else None,
+        "learned_applies": bool(learned and chosen is None),
+    }
 
 
 @router.put("/commitments/reminder-default")
@@ -156,6 +172,56 @@ async def set_reminder_default(
     session.add(profile)
     await session.commit()
     return {"preset": body.preset}
+
+
+class LanguageWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # None clears back to the English default.
+    language: Literal["en", "fr"] | None = None
+    timezone: str = Field(default="UTC", max_length=80)
+
+
+@router.get("/planning/language")
+async def get_language(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    """The owner's brief/card language (one knob, per person)."""
+    from app.services.language import resolve_language
+
+    profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
+    language, source = resolve_language(profile.data if profile else None)
+    return {"language": language, "source": source, "supported": ["en", "fr"]}
+
+
+@router.put("/planning/language")
+async def put_language(
+    body: LanguageWrite,
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+) -> dict:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from app.core.lifecycle_lock import lock_memory
+
+    try:
+        ZoneInfo(body.timezone)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid timezone") from exc
+    await lock_memory(session, user.id)
+    profile = await session.scalar(select(PlanningProfile).where(PlanningProfile.owner_user_id == user.id))
+    profile = profile or PlanningProfile(owner_user_id=user.id, timezone=body.timezone)
+    data = dict(profile.data or {})
+    if body.language is None:
+        data.pop("language", None)
+    else:
+        data["language"] = body.language
+    profile.data = data
+    session.add(profile)
+    await session.commit()
+    return {
+        "language": body.language or "en",
+        "source": "profile" if body.language else "default",
+        "supported": ["en", "fr"],
+    }
 
 
 class CommitmentUpdate(BaseModel):
@@ -1631,7 +1697,7 @@ async def put_planning_profile(
     values = body.model_dump()
     values["data"] = {**profile.data, **body.data}
     for controlled in ("note_action_policy", "deadline_reminder",
-                       "personal_day", "personal_day_proposal"):
+                       "personal_day", "personal_day_proposal", "language"):
         if controlled in profile.data:
             values["data"][controlled] = profile.data[controlled]
         else:

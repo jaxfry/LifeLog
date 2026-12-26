@@ -69,19 +69,40 @@ def validate_shape(raw: object) -> dict[str, Any]:
 
     if kind == "interval":
         every = _number(raw.get("every_minutes"))
-        if every is None or not 1 <= every <= 60 * 24 * 31:
-            raise ValueError("interval shape needs every_minutes (1..44640)")
+        # Up to ~20 years: annual/decadal rhythms (passport, reunion,
+        # licence) are interval commitments too, not due-date one-offs
+        # re-invented every cycle. Slow cadences get phase-shaped
+        # salience and a scaled lead window (app.services.cadence).
+        if every is None or not 1 <= every <= 60 * 24 * 365 * 20:
+            raise ValueError("interval shape needs every_minutes (1..10512000)")
         shape["every_minutes"] = int(every)
         tolerance = _number(raw.get("tolerance_minutes"))
-        shape["tolerance_minutes"] = (
-            int(tolerance) if tolerance is not None and tolerance >= 0
-            else max(5, int(every) // 6)
-        )
+        # Default tolerance scales and caps: a sixth of a decade is
+        # not a "due window", and a 30-day tolerance would swallow an
+        # annual item's whole approaching phase into "due".
+        if tolerance is not None and tolerance >= 0:
+            shape["tolerance_minutes"] = int(tolerance)
+        elif every >= 90 * 1440:  # slow cadence
+            shape["tolerance_minutes"] = min(
+                60 * 24 * 30, max(1440, int(every * 0.02)))
+        else:
+            shape["tolerance_minutes"] = max(5, int(every) // 6)
         for key in ("last_done_at",):
             parsed = _parse_dt(raw.get(key))
             if raw.get(key) is not None and parsed is None:
                 raise ValueError(f"interval {key} must be an ISO datetime")
             shape[key] = parsed.isoformat() if parsed else None
+        occurrences = raw.get("occurrences")
+        if occurrences is not None:
+            if not isinstance(occurrences, list) or len(occurrences) > 100:
+                raise ValueError("interval occurrences must be a list of <=100 dates")
+            parsed_occurrences = []
+            for item in occurrences:
+                parsed_item = _parse_dt(item)
+                if parsed_item is None:
+                    raise ValueError("interval occurrences must be ISO datetimes")
+                parsed_occurrences.append(parsed_item.isoformat())
+            shape["occurrences"] = sorted(set(parsed_occurrences))
     elif kind == "window":
         for key in ("window_start", "window_end"):
             parsed = _parse_dt(raw.get(key))
@@ -214,20 +235,47 @@ def shape_state(
             return state
         next_due = last_done + timedelta(minutes=every)
         elapsed = int((now - last_done).total_seconds() // 60)
+        from app.services.cadence import cadence_info, is_slow, lead_days
+
+        period_days = every / 1440.0
+        # Slow cadences surface inside a period-scaled lead window
+        # (annual ~29d, decadal capped 180d), not a quarter of the
+        # period — a quarter of a decade of "due soon" is just noise.
+        soon_minutes = (
+            int(lead_days(period_days) * 1440)
+            if is_slow(period_days)
+            else max(tolerance, every // 4)
+        )
         if now > next_due + timedelta(minutes=tolerance):
             label = "overdue"
         elif now >= next_due - timedelta(minutes=tolerance):
             label = "due"
-        elif now >= next_due - timedelta(minutes=max(tolerance, every // 4)):
+        elif now >= next_due - timedelta(minutes=soon_minutes):
             label = "due_soon"
         else:
             label = "upcoming"
+        occurrences = [
+            parsed for item in (shape.get("occurrences") or [])
+            if (parsed := _parse_dt(item)) is not None
+        ]
         state.update({
             "state": label,
             "last_done_at": last_done.isoformat(),
             "minutes_since_last": elapsed,
             "next_due_at": next_due.isoformat(),
         })
+        info = cadence_info(
+            period_days=period_days, last_done=last_done, now=now,
+            occurrence_count=len(occurrences) or None,
+        )
+        if info is not None:
+            state["cadence"] = info
+            if len(occurrences) >= 3:
+                from app.services.cadence import infer_cadence
+
+                inferred = infer_cadence([item.date() for item in occurrences])
+                if inferred is not None:
+                    state["cadence"]["inferred"] = inferred.as_dict()
         return state
     if kind == "window":
         start = _parse_dt(shape.get("window_start")) or not_before
@@ -335,6 +383,16 @@ def shape_reminder(
         instant = last_done + timedelta(minutes=int(shape["every_minutes"]))
         if isinstance(lead, int) and lead > 0:
             instant -= timedelta(minutes=lead)
+        else:
+            # Slow cadences buzz ahead of the date (annual ~15d,
+            # decadal capped 60d): reminding on expiry day is a
+            # notification that it is already too late. An explicit
+            # lead above always wins.
+            from app.services.cadence import is_slow, reminder_lead_days
+
+            period_days = int(shape["every_minutes"]) / 1440.0
+            if is_slow(period_days):
+                instant -= timedelta(days=reminder_lead_days(period_days))
         return True, instant
     if kind == "window":
         start = _parse_dt(shape.get("window_start")) or not_before
@@ -356,6 +414,16 @@ def apply_progress(data: dict, observed_at: datetime) -> dict:
         last_done = _parse_dt(shape.get("last_done_at"))
         if last_done is None or observed_at > last_done:
             updated["last_done_at"] = observed_at.isoformat()
+        # Occurrence history is the evidence cadence inference reads;
+        # keep it bounded and deduplicated.
+        occurrences = [
+            item for item in (shape.get("occurrences") or [])
+            if _parse_dt(item) is not None
+        ]
+        stamp = observed_at.isoformat()
+        if stamp not in occurrences:
+            occurrences.append(stamp)
+        updated["occurrences"] = sorted(set(occurrences))[-100:]
     return {**data, "shape": updated}
 
 

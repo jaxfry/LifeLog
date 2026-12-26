@@ -163,10 +163,15 @@ def reminder_time(commitment: Commitment) -> datetime | None:
         lead_days = data.get("reminder_lead_days")
         lead_minutes = data.get("reminder_lead_minutes")
         local_hour = data.get("reminder_local_hour")
+        local_minute = data.get("reminder_local_minute")
         if isinstance(lead_days, int) and 0 <= lead_days <= 60:
             day = day - timedelta(days=lead_days)
         hour = local_hour if isinstance(local_hour, int) and 0 <= local_hour <= 23 else 9
-        scheduled = datetime.combine(day, time(hour), _safe_zone(
+        minute = (
+            local_minute if isinstance(local_minute, int)
+            and 0 <= local_minute <= 59 else 0
+        )
+        scheduled = datetime.combine(day, time(hour, minute), _safe_zone(
             data.get("deadline_timezone")
         )).astimezone(UTC).replace(tzinfo=None)
         if isinstance(lead_minutes, int) and lead_minutes > 0 and lead_days is None:
@@ -195,6 +200,11 @@ def reminder_time(commitment: Commitment) -> datetime | None:
                 local_hour if isinstance(local_hour, int)
                 and 0 <= local_hour <= 23 else 9
             )
+            local_minute = data.get("reminder_local_minute")
+            minute = (
+                local_minute if isinstance(local_minute, int)
+                and 0 <= local_minute <= 59 else 0
+            )
             # Target the deadline-local day as stated, not the UTC date
             # and not a zone-converted date that can shift late-evening
             # deadlines (Jan 15 23:59-08:00) to Jan 16.
@@ -205,7 +215,7 @@ def reminder_time(commitment: Commitment) -> datetime | None:
             )
             target_day = due_day - timedelta(days=explicit_days)
             candidate = datetime.combine(
-                target_day, time(hour), tz,
+                target_day, time(hour, minute), tz,
             ).astimezone(UTC).replace(tzinfo=None)
             # An early-morning deadline cannot remind that morning;
             # fall back to the configured lead before the instant.
@@ -320,7 +330,37 @@ async def apply_deadline_default(
     # note obligations got no reminder row at all (ensure_due_reminder
     # treats an unstamped auto-activated record as unconfirmed), while
     # user-accepted work reminded fine — a silent 15% alert loss.
-    preset = profile.data.get("deadline_reminder") or "standard"
+    preset = profile.data.get("deadline_reminder")
+    if preset is None:
+        # The owner never chose a preset: timing may be learned from
+        # behaviour (snoozes, completions, ratified personal day)
+        # instead of defaulting to a 09:00 buzz. An explicitly chosen
+        # preset — including "standard" — never reaches this branch,
+        # and weak/inconsistent evidence learns nothing.
+        from app.services.reminder_learning import learned_timing_for_owner
+
+        learned = await learned_timing_for_owner(
+            session, record.owner_user_id, profile=profile,
+        )
+        if learned is not None:
+            record.data = {
+                **data,
+                "reminder_default": "learned",
+                "reminder_lead_days": learned.lead_days,
+                "reminder_local_hour": learned.local_hour,
+                "reminder_local_minute": learned.local_minute,
+                "deadline_timezone": (
+                    data.get("deadline_timezone") or profile.timezone
+                ),
+                # Explainable on the record itself: why this time,
+                # from how much evidence. One tap on a preset
+                # overrides it for future work.
+                "reminder_learned": learned.as_dict(),
+            }
+            record.data.pop("reminder_decision", None)
+            session.add(record)
+            return
+        preset = "standard"
     if preset == "standard":
         # Stamp only the preset: standard timing is reminder_time's
         # existing morning-of default, and inventing a deadline_timezone
@@ -413,6 +453,8 @@ def _reminder_keys(commitment: Commitment) -> tuple[str, list[str]]:
         timing_parts.append(f"m={data['reminder_lead_minutes']}")
     if data.get("reminder_local_hour") is not None:
         timing_parts.append(f"h={data['reminder_local_hour']}")
+    if data.get("reminder_local_minute"):
+        timing_parts.append(f"min={data['reminder_local_minute']}")
     timing_suffix = f":{'|'.join(timing_parts)}" if timing_parts else ""
     key = f"due:{commitment.id}:{deadline_key}{timing_suffix}"
     legacy_keys = [

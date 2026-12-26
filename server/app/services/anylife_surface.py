@@ -249,13 +249,45 @@ async def _voice_status(
     }
 
 
+async def _reminder_timing(
+    session: AsyncSession, user_id: uuid.UUID,
+    profile: PlanningProfile | None,
+) -> dict[str, Any]:
+    """Learned reminder timing, explained — not a settings maze.
+
+    Shows the preset the owner chose (if any) and the timing behaviour
+    taught; learning applies only while no preset was chosen, and the
+    one override is choosing a preset.
+    """
+    from app.services.reminder_learning import learned_timing_for_owner
+
+    chosen = (profile.data or {}).get("deadline_reminder") if profile else None
+    learned = await learned_timing_for_owner(session, user_id, profile=profile)
+    return {
+        "preset": chosen or "standard",
+        "preset_chosen": chosen is not None,
+        "learned": learned.as_dict() if learned else None,
+        "learned_applies": bool(learned and chosen is None),
+    }
+
+
 async def anylife_surface(
     session: AsyncSession, user_id: uuid.UUID,
 ) -> dict[str, Any]:
+    from app.services.language import card_labels, resolve_language
+
     now = _now()
     profile = await _profile(session, user_id)
     walls, queue = await _subjects_and_queue(session, user_id)
+    language, language_source = resolve_language(
+        profile.data if profile else None)
     return {
+        # Per-person language: card titles render in it; the owner's
+        # own titles/snippets below pass through verbatim.
+        "language": language,
+        "language_source": language_source,
+        "labels": card_labels(language),
+        "reminder_timing": await _reminder_timing(session, user_id, profile),
         "personal_day": _personal_day(profile, now),
         "commitments": await _shaped_commitments(session, user_id, now),
         "open_loops": await _open_loops(session, user_id),

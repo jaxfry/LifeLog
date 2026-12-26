@@ -50,8 +50,26 @@ def thread_salience(
     has_change: bool = False,
     has_previous: bool = False,
     information_gap: bool = False,
+    period_days: float | None = None,
 ) -> float:
-    """Age-decayed salience for an active thread; relevance extends life."""
+    """Age-decayed salience for an active thread; relevance extends life.
+
+    A slow cadence (annual/decadal rhythm, ``period_days`` >= 90) is
+    phase-shaped instead: dormant most of the cycle, rising inside the
+    lead window before the next expected occurrence — age decay alone
+    would bury it exactly when it is about to recur.
+    """
+    from app.services.cadence import cadence_salience, is_slow
+
+    if is_slow(period_days):
+        assert period_days is not None
+        days_until = period_days - _age_days(observed_at, now)
+        score = cadence_salience(days_until, period_days)
+        if has_change:
+            score += 0.3
+        if information_gap:
+            score += 0.2
+        return score
     relevance = 1.0
     if has_change:
         relevance += 0.6
@@ -64,7 +82,16 @@ def thread_salience(
 
 def capture_salience(
     captured_at: datetime, *, now: datetime, has_intent: bool = False,
+    period_days: float | None = None,
 ) -> float:
+    from app.services.cadence import cadence_salience, is_slow
+
+    if is_slow(period_days):
+        assert period_days is not None
+        days_until = period_days - _age_days(captured_at, now)
+        return cadence_salience(days_until, period_days) * (
+            1.25 if has_intent else 1.0
+        )
     relevance = 1.5 if has_intent else 1.0
     return relevance * 0.5 ** (_age_days(captured_at, now) / CAPTURE_HALF_LIFE_DAYS)
 
@@ -120,21 +147,25 @@ def due_bucket(due_date: date | None, today: date) -> str:
     return "later"
 
 
-_OVERFLOW_LABELS = (
-    ("overdue", "more overdue"),
-    ("due_today", "more due today"),
-    ("due_tomorrow", "more due tomorrow"),
-    ("needs_review", "more needing review"),
-    ("unaccepted_due", "more unaccepted due soon"),
-    ("calendar_today", "more scheduled today"),
+_OVERFLOW_KEYS = (
+    "overdue", "due_today", "due_tomorrow", "needs_review",
+    "unaccepted_due", "calendar_today",
 )
 
 
-def overflow_line(overflow: dict[str, int]) -> str | None:
-    """Human overflow line: obligations not shown are counted, never silent."""
+def overflow_line(
+    overflow: dict[str, int], language: str | None = None,
+) -> str | None:
+    """Human overflow line: obligations not shown are counted, never silent.
+
+    Rendered in the owner's language (system text only; titles are the
+    owner's words and are never translated).
+    """
+    from app.services.language import msg
+
     parts = [
-        f"+{overflow[key]} {label}"
-        for key, label in _OVERFLOW_LABELS if overflow.get(key)
+        f"+{overflow[key]} {msg(language, f'overflow_{key}')}"
+        for key in _OVERFLOW_KEYS if overflow.get(key)
     ]
     return ", ".join(parts) if parts else None
 
@@ -305,7 +336,7 @@ def trim_brief(
         overflow[key] = overflow.get(key, 0) + 1
         brief["truncated"] = True
         brief["overflow"] = overflow
-        line = overflow_line(overflow)
+        line = overflow_line(overflow, brief.get("language"))
         if line:
             brief["overflow_line"] = line
 
@@ -362,7 +393,7 @@ def trim_brief(
         # Shrink commitment entries before dropping any: optional metadata
         # yields, title/due/source-ref stay.
         for entry in brief.get("open_commitments", []) + brief.get("needs_review", []):
-            for key in ("deadline_timezone", "status", "salience"):
+            for key in ("deadline_timezone", "status", "salience", "cadence"):
                 entry.pop(key, None)
             if entry.get("due_date"):
                 entry.pop("due_at", None)
@@ -389,7 +420,7 @@ def trim_brief(
         entry.pop("protected", None)
     if overflow:
         brief["overflow"] = overflow
-        line = overflow_line(overflow)
+        line = overflow_line(overflow, brief.get("language"))
         if line:
             brief["overflow_line"] = line
     return _with_budget(brief, max_chars)
@@ -418,6 +449,7 @@ def render_compact(
     truncated: bool = False,
     shape_switched: bool = False,
     reminder_sync: dict[str, Any] | None = None,
+    language: str | None = None,
     scope: str | None = None,
     scope_coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -469,6 +501,10 @@ def render_compact(
     brief: dict[str, Any] = {
         "moment": moment,
         "mode": "compact",
+        # Language field only when non-default: absence means English,
+        # and the speakable compact budget should not pay ~20 chars to
+        # restate the default every morning.
+        **({"language": language} if language and language != "en" else {}),
         # A full brief that degraded to compact under budget says so:
         # a client keying on full-brief fields (reminder_sync,
         # last_phone_sync_at) must not lose sync state silently just
@@ -533,7 +569,7 @@ def render_compact(
     def sync_overflow() -> None:
         if counts:
             brief["overflow"] = counts
-            line = overflow_line(counts)
+            line = overflow_line(counts, language)
             if line:
                 brief["overflow_line"] = line
             else:
@@ -557,11 +593,11 @@ def render_compact(
         # The wake surface is where "open your phone" matters — before
         # the reminder time passes unsynced, not after it is missed.
         # Count + line are trust-critical and never trimmed below.
-        noun = "reminder" if awaiting_phone_sync_count == 1 else "reminders"
+        from app.services.language import msg
+
         brief["awaiting_phone_sync_count"] = awaiting_phone_sync_count
-        brief["awaiting_phone_sync_line"] = (
-            f"{awaiting_phone_sync_count} {noun} not synced to your phone "
-            "— open LifeLog there."
+        brief["awaiting_phone_sync_line"] = msg(
+            language, "awaiting_sync", n=awaiting_phone_sync_count,
         )
     if needs_review:
         brief["needs_review"] = [

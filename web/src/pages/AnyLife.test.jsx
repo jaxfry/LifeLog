@@ -154,6 +154,50 @@ describe('AnyLife surface', () => {
       'cap1', { actor_kind: 'owner', subject_kind: 'self' });
   });
 
+  it('renders cards in the owner language with slow cadences as rhythms', async () => {
+    anylifeAPI.surface.mockResolvedValue({
+      ...SURFACE,
+      language: 'fr',
+      labels: {
+        your_day: 'Votre journée',
+        shapes: 'Engagements qui ne sont pas que des échéances',
+        open_loops: 'Boucles ouvertes',
+        attribution: 'De qui est-ce, et à propos de qui ?',
+        voice: 'Ratification par la voix',
+        people: 'Les personnes concernées',
+        reminder_timing: 'Quand les rappels arrivent',
+        page_title: 'Votre journée, vos boucles',
+      },
+      reminder_timing: {
+        preset: 'standard', preset_chosen: false, learned_applies: true,
+        learned: {
+          lead_days: 1, local_time: '19:00', sample_count: 8,
+          confidence: 0.8, evidence: [],
+        },
+      },
+      commitments: {
+        plain_due_count: 0,
+        shaped: [{
+          id: 'c2', title: 'Renouveler le passeport', status: 'planned',
+          shape: { type: 'interval', every_minutes: 365 * 1440 },
+          shape_state: {
+            state: 'due_soon', minutes_since_last: 345 * 1440,
+            cadence: { kind: 'annual', days_until_next: 20 },
+          },
+          subject: { kind: 'self', label: null },
+        }],
+      },
+    });
+    mount();
+    expect(await screen.findByText('Votre journée, vos boucles')).toBeTruthy();
+    expect(screen.getByText('Quand les rappels arrivent')).toBeTruthy();
+    expect(screen.getByText(/D’après vos habitudes/)).toBeTruthy();
+    // Annual rhythm in French, title verbatim, no minute counts.
+    expect(screen.getByText(/chaque année · bientôt/)).toBeTruthy();
+    expect(screen.getByText(/prochaine fois dans 20 jours/)).toBeTruthy();
+    expect(screen.getByText('Renouveler le passeport')).toBeTruthy();
+  });
+
   it('states voice status and that subject walls are only groundwork', async () => {
     mount();
     expect(await screen.findByText(/Solace clock — active/)).toBeTruthy();
