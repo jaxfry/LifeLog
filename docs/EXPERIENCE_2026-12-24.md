@@ -133,15 +133,14 @@ decide whether the thesis holds:
   scheduling locally.
 - **iOS compile unverified** in this environment; the client contract
   (sync ack, fired report, `client_id`) was reviewed, not built.
-- **Postgres migrations 041/042 verified** (2026-12-25 audit, real
-  PostgreSQL 16.16 + pgvector): full chain from empty DB to head 042,
-  downgrade/upgrade round-trip, `alembic check` no drift, live API
-  writes to both new tables. One PG-only test failure remains
-  (`test_ops_latency` candidate-count contract is dialect-dependent;
-  exact hit still ranks first).
+- **Postgres migrations 041–043 verified** (2026-12-25 audits, real
+  PostgreSQL 16.16 + pgvector): full chain from empty DB to head 043,
+  downgrade/upgrade round-trips, `alembic check` no drift, live API
+  writes to the new tables. The cycle-1 PG-only `test_ops_latency`
+  failure no longer reproduces (cycle-3 PG spot suite 14/14).
 - **Web UI builds and tests pass** (2026-12-25 audit: `npm run build`,
   vitest suite, SPA boots against the migrated backend; one pre-existing
-  lint error in `ConnectedClientsTab.jsx`). No real-browser click-through
+  lint errors, neither from this branch). No real-browser click-through
   yet — console errors and visual layout are unverified.
 - Export→restore targets a fresh account (non-empty target is refused);
   restore does not bring back grants/secrets, by design.

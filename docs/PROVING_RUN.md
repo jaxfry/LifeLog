@@ -221,5 +221,5 @@ Known limits that are *not* failures of this run: no APNs (phone
 must sync), iOS build unverified in CI, real OCR/vision quality is
 exactly what step 3 measures for the first time — see
 [EXPERIENCE_2026-12-24.md](EXPERIENCE_2026-12-24.md#known-limits-2026-12-24).
-Migrations 041/042 were verified on real PostgreSQL 16.16 on
-2026-12-25; step 0's docker check re-runs migrate on your pilot DB.
+Migrations 041–043 were verified on real PostgreSQL 16.16 on
+2026-12-25 (043 re-verified at tip `cfef0d5`, cycle 3); step 0's docker check re-runs migrate on your pilot DB.

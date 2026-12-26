@@ -10,7 +10,7 @@ LifeLog's thesis is **being able to stop remembering things without
 worrying that they'll be forgotten**: photograph the board, put the
 phone away, trust LifeLog to remember, remind, and show its work.
 This branch is the 2026-12-24 night run plus the 2026-12-25 loop
-cycle 1, built against simulation and adversarial harnesses that
+cycles 1–2, built against simulation and adversarial harnesses that
 measured where that trust silently broke, then fixed those breaks.
 The through-line of almost every change: **silence is the bug** —
 anything LifeLog couldn't do (unreadable photo, unconfigured vision
@@ -21,12 +21,15 @@ or an exact count with a way out, never limbo.
 - Base: `origin/prod-refactor` @ `c55602e` (calm completeness;
   merged into this branch, so the diff below is experience-only,
   0 behind).
-- Tip at pack time: `501b7c1` + proving/merge-pack docs commits.
-- Size: 68 commits ahead (49 non-merge, 19 merge), 119 files,
-  +20,558 / −816. Of that: `server/app` +11,251/−754 (60 files),
-  `server/tests` +7,688 (34 files), `docs` +1,167 (11 files),
-  `web` +159/−14 (7 files), `ios` +86/−8 (3 files),
-  `server/alembic` +107 (2 migrations).
+- Tip at pack time: `cfef0d5` (cycle-2 integration; this docs
+  update is the only commit after it). Re-fetched 2026-12-25:
+  `origin/prod-refactor` still `c55602e`, 0 behind — merge is a
+  fast-forward of prod-refactor to this branch, no conflicts.
+- Size: 80 commits ahead (57 non-merge, 23 merge), 135 files,
+  +25,295 / −1,059. Of that: `server/app` +13,338/−976 (64 files),
+  `server/tests` +9,407/−41 (41 files), `docs` +1,505 (12 files),
+  `web` +159/−14 (7 files), `ios` +247/−12 (4 files),
+  `server/alembic` +148 (3 migrations).
 - Contract: [EXPERIENCE_2026-12-24.md](EXPERIENCE_2026-12-24.md).
   Proving: [PROVING_RUN.md](PROVING_RUN.md) +
   `python3 scripts/proving.py check`.
@@ -158,9 +161,20 @@ OPS_LATENCY, FINALFIX_B15). `scripts/proving.py check` is the
 one-command boot check (docker pilot, or throwaway local SQLite API
 with its limits printed); `up` deploys either mode.
 
+Cycle 2 (after the cycle-1 pack above) attacked the fixes and
+closed what it found: cancellation/rename/French/next-weekday
+dates and confidence gates in the reader; per-client ack tracking
+with re-offer to a surviving phone, device-bound ack provenance
+(registered device key, self-declared phone credited as nothing),
+snooze/dismiss actions, presumed-fired expiry; rescope-mid-job
+race, whole-life scoped visibility, bulk-poison v2, restore
+grant survival; brief/search/chat perf (migration 043) and
+capture clock-skew flags. Lane commits `e5ba714`, `271eb7a`,
+`ff2db72`, `2215cf5`; integration fixes `e043a75`, `cfef0d5`.
+
 ## Migrations
 
-Two new Alembic revisions, additive only, both with downgrades:
+Three new Alembic revisions, additive only, all with downgrades:
 
 - `041_suppressed_topics` — new `suppressed_topics` table
   (owner FK cascade, unique owner+pattern) + owner index.
@@ -168,6 +182,9 @@ Two new Alembic revisions, additive only, both with downgrades:
   `agent_audit_events` table (content-free audit; JSONB `detail`)
   + `attention_policies.proactive_daily_cap` (int, server default
   1, check 0–50).
+- `043_index_owner_scoped_recall` — owner-first composite indexes
+  on `search_documents`, `commitments`, `notifications`
+  (index-only; models declare the same indexes, no drift).
 
 Notes: renumbered during integration (ownership was briefly 041);
 no existing table is altered except the one defaulted column, so
@@ -175,32 +192,45 @@ old code against the new schema is safe, and new code against the
 old schema fails only on suppression/audit/cap paths. Verified
 2026-12-25 on real PostgreSQL 16.16 + pgvector: full chain
 empty→042, downgrade/upgrade round-trip, `alembic check` no drift,
-live API writes to both tables. Alembic remains Postgres-only
+live API writes to both tables. Re-verified at `cfef0d5`
+(cycle 3): full chain empty→043 (81 tables), downgrade 043→042
+drops exactly the three indexes, re-upgrade clean, `alembic
+check` no drift; PG spot suite (perf/skew + c2 integration +
+ops-latency) 14/14 — the cycle-1 PG-only `test_ops_latency`
+failure no longer reproduces. Alembic remains Postgres-only
 (JSONB/Vector) — the local proving check uses `create_all` and
 says so; it does not verify migrations.
 
 ## Test evidence
 
-- Backend (SQLite): **875 passed, 29 skipped, 0 failed** at
-  integration tip `501b7c1` (with a `uv` shim on PATH; without it,
-  874/1 where the 1 is the environment-only
+- Backend (SQLite): **909 passed, 29 skipped, 0 failed** at
+  cycle-2 integration tip `cfef0d5` (875/29/0 at cycle-1 tip
+  `501b7c1`; with a `uv` shim on PATH — without it, one
+  environment-only failure,
   `test_core_runs_with_school_package_unavailable` needing `uv`).
-  Baseline before the night run: 826 tests. New/changed: 34 test
-  files, +7,688 lines, including per-theme suites
+  Baseline before the night run: 826 tests. New/changed: 41 test
+  files, +9,407 lines, including per-theme suites
   (loud failure, date phrases, inbox trust, reminder reliability,
   brief quality/completeness, ownership, adversarial B10, sim
   regressions B13, recall B14, loop-c1 OCR/adversarial/sync-scale/
   integration).
-- Web: vitest **38/38**, `vite build` OK. One pre-existing lint
-  error in `ConnectedClientsTab.jsx` (not from this branch).
-- Postgres: migrations 041/042 as above; full PG suite
+- Web: vitest **38/38**, `vite build` OK, built SPA serves 200
+  via `vite preview` (re-verified at `cfef0d5`, cycle 3). Two
+  lint errors, neither from this branch: pre-existing
+  `ConnectedClientsTab.jsx` set-state-in-effect, and unused
+  `capturesAPI` import in `Dashboard.test.jsx` (from origin
+  `c55602e`).
+- Postgres: migrations 041–043 as above; full PG suite
   835 passed / 2 failed / 19 skipped / 7 errors at cycle-1 platform
-  check, with the known dialect-dependent
-  `test_ops_latency` candidate-count contract (exact hit still
-  ranks first) — re-run on PG before merge and record the delta.
+  check (one failure env-only `uv`, one the then-dialect-dependent
+  `test_ops_latency` contract, 7 teardown-cascade errors under
+  load). Cycle-3 spot suite on PG at `cfef0d5`: 14/14 including
+  `test_ops_latency`. Full PG suite not re-run at `cfef0d5`
+  (17 min, cleanup-bound); spot + migrations are the PG evidence.
 - Ruff clean on integration-touched files.
 - Fresh-clone boot: `python3 scripts/proving.py check` in a clean
-  clone of `501b7c1` (local mode, no Docker on the VM):
+  clone of `cfef0d5` (local mode, no Docker on the VM;
+  re-verified cycle 3, same result as at `501b7c1`):
   **14/14 PASS** — schema bootstrap (80 tables), owner account,
   uvicorn boot, health/ready, login, processing health, Inbox,
   grant → compact brief → revoke → 401, export ZIP. Docker mode
@@ -242,8 +272,9 @@ says so; it does not verify migrations.
 ## Rollback
 
 - Code: revert the merge commit (or redeploy `c55602e`); no
-  data-format changes beyond the two additive migrations.
-- Schema: `alembic downgrade 040` drops `suppressed_topics`,
+  data-format changes beyond the three additive migrations.
+- Schema: `alembic downgrade 040` drops the 043 indexes,
+  `suppressed_topics`,
   `agent_audit_events`, and `proactive_daily_cap`. Data loss is
   limited to suppressions and audit rows created since deploy;
   commitments/captures/reminders are untouched. Take the pilot
