@@ -122,10 +122,14 @@ const Settings = () => {
   };
 
   const handleExportAccount = async () => {
+    const password = window.prompt(
+      'Confirm your password to export your full LifeLog archive.',
+    );
+    if (!password) return;
     setExporting(true);
     setExportError('');
     try {
-      const blob = await accountAPI.exportZip();
+      const blob = await accountAPI.exportZip(password);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;

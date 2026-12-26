@@ -100,9 +100,15 @@ async def test_context_is_versioned_private_and_owner_scoped(
     await async_client.post("/api/v1/assistant/context", json={
         "kind": "decision", "key": "private", "content": "Private personal decision", "visibility": "private",
     })
+    # Area-scoped disclosure includes only declarations linked to that
+    # area; unassigned global declarations are whole-life material and
+    # must not leak to an area grant (scope_coverage contract).
     scoped = await execute_tool(session, user_id=mock_user.id, area_id=area.id,
                                 name="inspect_user_context", arguments={})
-    assert [record["content"] for record in scoped["declarations"]] == ["I prefer 15-minute study blocks"]
+    assert scoped["declarations"] == []
+    whole = await execute_tool(session, user_id=mock_user.id, area_id=None,
+                               name="inspect_user_context", arguments={})
+    assert [record["content"] for record in whole["declarations"]] == ["I prefer 15-minute study blocks"]
     history = await async_client.get("/api/v1/assistant/context", params={"include_history": True})
     assert len(history.json()) == 3
     conflict = await async_client.post("/api/v1/assistant/context", json={

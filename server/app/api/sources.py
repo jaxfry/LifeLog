@@ -16,36 +16,21 @@ from app.models.sources import SourceCheckpoint, SourceConnection, SourceSecret
 from app.services.context import get_owned_area, link_target
 from app.services.extension_runtime import schedule_source_poller
 from app.services.source_secrets import (
+    erase_source_secrets,
+    is_sensitive_config_key,
     list_source_secret_keys,
     reencrypt_source_secrets,
+    scrub_sensitive_config,
     set_source_secret,
+    value_looks_sensitive,
 )
 
 router = APIRouter()
-_SENSITIVE_CONFIG_KEYS = {
-    "api_key",
-    "authorization",
-    "client_secret",
-    "credential",
-    "credentials",
-    "password",
-    "refresh_token",
-    "secret",
-    "token",
-    "access_token",
-}
-
-
-def _looks_sensitive(key: object) -> bool:
-    normalized = str(key).strip().casefold().replace("-", "_")
-    return normalized in _SENSITIVE_CONFIG_KEYS or normalized.endswith(("_password", "_secret", "_token"))
-
-
 def _validate_public_config(config: dict) -> None:
     def _walk(value: object, path: str = "config") -> None:
         if isinstance(value, dict):
             for key, nested in value.items():
-                if _looks_sensitive(key):
+                if is_sensitive_config_key(key) or value_looks_sensitive(nested):
                     raise HTTPException(
                         status_code=400,
                         detail=f"{path}.{key} looks sensitive; submit it through the secrets endpoint",
@@ -227,6 +212,16 @@ async def update_source_connection(
     user: User = Depends(get_current_user),
 ) -> SourceConnectionResponse:
     connection = await _owned_connection(session, connection_id, user)
+    if body.is_active and connection.status == "disconnected" and not await list_source_secret_keys(
+            session, connection.id):
+        # Disconnect erased the secrets; flipping back to active with
+        # no credentials would resurrect polling the owner believes is
+        # gone. Re-enter secrets first (reauth flow), then reactivate.
+        raise HTTPException(
+            status_code=409,
+            detail=("This source was disconnected and its secrets erased; "
+                    "re-enter its secrets before reactivating."),
+        )
     if body.config is not None:
         _validate_public_config(body.config)
     for key, value in body.model_dump(exclude_unset=True).items():
@@ -301,6 +296,12 @@ async def disconnect_source_connection(
     user: User = Depends(get_current_user),
 ) -> None:
     connection = await _owned_connection(session, connection_id, user)
+    # Disconnect erases credentials, it does not just pause: stored
+    # secrets are deleted and any sensitive-looking legacy config
+    # values are scrubbed, so reactivation cannot resurrect them.
+    # Ingested memory stays (forget is a separate, explicit action).
+    await erase_source_secrets(session, connection.id)
+    connection.config = scrub_sensitive_config(connection.config or {})
     connection.is_active = False
     connection.status = "disconnected"
     connection.updated_at = datetime.now(UTC).replace(tzinfo=None)

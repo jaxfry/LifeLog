@@ -170,7 +170,7 @@ async def test_export_import_round_trip_into_fresh_account(
     )
     assert again.status_code == 409, again.text
 
-    fresh = User(username="restored", hashed_password="x")
+    fresh = User(username="restored", hashed_password=mock_user.hashed_password)
     session.add(fresh)
     await session.commit()
     from app.core.dependencies import get_current_user

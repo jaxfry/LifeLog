@@ -15,6 +15,10 @@ from app.models.context import LifeArea
 # "ratify" (§6.4): a voice client may answer spoken proposals. Grantable
 # separately; a clock grant is read+ratify, never capture by default.
 VALID_CAPABILITIES: tuple[str, ...] = ("read", "capture", "propose", "ratify")
+# Hard lifetime cap: no never-expire grants, nothing beyond 90 days.
+# A leaked grant token is a bearer credential to (part of) a life; the
+# owner re-issues deliberately instead of a token living for years.
+MAX_GRANT_LIFETIME_DAYS = 90
 VALID_CLIENT_TYPES: tuple[str, ...] = ("mcp", "assistant", "device", "custom")
 # Finer grant algebra: areas x streams x window x purpose x mode x expiry.
 VALID_STREAMS: tuple[str, ...] = (
@@ -54,7 +58,7 @@ async def issue_grant(
     scope_all_areas: bool = False,
     area_ids: list[uuid.UUID] | None = None,
     capabilities: list[str] | None = None,
-    expires_in_days: int | None = 30,
+    expires_in_days: int = 30,
     stream_types: list[str] | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
@@ -71,8 +75,11 @@ async def issue_grant(
     caps = list(dict.fromkeys(capabilities or ["read"]))
     if not caps or any(cap not in VALID_CAPABILITIES for cap in caps):
         raise ValueError(f"capabilities must be a non-empty subset of {VALID_CAPABILITIES}.")
-    if expires_in_days is not None and not (1 <= expires_in_days <= 3650):
-        raise ValueError("expires_in_days must be between 1 and 3650, or null.")
+    if not isinstance(expires_in_days, int) or isinstance(expires_in_days, bool) \
+            or not (1 <= expires_in_days <= MAX_GRANT_LIFETIME_DAYS):
+        raise ValueError(
+            f"expires_in_days must be between 1 and {MAX_GRANT_LIFETIME_DAYS}; "
+            "grants always expire.")
     streams = list(dict.fromkeys(stream_types or []))
     if any(stream not in VALID_STREAMS for stream in streams):
         raise ValueError(f"stream_types must be a subset of {VALID_STREAMS}.")
@@ -137,13 +144,30 @@ async def issue_grant(
         tier=tier,
         max_response_chars=max_response_chars,
         is_active=True,
-        expires_at=now + timedelta(days=expires_in_days) if expires_in_days is not None else None,
+        expires_at=now + timedelta(days=expires_in_days),
         created_at=now,
     )
     session.add(grant)
     await session.commit()
     await session.refresh(grant)
     return grant, token
+
+
+def grant_effective_expiry(grant: ClientAccessGrant) -> datetime:
+    """When this grant stops working, legacy rows included.
+
+    Grants issued before the lifetime cap (never-expire or multi-year)
+    sunset at ``created_at + MAX_GRANT_LIFETIME_DAYS`` rather than
+    living on under the old terms.
+    """
+    cap = grant.created_at + timedelta(days=MAX_GRANT_LIFETIME_DAYS)
+    if grant.expires_at is None:
+        return cap
+    return min(grant.expires_at, cap)
+
+
+def grant_is_expired(grant: ClientAccessGrant, *, now: datetime | None = None) -> bool:
+    return grant_effective_expiry(grant) <= (now or _utcnow())
 
 
 async def authenticate_grant(session: AsyncSession, token: str | None) -> ClientAccessGrant | None:
@@ -162,7 +186,7 @@ async def authenticate_grant(session: AsyncSession, token: str | None) -> Client
     )
     if grant is None:
         return None
-    if grant.expires_at is not None and grant.expires_at <= now:
+    if grant_is_expired(grant, now=now):
         return None
     return grant
 
@@ -286,7 +310,7 @@ def grant_is_live(grant: ClientAccessGrant, *, now: datetime | None = None) -> b
     return bool(
         grant.is_active
         and grant.revoked_at is None
-        and (grant.expires_at is None or grant.expires_at > moment)
+        and not grant_is_expired(grant, now=moment)
     )
 
 

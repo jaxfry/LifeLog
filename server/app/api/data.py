@@ -2,14 +2,14 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 from starlette.background import BackgroundTask
 
 from app.core.database import get_session
-from app.core.dependencies import Pagination, get_current_user
+from app.core.dependencies import STEP_UP_PASSWORD_HEADER, Pagination, get_current_user, require_step_up
 from app.core.rate_limit import limiter
 from app.models.auth import User
 from app.models.ingest import Event, RawLog
@@ -133,8 +133,15 @@ async def export_account_archive(
     request: Request,
     current_user: User = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_session),
+    step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
 ) -> FileResponse:
-    """Stream a full portable open-format ZIP of the owner's LifeLog from disk."""
+    """Stream a full portable open-format ZIP of the owner's LifeLog from disk.
+
+    Step-up: the whole life in one ZIP requires password confirmation,
+    not just a (possibly stolen) session token.
+    """
+    require_step_up(current_user, step_up_password,
+                    action="export your full LifeLog archive")
     from app.services.account_export import build_account_export_file
 
     zip_path = await build_account_export_file(db_session, current_user)

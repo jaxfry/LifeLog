@@ -307,7 +307,8 @@ async def _claim_for_observation(
         "source_type": reading.source_type,
         "source_id": str(reading.source_id),
         "capture_id": str(reading.capture_id) if reading.capture_id else None,
-        "user_communicated": reading.source_type in {"capture", "conversation_turn"},
+        "user_communicated": reading.source_type in {"capture", "conversation_turn"}
+        and observation.get("authority_class") in {None, "direct_user"},
         "verified": False,
         "relation": observation.get("relation", "unrelated"),
         "related_reading_id": observation.get("related_reading_id"),
@@ -879,6 +880,12 @@ async def remember_declaration(
             or claim_conclusion_confidence(claim) < 0.8 or not data.get("quote")):
         return False
     capture = await session.get(Capture, uuid.UUID(data["capture_id"]))
+    from app.services.intake import capture_text_provenance
+
+    if capture is not None and capture_text_provenance(capture)[0] != "user":
+        # Agent/source text never auto-versions a standing declaration,
+        # even if a legacy claim was labelled direct_user.
+        return False
     if (not capture or capture.user_id != claim.owner_user_id or not capture_processable(capture)
             or capture.captured_at < _utcnow() - timedelta(days=90)
             or await action_policy(session, capture.user_id) != "automatic"
@@ -947,10 +954,16 @@ async def reconcile_reading_actions(
     # Let optional lenses recognize the source before copying its context to
     # shared work. Core never names or requires any particular Life Area.
     await capture_hooks.note_context(session, capture, capture.text_content or "")
+    from app.services.intake import capture_text_provenance
+
+    # Route provenance wins over any stored observation label: agent/
+    # source captures cannot auto-track, whatever authority_class says.
+    source_authored = capture_text_provenance(capture)[0] != "user"
     linked = []
     observations = [dict(item) for item in reading.observations]
     for index, observation in enumerate(observations):
-        if (observation.get("modality") not in {"asserted", "requested", "planned"}
+        if (source_authored
+                or observation.get("modality") not in {"asserted", "requested", "planned"}
                 or observation.get("attribution") or observation.get("polarity") == "negative"
                 or observation.get("authority_class") != "direct_user"
                 or not observation.get("grounding_exact")
@@ -1015,7 +1028,8 @@ async def reconcile_reading_actions(
                 or observation.get("polarity") == "negative"
                 or observation.get("commitment_id")
                 or not observation.get("claim_id")
-                or not (observation.get("modality") == "reported"
+                or not (source_authored
+                        or observation.get("modality") == "reported"
                         or observation.get("attribution")
                         or observation.get("authority_class") != "direct_user")):
             continue

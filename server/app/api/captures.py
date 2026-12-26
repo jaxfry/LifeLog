@@ -19,7 +19,7 @@ from starlette.responses import StreamingResponse
 
 from app.core.config import settings
 from app.core.database import get_session
-from app.core.dependencies import CaptureActor, get_capture_actor
+from app.core.dependencies import CaptureActor, get_capture_actor, get_owner_capture_actor
 from app.core.files import UPLOAD_DIR, calculate_hash, create_attachment
 from app.core.logger import get_logger
 from app.models.auth import User
@@ -188,6 +188,38 @@ async def _owned_capture(session: AsyncSession, capture_id: uuid.UUID, user: Use
     return capture
 
 
+# Context-hint keys the server owns. A client (especially a capture-only
+# device) must not forge provenance: claiming source=mcp_client/clip or a
+# grant_id, or erasing the route that actually saved the capture.
+RESERVED_CONTEXT_HINTS = frozenset({
+    "source", "grant_id", "client_name", "captured_via", "clock_skew",
+    "source_event_id", "source_log_id",
+})
+
+
+async def _capture_for_actor(
+    session: AsyncSession, capture_id: uuid.UUID, actor: CaptureActor,
+    *, device_may_continue: bool = False,
+) -> Capture:
+    """Owned capture, with device keys confined to their own captures.
+
+    ``device_may_continue`` is only for the upload flow (create/append/
+    complete an artifact upload on a draft the same device created).
+    Every other per-capture route is owner-only via
+    ``get_owner_capture_actor``; this check is defense in depth so a
+    device key can never touch a capture it did not create.
+    """
+    capture = await _owned_capture(session, capture_id, actor.user)
+    if actor.device is not None and (
+            not device_may_continue or capture.device_id != actor.device.id):
+        raise HTTPException(
+            status_code=403,
+            detail=("Device keys are capture-only and may only continue "
+                    "uploads on captures they created."),
+        )
+    return capture
+
+
 async def _validate_connection(
     session: AsyncSession,
     connection_id: uuid.UUID | None,
@@ -297,7 +329,16 @@ async def _new_capture(
     subject_kind: str | None = None,
     subject_label: str | None = None,
     attribution_confidence: float | None = None,
+    server_hints: dict | None = None,
 ) -> tuple[Capture, bool]:
+    if device_id is not None and source_connection_id is not None:
+        # A device key must not claim a connected source's identity/policy
+        # (e.g. spoofing school/email provenance). Source-attributed
+        # captures are created by the owner or by the source poller.
+        raise HTTPException(
+            status_code=403,
+            detail="Device keys cannot submit captures as a connected source.",
+        )
     await _validate_connection(session, source_connection_id, user)
     for observer in capture_hooks.observers:
         await observer.validate(session, user, context_hints)
@@ -322,6 +363,11 @@ async def _new_capture(
             .first()
         )
         if existing is not None:
+            if device_id is not None and existing.device_id != device_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Idempotency key already belongs to a different capture.",
+                )
             if text_content is not None and existing.text_content != text_content:
                 raise HTTPException(status_code=409, detail="Idempotency key belongs to different original text")
             return existing, False
@@ -330,7 +376,10 @@ async def _new_capture(
     # the flag survives and is queryable; the capture itself is kept.
     from app.services.reminder_reliability import clock_skew as _clock_skew
 
-    hints = {k: v for k, v in (context_hints or {}).items() if k != "clock_skew"}
+    hints = {k: v for k, v in (context_hints or {}).items()
+             if k not in RESERVED_CONTEXT_HINTS}
+    hints.update(server_hints or {})
+    hints["captured_via"] = "device" if device_id is not None else "owner"
     received_at = _now()
     skew_flag, skew_seconds = _clock_skew(_normalize_dt(captured_at), received_at)
     if skew_flag and skew_seconds is not None and skew_seconds > 0:
@@ -630,6 +679,12 @@ async def create_capture(
         raise HTTPException(status_code=400, detail="life_area_ids must be a JSON UUID list") from exc
     if not idempotency_key and not source_connection_id:
         duplicate = await _duplicate_capture(session, actor.user, kind, files)
+        if duplicate is not None and actor.device is not None \
+                and duplicate.device_id != actor.device.id:
+            raise HTTPException(
+                status_code=409,
+                detail="This exact capture already exists; no duplicate was created.",
+            )
         if duplicate is not None:
             response.status_code = status.HTTP_200_OK
             detail = await _detail(session, duplicate)
@@ -781,7 +836,7 @@ def processing_summary(
 async def list_captures(
     limit: int = 50,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> list[dict[str, Any]]:
     captures = list((await session.execute(select(Capture).where(Capture.user_id == actor.user.id)
         .order_by(col(Capture.created_at).desc()).limit(min(max(limit, 1), 500)))).scalars())
@@ -844,7 +899,8 @@ async def create_clip_capture(
         captured_at=body.captured_at or _now(),
         timezone=body.timezone,
         intent=(body.title.strip() if body.title else (body.source_app.strip() if body.source_app else "Clip")),
-        context_hints=hints,
+        context_hints={k: v for k, v in hints.items() if k != "source"},
+        server_hints={"source": "clip"},
         privacy=body.privacy,
         idempotency_key=body.idempotency_key,
         source_connection_id=None,
@@ -871,8 +927,15 @@ async def update_capture_brief_visibility(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> CaptureDetail:
-    """Mute or unmute a capture from ambient briefs without deleting or hiding it from search."""
-    capture = await _owned_capture(session, capture_id, actor.user)
+    """Mute or unmute a capture from ambient briefs without deleting or hiding it from search.
+
+    A device key may only mute its own capture (tightening); unmuting
+    is owner-only.
+    """
+    if actor.device is not None and not body.suppress_from_brief:
+        raise HTTPException(status_code=403, detail="Device keys cannot unmute captures from briefs.")
+    capture = await _capture_for_actor(
+        session, capture_id, actor, device_may_continue=True)
     capture.privacy = {**(capture.privacy or {}), "suppress_from_brief": body.suppress_from_brief}
     capture.updated_at = _now()
     session.add(capture)
@@ -894,7 +957,9 @@ async def update_capture_attribution(
     capture_id: uuid.UUID,
     body: AttributionUpdate,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    # Owner-only (impl-g capture-only split): attribution correction can
+    # un-quarantine a capture, so a device key must never do it.
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> CaptureDetail:
     """Correct who a capture is from/about; the correction sticks.
 
@@ -919,7 +984,7 @@ async def update_capture_attribution(
 async def get_capture(
     capture_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
     await refresh_capture_status(session, capture.id)
@@ -930,7 +995,7 @@ async def get_capture(
 async def export_capture(
     capture_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> StreamingResponse:
     capture = await _owned_capture(session, capture_id, actor.user)
     detail = await _detail(session, capture)
@@ -987,8 +1052,29 @@ async def update_capture_privacy(
 ) -> CaptureDetail:
     from app.core.lifecycle_lock import lock_memory
 
+    if actor.device is not None:
+        # Capture-only device keys may tighten privacy on their own
+        # captures (exclude / stop processing / make private) but can
+        # never widen: no global/selected visibility, no re-enabling
+        # processing, no un-excluding, no retention/area changes.
+        widening = (
+            body.visibility in {"global", "selected_areas"}
+            or body.process is True or body.excluded is False
+            or body.keep_local is False or body.retention_days is not None
+            or body.allowed_area_ids is not None
+        )
+        tightening = (
+            body.visibility == "private" or body.process is False
+            or body.excluded is True or body.keep_local is True
+        )
+        if widening or not tightening:
+            raise HTTPException(
+                status_code=403,
+                detail="Device keys can only tighten privacy on their own captures, never widen it.",
+            )
     await lock_memory(session, actor.user.id)
-    capture = await _owned_capture(session, capture_id, actor.user)
+    capture = await _capture_for_actor(
+        session, capture_id, actor, device_may_continue=True)
     for area_id in body.allowed_area_ids or []:
         if await get_owned_area(session, area_id, actor.user.id) is None:
             raise HTTPException(status_code=400, detail=f"Unknown Life Area: {area_id}")
@@ -1074,7 +1160,7 @@ async def delete_capture_everywhere(
     capture_id: uuid.UUID,
     cascade_commitments: bool = False,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> dict:
     """Delete a capture and report exactly what happened to its work.
 
@@ -1116,7 +1202,7 @@ async def retry_capture_processing(
     capture_id: uuid.UUID,
     request: Request,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
     from app.core.lifecycle_lock import lock_memory
@@ -1206,7 +1292,7 @@ async def add_manual_obligations(
     capture_id: uuid.UUID,
     body: ManualObligationsCreate,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> dict:
     """Type obligations in by hand for a capture LifeLog could not read."""
     capture = await _owned_capture(session, capture_id, actor.user)
@@ -1246,7 +1332,7 @@ async def review_capture_classification(
     capture_id: uuid.UUID,
     body: ClassificationReview,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
     if not capture.classification:
@@ -1288,7 +1374,7 @@ async def review_capture_classification(
 async def cancel_capture(
     capture_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
-    actor: CaptureActor = Depends(get_capture_actor),
+    actor: CaptureActor = Depends(get_owner_capture_actor),
 ) -> CaptureDetail:
     capture = await _owned_capture(session, capture_id, actor.user)
     capture.status = "cancelled"
@@ -1345,7 +1431,7 @@ async def create_upload_session(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> UploadSession:
-    await _owned_capture(session, capture_id, actor.user)
+    await _capture_for_actor(session, capture_id, actor, device_may_continue=True)
     max_bytes = settings.MAX_ARTIFACT_SIZE_MB * 1024 * 1024
     if body.total_bytes > max_bytes:
         raise HTTPException(status_code=413, detail=f"Upload exceeds {settings.MAX_ARTIFACT_SIZE_MB} MB")
@@ -1385,7 +1471,7 @@ async def append_upload_chunk(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> UploadSession:
-    await _owned_capture(session, capture_id, actor.user)
+    await _capture_for_actor(session, capture_id, actor, device_may_continue=True)
     upload = (
         (await session.execute(select(UploadSession).where(UploadSession.id == upload_id).with_for_update()))
         .scalars()
@@ -1433,7 +1519,7 @@ async def get_upload_session(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> UploadSession:
-    await _owned_capture(session, capture_id, actor.user)
+    await _capture_for_actor(session, capture_id, actor, device_may_continue=True)
     upload = await session.get(UploadSession, upload_id)
     if upload is None or upload.capture_id != capture_id:
         raise HTTPException(status_code=404, detail="Upload session not found")
@@ -1447,7 +1533,7 @@ async def cancel_upload_session(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> None:
-    await _owned_capture(session, capture_id, actor.user)
+    await _capture_for_actor(session, capture_id, actor, device_may_continue=True)
     upload = await session.get(UploadSession, upload_id)
     if upload is None or upload.capture_id != capture_id:
         raise HTTPException(status_code=404, detail="Upload session not found")
@@ -1468,7 +1554,7 @@ async def complete_upload(
     session: AsyncSession = Depends(get_session),
     actor: CaptureActor = Depends(get_capture_actor),
 ) -> CaptureDetail:
-    capture = await _owned_capture(session, capture_id, actor.user)
+    capture = await _capture_for_actor(session, capture_id, actor, device_may_continue=True)
     capture = (await session.execute(select(Capture).where(Capture.id == capture.id).with_for_update())).scalar_one()
     upload = (
         (await session.execute(select(UploadSession).where(UploadSession.id == upload_id).with_for_update()))
