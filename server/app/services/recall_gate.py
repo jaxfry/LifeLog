@@ -70,7 +70,11 @@ _ACTION_RE = re.compile(
     r"set|delete|cancel|change|update|send|book|buy|give me ideas|"
     r"what should|what can i do|any (?:ideas|suggestions|tips))\b"
     r"|\b(?:next step|work on next|useful next|need to (?:do|bring|finish|prepare)"
-    r"|deadlines?|due|overdue|owed|owing|still open)\b",
+    r"|deadlines?|due|overdue|owed|owing|still open)\b"
+    # Aggregate/computation shapes are owned by deterministic tools
+    # (duration/count), like deadlines: search evidence cannot contain
+    # the computed answer, so gating them only false-abstains.
+    r"|^\s*(?:hey\s+|hi\s+|ok(?:ay)?\s+|please\s+)?how (?:much|many|long|often)\b",
     re.IGNORECASE,
 )
 _PERSONAL_RE = re.compile(

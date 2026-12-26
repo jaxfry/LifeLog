@@ -252,9 +252,11 @@ async def test_moved_deadline_updates_existing_instead_of_duplicating(
     pending = [n for n in notices if n.status == "pending"]
     cancelled = [n for n in notices if n.status == "cancelled"]
     # AJ lead+main pair moves together; superseded pair is cancelled.
+    # AT: the provisional lead for the old date is cancelled too.
     assert sorted(n.kind for n in pending) == [
         "commitment_due", "commitment_lead"]
-    assert len(cancelled) == 2
+    assert sorted(n.kind for n in cancelled) == [
+        "commitment_due", "commitment_lead", "provisional_lead"]
     assert min(n.scheduled_for for n in pending) > min(
         n.scheduled_for for n in cancelled)
 

@@ -87,16 +87,22 @@ async def reconcile_claim(
     point_observation = observed_states and all(
         state.get("temporal_scope") == "at_observation" for state in observed_states
     )
+    # Walls (AY): corroboration/conflict never crosses a subject
+    # partition, and quarantined (unknown) claims corroborate nothing
+    # while a wall exists — otherwise a proxy claim could confirm/
+    # conflict a self claim and leak its existence through the verdict.
+    # Wall-free (single-subject account, the common case) unknown is
+    # just untagged legacy and reconciles as before AY.
+    from app.services.subjects import walls_active
+
+    unknown_ok = claim.subject_kind != "unknown" or not await walls_active(
+        session, owner_user_id)
     peers = [] if claim.data.get("action") or point_observation else [
         peer for peer in candidate_peers
         if _same_claim_subject(peer, claim)
-        # Walls (AY): corroboration/conflict never crosses a subject
-        # partition, and quarantined (unknown) claims corroborate
-        # nothing — otherwise a proxy claim could confirm/conflict a
-        # self claim and leak its existence through the verdict.
         and (peer.subject_id, peer.subject_kind)
         == (claim.subject_id, claim.subject_kind)
-        and claim.subject_kind != "unknown"
+        and unknown_ok
     ]
     overlapping = [peer for peer in peers if _overlaps(peer, claim)]
     same = [peer for peer in overlapping if _same_object_or_value(peer, claim)]

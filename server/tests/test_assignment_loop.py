@@ -236,7 +236,12 @@ async def test_uncertain_discoveries_are_visible_and_review_preserves_last_accep
     work = (await async_client.get("/api/v1/workload")).json()
     assert work["items"][0]["status"] == "suggested" and work["next_action"] is None
     assert work["pending_decisions"] == 1
-    assert (await async_client.get("/api/v1/notifications")).json() == []
+    # AT/AR: an unconfirmed high-stakes deadline may earn one hedged
+    # provisional alert (lead or named digest), never a tracked
+    # reminder notification.
+    notices = (await async_client.get("/api/v1/notifications")).json()
+    assert [n["kind"] for n in notices] == ["inbox_escalation"]
+    assert "nconfirmed" in notices[0]["title"]
     review = (await session.execute(select(ReviewItem))).scalars().one()
     accepted = await async_client.post(f"/api/v1/inbox/{review.id}/decision", json={"decision": "accept"})
     assert accepted.status_code == 200, accepted.text

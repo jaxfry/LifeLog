@@ -879,6 +879,20 @@ def _requires_personal_citation(
     return factual_verb or number_or_date or len(overlap) >= 2
 
 
+async def _model_available(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    """Budget + configuration probe; never calls the model (AS gate)."""
+    from app.services.cost_controls import Purpose, Surface
+
+    try:
+        await ensure_ai_budget(
+            session, owner_user_id=user_id,
+            purpose=Purpose.RECALL, surface=Surface.INTERACTIVE)
+        _configured_model()
+    except (ModelConfigurationError, DailyBudgetReached):
+        return False
+    return True
+
+
 def _configured_model(role: ModelRole = ModelRole.ASSISTANT) -> tuple[Any, str, str]:
     deployment = model_router.require(role)[0]
     if deployment.provider == "openrouter":
@@ -1027,8 +1041,13 @@ def _budget_limited_response(
             )
         if lines:
             return heading + "\n\n" + "\n".join(lines)
-    if question and is_recall_question(question):
-        # AS: a recall question never gets a hedged excerpt dump
+    if question and is_recall_question(question) and limitation not in (
+            "model_unavailable", "daily_budget"):
+        # AS: a recall question never gets a hedged excerpt dump.
+        # Model-down/budget is different (integration-11): no model
+        # exists to hallucinate, and the heading above labels these
+        # as possible matches to check against originals — the
+        # pre-existing everyday-continuity promise.
         # ("possible matches… check the originals") — that reads as an
         # answer while committing to nothing and was counted with the
         # hallucinations. Deterministic cited quote, or abstain.
@@ -1425,7 +1444,7 @@ async def run_interactive_assistant(
             hits = list(searched.get("hits") or [])
             decision = assess_evidence(
                 message, [_evidence_text(item) for item in (*hits, *records)])
-            if not decision.passed:
+            if not decision.passed and await _model_available(session, user_id):
                 return IntelligenceResult(
                     response=canonical_abstention(message),
                     incomplete=False, limitation="no_record",
@@ -1433,6 +1452,9 @@ async def run_interactive_assistant(
                     usage={"requests": 0, "tool_calls": 1,
                            "input_tokens": 0, "output_tokens": 0},
                 )
+            # Model down / budget spent: fall through — the fallback
+            # below returns labelled originals with the limitation,
+            # never a model-phrased answer (integration-11).
             deps.recall_question = True
         evidence = [
             {"citation": f"[{deps.ledger.add_source(item)}]", **item}
