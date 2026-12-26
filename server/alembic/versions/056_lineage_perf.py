@@ -156,13 +156,16 @@ _TRIGGERS = [
      "lifelog_lineage_dependency_trigger"),
 ]
 
+# Full signatures: DROP FUNCTION name() silently no-ops (IF EXISTS) when the
+# function takes arguments, leaving lifelog_capture_unprocessable(captures)
+# behind to block 006's DROP TABLE captures on PG (AW PG re-proof, c11).
 _FUNCTION_NAMES = [
-    "lifelog_lineage_dependency_trigger",
-    "lifelog_lineage_event_trigger",
-    "lifelog_lineage_capture_trigger",
-    "lifelog_lineage_policy_trigger",
-    "lifelog_capture_unprocessable",
-    "lifelog_bump_lineage_epoch",
+    "lifelog_lineage_dependency_trigger()",
+    "lifelog_lineage_event_trigger()",
+    "lifelog_lineage_capture_trigger()",
+    "lifelog_lineage_policy_trigger()",
+    "lifelog_capture_unprocessable(captures)",
+    "lifelog_bump_lineage_epoch(uuid)",
 ]
 
 
@@ -194,7 +197,7 @@ def downgrade() -> None:
         for name, table, _function in _TRIGGERS:
             op.execute(f"DROP TRIGGER IF EXISTS {name} ON {table}")
         for function in _FUNCTION_NAMES:
-            op.execute(f"DROP FUNCTION IF EXISTS {function}() CASCADE")
+            op.execute(f"DROP FUNCTION IF EXISTS {function} CASCADE")
     op.drop_index("ix_captures_user_status", table_name="captures")
     op.drop_index("ix_memory_policies_user_sensitivity",
                   table_name="memory_policies")
