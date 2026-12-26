@@ -20,7 +20,7 @@ const ACTION_BADGES = {
   create_commitment: 'New task',
   set_reminder: 'Reminder',
   reschedule_commitment: 'New date',
-  save_user_context: 'Save to About Me',
+  save_user_context: 'Remember what you told me',
   cancel_commitment: 'Cancel task',
 };
 

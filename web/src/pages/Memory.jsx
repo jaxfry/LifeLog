@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Search } from 'lucide-react';
-import { experienceAPI, lifeAreasAPI } from '../services/api';
+import { experienceAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
 import { ThreadCard } from '../components/MemoryCards';
 
@@ -9,7 +9,6 @@ export default function Memory() {
   const [params, setParams] = useSearchParams();
   const query = params.get('q') || '';
   const area = params.get('area') || '';
-  const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
   const answers = useQuery({
     queryKey: ['question-links', 'kept', area], enabled: !query, gcTime: 0, retry: false,
     queryFn: () => experienceAPI.questionLinks(null, area || null, true),
@@ -28,7 +27,6 @@ export default function Memory() {
     <header><p className="eyebrow">People, projects and ideas</p><h1 className="page-title mt-2">Memories</h1><p className="page-description">Open a subject to see what changed, find the original, or leave an update.</p></header>
     <form className="flex flex-wrap gap-3" onSubmit={event => { event.preventDefault(); change(event.currentTarget.elements.q.value.trim(), area); }}>
       <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" key={query} name="q" defaultValue={query} placeholder="Find a subject, including something from years ago…" aria-label="Find a subject" /></div>
-      <select aria-label="Memory scope" className="input-field w-auto" value={area} onChange={event => change(query, event.target.value)}><option value="">Whole life</option>{areas.data?.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}</select>
       <button className="btn-primary">Find</button>
     </form>
     {!!kept.length && <section aria-label="Answers you kept" className="space-y-3">

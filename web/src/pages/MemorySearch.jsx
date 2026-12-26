@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Search } from 'lucide-react';
-import { experienceAPI, lifeAreasAPI } from '../services/api';
+import { experienceAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
 
 export default function MemorySearch() {
@@ -9,19 +9,17 @@ export default function MemorySearch() {
   const q = params.get('q') || '';
   const area = params.get('area') || '';
   const navigate = useNavigate();
-  const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
   const search = useQuery({ queryKey: ['memory-search', q, area], queryFn: () => experienceAPI.search(q, area || null), enabled: !!q.trim() });
   return <div className="max-w-4xl mx-auto space-y-7">
     <header><p className="eyebrow">Across your life</p><h1 className="page-title mt-2">Find a memory</h1><p className="page-description">Search recorded moments, documents, conversations, and what LifeLog has learned from them.</p></header>
     <form className="flex flex-wrap gap-3" onSubmit={event => { event.preventDefault(); const draft = event.currentTarget.elements.q.value.trim(); if (draft) setParams({ q: draft, ...(area ? { area } : {}) }); }}>
       <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" aria-label="Search your life" key={q} name="q" required defaultValue={q} placeholder="A project, a phrase, a place, something you read…" /></div>
-      <select className="input-field w-auto" aria-label="Search scope" value={area} onChange={event => setParams({ q, ...(event.target.value ? { area: event.target.value } : {}) })}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
       <button className="btn-primary" type="submit">Search</button>
     </form>
     {q && <button className="quiet-button" onClick={() => navigate('/ai-insights?new=1', { state: { draft: `Help me find and make sense of what I remember about ${q}.`, areaId: area || null } })}>Explore “{q}” with LifeLog →</button>}
     {search.isFetching && <p role="status">Searching your memory…</p>}
     {search.isError && <p role="alert">Search couldn’t finish. <button className="underline" onClick={() => search.refetch()}>Try again</button></p>}
-    {search.isSuccess && !search.data.hits.length && <p className="memory-card">No matching memories found. Try a name or phrase from the original, or check a different Life Area.</p>}
+    {search.isSuccess && !search.data.hits.length && <p className="memory-card">No matching memories found. Try a name or phrase from the original.</p>}
     <div className="space-y-4">{search.data?.hits.map(hit => <article className="memory-card" key={`${hit.source_type}:${hit.source_id}`}>
       <p className="eyebrow">{hit.source_type.replaceAll('_', ' ')}{hit.occurred_at ? ` · ${formatDate(hit.occurred_at, 'MMM d, yyyy')}` : ''}</p>
       <h2 className="font-semibold text-lg mt-2">{hit.title || 'Memory'}</h2>

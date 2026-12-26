@@ -517,6 +517,19 @@ export const clientGrantsAPI = {
   },
 };
 
+export const lifemapAPI = {
+  get: async () => (await api.get('/lifemap')).data,
+  decide: async (structureId, decision, value = {}) => (
+    await api.post(`/inference/structures/${structureId}/decision`, { decision, value })
+  ).data,
+};
+
+export const pairingAPI = {
+  create: async (payload) => (await api.post('/pairing/sessions', payload)).data,
+  status: async (id) => (await api.get(`/pairing/sessions/${id}`)).data,
+  approve: async (id, sas) => (await api.post(`/pairing/sessions/${id}/approve`, { sas })).data,
+};
+
 export const userContextAPI = {
   list: async (params = {}) => (await api.get('/assistant/context', { params })).data,
   markdown: async (areaId = null) => (

@@ -181,6 +181,7 @@ loader/     → Extension loading/running
 | `claims.py` | EntityMention, MemoryClaim, ClaimEvidence, FactEvidence, EntityResolutionDecision |
 | `intelligence.py` | DerivationRun, DerivationAttempt, DirtyScope, MemorySummary |
 | `open_loops.py` | OpenLoop (six-kind cross-stream follow-ups; extracted kinds are proposals, dropped rows are tombstones, drafts never sent) |
+| `pairing.py` | PairingSession (single-use QR pairing invitations, hash-only codes) |
 
 DO NOT import from `app.models.data` — that file is deleted.
 
@@ -219,6 +220,7 @@ DO NOT import from `app.models.data` — that file is deleted.
 | `intelligence.py` | Bounded read-only Pydantic AI assistant harness |
 | `tools.py` | Owner/policy-scoped deterministic assistant tools |
 | `open_loops.py` | Deterministic thread-state detectors, extraction-proposal gate, cross-stream closure, surface ladder, brief slice, draft-never-send |
+| `onboarding.py` | Draft life map view (inferred clusters, <=3 proposals, sensitive gate, coverage) + QR pairing lifecycle |
 
 ### Core (app/core/)
 | File | Responsibility |

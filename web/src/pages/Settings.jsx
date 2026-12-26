@@ -313,14 +313,14 @@ const Settings = () => {
                 <select id="deadline-default" className="input-field max-w-2xl mt-2 mb-2" value={reminderDefault.data?.preset || 'standard'}
                   disabled={!reminderDefault.data || saveDefault.isPending} onChange={(event) => saveDefault.mutate(event.target.value)}>
                   <option value="standard">Use normal timing</option>
-                  <option value="instructions">Follow matching instructions in About Me</option>
+                  <option value="instructions">Follow matching instructions you told LifeLog</option>
                   <option value="previous_morning">Day before at 9 AM</option>
                   <option value="previous_evening">Evening before at 7 PM</option>
                   <option value="same_morning">Due day at 9 AM</option>
                 </select>
                 <p className="text-sm text-stone-500">Applies to new deadlines from notes and confirmed photos in the deadline’s time zone. Normal timing keeps automatically tracked notes quiet. Existing reminders keep their settings.</p>
                 {reminderDefault.data?.preset === 'instructions' && <p className="text-sm text-teal-900 mt-3">
-                  In <Link className="underline" to="/about-me">About Me</Link>, add a global instruction like “Whenever I borrow something, remind me the day before.” LifeLog checks new dated obligations in your notes. It can miss a match. Check the reminder on the task.
+                  On <Link className="underline" to="/life-map">your life map</Link>, tell LifeLog directly, like “Whenever I borrow something, remind me the day before.” LifeLog checks new dated obligations in your notes. It can miss a match. Check the reminder on the task.
                 </p>}
                 {(saveDefault.error || reminderDefault.error) && <p role="alert" className="text-sm text-rose-700">Couldn’t sync your reminder setting.</p>}
                 {saveDefault.isSuccess && <p role="status" className="text-sm text-teal-800">Saved for new deadlines.</p>}
@@ -378,7 +378,7 @@ const Settings = () => {
                 <h2 className="text-xl font-semibold text-stone-900">Your Data</h2>
                 <p className="text-sm text-stone-600 mt-1 max-w-2xl">
                   Everything you put into LifeLog belongs strictly to you. Download a complete copy
-                  of your notes, photos, voice recordings, tasks, and About Me anytime—no lock-in, ever.
+                  of your notes, photos, voice recordings, tasks, and life map anytime—no lock-in, ever.
                 </p>
               </div>
               <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-6 space-y-4">
@@ -399,16 +399,16 @@ const Settings = () => {
                     {exporting ? 'Preparing your download…' : 'Download everything (.zip)'}
                   </button>
                   <Link
-                    to="/about-me"
+                    to="/life-map"
                     className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-medium text-stone-700 hover:bg-stone-50"
                   >
-                    Review About Me
+                    Review your life map
                   </Link>
                 </div>
                 <details className="text-xs text-stone-500 pt-1">
                   <summary className="cursor-pointer hover:text-stone-800">What’s inside the archive?</summary>
                   <ul className="list-disc pl-5 mt-2 space-y-1">
-                    <li>Your About Me notes and active commitments in readable Markdown and JSON</li>
+                    <li>Your life-map notes and active commitments in readable Markdown and JSON</li>
                     <li>Every original note, photo, audio recording, and document you saved</li>
                     <li>Your conversation history and Life Areas</li>
                     <li>Verification checksums (passwords and access keys are never exported)</li>

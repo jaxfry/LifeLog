@@ -1,9 +1,9 @@
 import { requestId } from '../utils/requestId';
-import { createElement, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Camera, Download, EyeOff, FileUp, Loader2, Mic, NotebookPen, RefreshCw, Trash2 } from 'lucide-react';
-import { capturesAPI, lifeAreasAPI } from '../services/api';
+import { Camera, Download, EyeOff, FileUp, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { capturesAPI } from '../services/api';
 import PendingFiles from '../components/PendingFiles';
 import CaptureUnderstanding from '../components/CaptureUnderstanding';
 import { formatDate } from '../utils/dateUtils';
@@ -18,14 +18,9 @@ const statusStyle = {
 };
 
 export default function Captures() {
-  const [mode, setMode] = useState('note');
   const [note, setNote] = useState('');
-  const [intent, setIntent] = useState('');
-  const [context, setContext] = useState('');
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(null);
-  const [lifeAreaIds, setLifeAreaIds] = useState([]);
-  const [visibility, setVisibility] = useState('global');
   const [files, setFiles] = useState([]);
   const noteRequest = useRef(null);
   const uploadRequest = useRef(null);
@@ -34,21 +29,19 @@ export default function Captures() {
   const { data: captures = [], isLoading } = useQuery({
     queryKey: ['captures'], queryFn: capturesAPI.list, refetchInterval: 10000,
   });
-  const { data: lifeAreas = [] } = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
-  const privacy = () => ({
-    visibility,
-    allowed_area_ids: visibility === 'selected_areas' ? lifeAreaIds : [],
-  });
+  // No scope/privacy picker at capture time (megaloop K): relevance is
+  // inferred, hiding is a post-hoc action on the capture itself.
+  const privacy = () => ({ visibility: 'global', allowed_area_ids: [] });
   const refresh = () => ['question-links', 'captures', 'threads', 'current-work', 'life-stream', 'inbox', 'capture-understanding']
     .forEach(key => client.invalidateQueries({ queryKey: [key] }));
   const noteMutation = useMutation({
     mutationFn: capturesAPI.createNote,
-    onSuccess: value => { noteRequest.current = null; setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setNote(''); setError(''); refresh(); },
+    onSuccess: value => { noteRequest.current = null; setSaved({ id: value.capture.id, area: null }); setNote(''); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
   const fileMutation = useMutation({
     mutationFn: capturesAPI.createFiles,
-    onSuccess: value => { uploadRequest.current = null; setFiles([]); setContext(''); setSaved({ id: value.capture.id, area: lifeAreaIds[0] || null }); setError(''); refresh(); },
+    onSuccess: value => { uploadRequest.current = null; setFiles([]); setSaved({ id: value.capture.id, area: null }); setError(''); refresh(); },
     onError: (e) => setError(e.response?.data?.detail || e.message),
   });
   const retryMutation = useMutation({ mutationFn: capturesAPI.retry, onSuccess: refresh,
@@ -78,10 +71,9 @@ export default function Captures() {
   const submitNote = (event) => {
     event.preventDefault();
     const options = {
-      text: note, intent: intent || null,
-      context_hints: context ? { context } : {},
+      text: note, intent: null, context_hints: {},
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      life_area_ids: lifeAreaIds,
+      life_area_ids: [],
       privacy: privacy(),
     };
     const fingerprint = JSON.stringify(options);
@@ -89,7 +81,9 @@ export default function Captures() {
     noteMutation.mutate({ ...options, idempotency_key: noteRequest.current.id });
   };
   const upload = () => {
-    const options = { kind: mode, intent, caption: context, lifeAreaIds, privacy: privacy() };
+    const kind = files.every(file => file.type.startsWith('image/')) ? 'photo'
+      : files.every(file => file.type.startsWith('audio/')) ? 'audio' : 'file';
+    const options = { kind, intent: null, caption: note, lifeAreaIds: [], privacy: privacy() };
     const fingerprint = JSON.stringify(options);
     if (uploadRequest.current?.files !== files || uploadRequest.current?.fingerprint !== fingerprint) {
       uploadRequest.current = { files, fingerprint, id: requestId() };
@@ -105,78 +99,37 @@ export default function Captures() {
         <p className="text-gray-600 mt-1">Save it now. LifeLog can organize and understand it afterward.</p>
       </div>
 
-      <fieldset disabled={fileMutation.isPending || noteMutation.isPending} className="card min-w-0 border border-stone-200 shadow-sm">
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-          {[
-            ['note', NotebookPen, 'Write note'], ['photo', Camera, 'Add photos'],
-            ['audio', Mic, 'Add recording'], ['file', FileUp, 'Add files'],
-          ].map(([value, Icon, label]) => (
-            <button key={value} disabled={!!files.length && mode !== value} onClick={() => setMode(value)}
-              className={`p-4 rounded-xl border text-left transition ${mode === value ? 'border-teal-500 bg-teal-50' : 'border-gray-200 hover:border-gray-300'}`}>
-              {createElement(Icon, { size: 22, className: mode === value ? 'text-teal-600' : 'text-gray-500' })}
-              <span className="block font-medium mt-2">{label}</span>
-            </button>
-          ))}
-        </div>
-        <div className="grid md:grid-cols-2 gap-4 mb-4">
-          <input className="input-field" value={intent} onChange={(e) => setIntent(e.target.value)} placeholder="What is this? (optional)" />
-          <input className="input-field" value={context} onChange={(e) => setContext(e.target.value)} aria-label={mode === 'note' ? 'Context' : 'Caption'} placeholder={mode === 'note' ? 'Context (optional)' : 'Add your own words to the files (optional)'} />
-        </div>
-        <div className="grid md:grid-cols-2 gap-4 mb-4">
-          <div>
-            <p className="text-sm font-medium text-stone-700">Life Areas <span className="font-normal text-stone-400">(optional)</span></p>
-            {lifeAreas.length === 0 ? (
-              <p className="text-xs text-stone-500 mt-2">Everything saves to your whole life by default.</p>
-            ) : (
-              <div className="flex flex-wrap gap-2 mt-2">
-                {lifeAreas.map((area) => {
-                  const active = lifeAreaIds.includes(area.id);
-                  return (
-                    <button
-                      key={area.id}
-                      type="button"
-                      onClick={() => setLifeAreaIds((prev) => active ? prev.filter((item) => item !== area.id) : [...prev, area.id])}
-                      className={`rounded-full border px-3 py-1 text-xs transition-colors ${active ? 'border-teal-600 bg-teal-50 text-teal-900 font-medium' : 'border-stone-300 bg-white text-stone-700 hover:border-stone-400'}`}
-                    >
-                      {area.name}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
+      <fieldset disabled={fileMutation.isPending || noteMutation.isPending} className="card min-w-0 border border-stone-200 shadow-sm space-y-4">
+        <p className="text-sm text-stone-600">
+          One save, no decisions first: no mode, area, or privacy picker.
+          LifeLog figures out what it is; you can hide or delete it afterward.
+        </p>
+        <form onSubmit={submitNote} className="space-y-3">
+          <textarea className="input-field min-h-28" value={note} onChange={(e) => setNote(e.target.value)}
+            placeholder="Write anything you want LifeLog to remember — or add words to the files below…" aria-label="Capture note" />
+          <div className="flex flex-wrap gap-3">
+            <button className="btn-primary" disabled={noteMutation.isPending || !note.trim()}>Save note</button>
           </div>
-          <label className="text-sm font-medium text-stone-700">Privacy
-            <select className="input-field mt-1" value={visibility} onChange={(e) => setVisibility(e.target.value)}>
-              <option value="global">Visible across LifeLog</option>
-              <option value="selected_areas">Only in the selected Life Areas</option>
-              <option value="private">Keep completely private (never shared with apps or search)</option>
-            </select>
-          </label>
-        </div>
-        {mode === 'note' ? (
-          <form onSubmit={submitNote}>
-            <textarea className="input-field min-h-36" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Write anything you want LifeLog to remember…" required />
-            <button className="btn-primary mt-4" disabled={noteMutation.isPending}>Save note</button>
-          </form>
-        ) : (
-          <div className="border-2 border-dashed border-gray-300 rounded-xl p-9 text-center">
-            <input ref={inputRef} type="file" multiple className="hidden" accept={mode === 'photo' ? 'image/*' : mode === 'audio' ? 'audio/*,video/*' : undefined} onChange={event => {
-              setFiles([...files, ...event.target.files]);
-              setSaved(null);
-              setError('');
-              event.target.value = '';
-            }} />
-            <FileUp className="mx-auto text-teal-600" />
-            <p className="font-medium mt-3">Choose {mode === 'photo' ? 'photos' : mode === 'audio' ? 'recordings' : 'files'}</p>
-            <p className="text-sm text-gray-500 mt-1">Choose files, review visibility, then save.</p>
-            <PendingFiles files={files} onChange={setFiles} pending={fileMutation.isPending} />
-            <div className="mt-4 flex flex-wrap justify-center gap-3">
-              <button className="btn-secondary" onClick={() => inputRef.current?.click()}>Choose files</button>
-              {!!files.length && <button className="btn-primary" onClick={upload}>{fileMutation.isPending ? 'Saving…' : 'Save files'}</button>}
-            </div>
+        </form>
+        <div className="border-2 border-dashed border-gray-300 rounded-xl p-9 text-center"
+          onDragOver={event => event.preventDefault()}
+          onDrop={event => { event.preventDefault(); setFiles([...files, ...event.dataTransfer.files]); setSaved(null); }}>
+          <input ref={inputRef} type="file" multiple className="hidden" aria-label="Choose photos, recordings or files" onChange={event => {
+            setFiles([...files, ...event.target.files]);
+            setSaved(null);
+            setError('');
+            event.target.value = '';
+          }} />
+          <Camera className="mx-auto text-teal-600" />
+          <p className="font-medium mt-3">Photograph it, or drop files here</p>
+          <p className="text-sm text-gray-500 mt-1">A board, a letter, a roster, a screenshot — then put it away.</p>
+          <PendingFiles files={files} onChange={setFiles} pending={fileMutation.isPending} />
+          <div className="mt-4 flex flex-wrap justify-center gap-3">
+            <button className="btn-secondary inline-flex items-center gap-2" onClick={() => inputRef.current?.click()}><FileUp size={16} /> Choose files</button>
+            {!!files.length && <button className="btn-primary" onClick={upload}>{fileMutation.isPending ? 'Saving…' : 'Save files'}</button>}
           </div>
-        )}
-        {error && <p role="alert" className="mt-4 text-sm text-red-600">{error}</p>}
+        </div>
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
       </fieldset>
 
       {saved && <CaptureUnderstanding id={saved.id} areaId={saved.area} compact />}

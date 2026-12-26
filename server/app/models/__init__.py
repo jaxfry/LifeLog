@@ -43,6 +43,7 @@ from app.models.intelligence import (
 from app.models.kernel import Entity, EntityAlias, EntityMerge, Measurement, Relation
 from app.models.open_loops import OpenLoop
 from app.models.ownership import AgentAuditEvent
+from app.models.pairing import PairingSession
 from app.models.planning import (
     AvailabilityWindow,
     PlannerRun,
@@ -101,6 +102,7 @@ __all__ = [
     "MemorySummary",
     "Notification",
     "OpenLoop",
+    "PairingSession",
     "PlanBlock",
     "PlannerRun",
     "PlanningProfile",

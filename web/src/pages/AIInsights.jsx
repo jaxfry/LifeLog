@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowUp, Check, Loader2, MessageCircle, Plus, X } from 'lucide-react';
-import { aiChatAPI, experienceAPI, inboxAPI, lifeAreasAPI } from '../services/api';
+import { aiChatAPI, experienceAPI, inboxAPI } from '../services/api';
 import MarkdownMessage from '../components/MarkdownMessage';
 import { formatDate } from '../utils/dateUtils';
 
@@ -39,7 +39,7 @@ const ACTION_LABELS = {
   create_commitment: 'New task',
   set_reminder: 'Set reminder',
   reschedule_commitment: 'Reschedule deadline',
-  save_user_context: 'Save to About Me',
+  save_user_context: 'Remember what you told me',
   cancel_commitment: 'Cancel task',
 };
 
@@ -131,13 +131,14 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
     }),
     enabled: !!anchor, staleTime: 0,
   });
-  const [area, setArea] = useState(initialArea);
-  const [mode, setMode] = useState('contribute');
+  // No scope/memory picker before asking (megaloop K): relevance is
+  // inferred; an anchored/scoped deep link still carries its scope.
+  const area = initialArea;
+  const mode = 'contribute';
   const request = useRef(null);
   const bottom = useRef(null);
   const navigate = useNavigate();
   const client = useQueryClient();
-  const areas = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
   const health = useQuery({ queryKey: ['ai-health'], queryFn: aiChatAPI.checkHealth });
   const pendingInbox = useQuery({
     queryKey: ['inbox', 'pending'],
@@ -152,8 +153,6 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
   const messages = history.data ? [...history.data.pages].reverse().flatMap(page => page.turns) : [];
   const scope = conversation?.area_id || (id ? '' : area);
   const memory = conversation?.memory_mode || mode;
-  const memoryChange = useMutation({ mutationFn: value => aiChatAPI.setMemoryMode(id, value),
-    onSuccess: () => { client.invalidateQueries({ queryKey: ['conversation', id] }); client.invalidateQueries({ queryKey: ['conversations'] }); } });
   const send = useMutation({ mutationFn: aiChatAPI.sendMessage,
     onSuccess: async result => {
       setInput('');
@@ -178,11 +177,6 @@ function ChatSession({ id, initialDraft, initialArea, initialAnchor, onBusy }) {
   };
   const unavailable = health.isSuccess && !health.data?.configured;
   return <section className="flex flex-col min-w-0 rounded-2xl border border-stone-200 bg-white overflow-hidden">
-    <div className="flex flex-wrap gap-3 items-center px-5 py-3 border-b border-stone-100 text-xs text-stone-500">
-      <label className="flex gap-2 items-center">Scope <select aria-label="Conversation scope" className="bg-stone-50 rounded-lg p-2 text-stone-700 max-w-48" value={scope} disabled={!!id || !!anchor || send.isPending} onChange={event => setArea(event.target.value)}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-      <label className="flex gap-2 items-center">Memory <select aria-label="Conversation memory" className="bg-stone-50 rounded-lg p-2 text-stone-700" value={memoryChange.isPending ? memoryChange.variables : memory} disabled={send.isPending || memoryChange.isPending || (!!id && !conversation)} onChange={event => id ? memoryChange.mutate(event.target.value) : setMode(event.target.value)}><option value="contribute">Remember this conversation</option><option value="private">Keep it private</option></select></label>
-      {memoryChange.isError && <p className="text-rose-700">Memory setting wasn’t changed. Please try again.</p>}
-    </div>
     {anchor && <div className="flex justify-between items-center gap-2 bg-teal-50 px-5 py-3 text-sm text-teal-900">
       {original ? <span className="font-medium truncate">Using the selected {{ evidence_span: 'file passage', artifact_chunk: 'file passage', event: 'event', capture: 'original', timeline: 'timeline entry' }[anchor.type] || 'record'}</span> :
         <Link className="font-medium truncate hover:underline" to={`/memory/claim:${anchor.id}${scope ? `?area=${scope}` : ''}`}>Using the history of {anchor.title}</Link>}

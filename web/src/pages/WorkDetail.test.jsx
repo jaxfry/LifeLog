@@ -35,7 +35,7 @@ describe('Shared work without School setup', () => {
     personalAPI.workload.mockResolvedValue({ items: [{ id: 'task', reminder_at: '2027-01-01T17:00:00Z', reminder_default: 'instructions' }] });
     personalAPI.setReminder.mockResolvedValue({ cleared: true });
     view();
-    await screen.findByText(/From About Me/);
+    await screen.findByText(/From what you told LifeLog/);
     await user.click(screen.getByRole('button', { name: 'Off' }));
     expect(personalAPI.setReminder).toHaveBeenCalledWith('task', { clear: true, deadline_timezone: 'America/Vancouver' });
     await screen.findByText('Pending reminder cleared.');

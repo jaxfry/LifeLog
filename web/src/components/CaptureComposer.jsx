@@ -2,13 +2,13 @@ import { requestId } from '../utils/requestId';
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { ArrowUp, Mic, Paperclip, Sparkles, Square } from 'lucide-react';
+import { ArrowUp, Camera, Mic, Paperclip, Sparkles, Square } from 'lucide-react';
 import { capturesAPI } from '../services/api';
 import PendingFiles from './PendingFiles';
 import QuestionLinks from './QuestionLinks';
 import CaptureUnderstanding from './CaptureUnderstanding';
 
-export default function CaptureComposer({ subject = null, areaId = null, today = false }) {
+export default function CaptureComposer({ subject = null, areaId = null, today = false, hero = false }) {
   const [text, setText] = useState('');
   const [savedId, setSavedId] = useState(null);
   const [process, setProcess] = useState(true);
@@ -63,6 +63,23 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
     setFiles(current => [...current, ...additions]);
     save.reset();
     setSavedId(null);
+  };
+  // Hero capture: photograph it, put the phone away. Zero fields, the
+  // photo saves immediately and the receipt is the ratification card.
+  const heroPhoto = useRef(null);
+  const saveHeroFiles = fileList => {
+    const additions = Array.from(fileList || []);
+    if (!additions.length || pending) return;
+    const id = requestId();
+    request.current = { fingerprint: 'hero', files: additions, id };
+    save.mutate({
+      files: additions,
+      kind: additions.every(file => file.type.startsWith('image/')) ? 'photo'
+        : additions.every(file => file.type.startsWith('audio/')) ? 'audio' : 'file',
+      intent: null, caption: '', contextHints: {},
+      lifeAreaIds: [], privacy: { process: true, visibility: 'global', allowed_area_ids: [] },
+      idempotencyKey: id,
+    });
   };
   const submit = event => {
     event.preventDefault();
@@ -133,7 +150,8 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
         const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
         const blob = new Blob(chunks, { type });
         if (blob.size > 0) {
-          stageFiles([new File([blob], `voice-note-${stamp}.${ext}`, { type })]);
+          const voiceFile = new File([blob], `voice-note-${stamp}.${ext}`, { type });
+          if (hero) saveHeroFiles([voiceFile]); else stageFiles([voiceFile]);
         }
         setRecordSeconds(0);
       };
@@ -152,6 +170,26 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
   };
   const formattedTimer = `${Math.floor(recordSeconds / 60)}:${String(recordSeconds % 60).padStart(2, '0')}`;
   return <section className="space-y-4">
+    {hero && !subject && <div>
+      <input type="file" ref={heroPhoto} className="hidden" accept="image/*" capture="environment"
+        aria-label="Photograph something to remember"
+        onChange={event => { saveHeroFiles(event.target.files); event.target.value = ''; }} />
+      <div className="grid grid-cols-2 gap-3">
+        <button type="button" disabled={pending} onClick={() => heroPhoto.current?.click()}
+          className="rounded-2xl bg-teal-800 text-white px-5 py-6 text-left hover:bg-teal-900 disabled:opacity-60">
+          <Camera size={28} />
+          <span className="block text-xl font-semibold mt-2">Photograph it</span>
+          <span className="block text-sm text-teal-100 mt-1">A board, a letter, a roster, a fridge door — anything you'd otherwise have to remember.</span>
+        </button>
+        <button type="button" disabled={pending || !canRecord} onClick={toggleVoiceRecording}
+          className={`rounded-2xl border px-5 py-6 text-left disabled:opacity-60 ${recording ? 'border-rose-300 bg-rose-50 text-rose-900' : 'border-stone-200 bg-white text-stone-900 hover:border-teal-500'}`}>
+          {recording ? <Square size={28} className="fill-current" /> : <Mic size={28} className="text-teal-700" />}
+          <span className="block text-xl font-semibold mt-2">{recording ? `Stop · ${formattedTimer}` : 'Say it'}</span>
+          <span className="block text-sm text-stone-500 mt-1">{canRecord ? 'Ramble for a minute. I will sort out what to hold.' : 'Voice needs microphone access in this browser.'}</span>
+        </button>
+      </div>
+      {pending && <p role="status" className="text-sm text-teal-800 mt-3">Saved. Reading it…</p>}
+    </div>}
     <form
       onSubmit={submit}
       onDragOver={event => { event.preventDefault(); if (!dragging) setDragging(true); }}
@@ -202,9 +240,9 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
       </div>
       {recordError && <p role="alert" className="px-5 pb-3 text-xs text-rose-700">{recordError}</p>}
       <details className="border-t border-stone-100 px-5 py-3 text-xs text-stone-600">
-        <summary className="cursor-pointer">{areaId ? 'Only in this Life Area' : 'Whole-life memory'} · {process ? 'Smart organization on' : 'Save original only'}</summary>
+        <summary className="cursor-pointer">Options</summary>
         <label className="flex items-center gap-2 mt-3"><input type="checkbox" checked={process} disabled={pending} onChange={event => setProcess(event.target.checked)} /> Automatically find dates, tasks, and connections in this capture.</label>
-        <a href="/captures" target="_blank" rel="noopener noreferrer" className="inline-block mt-2 underline">More capture and privacy options (new tab)</a>
+        <p className="mt-2">No area or privacy choice needed here — relevance is inferred, and you can hide anything afterward from the capture itself.</p>
       </details>
     </form>
     {error && <p role="alert" className="text-sm text-rose-700">{error.response?.data?.detail || 'Could not save. Your draft is still here. Please try again.'}</p>}
