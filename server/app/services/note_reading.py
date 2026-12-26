@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
@@ -101,6 +101,14 @@ class ReadingAction(BaseModel):
     # evidence: the verbatim due_expression/deadline_quote stay authoritative
     # and the server rejects a normalization that adds information.
     due_expression_normalized: str | None = Field(default=None, max_length=200)
+    # BN reader schema (BH): status/uncertainty are the reader's to state,
+    # never regex-re-derived downstream. Uncertain => ratification card,
+    # never a committed date; cancelled => never tracked as active.
+    status: Literal["active", "cancelled", "uncertain"] = "active"
+    date_candidates: list[str] = Field(default_factory=list, max_length=8)
+    uncertain: bool = False
+    flag_reason: str | None = Field(default=None, max_length=500)
+    responsible_party: Literal["self", "other", "unknown"] = "unknown"
     reminder_quote: str | None = Field(default=None, max_length=4000)
     reminder_instruction_id: str | None = Field(default=None, max_length=36)
     reminder_lead_days: int | None = Field(default=None, ge=0, le=60)
@@ -109,6 +117,14 @@ class ReadingAction(BaseModel):
     fulfillment_action: Literal["submit", "send", "deliver", "pay"] | None = None
     fulfillment_quote: str | None = Field(default=None, max_length=4000)
     steps: list[ReadingActionStep] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def _sync_uncertainty(self) -> "ReadingAction":
+        if self.uncertain and self.status == "active":
+            self.status = "uncertain"
+        if self.status == "uncertain":
+            self.uncertain = True
+        return self
 
 
 class ReadingObservation(BaseModel):
@@ -306,6 +322,10 @@ def _system_prompt() -> str:
         "from the chunk even if they precede the obligation. Never infer a missing clock time. "
         "Copy due_expression verbatim (abbreviations like 'Fri Jan 8' are fine); you may also "
         "set due_expression_normalized expanding abbreviations only, adding no new information. "
+        "Set action.status: cancelled for cancelled work, uncertain (with uncertain=true, "
+        "date_candidates, and flag_reason) when the date is ambiguous/conflicting/past or "
+        "sources disagree — never silently pick a reading; active otherwise. Set "
+        "responsible_party self/other/unknown for whose obligation it is. "
         "You may give an action a short context label (for example school or work) only when evident "
         "from the whole note. Do not invent courses or external identifiers. "
         "For an explicit user report of finishing or submitting already tracked work, use "

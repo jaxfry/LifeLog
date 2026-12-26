@@ -444,6 +444,8 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         "escalation": None, "days_until_due": None,
         "source_available": False, "confident": False, "blockers": ["source_unavailable"],
         "attribution": None, "modality": None, "polarity": None,
+        "reader_status": None, "uncertain": False,
+        "flag_reason": None, "responsible_party": None,
     }
     if capture is not None:
         preview["capture_kind"] = capture.kind
@@ -504,6 +506,11 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     blockers: list[str] = []
     phrase = preview["due_phrase"]
     preview["normalized_due_phrase"] = proposal.get("due_expression_normalized")
+    preview["reader_status"] = proposal.get("status") or "active"
+    preview["uncertain"] = bool(proposal.get("uncertain")) or \
+        preview["reader_status"] == "uncertain"
+    preview["flag_reason"] = proposal.get("flag_reason")
+    preview["responsible_party"] = proposal.get("responsible_party")
     if not phrase:
         preview["date_status"] = "none"
         blockers.append("no_due_date")
@@ -553,6 +560,20 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         if is_past and resolution.status != "unknown":
             flags.append("past")
             blockers.append("past_date")
+    if preview["uncertain"] or preview["reader_status"] == "cancelled":
+        # BN: uncertain => card with candidates, never a committed date;
+        # cancelled => never previewed as trackable work.
+        flags.append("uncertain_extraction" if preview["uncertain"]
+                     else "cancelled_extraction")
+        blockers.append("uncertain_extraction" if preview["uncertain"]
+                        else "cancelled_extraction")
+        if proposal.get("date_candidates"):
+            preview["date_candidates"] = list(dict.fromkeys(
+                [*preview["date_candidates"],
+                 *proposal["date_candidates"]]))
+        preview["due_date"] = None
+        preview["due_local_date"] = None
+        preview["due_at"] = None
     if preview["due_date"]:
         try:
             zone = ZoneInfo(timezone_name)
@@ -572,10 +593,14 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     if _other_person_obligation(
             preview["title"] or "", preview["quote"] or "",
             preview["attribution"]):
-        # Someone else's work ("Maya's history essay") is not the owner's
-        # obligation until a human says it is.
+        # BN demotion: possessive regex is a hint. It blocks bulk only
+        # when the reader did not affirmatively say responsible_party
+        # is the owner; reader-owned work is not vetoed by a possessive.
         flags.append("other_person")
-        blockers.append("other_person_obligation")
+        if preview["responsible_party"] == "self":
+            flags.append("other_person_regex_hint")
+        else:
+            blockers.append("other_person_obligation")
     # Semantic regexes are recall hints for the one human review moment
     # (audit A3): they can keep a card out of bulk-accept, never delete
     # or reclassify it, and single accept stays open. The flag records
@@ -586,22 +611,25 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         _NEGATED_OBLIGATION.search(preview["title"] or "")
         or _NEGATED_OBLIGATION.search(preview["quote"] or ""))
     if claim.polarity == "negative" or negated_regex:
-        # "No homework / quiz cancelled" extracted as a task would buzz
-        # the owner for work that explicitly does not exist.
+        # BN demotion (LLM-AUDIT row 4): regex re-deriving polarity the
+        # reader already emitted is a second model. Reader-concurred
+        # negation blocks bulk; regex-only is a visible hint.
         flags.append("negated")
         if negated_regex and claim.polarity != "negative":
-            flags.append("negated_regex_only")
-        blockers.append("negated_obligation")
+            flags.append("negated_regex_hint")
+        else:
+            blockers.append("negated_obligation")
     conditional_regex = bool(
         _CONDITIONAL_OBLIGATION.search(preview["title"] or "")
         or _CONDITIONAL_OBLIGATION.search(preview["quote"] or ""))
     if claim.modality in {"possible", "uncertain"} or conditional_regex:
-        # Conditional work ("if the teacher confirms...") needs the
-        # condition resolved by a human before it becomes a reminder.
+        # BN demotion: same rule as negation — reader modality blocks,
+        # conditional regex alone only hints.
         flags.append("conditional")
         if conditional_regex and claim.modality not in {"possible", "uncertain"}:
-            flags.append("conditional_regex_only")
-        blockers.append("conditional_obligation")
+            flags.append("conditional_regex_hint")
+        else:
+            blockers.append("conditional_obligation")
     if claim.reconciliation_status == "conflicting":
         flags.append("conflict")
         blockers.append("conflict")
@@ -626,9 +654,9 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         r"|\bcancell?ed\b|\bdo not (?:hand|turn) in\b",
         preview["quote"] or "", re.I,
     ):
-        # Announcement/completed work promoted to an open obligation.
-        flags.append("completed_or_announcement")
-        blockers.append("completed_or_announcement")
+        # BN demotion: announcement regex hints; reader intent
+        # (intent_misclassified above) is what blocks.
+        flags.append("completed_or_announcement_hint")
     if (item.payload or {}).get("cancellation"):
         # Cancelling tracked work is a deliberate single decision, never
         # a bulk one.

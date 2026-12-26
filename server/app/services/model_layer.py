@@ -256,7 +256,8 @@ class ModelClient(Protocol):
     model: str
     remote: bool
 
-    async def complete(self, packet: EvidencePacket) -> ModelResponse: ...
+    async def complete(self, packet: EvidencePacket,
+                       prompt: str | None = None) -> ModelResponse: ...
 
 
 def build_prompt(packet: EvidencePacket) -> str:
@@ -291,9 +292,12 @@ class FakeModelClient:
     def __init__(self, responses: list[str] | str | Exception):
         self._responses = responses
         self.calls: list[EvidencePacket] = []
+        self.prompts: list[str | None] = []
 
-    async def complete(self, packet: EvidencePacket) -> ModelResponse:
+    async def complete(self, packet: EvidencePacket,
+                       prompt: str | None = None) -> ModelResponse:
         self.calls.append(packet)
+        self.prompts.append(prompt)
         if isinstance(self._responses, Exception):
             raise self._responses
         raw = (self._responses.pop(0) if isinstance(self._responses, list)
@@ -310,7 +314,8 @@ class StubModelClient:
     model = "stub-abstain"
     remote = False
 
-    async def complete(self, packet: EvidencePacket) -> ModelResponse:
+    async def complete(self, packet: EvidencePacket,
+                       prompt: str | None = None) -> ModelResponse:
         raw = json.dumps({"structures": [], "abstentions": [
             {"topic": "all", "why": "no model configured"}]})
         return ModelResponse(raw, self.provider, self.model)
@@ -343,7 +348,8 @@ class DeepSeekModelClient:
         self.config = config or DeepSeekConfig.from_settings()
         self.model = self.config.model
 
-    async def complete(self, packet: EvidencePacket) -> ModelResponse:
+    async def complete(self, packet: EvidencePacket,
+                       prompt: str | None = None) -> ModelResponse:
         if not self.config.api_key:
             raise ModelUnavailable("deepseek api key not configured")
         import httpx  # local: tests never import the network path
@@ -357,7 +363,7 @@ class DeepSeekModelClient:
                     json={"model": self.model, "temperature": 0,
                           "response_format": {"type": "json_object"},
                           "messages": [{"role": "user",
-                                        "content": build_prompt(packet)}]})
+                                        "content": prompt or build_prompt(packet)}]})
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:  # provider down -> queue upstream

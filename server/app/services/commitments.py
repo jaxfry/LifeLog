@@ -1183,6 +1183,8 @@ async def confirm_source_obligation(
     proposal = ReadingAction.model_validate(claim.data.get("proposed_action") or {})
     if proposal.intent != "obligation" or proposal.operation != "track":
         raise ValueError("This proposal cannot authorize a state change")
+    if proposal.status == "cancelled":
+        raise ValueError("Cancelled work cannot be tracked as active")
     observed_at = datetime.fromisoformat(claim.data["observed_at"])
     timezone_name = claim.data.get("timezone") or "UTC"
     resolution = resolve_obligation_deadline_detailed(
@@ -1191,6 +1193,12 @@ async def confirm_source_obligation(
         normalized_phrase=proposal.due_expression_normalized,
     )
     due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
+    if proposal.uncertain and not (correction or {}).get("due_date") \
+            and not (correction or {}).get("due_at"):
+        # BN: uncertain => card, never a committed date. The owner may
+        # track it undated or pick a candidate via correction; the
+        # reader's/resolver's guess never lands as the date.
+        due_at, due_date, precision = None, None, "unknown"
 
     async def correct_existing(record: Commitment) -> Commitment:
         """An explicit user correction wins over extraction, even on linked work."""
@@ -1466,6 +1474,12 @@ async def reconcile_reading_commitment(
         normalized_phrase=proposal.get("due_expression_normalized"),
     )
     due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
+    reader_uncertain = bool(proposal.get("uncertain")) or \
+        proposal.get("status") == "uncertain"
+    if proposal.get("status") == "cancelled":
+        return None  # BN: cancelled is a disposition, never active work
+    if reader_uncertain:
+        due_at, due_date, precision = None, None, "unknown"
     # Late imports preserve history; they cannot assert that old work is still open.
     now = _utcnow()
     if (capture.captured_at < now - timedelta(days=90)
@@ -1504,7 +1518,9 @@ async def reconcile_reading_commitment(
     if older and changed_deadline:
         return record
     requires_review = (
-        force_review or outcome_requested or resolved_again or policy == "review" or len(matches) > 1
+        reader_uncertain
+        or "recently_past_year_roll" in resolution.flags
+        or force_review or outcome_requested or resolved_again or policy == "review" or len(matches) > 1
         or (bool(proposal.get("due_expression")) and resolution.status in {"conflict", "unknown"})
         or (changed_deadline and not older)
     )
@@ -1617,7 +1633,12 @@ async def reconcile_reading_commitment(
             # existing work keeps its current date and only adds the flag.
             record.due_at = due_at
             data.update(due_date=due_date, date_precision=precision,
-                        due_local_date=local_due_date(resolution))
+                        due_local_date=None if reader_uncertain
+                        else local_due_date(resolution),
+                        extraction_uncertain=reader_uncertain,
+                        date_candidates=proposal.get("date_candidates") or
+                        list(resolution.candidates),
+                        flag_reason=proposal.get("flag_reason"))
         data.update(**resolution.as_data(),
                     date_needs_review=resolution.needs_review,
                     deadline_timezone=capture.timezone or "UTC",

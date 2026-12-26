@@ -67,7 +67,8 @@ _DATEISH = re.compile(
 _DUE_PHRASE = re.compile(
     r"\b(?:due|deadline|submit(?:ted)? by|hand in by|turn in by|expires?|"
     r"must be (?:in|done|submitted)|no later than"
-    r"|à remettre|remettre avant|échéance|date limite)\b",
+    r"|à remettre|remettre avant|remis le|à rendre|rendre avant|"
+    r"échéance|date limite)\b",
     re.IGNORECASE,
 )
 _TASK_NOUN = re.compile(
@@ -143,12 +144,18 @@ def obligation_like(text: str | None) -> bool:
 # dismiss is respected). Weekday-only or undated lines keep the generic
 # hint; cancellation/completion language never rescues.
 
+_RESCUE_MONTH = (
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    r"|janvier|janv\.?|février|fevrier|févr\.?|fevr\.?|mars|avril|avr\.?|mai"
+    r"|juin|juillet|juil\.?|août|aout|septembre|octobre|novembre"
+    r"|décembre|decembre|déc\.?"
+)
 _RESCUE_DATE = (
     r"(?:\d{4}-\d{2}-\d{2}"
-    r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+"
-    r"\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?"
-    r"|\d{1,2}(?:st|nd|rd|th)?\s+"
-    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    r"|(?:" + _RESCUE_MONTH + r")\s+"
+    r"\d{1,2}(?:st|nd|rd|th|er|re)?(?:,?\s+\d{4})?"
+    r"|\d{1,2}(?:st|nd|rd|th|er|re)?\s+"
+    r"(?:" + _RESCUE_MONTH + r")"
     r"(?:,?\s+\d{4})?)"
 )
 _RESCUE_PATTERNS = (
@@ -160,10 +167,39 @@ _RESCUE_PATTERNS = (
         re.IGNORECASE),
     re.compile(
         rf"^(.{{3,120}}?)\s+due\s+({_RESCUE_DATE})\b", re.IGNORECASE),
+    # French immersion boards (BH: rescue was English-due-only, 0 French
+    # rescues): "Devoir de maths à remettre le 12 janvier",
+    # "Exposé remis le 20 janvier 2027", "Rapport — échéance le 3 mars".
+    re.compile(
+        rf"^(.{{3,120}}?)\s+(?:à remettre|a remettre|remettre avant|"
+        rf"échéance|echeance|date limite|pour)\s+(?:le\s+)?({_RESCUE_DATE})\b",
+        re.IGNORECASE),
+    re.compile(
+        rf"^(.{{3,120}}?)\s+remis\s+(?:le\s+)?({_RESCUE_DATE})\b",
+        re.IGNORECASE),
 )
 _RESCUE_CLOSED = re.compile(
-    r"\b(?:cancelled|canceled|completed|done|finished|no longer)\b",
+    r"\b(?:cancelled|canceled|completed|done|finished|no longer|annulé|annule)\b",
     re.IGNORECASE)
+# BN guards (BH rescue FP shapes): line-level regex has no crossed-out,
+# superseded, or addressee semantics, so those lines never rescue; the
+# reader (or generic hint) owns them. Rescue is a guarded floor.
+_RESCUE_GUARD = re.compile(
+    r"\[crossed out|\bcrossed out\b|\bstruck through\b|~~|"
+    r"\b(?:moved|rescheduled|postponed|renewed|extended|superseded|"
+    r"replaced by|changed to|now due|instead|reporté|reporte|déplacé|deplace)\b|"
+    r"\bcc(?:'d|ed)?\b|\bfor your information\b|^\s*fyi\b|"
+    r"^\s*(?:his|her|their)\s+\w+",
+    re.IGNORECASE)
+# Combining long stroke overlay (OCR strikethrough) anywhere in line.
+_RESCUE_STROKE = "̶"
+_FR_MONTHS = {
+    "janvier": 1, "janv": 1, "février": 2, "fevrier": 2, "févr": 2,
+    "fevr": 2, "mars": 3, "avril": 4, "avr": 4, "mai": 5, "juin": 6,
+    "juillet": 7, "juil": 7, "août": 8, "aout": 8, "septembre": 9,
+    "octobre": 10, "novembre": 11, "décembre": 12, "decembre": 12,
+    "déc": 12,
+}
 
 
 def _rescue_due(raw: str, anchor: date) -> date | None:
@@ -172,8 +208,23 @@ def _rescue_due(raw: str, anchor: date) -> date | None:
         return date.fromisoformat(raw)
     except ValueError:
         pass
-    cleaned = re.sub(r"(\d)(?:st|nd|rd|th)\b", r"\1", raw, flags=re.I)
+    cleaned = re.sub(r"(\d)(?:st|nd|rd|th|er|re)\b", r"\1", raw, flags=re.I)
     cleaned = cleaned.replace(".", "").replace(",", "")
+    # French month names: map to a number, then plain arithmetic.
+    fr = re.search(
+        r"(?:(\d{1,2})\s+)?([a-zàâéèêîôûç]+)(?:\s+(\d{1,2}))?(?:\s+(\d{4}))?$",
+        cleaned.casefold())
+    if fr and fr.group(2) in _FR_MONTHS:
+        day_number = int(fr.group(1) or fr.group(3) or 0)
+        year = int(fr.group(4)) if fr.group(4) else None
+        try:
+            parsed = date(year or anchor.year, _FR_MONTHS[fr.group(2)],
+                          day_number)
+        except ValueError:
+            return None
+        if year is None and (anchor - parsed).days > 30:
+            parsed = parsed.replace(year=anchor.year + 1)
+        return parsed
     for fmt in ("%b %d %Y", "%B %d %Y", "%d %b %Y", "%d %B %Y",
                 "%b %d", "%B %d", "%d %b", "%d %B"):
         try:
@@ -188,16 +239,36 @@ def _rescue_due(raw: str, anchor: date) -> date | None:
     return None
 
 
+def _cc_only_context(context: str | None) -> bool:
+    """Owner merely cc'd: a Cc header with a To addressed elsewhere."""
+    if not context:
+        return False
+    return bool(
+        re.search(r"^\s*cc\s*:", context, re.IGNORECASE | re.MULTILINE)
+        and re.search(r"^\s*to\s*:", context, re.IGNORECASE | re.MULTILINE))
+
+
 def rescue_obligations(
     lines: list[str], *, anchor: date | None = None,
+    context: str | None = None,
 ) -> list[dict]:
-    """Verbatim title+explicit-date obligations from uncovered lines."""
+    """Verbatim title+explicit-date obligations from uncovered lines.
+
+    Guarded floor (BN/BH): crossed-out, superseded/moved, cc-only,
+    other-person, and recently-past no-year (Dec-18 roll) lines never
+    rescue — they keep the generic hint for the reader/human. The same
+    title rescued at two different dates is a move the regex cannot
+    adjudicate, so neither reading rescues.
+    """
+    if _cc_only_context(context):
+        return []
     anchor = anchor or _now().date()
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for line in lines:
         text = line.strip(" \t\u2022*-\u2013\u2014")
-        if not text or text.endswith("?") or _RESCUE_CLOSED.search(text):
+        if (not text or text.endswith("?") or _RESCUE_CLOSED.search(text)
+                or _RESCUE_GUARD.search(text) or _RESCUE_STROKE in text):
             continue
         for pattern in _RESCUE_PATTERNS:
             match = pattern.match(text)
@@ -207,9 +278,25 @@ def rescue_obligations(
             # Strip a leading subject/from header remnant, never invent.
             title = re.sub(r"^(?:subject|re|fwd?)\s*:\s*", "", title,
                            flags=re.I).strip()
+            # Other person's work: possessive title ("Maya's portfolio",
+            # "Dr Patel's schedule") is not the owner's to rescue.
+            if re.match(r"(?:[^\W\d_][^\W\d_'\u2019-]*\s+)?"
+                        r"[^\W\d_][^\W\d_'\u2019-]*['\u2019]s\s+\w", title):
+                break
             due = _rescue_due(match.group(2), anchor)
             if due is None or len(title) < 3 or len(title.split()) > 14:
                 continue
+            # Dec-18 roll: no explicit year, most recent occurrence
+            # recently past, committed reading far out => stale-or-next
+            # is the reader's call, never a silent rescue.
+            if not re.search(r"\d{4}", match.group(2)) \
+                    and (due - anchor).days > 300:
+                try:
+                    recent = due.replace(year=due.year - 1)
+                except ValueError:
+                    recent = None
+                if recent is not None and 1 <= (anchor - recent).days <= 60:
+                    break
             if not obligation_like(text):
                 continue
             key = (canonical_key(title), due.isoformat())
@@ -219,7 +306,14 @@ def rescue_obligations(
             out.append({"title": title, "due_date": due.isoformat(),
                         "line": text[:400]})
             break
-    return out
+    # Same title, two dates = superseded/moved pair (library Jan 9 -> 23):
+    # regex cannot know which is final, so rescue neither.
+    by_title: dict[str, set[str]] = {}
+    for item in out:
+        by_title.setdefault(canonical_key(item["title"]), set()).add(
+            item["due_date"])
+    return [item for item in out
+            if len(by_title[canonical_key(item["title"])]) == 1]
 
 
 def _apply_rescue(item: ReviewItem, rescues: list[dict]) -> None:
@@ -492,7 +586,7 @@ async def maybe_surface_abstention(
         [line for line in (body or "").splitlines()
          if len(line.strip()) >= 8 and obligation_like(line.strip())],
         anchor=(capture.captured_at.date() if capture.captured_at
-                else _now().date()))
+                else _now().date()), context=body)
     _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),
@@ -852,7 +946,7 @@ async def surface_coverage_hint(
     rescues = rescue_obligations(
         uncovered,
         anchor=(capture.captured_at.date() if capture.captured_at
-                else _now().date()))
+                else _now().date()), context=text)
     _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),
