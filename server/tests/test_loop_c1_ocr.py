@@ -265,6 +265,7 @@ def test_dated_lines_shorthand_at_time_and_quiz_on() -> None:
     assert "Essay draft" in titles
     assert "Lab report" in titles
     assert "Movie night" not in titles
+    assert ("Essay draft due Jan l5", "Essay draft", "due Jan 15") in items
 
 
 @pytest.mark.unit

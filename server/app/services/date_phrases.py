@@ -766,7 +766,8 @@ _NEGATORS = re.compile(
     re.IGNORECASE,
 )
 _MONTH_ATOM = (
-    r"(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*\d{1,2}" + _ORDINAL
+    # Day may carry a char-class OCR misread ("Jan l5", "Jan 1S").
+    r"(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*(?:\d[0-9lIOS]?|[lIOS]\d)" + _ORDINAL
     + r"(?:\s*[-\u2013\u2014]\s*(?:(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*)?\d{1,2}"
     + _ORDINAL + r")?"
     + r"(?:\s*,?\s*(?:\d{4}|'\d{2}))?"
