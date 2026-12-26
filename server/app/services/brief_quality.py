@@ -382,6 +382,8 @@ def render_compact(
     truncated: bool = False,
     shape_switched: bool = False,
     reminder_sync: dict[str, Any] | None = None,
+    scope: str | None = None,
+    scope_coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -448,6 +450,8 @@ def render_compact(
                             "missed_count")
             },
         } if shape_switched else {}),
+        **({"scope": scope} if scope else {}),
+        **({"scope_coverage": scope_coverage} if scope_coverage else {}),
         "open_commitments": [
             {
                 "title": entry["title"],
@@ -616,6 +620,14 @@ def render_compact(
     if _trim_size() > limit:
         # So does the truncated flag: overflow counts carry the signal.
         brief.pop("truncated", None)
+    if _trim_size() > limit:
+        # Scope label yields first among the metadata: at tiny budgets a
+        # due-today name outranks restating the grant's scope (full
+        # brief/search/commitments and server instructions carry the
+        # explicit coverage signal), and it outranks neither the
+        # shape-switch flag nor the sync state that switch must preserve.
+        brief.pop("scope", None)
+        brief.pop("scope_coverage", None)
     if _trim_size() > limit:
         # Shape-switch metadata yields before protected due titles do:
         # reason first, then reminder_sync shrinks to the one field the

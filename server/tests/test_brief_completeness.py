@@ -170,14 +170,13 @@ async def test_pending_count_scoped_by_capture_anchor_without_leak(
     assert personal_brief["pending_inbox_count"] == 1
     assert personal_brief["unreadable_captures"] == 0
 
-    # Whole-life: selected-areas and private anchors stay out (same rule as
-    # commitments), and the area-tagged item is scoped to School — whole-life
-    # counts untagged items only, matching current_workload pending_decisions
-    # (merge c55602e semantics; brief and Today must never disagree).
+    # Whole-life (c2 semantics): all areas — selected-areas anchors and
+    # area-tagged items count, private anchors stay out, matching
+    # current_workload pending_decisions (brief and Today must agree).
     whole = await compile_context_brief(
         session, await _grant(session, mock_user), max_chars=6000, now=NOW,
     )
-    assert whole["pending_inbox_count"] == 2
+    assert whole["pending_inbox_count"] == 4
     assert whole["unreadable_captures"] == 1
 
 

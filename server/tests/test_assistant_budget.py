@@ -25,6 +25,8 @@ async def _run(
     monkeypatch.setattr("app.core.lifecycle_lock.lock_memory", AsyncMock())
     session = MagicMock()
     session.flush = AsyncMock()
+    # Chat checks suppressed topics before the model (c2); no suppressions.
+    session.execute = AsyncMock(return_value=MagicMock(scalars=lambda: []))
     result = await intelligence.run_interactive_assistant(
         session=session,
         user_id=mock_user.id,

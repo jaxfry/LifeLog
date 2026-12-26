@@ -17,6 +17,7 @@ from app.services.commitments import can_keep_as_memory, earliest_commitments
 from app.services.context import (
     disclosure_clause,
     get_owned_area,
+    scope_coverage,
     scoped_target_ids,
     scoped_targets_query,
     target_visible,
@@ -71,6 +72,7 @@ async def calendar_events_for_day(
     area_id: uuid.UUID | None,
     current: datetime,
     zone: ZoneInfo,
+    include_selected_areas: bool = False,
 ) -> list[dict]:
     """Query non-cancelled scheduled calendar events overlapping the local calendar day."""
     local_today = current.replace(tzinfo=UTC).astimezone(zone).date()
@@ -92,7 +94,8 @@ async def calendar_events_for_day(
             and_(Event.end_time.is_not(None), Event.end_time > query_start),
             Event.start_time >= query_start,
         ),
-        disclosure_clause(owner_user_id, "event", Event.id, area_id),
+        disclosure_clause(owner_user_id, "event", Event.id, area_id,
+                          include_selected_areas=include_selected_areas and area_id is None),
     )
     if area_id is not None:
         statement = statement.where(
@@ -130,6 +133,7 @@ async def calendar_events_for_day(
             target_type="event",
             target_id=ev.id,
             area_id=area_id,
+            include_selected_areas=include_selected_areas and area_id is None,
         ):
             continue
         title = str(data.get("title") or data.get("summary") or "Calendar event").strip() or "Calendar event"
@@ -152,14 +156,23 @@ async def current_workload(
     session: AsyncSession, *, owner_user_id: uuid.UUID, area_id: uuid.UUID | None = None,
     now: datetime | None = None, available_minutes: int = 15,
 ) -> dict:
-    """Recommend a bounded start from accepted work, never infer that an empty list is complete."""
+    """Recommend a bounded start from accepted work, never infer that an empty list is complete.
+
+    ``area_id=None`` is the owner's whole life: global plus selected-area
+    obligations (private/excluded hidden), matching whole-life brief and
+    MCP commitments. Suppressed topics are hidden here too, so owner
+    workload and agent what's-due agree under suppression; explicit
+    owner search/export still retain suppressed records.
+    """
     current = naive_utc(now) if now else datetime.now(UTC).replace(tzinfo=None)
     if not 1 <= available_minutes <= 240:
         raise ValueError("available_minutes must be between 1 and 240")
+    whole_life = area_id is None
     statement = select(Commitment).where(
         Commitment.owner_user_id == owner_user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
-        disclosure_clause(owner_user_id, "commitment", Commitment.id, area_id),
+        disclosure_clause(owner_user_id, "commitment", Commitment.id, area_id,
+                          include_selected_areas=whole_life),
     )
     if area_id is not None:
         if await get_owned_area(session, area_id, owner_user_id) is None:
@@ -170,7 +183,22 @@ async def current_workload(
     truncated = count > len(rows)
     rows = [record for record in rows if await target_visible(
         session, user_id=owner_user_id, target_type="commitment", target_id=record.id, area_id=area_id,
+        include_selected_areas=whole_life,
     )]
+    from app.services.brief_quality import load_suppression_patterns, matches_suppression
+
+    patterns = await load_suppression_patterns(session, owner_user_id)
+    suppressed_hidden = 0
+    visible_rows = []
+    for record in rows:
+        if (matches_suppression(record.title, patterns)
+                or matches_suppression(record.description, patterns)
+                or matches_suppression(
+                    str((record.data or {}).get("original_due_phrase") or ""), patterns)):
+            suppressed_hidden += 1
+            continue
+        visible_rows.append(record)
+    rows = visible_rows
     profile = (await session.execute(select(PlanningProfile).where(
         PlanningProfile.owner_user_id == owner_user_id,
     ))).scalars().first()
@@ -383,9 +411,18 @@ async def current_workload(
     ).order_by(ReviewItem.consequential.desc(), ReviewItem.created_at, ReviewItem.id))).scalars())
     pending = [item for item in pending if item.capture_id is None or await target_visible(
         session, user_id=owner_user_id, target_type="capture", target_id=item.capture_id, area_id=area_id,
+        include_selected_areas=whole_life,
     )]
-    if area_id is None:
-        pending = [item for item in pending if item.life_area_id is None]
+    # Whole-life pending decisions include area-tagged items (the tag
+    # names an area whole life already covers), matching the brief.
+    kept_pending = []
+    for item in pending:
+        if (matches_suppression(item.title, patterns)
+                or matches_suppression(item.summary, patterns)):
+            suppressed_hidden += 1
+            continue
+        kept_pending.append(item)
+    pending = kept_pending
     if area_id is not None:
         # Scope decisions before reporting their count, including capture-derived intake.
         capture_ids = await scoped_target_ids(session, area_id=area_id, user_id=owner_user_id, target_type="capture")
@@ -405,10 +442,20 @@ async def current_workload(
         pending = visible_decisions
     calendar_today = await calendar_events_for_day(
         session, owner_user_id=owner_user_id, area_id=area_id, current=current, zone=zone,
+        include_selected_areas=whole_life,
     )
+    kept_calendar = []
+    for event in calendar_today:
+        if matches_suppression(event["title"], patterns):
+            suppressed_hidden += 1
+            continue
+        kept_calendar.append(event)
+    calendar_today = kept_calendar
     overdue_count = sum(1 for item in items if item["is_overdue"])
     due_today_count = sum(1 for item in items if item["is_due_today"])
     return {"generated_at": current.isoformat(), "items": items, "next_action": next_action,
+            "scope_coverage": scope_coverage(None if whole_life else [area_id]),
+            "suppressed_hidden_count": suppressed_hidden,
             "calendar_today": calendar_today,
             "overdue_count": overdue_count,
             "due_today_count": due_today_count,

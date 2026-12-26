@@ -46,10 +46,11 @@ def disclosure_clause(
 ) -> ColumnElement[bool]:
     """Filter policies and their descendants before ranking or aggregation.
 
-    ``include_selected_areas`` is for the owner's own explicit whole-life
-    search only: selected-area records are theirs to find, while private
-    and excluded records stay hidden everywhere. Agent/brief recall must
-    never pass it.
+    ``include_selected_areas`` is whole-life scope: the owner's own
+    explicit search and a ``scope_all_areas`` grant both mean *all* Life
+    Areas, so selected-area records are included while private and
+    excluded records stay hidden everywhere. Area-scoped callers must
+    never pass it; they stay restricted to their listed areas.
     """
     from app.models.intelligence import MemoryDependency
 
@@ -69,6 +70,41 @@ def disclosure_clause(
                       MemoryDependency.source_id == blocked.c.identifier),
     ).where(MemoryDependency.owner_user_id == owner))
     return ~target_id.in_(select(blocked.c.identifier).where(blocked.c.kind == target_type))
+
+
+def scope_coverage(area_ids: list[uuid.UUID] | None) -> dict:
+    """Explicit scope signal for agent-facing results.
+
+    Whole life (``area_ids=None`` from an owner surface or a
+    ``scope_all_areas`` grant) covers global records plus records scoped
+    to any selected Life Area; private/excluded never surface. An
+    area-scoped grant covers only its listed areas (plus global records
+    linked into them). Results carry this so a missing scoped obligation
+    is never a silent ambiguity about what the scope meant.
+    """
+    if area_ids is not None and not area_ids:
+        return {
+            "scope": "global_only",
+            "area_ids": [],
+            "includes_global": True,
+            "includes_selected_areas": False,
+            "excludes": ["private", "excluded", "selected_areas"],
+        }
+    if area_ids is None:
+        return {
+            "scope": "whole_life",
+            "area_ids": None,
+            "includes_global": True,
+            "includes_selected_areas": True,
+            "excludes": ["private", "excluded"],
+        }
+    return {
+        "scope": "life_areas",
+        "area_ids": [str(area_id) for area_id in area_ids],
+        "includes_global": "linked_to_listed_areas_only",
+        "includes_selected_areas": "listed_areas_only",
+        "excludes": ["private", "excluded", "other_life_areas"],
+    }
 
 
 async def has_restrictions(session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None) -> bool:
@@ -304,9 +340,18 @@ async def target_visible(
     target_type: str,
     target_id: uuid.UUID,
     area_id: uuid.UUID | None,
+    include_selected_areas: bool = False,
 ) -> bool:
-    """Whole-life recall includes global records only; private means preservation only."""
-    if not await lineage_permits(session, user_id, target_type, target_id, area_id):
+    """Visibility in one area, or whole life when ``area_id`` is None.
+
+    Whole life without ``include_selected_areas`` is global records only
+    (the reader/processing scope). Whole life *with* it — owner surfaces
+    and ``scope_all_areas`` grants — also includes selected-area records.
+    Private means preservation only in every scope.
+    """
+    if not await lineage_permits(
+            session, user_id, target_type, target_id, area_id,
+            include_selected_areas=include_selected_areas):
         return False
     policy = (await session.execute(select(MemoryPolicy).where(
         MemoryPolicy.user_id == user_id, MemoryPolicy.target_type == target_type,
@@ -315,6 +360,8 @@ async def target_visible(
     if policy is not None and (policy.visibility == "private" or policy.sensitivity == "excluded"):
         return False
     if area_id is None:
+        if include_selected_areas:
+            return policy is None or policy.visibility in {"global", "selected_areas"}
         return policy is None or policy.visibility == "global"
     area = await get_owned_area(session, area_id, user_id)
     if area is None or not area.is_active:
@@ -463,8 +510,9 @@ async def visible_targets(
     )
     if area_ids is None:
         if include_selected_areas:
-            # Owner explicit whole-life search: selected-area records are
-            # findable; private/excluded lineage (blocked_all) is not.
+            # Whole life (owner surface or scope_all_areas grant):
+            # selected-area records are included; private/excluded
+            # lineage (blocked_all) is not.
             return {
                 root for root in roots
                 if root not in blocked_all
@@ -520,6 +568,7 @@ async def blocked_targets(
     user_id: uuid.UUID,
     targets: list[tuple[str, uuid.UUID]],
     area_ids: list[uuid.UUID] | None,
+    include_selected_areas: bool = False,
 ) -> set[tuple[str, uuid.UUID]]:
     """Targets affirmatively restricted away from this scope.
 
@@ -536,6 +585,8 @@ async def blocked_targets(
     )
     blocked = set(blocked_all)
     for root, allowed in selected_allowed.items():
+        if area_ids is None and include_selected_areas:
+            continue  # whole life covers every selected area
         if area_ids is None or not ({str(a) for a in area_ids} & allowed):
             blocked.add(root)
     return blocked
@@ -543,7 +594,7 @@ async def blocked_targets(
 
 async def lineage_permits(
     session: AsyncSession, owner: uuid.UUID, kind: str, identifier: uuid.UUID, area: uuid.UUID | None,
-    *, processing: bool = False,
+    *, processing: bool = False, include_selected_areas: bool = False,
 ) -> bool:
     """Recheck current source policies, rather than trusting copied policy snapshots."""
     from sqlalchemy.orm import load_only
@@ -581,7 +632,9 @@ async def lineage_permits(
         if policy is not None:
             if policy.visibility == "private" or policy.sensitivity == "excluded":
                 return False
-            if not processing and policy.visibility == "selected_areas" and (
+            if not processing and policy.visibility == "selected_areas" and not (
+                area is None and include_selected_areas
+            ) and (
                 area is None or str(area) not in policy.allowed_area_ids
             ):
                 return False

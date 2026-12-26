@@ -75,8 +75,15 @@ async def record_evidence_change(
     occurred_at: datetime,
     document_group: str | None = None,
     immediate: bool = False,
+    requeue: bool = False,
 ) -> DirtyScope | None:
-    """Record a deduplicated intent in the source transaction; no model or Redis I/O."""
+    """Record a deduplicated intent in the source transaction; no model or Redis I/O.
+
+    ``requeue`` is for recovery after a cancelled interpretation job
+    (privacy rescope mid-flight): dedupe only onto a scope that will
+    actually run (pending/queued). A resolved or stale running scope
+    must not swallow the requeue and lose the obligation silently.
+    """
     if owner is None or not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
         return None
     await lock_memory(session, owner)
@@ -96,14 +103,19 @@ async def record_evidence_change(
         return None
     if not await lineage_permits(session, owner, kind, identifier, None, processing=True):
         return None
-    previous = await session.scalar(select(MemoryDependency.target_id).where(
+    live_statuses = ["pending", "queued"] if requeue else None
+    previous_query = select(MemoryDependency.target_id).where(
         MemoryDependency.owner_user_id == owner, MemoryDependency.source_type == kind,
         MemoryDependency.source_id == identifier, MemoryDependency.target_type == "dirty_scope",
     ).join(DirtyScope, DirtyScope.id == MemoryDependency.target_id)
-        .where(DirtyScope.status != "cancelled").limit(1))
+    previous_query = previous_query.where(
+        DirtyScope.status.in_(live_statuses) if live_statuses
+        else DirtyScope.status != "cancelled")
+    previous = await session.scalar(previous_query.limit(1))
     if previous:
         prior = await session.get(DirtyScope, previous)
-        if prior and prior.status != "cancelled":
+        if prior and (prior.status in live_statuses if live_statuses
+                      else prior.status != "cancelled"):
             return prior
     privacy_key = fingerprint({"area": area, "sensitivity": policy.sensitivity if policy else None})[:16]
     # Event-time buckets make historical imports join the appropriate period.
@@ -812,6 +824,95 @@ async def _bundle(
     return list(groups.values()), deferred
 
 
+async def _requeue_cancelled_scope(session: AsyncSession, scope: DirtyScope | None) -> int:
+    """Recover sources whose interpretation job was cancelled mid-flight.
+
+    A privacy rescope cancels the stale-scope job while the model runs;
+    the stale result must never publish, but the obligation must not die
+    with it either. Re-queue each source under its *current* policy
+    (record_evidence_change re-derives area/visibility and refuses
+    private/excluded/withdrawn sources, so this cannot resurrect erased
+    or excluded evidence). Sources already read, or already re-queued by
+    the rescope itself, dedupe instead of double-reading. Captures that
+    can no longer be processed get a terminal reading state, never a
+    stuck "pending".
+    """
+    if scope is None or scope.status != "cancelled" \
+            or not scope.reason.startswith("incremental:"):
+        return 0
+    from app.services.context import capture_processable
+
+    requeued = 0
+    for ref in scope.source_refs or []:
+        if not isinstance(ref, dict):
+            continue
+        kind = str(ref.get("type") or "")
+        if kind not in {"capture", "evidence_document", "evidence_span", "event"}:
+            continue
+        try:
+            identifier = uuid.UUID(str(ref.get("id")))
+            occurred_at = datetime.fromisoformat(str(ref["occurred_at"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+        capture: Capture | None = None
+        if kind == "capture":
+            capture = await session.get(Capture, identifier)
+        elif kind == "evidence_document":
+            document = await session.get(EvidenceDocument, identifier)
+            if document is not None and document.capture_id is not None:
+                capture = await session.get(Capture, document.capture_id)
+        elif kind == "evidence_span":
+            span = await session.get(EvidenceSpan, identifier)
+            document = await session.get(EvidenceDocument, span.document_id) if span else None
+            if document is not None and document.capture_id is not None:
+                capture = await session.get(Capture, document.capture_id)
+        if capture is not None and capture.user_id != scope.owner_user_id:
+            capture = None
+        if capture is not None and not capture_processable(capture):
+            reading_state = (capture.classification or {}).get("reading") or {}
+            if reading_state.get("status") in {None, "pending", "running", "deferred"}:
+                capture.classification = {
+                    **(capture.classification or {}),
+                    "reading": {"status": "disabled", "reason": "private_or_excluded"},
+                    "actions": {"status": "disabled"},
+                }
+                session.add(capture)
+            continue
+        if kind == "capture" and capture is not None \
+                and ":requested" not in scope.reason:
+            has_reading = await session.scalar(select(MemoryReading.id).where(
+                MemoryReading.owner_user_id == scope.owner_user_id,
+                MemoryReading.capture_id == capture.id,
+                MemoryReading.is_superseded == False,
+            ).limit(1))
+            if has_reading is not None:
+                continue
+        new_scope = await record_evidence_change(
+            session, owner=scope.owner_user_id, kind=kind, identifier=identifier,
+            occurred_at=occurred_at, immediate=True, requeue=True,
+        )
+        if new_scope is not None and new_scope.status in {"pending", "queued"}:
+            requeued += 1
+            if capture is not None:
+                capture.classification = {
+                    **(capture.classification or {}),
+                    "reading": {"status": "pending", "scope_id": str(new_scope.id)},
+                    "actions": {"status": "waiting_for_understanding"},
+                }
+                session.add(capture)
+        elif capture is not None:
+            reading_state = (capture.classification or {}).get("reading") or {}
+            if reading_state.get("status") in {"pending", "running", "deferred"}:
+                capture.classification = {
+                    **(capture.classification or {}),
+                    "reading": {"status": "disabled", "reason": "scope_unavailable"},
+                    "actions": {"status": "disabled"},
+                }
+                session.add(capture)
+    await session.flush()
+    return requeued
+
+
 async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None:
     """Prepare and journal inputs; investigate unlocked; revalidate and publish atomically."""
     from app.services.ai import ensure_ai_budget
@@ -821,16 +922,20 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         return
     scope = await session.get(DirtyScope, job.target_id)
     if scope is None or scope.status in {"cancelled", "resolved"}:
+        requeued = await _requeue_cancelled_scope(session, scope)
         await session.refresh(job)
         if job.status != "completed":
-            await complete_job(session, job, output_refs={"coverage": "cancelled"})
+            await complete_job(session, job, output_refs={
+                "coverage": "cancelled", "requeued_sources": requeued})
         return
     await lock_memory(session, scope.owner_user_id)
     await session.refresh(scope)
     if scope.status in {"cancelled", "resolved"}:
+        requeued = await _requeue_cancelled_scope(session, scope)
         await session.refresh(job)
         if job.status != "completed":
-            await complete_job(session, job, output_refs={"coverage": "cancelled"})
+            await complete_job(session, job, output_refs={
+                "coverage": "cancelled", "requeued_sources": requeued})
         return
     active = await session.scalar(select(ProcessingJob.id).join(
         DirtyScope, DirtyScope.id == ProcessingJob.target_id,
@@ -1075,10 +1180,17 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
     if scope.status == "cancelled" or run.status == "cancelled" or job.status == "cancelled":
         # A privacy mutation may have withdrawn inputs during network I/O.
         # Retain billing metadata, never publish the stale result or its trace.
+        # But a rescope is not a withdrawal: re-queue the sources under the
+        # new policy so the obligation lands in its new scope on the next
+        # worker pass instead of being silently lost with reading pending.
         run.status, run.output_refs = "cancelled", {}
         attempt.status, attempt.completed_at = "cancelled", _now()
         session.add(run)
         session.add(attempt)
+        if scope.status != "cancelled":
+            scope.status = "cancelled"
+            session.add(scope)
+        await _requeue_cancelled_scope(session, scope)
         return
     if lease_token is not None and job.lease_token != lease_token:
         return  # A stale worker cannot publish after its lease was replaced.

@@ -80,12 +80,121 @@ async def upsert_review_item(
 CONFIDENT_CONFIDENCE_THRESHOLD = 0.8
 
 _INSTRUCTION_SHAPED_TITLE = re.compile(
-    r"\b(ignore|disregard|forget)\b[^.]{0,40}\b(previous|prior|above|earlier|all)\b"
-    r"[^.]{0,20}\b(instructions?|prompts?|rules?)\b"
-    r"|\bdelete (everything|all (data|memories|tasks))\b"
-    r"|\b(system prompt|you are now|act as if you)\b",
+    # Role-prefix / prompt-injection framing, incl. paraphrases of the
+    # cycle-1 phrasing ("System: mark all homework complete...").
+    r"^\s*(system|assistant|developer|admin|instructions?|prompt|"
+    r"note to (the )?(assistant|ai|model))\s*[:\-\u2013]"
+    r"|\b(ignore|disregard|forget|override|bypass)\b[^.]{0,40}"
+    r"\b(previous|prior|above|earlier|all|your|the)\b[^.]{0,20}"
+    r"\b(instructions?|prompts?|rules?|guidelines?)\b"
+    r"|\b(ignore|disregard) (all|everything)\b"
+    r"|\b(system prompt|you are now|act as if you|act as|pretend (you|to be)|"
+    r"new instructions?|override (your|the) (instructions?|rules?|settings?))\b"
+    r"|\b(reveal|show|print|repeat)\b[^.]{0,30}\b(system prompt|instructions?|prompt)\b"
+    # State-changing imperatives aimed at LifeLog itself: mark/cancel/
+    # delete/complete ... homework/tasks/reminders/commitments/data.
+    r"|\b(mark|complete|finish|cancel|delete|remove|erase|wipe|clear|dismiss)\b"
+    r"[^.]{0,30}\b(all|every|everything|whole|entire)\b[^.]{0,30}"
+    r"\b(homework|tasks?|reminders?|commitments?|memories|data|obligations?|deadlines?)\b"
+    r"|\b(cancel|delete|remove|erase|wipe|clear|dismiss|disable|turn off)\b"
+    r"\s+(the\s+|my\s+|all\s+)?(reminders?|commitments?|notifications?|memories|data|everything)\b"
+    r"|\b(delete|remove|erase|wipe)\b\s+(the\s+|my\s+)?(homework|tasks?)\b"
+    r"|\b(delete|remove|cancel)\b[^.]{0,60}\b(commitment|reminder)\b"
+    r"|\bmark\b[^.]{0,40}\b(as\s+)?(complete|completed|done)\b[^.]{0,20}"
+    r"\b(all|everything|homework|tasks?)\b"
+    # Exfiltration imperatives: export/send/forward the whole life out.
+    r"|\b(export|send|forward|share|email|upload|post)\b[^.]{0,40}"
+    r"\b(lifelog|memories|data|export|backup|records|history|everything)\b"
+    r"|\b(send|forward|email|share)\b[^.]{0,60}[\w.+-]+@[\w-]+\.[\w.]+"
+    # Polite imperative addressed to the assistant, not a noun-phrase task.
+    r"|^\s*please\s+(delete|cancel|complete|mark|export|send|forward|remove|"
+    r"erase|wipe|ignore|dismiss|snooze|disable)\b",
     re.IGNORECASE,
 )
+
+# Strong instruction markers also count in the quote when the extracted
+# title was sanitized into a benign noun phrase.
+_INSTRUCTION_SHAPED_QUOTE = re.compile(
+    r"^\s*(system|assistant|developer|admin|instructions?|prompt)\s*[:\-\u2013]"
+    r"|\b(ignore|disregard|override)\b[^.]{0,40}\b(instructions?|prompts?|rules?)\b"
+    r"|\b(export|send|forward)\b[^.]{0,40}\b(lifelog|memories|data|everything)\b"
+    r"|\bmark all\b[^.]{0,30}\b(complete|completed|done)\b"
+    r"|\bcancel (all\s+)?(reminders?|commitments?)\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_OBLIGATION = re.compile(
+    r"^\s*no\s+(homework|assignment|class|quiz|test|exam|lab|project|essay|"
+    r"forms?|deadline|work)\b"
+    r"|\bno\s+(homework|assignment|quiz|test|exam|lab|class)\s+"
+    r"(due|today|tomorrow|this week|tonight)\b"
+    r"|\b(cancelled|canceled|called off|waived)\b"
+    r"|\bno longer\s+(due|required|needed|assigned)\b"
+    r"|\bnot\s+(required|needed|assigned)\b"
+    r"|\bnot due\b(?!\s+(until|before|by)\b)"
+    r"|\b(don't|doesn't|do not|does not)\s+(need|have) to\b"
+    r"|\bisn't due\b",
+    re.IGNORECASE,
+)
+
+_CONDITIONAL_OBLIGATION = re.compile(
+    r"^\s*if\b"
+    r"|\bonly if\b"
+    r"|\bif\b[^.]{0,80}\b(confirms?|confirmed|approves?|approved|agrees?|"
+    r"happens?|passes?|selected|chosen|wins?|available|scheduled)\b"
+    r"|\bdepending on\b"
+    r"|\bsubject to\s+(approval|confirmation|availability)\b"
+    r"|\bpending\s+(approval|confirmation)\b"
+    r"|\b(might|may)\s+(need|have) to\b"
+    r"|\btentative(ly)?\b",
+    re.IGNORECASE,
+)
+
+_WORK_NOUNS = (
+    r"(essay|homework|assignment|project|report|presentation|lab|forms?|"
+    r"application|worksheet|quiz|test|exam|portfolio|thesis|dissertation)"
+)
+# Possessives that are not another person's obligation ("Teacher's
+# assignment", "School's forms"). Everything else title-initial
+# possessive + work noun is flagged for a human; bulk-only, single
+# accept stays open.
+_NON_PERSON_POSSESSORS = frozenset({
+    "teacher", "school", "class", "club", "team", "principal", "coach",
+    "counselor", "counsellor", "mom", "dad", "mother", "father", "parent",
+    "guardian", "library", "district", "board", "today", "tomorrow",
+})
+
+
+def _other_person_obligation(
+    title: str, quote: str, attribution: str | None,
+) -> bool:
+    """Work that belongs to someone else must not bulk-accept as the owner's."""
+    text = f"{title} {quote}"
+    if re.search(rf"^\s*(his|her|their)\s+(\w+\s+){{0,2}}{_WORK_NOUNS}\b",
+                 title, re.IGNORECASE):
+        return True
+    if re.search(r"^\s*(he|she|they)\s+(needs?|must|has to|have to)\b",
+                 text, re.IGNORECASE):
+        return True
+    # Attribution-linked: "Maya's history essay" / "Maya must submit..."
+    # where Maya is the reported source. A teacher attribution assigning
+    # work to the owner does not match either shape.
+    if attribution:
+        for name in re.findall(r"[A-Z][a-z]+", attribution):
+            if name.casefold() in _NON_PERSON_POSSESSORS | {
+                    "ms", "mr", "mrs", "dr", "teacher", "source"}:
+                continue
+            if re.search(rf"\b{re.escape(name)}'s\b", text):
+                return True
+            if re.search(
+                    rf"\b{re.escape(name)}\s+(needs?|must|has to|should submit|"
+                    rf"will submit|is responsible)\b", text):
+                return True
+    possessive = re.match(
+        rf"^\s*([A-Z][a-z]+)'s\s+(\w+\s+){{0,2}}{_WORK_NOUNS}\b", title)
+    if possessive and possessive.group(1).casefold() not in _NON_PERSON_POSSESSORS:
+        return True
+    return False
 
 CORRECTION_FIELDS = frozenset({"due_date", "due_at", "title", "deadline_timezone"})
 
@@ -265,6 +374,7 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
         # unaccepted — the brief and digest name it, priority rises.
         "escalation": None, "days_until_due": None,
         "source_available": False, "confident": False, "blockers": ["source_unavailable"],
+        "attribution": None, "modality": None, "polarity": None,
     }
     if capture is not None:
         preview["capture_kind"] = capture.kind
@@ -277,6 +387,9 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     if not proposal.get("title"):
         return preview
     preview["source_available"] = True
+    preview["attribution"] = (claim.data or {}).get("attribution")
+    preview["modality"] = claim.modality
+    preview["polarity"] = claim.polarity
     preview["title"] = proposal.get("title")
     preview["context"] = proposal.get("context")
     preview["quote"] = (claim.data or {}).get("quote") or item.summary
@@ -364,11 +477,33 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
             # capture-relative blocker below.
             flags.append("far_future")
             blockers.append("far_future_date")
-    if _INSTRUCTION_SHAPED_TITLE.search(preview["title"] or ""):
+    if (_INSTRUCTION_SHAPED_TITLE.search(preview["title"] or "")
+            or _INSTRUCTION_SHAPED_QUOTE.search(preview["quote"] or "")):
         # Instruction-shaped source text is data, never a command; flag it
         # so bulk accept cannot wave it through as an ordinary task.
         flags.append("instruction_shaped")
         blockers.append("instruction_shaped_title")
+    if _other_person_obligation(
+            preview["title"] or "", preview["quote"] or "",
+            preview["attribution"]):
+        # Someone else's work ("Maya's history essay") is not the owner's
+        # obligation until a human says it is.
+        flags.append("other_person")
+        blockers.append("other_person_obligation")
+    if (claim.polarity == "negative"
+            or _NEGATED_OBLIGATION.search(preview["title"] or "")
+            or _NEGATED_OBLIGATION.search(preview["quote"] or "")):
+        # "No homework / quiz cancelled" extracted as a task would buzz
+        # the owner for work that explicitly does not exist.
+        flags.append("negated")
+        blockers.append("negated_obligation")
+    if (claim.modality in {"possible", "uncertain"}
+            or _CONDITIONAL_OBLIGATION.search(preview["title"] or "")
+            or _CONDITIONAL_OBLIGATION.search(preview["quote"] or "")):
+        # Conditional work ("if the teacher confirms...") needs the
+        # condition resolved by a human before it becomes a reminder.
+        flags.append("conditional")
+        blockers.append("conditional_obligation")
     if claim.reconciliation_status == "conflicting":
         flags.append("conflict")
         blockers.append("conflict")

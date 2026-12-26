@@ -265,6 +265,7 @@ async def _run_read_tool(ctx: RunContext[IntelligenceDeps], name: str, arguments
         area_id=ctx.deps.area_id,
         name=name,
         arguments=arguments,
+        whole_life=ctx.deps.area_id is None,
     )
     if "error" in result:
         return result
@@ -279,6 +280,7 @@ async def _run_fact_tool(ctx: RunContext[IntelligenceDeps], name: str, arguments
         area_id=ctx.deps.area_id,
         name=name,
         arguments=arguments,
+        whole_life=ctx.deps.area_id is None,
     )
     if "error" in result:
         return result
@@ -309,6 +311,7 @@ async def search_lifelog(ctx: RunContext[IntelligenceDeps], query: str, limit: i
         area_id=ctx.deps.area_id,
         name="search_memories",
         arguments={"query": query, "limit": max(1, min(limit, 8))},
+        whole_life=ctx.deps.area_id is None,
     )
     if "error" in result:
         return result
@@ -997,6 +1000,7 @@ async def _render_deadline_lookup(
     label, date_from, date_until = window
     result = await execute_tool(
         deps.session, user_id=deps.user_id, area_id=deps.area_id,
+        whole_life=deps.area_id is None,
         name="list_deadlines",
         arguments={"due_date_from": date_from, "due_date_until": date_until,
                    "timezone": deps.timezone, "limit": 100},
@@ -1107,6 +1111,31 @@ async def run_interactive_assistant(
         history=history,
     )
     original_message = message
+    if not anchor_id:
+        # Suppression binds chat like every proactive surface: a clean
+        # suppressed/not-found answer, never a 503 from retrieval
+        # filtered to nothing and never the suppressed content. The
+        # records themselves are untouched (explicit owner search and
+        # export still retain them; suppression is not deletion).
+        from app.services.brief_quality import (
+            load_suppression_patterns,
+            matches_suppression,
+        )
+
+        patterns = await load_suppression_patterns(session, user_id)
+        if matches_suppression(message, patterns):
+            return IntelligenceResult(
+                response=(
+                    "You've asked me not to bring up that topic, so I won't "
+                    "surface it here. It is still in your records: explicit "
+                    "search or export can find it, and removing the "
+                    "suppression in Brief settings will let me mention it again."
+                ),
+                incomplete=False, limitation="suppressed_topic",
+                citations=[], tools_used=[],
+                usage={"requests": 0, "tool_calls": 0,
+                       "input_tokens": 0, "output_tokens": 0},
+            )
     if not anchor_id:
         # Plain deadline questions ("whats due today") are exact records
         # lookups, not synthesis: answer deterministically before context
