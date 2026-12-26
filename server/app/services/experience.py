@@ -16,7 +16,13 @@ from app.models.context import ReviewItem
 from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.models.files import Commitment, Notification
 from app.services.commitments import can_keep_as_memory
-from app.services.context import disclosure_clause, scoped_targets_query, target_visible
+from app.services.context import (
+    disclosure_clause,
+    has_restrictions,
+    scoped_targets_query,
+    target_visible,
+    visible_targets,
+)
 from app.services.situational_memory import inspect_situation, observation_time
 
 OriginalKind = Literal["capture", "timeline", "event", "artifact_chunk", "evidence_span"]
@@ -24,6 +30,7 @@ OriginalKind = Literal["capture", "timeline", "event", "artifact_chunk", "eviden
 
 async def selected_original(
     session: AsyncSession, *, owner: uuid.UUID, area: uuid.UUID | None, kind: OriginalKind, identifier: uuid.UUID,
+    visibility_prechecked: bool = False,
 ) -> dict | None:
     """Re-read one exact selection. Neither the UI nor the model supplies its text."""
     from app.models.ingest import Event
@@ -33,7 +40,9 @@ async def selected_original(
         from app.services.question_recall import selected_file_passage
 
         return await selected_file_passage(session, owner, area, identifier)
-    if not await target_visible(session, user_id=owner, area_id=area, target_type=kind, target_id=identifier):
+    if not visibility_prechecked and not await target_visible(
+        session, user_id=owner, area_id=area, target_type=kind, target_id=identifier,
+    ):
         return None
     source = {"source_type": kind, "source_id": str(identifier)}
     if kind == "capture":
@@ -104,13 +113,17 @@ def claim_preview(claim: MemoryClaim) -> dict:
     }
 
 
-def _claims(owner: uuid.UUID, area: uuid.UUID | None) -> Select:
+async def _claims(session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None) -> Select:
     statement = select(MemoryClaim).where(
         MemoryClaim.owner_user_id == owner, MemoryClaim.invalidated_at.is_(None),
         MemoryClaim.reconciliation_status.notin_(["rejected", "superseded"]),
         MemoryClaim.data["statement"].as_string().is_not(None),
-        disclosure_clause(owner, "memory_claim", MemoryClaim.id, area),
     )
+    # The disclosure CTE is a tautology when the owner has no restricted
+    # policy in this scope; skip materializing it on every recall query.
+    if await has_restrictions(session, owner, area):
+        statement = statement.where(
+            disclosure_clause(owner, "memory_claim", MemoryClaim.id, area))
     if area:
         statement = statement.where(MemoryClaim.id.in_(scoped_targets_query(
             area_id=area, user_id=owner, target_type="memory_claim",
@@ -118,11 +131,23 @@ def _claims(owner: uuid.UUID, area: uuid.UUID | None) -> Select:
     return statement
 
 
+async def _visible_ids(
+    session: AsyncSession, owner: uuid.UUID, area: uuid.UUID | None,
+    kind: str, ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Bulk ``target_visible`` for one kind (one lineage walk, not one per row)."""
+    visible = await visible_targets(
+        session, user_id=owner, targets=[(kind, i) for i in ids],
+        area_ids=[area] if area is not None else None,
+    )
+    return {identifier for _kind, identifier in visible}
+
+
 async def list_threads(
     session: AsyncSession, *, owner: uuid.UUID, area: uuid.UUID | None = None,
     query: str = "", offset: int = 0, highlights: bool = False,
 ) -> dict:
-    statement = _claims(owner, area)
+    statement = await _claims(session, owner, area)
     if query.strip():
         # Literal search, including old subjects. Opening this screen doesn't
         # spend inference/embedding budget or depend on provider availability.
@@ -134,9 +159,10 @@ async def list_threads(
     ).offset(offset).limit(101))).scalars())
     more = len(rows) > 100
     grouped = {}
+    visible = await _visible_ids(session, owner, area, "memory_claim",
+                                 [claim.id for claim in rows[:100]])
     for claim in rows[:100]:
-        if not await target_visible(session, user_id=owner, target_type="memory_claim",
-                                    target_id=claim.id, area_id=area):
+        if claim.id not in visible:
             continue
         item = claim_preview(claim)
         identifier = item["thread_id"]
@@ -176,11 +202,12 @@ async def _return_points(
     cards = {}
     states = {}
     selected = set()
+    candidates = list(candidates)
+    visible = await _visible_ids(session, owner, area, "memory_claim",
+                                 [claim.id for claim in candidates])
     for claim in candidates:
         identifier = thread_key(claim)
-        if identifier in cards or not await target_visible(
-            session, user_id=owner, target_type="memory_claim", target_id=claim.id, area_id=area,
-        ):
+        if identifier in cards or claim.id not in visible:
             continue
         cards[identifier] = claim_preview(claim)
         if claim.data.get("worth_revisiting") is True:
@@ -192,13 +219,15 @@ async def _return_points(
     if entities:
         rank = func.row_number().over(partition_by=MemoryClaim.subject_entity_id,
                                       order_by=(observed.desc(), MemoryClaim.id))
-        history = _claims(owner, area).where(
+        history = (await _claims(session, owner, area)).where(
             MemoryClaim.subject_entity_id.in_(entities),
             observed <= datetime.now(UTC).replace(tzinfo=None).isoformat(),
         ).with_only_columns(MemoryClaim.id, rank.label("position")).subquery()
-        prior = (await session.execute(select(MemoryClaim).join(
+        prior = list((await session.execute(select(MemoryClaim).join(
             history, history.c.id == MemoryClaim.id,
-        ).where(history.c.position <= 8).order_by(history.c.position))).scalars()
+        ).where(history.c.position <= 8).order_by(history.c.position))).scalars())
+        prior_visible = await _visible_ids(session, owner, area, "memory_claim",
+                                           [claim.id for claim in prior])
         for claim in prior:
             item = cards[thread_key(claim)]
             if "previous" in item or item["claim_id"] == str(claim.id):
@@ -206,8 +235,7 @@ async def _return_points(
             earlier = claim_preview(claim)
             if earlier["observed_at"] >= item["observed_at"] or earlier["statement"] == item["statement"]:
                 continue
-            if await target_visible(session, user_id=owner, target_type="memory_claim", target_id=claim.id,
-                                    area_id=area):
+            if claim.id in prior_visible:
                 item["previous"] = earlier
                 previous = _reported_states(claim)
                 for name, value in states[item["thread_id"]].items():
@@ -233,12 +261,16 @@ async def _related_observations(
     if not spans:
         return []
     known = {uuid.UUID(item["claim_id"]) for item in observations}
-    statement = _claims(owner, area).join(ClaimEvidence, ClaimEvidence.claim_id == MemoryClaim.id).where(
+    statement = (await _claims(session, owner, area)).join(
+        ClaimEvidence, ClaimEvidence.claim_id == MemoryClaim.id).where(
         ClaimEvidence.span_id.in_(spans), MemoryClaim.id.notin_(known),
     ).distinct().order_by(MemoryClaim.learned_at.desc(), MemoryClaim.id).limit(24)
     related = {}
-    for claim in (await session.execute(statement)).scalars():
-        if await target_visible(session, user_id=owner, target_type="memory_claim", target_id=claim.id, area_id=area):
+    rows = list((await session.execute(statement)).scalars())
+    visible = await _visible_ids(session, owner, area, "memory_claim",
+                                 [claim.id for claim in rows])
+    for claim in rows:
+        if claim.id in visible:
             related.setdefault(thread_key(claim), claim_preview(claim))
         if len(related) >= 6:
             break
@@ -251,16 +283,19 @@ async def _attached_updates(
     """A user explicitly added these originals here. Keep that link even before any model runs."""
     visible = [item["claim_id"] for item in observations]
     represented = {source["capture_id"] for item in observations for source in item["evidence"]}
-    rows = (await session.execute(select(Capture).where(
+    statement = select(Capture).where(
         Capture.user_id == owner, Capture.source_connection_id.is_(None),
         Capture.context_hints["subject_claim_id"].as_string().in_(visible),
-        disclosure_clause(owner, "capture", Capture.id, area),
-    ).order_by(Capture.captured_at.desc(), Capture.id).limit(25))).scalars()
+    )
+    if await has_restrictions(session, owner, area):
+        statement = statement.where(disclosure_clause(owner, "capture", Capture.id, area))
+    rows = list((await session.execute(
+        statement.order_by(Capture.captured_at.desc(), Capture.id).limit(25))).scalars())
+    visible_captures = await _visible_ids(session, owner, area, "capture",
+                                          [capture.id for capture in rows])
     updates = []
     for capture in rows:
-        if str(capture.id) in represented or not await target_visible(
-            session, user_id=owner, target_type="capture", target_id=capture.id, area_id=area,
-        ):
+        if str(capture.id) in represented or capture.id not in visible_captures:
             continue
         updates.append({"id": str(capture.id), "kind": capture.kind, "captured_at": capture.captured_at.isoformat(),
                         "text": (capture.text_content or "")[:1000]})
@@ -342,7 +377,8 @@ async def separate_observation(
     from app.services.subject_continuity import reject_subject_continuity
 
     await lock_memory(session, owner)
-    claim = await session.scalar(_claims(owner, area).where(MemoryClaim.id == claim_id).with_for_update())
+    claims = await _claims(session, owner, area)
+    claim = await session.scalar(claims.where(MemoryClaim.id == claim_id).with_for_update())
     if not claim or not await target_visible(
         session, user_id=owner, target_type="memory_claim", target_id=claim_id, area_id=area,
     ):
@@ -360,16 +396,17 @@ async def capture_understanding(
         return None
     if not await target_visible(session, user_id=owner, target_type="capture", target_id=capture_id, area_id=area):
         return {"items": [], "available": False, "has_more": False}
-    statement = _claims(owner, area).join(ClaimEvidence, ClaimEvidence.claim_id == MemoryClaim.id).join(
+    statement = (await _claims(session, owner, area)).join(
+        ClaimEvidence, ClaimEvidence.claim_id == MemoryClaim.id).join(
         EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id,
     ).join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id).where(
         EvidenceDocument.capture_id == capture_id, EvidenceDocument.owner_user_id == owner,
         EvidenceDocument.is_superseded == False,
     ).distinct().order_by(MemoryClaim.learned_at.desc(), MemoryClaim.id).limit(101)
     rows = list((await session.execute(statement)).scalars())
-    items = [claim_preview(claim) for claim in rows[:100] if await target_visible(
-        session, user_id=owner, target_type="memory_claim", target_id=claim.id, area_id=area,
-    )]
+    visible = await _visible_ids(session, owner, area, "memory_claim",
+                                 [claim.id for claim in rows[:100]])
+    items = [claim_preview(claim) for claim in rows[:100] if claim.id in visible]
     classification = capture.classification or {}
     intake = classification.get("intake") or []
     ids = {item["commitment_id"] for item in [*items, *intake] if item.get("commitment_id")}

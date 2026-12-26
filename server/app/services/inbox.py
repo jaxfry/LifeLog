@@ -436,11 +436,27 @@ async def obligation_previews(
     targets = [item for item in items if item.kind == "source_obligation"]
     if not targets:
         return {}
+    # Column-only: previews need a handful of fields, not full claim /
+    # capture rows (capture text especially) for every pending item.
+    from types import SimpleNamespace
+
     claims = {
-        claim.id: claim
-        for claim in (await session.execute(
-            select(MemoryClaim).where(col(MemoryClaim.id).in_([item.source_id for item in targets]))
-        )).scalars().all()
+        row.id: SimpleNamespace(
+            id=row.id, owner_user_id=row.owner_user_id, data=row.data,
+            invalidated_at=row.invalidated_at,
+            reconciliation_status=row.reconciliation_status,
+            conclusion_confidence=row.conclusion_confidence,
+            canonical_target_type=row.canonical_target_type,
+            canonical_target_id=row.canonical_target_id,
+        )
+        for row in (await session.execute(
+            select(
+                MemoryClaim.id, MemoryClaim.owner_user_id, MemoryClaim.data,
+                MemoryClaim.invalidated_at, MemoryClaim.reconciliation_status,
+                MemoryClaim.conclusion_confidence,
+                MemoryClaim.canonical_target_type, MemoryClaim.canonical_target_id,
+            ).where(col(MemoryClaim.id).in_([item.source_id for item in targets]))
+        )).all()
     }
     capture_ids = {item.capture_id for item in targets if item.capture_id}
     capture_ids |= {
@@ -452,17 +468,21 @@ async def obligation_previews(
     photo_by_capture: dict[uuid.UUID, uuid.UUID] = {}
     if capture_ids:
         captures = {
-            capture.id: capture
-            for capture in (await session.execute(
-                select(Capture).where(col(Capture.id).in_(list(capture_ids)))
-            )).scalars().all()
-            if capture.user_id in {item.user_id for item in targets}
+            row.id: SimpleNamespace(
+                id=row.id, user_id=row.user_id, kind=row.kind,
+                captured_at=row.captured_at,
+            )
+            for row in (await session.execute(
+                select(Capture.id, Capture.user_id, Capture.kind, Capture.captured_at)
+                .where(col(Capture.id).in_(list(capture_ids)))
+            )).all()
+            if row.user_id in {item.user_id for item in targets}
         }
         artifacts = (await session.execute(
-            select(CaptureArtifact)
+            select(CaptureArtifact.capture_id, CaptureArtifact.file_id, CaptureArtifact.role)
             .where(col(CaptureArtifact.capture_id).in_(list(captures)))
             .order_by(col(CaptureArtifact.sequence), col(CaptureArtifact.created_at))
-        )).scalars().all()
+        )).all()
         for artifact in artifacts:
             # Prefer the original photo; first artifact otherwise.
             if artifact.role == "original":

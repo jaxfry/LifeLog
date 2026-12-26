@@ -64,6 +64,16 @@ async def starting_evidence(
             UserContext.source_capture_id.in_([h.source_id for h in hits]),
         )))
 
+        # One bulk visibility pass for the candidate originals instead of a
+        # recursive-CTE target_visible per hit inside selected_original.
+        from app.services.context import visible_targets
+
+        visible_hits = await visible_targets(
+            session, user_id=owner,
+            targets=[(hit.source_type, hit.source_id) for hit in hits
+                     if hit.source_type == "capture"],
+            area_ids=[area] if area is not None else None,
+        )
         word_set = set(words)
         ranks = {
             hit.source_id: (
@@ -79,8 +89,11 @@ async def starting_evidence(
             if hit.source_id in muted or matches_suppression(hit.content, patterns) \
                     or matches_suppression(hit.title, patterns):
                 continue
+            if hit.source_type == "capture" and ("capture", hit.source_id) not in visible_hits:
+                continue
             original = await selected_original(
                 session, owner=owner, area=area, kind=hit.source_type, identifier=hit.source_id,
+                visibility_prechecked=hit.source_type == "capture",
             )
             if not original or len(original["content"]) > 900:
                 continue

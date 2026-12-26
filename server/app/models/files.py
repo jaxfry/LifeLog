@@ -112,6 +112,7 @@ class Commitment(SQLModel, table=True):
             name="ck_commitments_confidence",
         ),
         CheckConstraint("due_at IS NULL OR not_before IS NULL OR due_at >= not_before", name="ck_commitments_window"),
+        Index("ix_commitments_owner_status_due", "owner_user_id", "status", "due_at"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)
@@ -144,6 +145,8 @@ class Notification(SQLModel, table=True):
             name="ck_notifications_status",
         ),
         UniqueConstraint("idempotency_key", name="uq_notifications_idempotency_key"),
+        Index("ix_notifications_owner_kind_status_sched", "owner_user_id", "kind",
+              "status", "scheduled_for"),
     )
 
     id: UUID = Field(default_factory=uuid4, primary_key=True)

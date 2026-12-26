@@ -514,7 +514,7 @@ async def compile_context_brief(
         return silent
 
     from app.services.assistant_context import current_user_context
-    from app.services.context import blocked_targets, visible_targets
+    from app.services.context import visible_targets
     from app.services.experience import list_threads
     from app.services.history import recorded_time
     from app.services.question_recall import question_links
@@ -523,35 +523,44 @@ async def compile_context_brief(
     # Lemons guard inputs: owner-suppressed topics + obligation claims the
     # owner already decided on (rejected ones used to linger as threads).
     patterns = await load_suppression_patterns(session, owner)
-    decided_claim_ids = await decided_obligation_claim_ids(session, owner)
+    decided_claim_ids = (
+        await decided_obligation_claim_ids(session, owner) if mode != "compact" else set()
+    )
     today = now.replace(tzinfo=UTC).astimezone(owner_tz).date()
 
-    # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
-    seen_ctx: set[str] = set()
+    # Compact renders none of user-context / answered-questions / threads /
+    # recent-captures / activity, so it must not pay to compile them: at
+    # 30-day scale those full-only sections were most of compact latency
+    # while its output stayed ~800 chars. Full mode still computes all of
+    # them (including when it later falls back to the compact shape).
     user_context: list[dict[str, Any]] = []
-    for rows in await _run_across_areas(
-        session,
-        owner_user_id=owner,
-        areas=areas,
-        fn=lambda aid: current_user_context(
-            session, owner, area_id=aid, limit=12, enforce_policy=True
-        ),
-    ):
-        for row in rows:
-            if str(row.id) in seen_ctx:
-                continue
-            seen_ctx.add(str(row.id))
-            if matches_suppression(row.content, patterns) or matches_suppression(row.key, patterns):
-                continue
-            user_context.append(
-                {
-                    "id": str(row.id),
-                    "kind": row.kind,
-                    "key": row.key,
-                    "content": row.content[:320],
-                    "observed_at": row.observed_at.isoformat(),
-                }
-            )
+    if mode != "compact":
+        # 1. Explicit owner declarations (goals, preferences, background, standing instructions)
+        seen_ctx: set[str] = set()
+        user_context: list[dict[str, Any]] = []
+        for rows in await _run_across_areas(
+            session,
+            owner_user_id=owner,
+            areas=areas,
+            fn=lambda aid: current_user_context(
+                session, owner, area_id=aid, limit=12, enforce_policy=True
+            ),
+        ):
+            for row in rows:
+                if str(row.id) in seen_ctx:
+                    continue
+                seen_ctx.add(str(row.id))
+                if matches_suppression(row.content, patterns) or matches_suppression(row.key, patterns):
+                    continue
+                user_context.append(
+                    {
+                        "id": str(row.id),
+                        "kind": row.kind,
+                        "key": row.key,
+                        "content": row.content[:320],
+                        "observed_at": row.observed_at.isoformat(),
+                    }
+                )
 
     # 2. Open commitments & deadlines, read directly so date honesty flags
     # and source refs survive into the brief. Every open commitment is
@@ -561,10 +570,13 @@ async def compile_context_brief(
 
     from app.models.files import Commitment
 
-    commitment_rows = list((await session.execute(select(Commitment).where(
+    commitment_rows = list((await session.execute(select(
+        Commitment.id, Commitment.title, Commitment.description,
+        Commitment.status, Commitment.due_at, Commitment.data,
+    ).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
-    ))).scalars())
+    ))).all())
     visible_commitments = await visible_targets(
         session, user_id=owner,
         targets=[("commitment", row.id) for row in commitment_rows],
@@ -718,199 +730,208 @@ async def compile_context_brief(
         for ev in remaining_calendar
     ]
 
-    # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
-    # in answered_questions, active_threads, or recent_captures (while remaining searchable).
-    muted_captures = {
-        str(cid)
-        for cid in (
-            await session.execute(
-                select(Capture.id).where(
-                    Capture.user_id == owner,
-                    Capture.privacy["suppress_from_brief"].as_boolean() == True,
-                )
-            )
-        ).scalars()
-    }
-    muted_claim_ids: set[str] = set()
-    if muted_captures:
-        from app.models.claims import ClaimEvidence
-        from app.models.evidence import EvidenceDocument, EvidenceSpan
-
-        muted_uuids = [uuid.UUID(cid) for cid in muted_captures]
-        muted_claim_ids = {
-            str(claim_id)
-            for claim_id in (
+    answered_questions: list[dict[str, Any]] = []
+    extra_answered_questions = 0
+    if mode != "compact":
+        # Fetch owner's muted ("suppress_from_brief") capture IDs so muted memories never surface
+        # in answered_questions, active_threads, or recent_captures (while remaining searchable).
+        muted_captures = {
+            str(cid)
+            for cid in (
                 await session.execute(
-                    select(ClaimEvidence.claim_id)
-                    .join(EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id)
-                    .join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id)
-                    .where(
-                        EvidenceDocument.owner_user_id == owner,
-                        col(EvidenceDocument.capture_id).in_(muted_uuids),
+                    select(Capture.id).where(
+                        Capture.user_id == owner,
+                        Capture.privacy["suppress_from_brief"].as_boolean() == True,
                     )
                 )
             ).scalars()
         }
+        muted_claim_ids: set[str] = set()
+        if muted_captures:
+            from app.models.claims import ClaimEvidence
+            from app.models.evidence import EvidenceDocument, EvidenceSpan
 
-    # 3. Recently answered open questions (within scope)
-    seen_q: set[str] = set()
-    answered_questions: list[dict[str, Any]] = []
-    extra_answered_questions = 0
-    for res in await _run_across_areas(
-        session,
-        owner_user_id=owner,
-        areas=areas,
-        fn=lambda aid: question_links(
-            session, owner=owner, area=aid, capture_id=None, kept=False
-        ),
-    ):
-        extra_answered_questions = max(extra_answered_questions, int(res.get("more_questions_count") or 0))
-        for item in res.get("items", []):
-            q_id = str(item.get("question_id") or "")
-            a_id = str(item.get("capture_id") or "")
-            if q_id in muted_captures or a_id in muted_captures:
-                continue
-            if matches_suppression(str(item.get("question") or ""), patterns) or matches_suppression(
-                str(item.get("quote") or ""), patterns,
-            ):
-                continue
-            key = f"{q_id}:{a_id}"
-            if key in seen_q:
-                continue
-            seen_q.add(key)
-            answered_questions.append(
-                {
-                    "question": str(item.get("question") or "")[:180],
-                    "quote": str(item.get("quote") or "")[:220],
-                    "question_id": item.get("question_id"),
-                    "answer_id": item.get("capture_id"),
-                }
-            )
+            muted_uuids = [uuid.UUID(cid) for cid in muted_captures]
+            muted_claim_ids = {
+                str(claim_id)
+                for claim_id in (
+                    await session.execute(
+                        select(ClaimEvidence.claim_id)
+                        .join(EvidenceSpan, EvidenceSpan.id == ClaimEvidence.span_id)
+                        .join(EvidenceDocument, EvidenceDocument.id == EvidenceSpan.document_id)
+                        .where(
+                            EvidenceDocument.owner_user_id == owner,
+                            col(EvidenceDocument.capture_id).in_(muted_uuids),
+                        )
+                    )
+                ).scalars()
+            }
 
-    # 4. Active threads / return points (non-task continuity across projects & life).
-    # Obligation claims the owner decided on never become threads, suppressed
-    # topics never surface, and salience decays with age (relevance extends).
-    seen_threads: set[str] = set()
+        # 3. Recently answered open questions (within scope)
+        seen_q: set[str] = set()
+        answered_questions: list[dict[str, Any]] = []
+        extra_answered_questions = 0
+        for res in await _run_across_areas(
+            session,
+            owner_user_id=owner,
+            areas=areas,
+            fn=lambda aid: question_links(
+                session, owner=owner, area=aid, capture_id=None, kept=False
+            ),
+        ):
+            extra_answered_questions = max(extra_answered_questions, int(res.get("more_questions_count") or 0))
+            for item in res.get("items", []):
+                q_id = str(item.get("question_id") or "")
+                a_id = str(item.get("capture_id") or "")
+                if q_id in muted_captures or a_id in muted_captures:
+                    continue
+                if matches_suppression(str(item.get("question") or ""), patterns) or matches_suppression(
+                    str(item.get("quote") or ""), patterns,
+                ):
+                    continue
+                key = f"{q_id}:{a_id}"
+                if key in seen_q:
+                    continue
+                seen_q.add(key)
+                answered_questions.append(
+                    {
+                        "question": str(item.get("question") or "")[:180],
+                        "quote": str(item.get("quote") or "")[:220],
+                        "question_id": item.get("question_id"),
+                        "answer_id": item.get("capture_id"),
+                    }
+                )
+
     active_threads: list[dict[str, Any]] = []
-    for res in await _run_across_areas(
-        session,
-        owner_user_id=owner,
-        areas=areas,
-        fn=lambda aid: list_threads(session, owner=owner, area=aid, highlights=True),
-    ):
-        for item in res.get("items", []):
-            claim_id = str(item.get("claim_id") or "")
-            if claim_id and (claim_id in muted_claim_ids or claim_id in decided_claim_ids):
+    if mode != "compact":
+        # 4. Active threads / return points (non-task continuity across projects & life).
+        # Obligation claims the owner decided on never become threads, suppressed
+        # topics never surface, and salience decays with age (relevance extends).
+        seen_threads: set[str] = set()
+        active_threads: list[dict[str, Any]] = []
+        for res in await _run_across_areas(
+            session,
+            owner_user_id=owner,
+            areas=areas,
+            fn=lambda aid: list_threads(session, owner=owner, area=aid, highlights=True),
+        ):
+            for item in res.get("items", []):
+                claim_id = str(item.get("claim_id") or "")
+                if claim_id and (claim_id in muted_claim_ids or claim_id in decided_claim_ids):
+                    continue
+                title = str(item.get("title") or "")[:140]
+                summary = str(
+                    item.get("statement")
+                    or item.get("latest_statement")
+                    or item.get("quote")
+                    or item.get("summary")
+                    or ""
+                )[:240]
+                if matches_suppression(title, patterns) or matches_suppression(summary, patterns):
+                    continue
+                tid = str(item.get("thread_id") or item.get("id") or claim_id)
+                if not tid or tid in seen_threads:
+                    continue
+                observed_raw = item.get("observed_at") or item.get("updated_at")
+                try:
+                    observed_at = datetime.fromisoformat(str(observed_raw).replace("Z", "+00:00"))
+                    if observed_at.tzinfo is not None:
+                        observed_at = observed_at.astimezone(UTC).replace(tzinfo=None)
+                except (TypeError, ValueError):
+                    observed_at = now
+                salience = thread_salience(
+                    observed_at,
+                    now=now,
+                    has_change=bool(item.get("change")),
+                    has_previous=bool(item.get("previous")),
+                    information_gap=bool(item.get("information_gap")),
+                )
+                if salience < THREAD_SALIENCE_FLOOR:
+                    continue
+                seen_threads.add(tid)
+                active_threads.append(
+                    {
+                        "id": tid,
+                        "title": title,
+                        "summary": summary,
+                        "updated_at": observed_raw,
+                        "salience": round(salience, 3),
+                    }
+                )
+        active_threads.sort(key=lambda e: -e["salience"])
+
+    recent_captures: list[dict[str, Any]] = []
+    if mode != "compact":
+        # 5. Recent captures with salience decay (not a flat cutoff): fresh and
+        # intentional captures surface; plain old ones decay out of the brief
+        # while remaining searchable.
+        capture_rows = list(
+            (
+                await session.execute(
+                    select(Capture)
+                    .where(
+                        Capture.user_id == owner,
+                        Capture.captured_at >= now - timedelta(days=30),
+                        Capture.captured_at <= now,
+                    )
+                    .order_by(col(Capture.captured_at).desc())
+                    .limit(48)
+                )
+            ).scalars()
+        )
+        visible_captures = await visible_targets(
+            session, user_id=owner,
+            targets=[("capture", cap.id) for cap in capture_rows], area_ids=areas,
+        )
+        recent_captures: list[dict[str, Any]] = []
+        for cap in capture_rows:
+            privacy = cap.privacy or {}
+            if privacy.get("excluded") or privacy.get("suppress_from_brief"):
                 continue
-            title = str(item.get("title") or "")[:140]
-            summary = str(
-                item.get("statement")
-                or item.get("latest_statement")
-                or item.get("quote")
-                or item.get("summary")
-                or ""
-            )[:240]
-            if matches_suppression(title, patterns) or matches_suppression(summary, patterns):
+            salience = capture_salience(cap.captured_at, now=now, has_intent=bool(cap.intent))
+            if salience < CAPTURE_SALIENCE_FLOOR:
                 continue
-            tid = str(item.get("thread_id") or item.get("id") or claim_id)
-            if not tid or tid in seen_threads:
+            snippet = (cap.text_content or cap.intent or f"{cap.kind} capture").strip()
+            if matches_suppression(snippet, patterns):
                 continue
-            observed_raw = item.get("observed_at") or item.get("updated_at")
-            try:
-                observed_at = datetime.fromisoformat(str(observed_raw).replace("Z", "+00:00"))
-                if observed_at.tzinfo is not None:
-                    observed_at = observed_at.astimezone(UTC).replace(tzinfo=None)
-            except (TypeError, ValueError):
-                observed_at = now
-            salience = thread_salience(
-                observed_at,
-                now=now,
-                has_change=bool(item.get("change")),
-                has_previous=bool(item.get("previous")),
-                information_gap=bool(item.get("information_gap")),
-            )
-            if salience < THREAD_SALIENCE_FLOOR:
+            if ("capture", cap.id) not in visible_captures:
                 continue
-            seen_threads.add(tid)
-            active_threads.append(
+            recent_captures.append(
                 {
-                    "id": tid,
-                    "title": title,
-                    "summary": summary,
-                    "updated_at": observed_raw,
+                    "capture_id": str(cap.id),
+                    "kind": cap.kind,
+                    "captured_at": cap.captured_at.isoformat(),
+                    "snippet": snippet[:220],
                     "salience": round(salience, 3),
                 }
             )
-    active_threads.sort(key=lambda e: -e["salience"])
+        recent_captures.sort(key=lambda e: -e["salience"])
+        recent_captures = recent_captures[:6]
 
-    # 5. Recent captures with salience decay (not a flat cutoff): fresh and
-    # intentional captures surface; plain old ones decay out of the brief
-    # while remaining searchable.
-    capture_rows = list(
-        (
-            await session.execute(
-                select(Capture)
-                .where(
-                    Capture.user_id == owner,
-                    Capture.captured_at >= now - timedelta(days=30),
-                    Capture.captured_at <= now,
-                )
-                .order_by(col(Capture.captured_at).desc())
-                .limit(48)
-            )
-        ).scalars()
-    )
-    visible_captures = await visible_targets(
-        session, user_id=owner,
-        targets=[("capture", cap.id) for cap in capture_rows], area_ids=areas,
-    )
-    recent_captures: list[dict[str, Any]] = []
-    for cap in capture_rows:
-        privacy = cap.privacy or {}
-        if privacy.get("excluded") or privacy.get("suppress_from_brief"):
-            continue
-        salience = capture_salience(cap.captured_at, now=now, has_intent=bool(cap.intent))
-        if salience < CAPTURE_SALIENCE_FLOOR:
-            continue
-        snippet = (cap.text_content or cap.intent or f"{cap.kind} capture").strip()
-        if matches_suppression(snippet, patterns):
-            continue
-        if ("capture", cap.id) not in visible_captures:
-            continue
-        recent_captures.append(
-            {
-                "capture_id": str(cap.id),
-                "kind": cap.kind,
-                "captured_at": cap.captured_at.isoformat(),
-                "snippet": snippet[:220],
-                "salience": round(salience, 3),
-            }
-        )
-    recent_captures.sort(key=lambda e: -e["salience"])
-    recent_captures = recent_captures[:6]
-
-    # 6. Compact last-24h recorded foreground activity (zero double counting)
     activity_recent: dict[str, Any] | None = None
-    act_start = now - timedelta(hours=24)
-    act = await recorded_time(
-        session,
-        owner_user_id=owner,
-        area_ids=areas,
-        start_at=act_start,
-        end_at=now,
-        group_by="app",
-    )
-    if act.get("observation_count"):
-        top_apps = [
-            {"app": g["label"], "minutes": round(float(g["seconds"]) / 60, 1)}
-            for g in (act.get("groups") or [])[:3]
-            if g.get("seconds", 0) > 0 and g.get("label") != "Unknown app"
-        ]
-        activity_recent = {
-            "window_hours": 24,
-            "total_minutes": round(float(act.get("total_seconds") or 0) / 60, 1),
-            "top_apps": top_apps,
-        }
+    if mode != "compact":
+        # 6. Compact last-24h recorded foreground activity (zero double counting)
+        activity_recent: dict[str, Any] | None = None
+        act_start = now - timedelta(hours=24)
+        act = await recorded_time(
+            session,
+            owner_user_id=owner,
+            area_ids=areas,
+            start_at=act_start,
+            end_at=now,
+            group_by="app",
+        )
+        if act.get("observation_count"):
+            top_apps = [
+                {"app": g["label"], "minutes": round(float(g["seconds"]) / 60, 1)}
+                for g in (act.get("groups") or [])[:3]
+                if g.get("seconds", 0) > 0 and g.get("label") != "Unknown app"
+            ]
+            activity_recent = {
+                "window_hours": 24,
+                "total_minutes": round(float(act.get("total_seconds") or 0) / 60, 1),
+                "top_apps": top_apps,
+            }
 
     # 7. Pending Inbox + unreadable-capture counts, exact and scoped.
     # An item's anchor (its capture, else its source record) decides scope
@@ -975,10 +996,9 @@ async def compile_context_brief(
                 col(_Link.target_id).in_([a[1] for a in anchors]))
         )).all():
             anchor_links.setdefault((link_type, link_target), set()).add(link_area)
-    visible_anchors = await visible_targets(
-        session, user_id=owner, targets=anchors, area_ids=areas,
-    )
-    blocked_anchors = await blocked_targets(
+    from app.services.context import visible_and_blocked_targets
+
+    visible_anchors, blocked_anchors = await visible_and_blocked_targets(
         session, user_id=owner, targets=anchors, area_ids=areas,
     )
     pending_inbox_count = 0

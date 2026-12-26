@@ -15,7 +15,7 @@ from app.models.kernel import Entity, EntityAlias, Relation
 from app.models.processing import DailySummary, TimelineEntry
 from app.models.retrieval import EmbeddingRecord, SearchDocument
 from app.services.ai import embedding_with_fallback, embeddings_with_fallback
-from app.services.context import disclosure_clause, target_visible, visible_targets
+from app.services.context import disclosure_clause, has_restrictions, target_visible, visible_targets
 from app.services.model_router import ModelRole, model_router
 
 logger = get_logger(__name__)
@@ -310,9 +310,12 @@ async def retrieve(
                 EmbeddingRecord.search_document_id == SearchDocument.id, EmbeddingRecord.is_current == True,
             ).exists()),
         )
+        restricted = user_id is not None and await has_restrictions(session, user_id, area_id)
         if user_id is not None:
-            eligible = eligible.where(SearchDocument.owner_user_id == user_id,
-                disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+            eligible = eligible.where(SearchDocument.owner_user_id == user_id)
+            if restricted:
+                eligible = eligible.where(disclosure_clause(
+                    user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
                     include_selected_areas=include_selected_areas))
         if source_types:
             eligible = eligible.where(col(SearchDocument.source_type).in_(source_types))
@@ -337,9 +340,11 @@ async def retrieve(
             if source_types:
                 statement = statement.where(col(SearchDocument.source_type).in_(source_types))
             if user_id is not None:
-                statement = statement.where(SearchDocument.owner_user_id == user_id,
-                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
-                    include_selected_areas=include_selected_areas))
+                statement = statement.where(SearchDocument.owner_user_id == user_id)
+                if restricted:
+                    statement = statement.where(disclosure_clause(
+                        user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                        include_selected_areas=include_selected_areas))
             statement = _apply_temporal_filter(
                 statement,
                 occurred_from=occurred_from,
@@ -371,9 +376,11 @@ async def retrieve(
                     col(SearchDocument.source_type).in_(source_types)
                 )
             if user_id is not None:
-                legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id,
-                    disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
-                    include_selected_areas=include_selected_areas))
+                legacy_statement = legacy_statement.where(SearchDocument.owner_user_id == user_id)
+                if restricted:
+                    legacy_statement = legacy_statement.where(disclosure_clause(
+                        user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                        include_selected_areas=include_selected_areas))
             legacy_statement = _apply_temporal_filter(
                 legacy_statement,
                 occurred_from=occurred_from,
@@ -750,9 +757,13 @@ async def _lexical_documents(
     if exclude_source_ids:
         statement = statement.where(col(SearchDocument.source_id).notin_(exclude_source_ids))
     if user_id is not None:
-        statement = statement.where(SearchDocument.owner_user_id == user_id,
-            disclosure_clause(user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
-                    include_selected_areas=include_selected_areas))
+        statement = statement.where(SearchDocument.owner_user_id == user_id)
+        # Disclosure CTE is a tautology with no restricted policy in scope;
+        # materializing it per search was corpus-shaped cost for nothing.
+        if await has_restrictions(session, user_id, area_id):
+            statement = statement.where(disclosure_clause(
+                user_id, SearchDocument.source_type, SearchDocument.source_id, area_id,
+                include_selected_areas=include_selected_areas))
     if source_types:
         statement = statement.where(col(SearchDocument.source_type).in_(source_types))
     statement = _apply_temporal_filter(
