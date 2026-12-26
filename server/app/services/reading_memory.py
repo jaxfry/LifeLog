@@ -998,12 +998,12 @@ async def reconcile_reading_actions(
             area_id = None
     for observation in observations:
         action = observation.get("action") or {}
-        if (action.get("intent") != "obligation"
-                or action.get("operation", "track") != "track"
-                or observation.get("kind") not in {
+        # Fuzzy-grounded / intent-misclassified claims also reach the
+        # Inbox (flagged, bulk-blocked); review_source_obligation_claim
+        # decides whether they are obligation-bearing at all.
+        if (observation.get("kind") not in {
                     "commitment", "obligation", "open_loop", "event"}
                 or observation.get("polarity") == "negative"
-                or not observation.get("grounding_exact")
                 or observation.get("commitment_id")
                 or not observation.get("claim_id")
                 or not (observation.get("modality") == "reported"

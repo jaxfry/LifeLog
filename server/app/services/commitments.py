@@ -767,7 +767,8 @@ async def confirm_source_obligation(
     claim = await session.get(MemoryClaim, claim_id)
     if (claim is None or claim.owner_user_id != owner or claim.invalidated_at
             or claim.reconciliation_status in {"rejected", "superseded"}
-            or not claim.data.get("grounding_exact")
+            or not (claim.data.get("grounding_exact")
+                    or claim.data.get("user_confirmed_obligation"))
             or not await target_visible(session, user_id=owner, target_type="memory_claim",
                                         target_id=claim_id, area_id=area_id)):
         raise ValueError("The supporting source is no longer available")

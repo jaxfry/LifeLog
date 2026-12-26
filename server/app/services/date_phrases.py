@@ -124,11 +124,15 @@ def _normalize(phrase: str) -> str:
     # Expand weekday abbreviations ("Fri.", "Thurs") to full names so every
     # later pattern only deals with one spelling. Month abbreviations are
     # handled by _MONTH_TOKEN directly.
-    return re.sub(
+    value = re.sub(
         r"\b(mon|tues|tue|wed|thurs|thur|thu|fri|sat|sun)\.?(?=\s|$)",
         lambda match: WEEKDAY_ABBREVIATIONS[match.group(1)],
         value,
     )
+    # Board shorthand expands to the word it abbreviates; the verbatim
+    # phrase stays the evidence and grounding treats them as the same word.
+    value = re.sub(r"\b(?:tmrw|tmrrw|tom)\b", "tomorrow", value)
+    return re.sub(r"\beod\b", "end of day", value)
 
 
 def _month_number(token: str) -> int:
@@ -274,6 +278,11 @@ def _relative_day(
             return None
         unit_days = 7 if offset.group(2) == "week" else 1
         return anchor.date() + timedelta(days=count * unit_days), "date"
+    if re.search(r"\bend of (?:the )?day\b", value) and not re.search(
+        r"\b(" + _WEEKDAY_TOKEN + r")\b", value
+    ):
+        # Bare EOD is today; "Fri EOD" is Friday end-of-day, weekday carries.
+        return anchor.date(), "date"
     relative = re.search(r"\b(today|tomorrow|tonight)\b", value)
     if relative:
         return anchor.date() + timedelta(days=1 if relative.group(1) == "tomorrow" else 0), "date"
@@ -293,6 +302,48 @@ def _relative_day(
     if re.search(r"\bend\s+of\s+(?:the\s+)?month\b", value):
         first_next = (anchor.date().replace(day=28) + timedelta(days=4)).replace(day=1)
         return first_next - timedelta(days=1), "date"
+    return None
+
+
+def _date_range(value: str, anchor: date) -> tuple[date, date] | None:
+    """A stated span ("Jan 12-14", "Jan 12 to Jan 14"), never day one alone."""
+    month_range = re.search(
+        r"\b(" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*(\d{1,2})" + _ORDINAL
+        + r"\s*(?:[-\u2013\u2014]|to)\s*(?:(" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*)?"
+        + r"(\d{1,2})" + _ORDINAL + _YEAR + r"\b",
+        value,
+    )
+    if month_range:
+        first_month = _month_number(month_range.group(1))
+        second_month = (
+            _month_number(month_range.group(3)) if month_range.group(3) else first_month
+        )
+        year = None
+        if month_range.group(5):
+            year = int(month_range.group(5))
+        elif month_range.group(6):
+            year = 2000 + int(month_range.group(6))
+        first = _infer_day(first_month, int(month_range.group(2)), anchor, year)
+        second = _infer_day(second_month, int(month_range.group(4)), anchor, year)
+        if first and second and first != second:
+            return (min(first, second), max(first, second))
+        return None
+    day_first_range = re.search(
+        r"\b(\d{1,2})" + _ORDINAL + r"\s*(?:[-\u2013\u2014]|to)\s*(\d{1,2})"
+        + _ORDINAL + r"\s+(?:of\s+)?(" + _MONTH_TOKEN + r")(?![a-z])" + _YEAR + r"\b",
+        value,
+    )
+    if day_first_range:
+        month = _month_number(day_first_range.group(3))
+        year = None
+        if day_first_range.group(4):
+            year = int(day_first_range.group(4))
+        elif day_first_range.group(5):
+            year = 2000 + int(day_first_range.group(5))
+        first = _infer_day(month, int(day_first_range.group(1)), anchor, year)
+        second = _infer_day(month, int(day_first_range.group(2)), anchor, year)
+        if first and second and first != second:
+            return (min(first, second), max(first, second))
     return None
 
 
@@ -335,7 +386,9 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
         )
 
     clock = _clock(value)
-    if clock is None and re.search(r"\bat\s+\d|\b\d{1,2}:\d{2}\b|\b\d+\s*(?:am|pm)\b", value):
+    if clock is None and re.search(
+        r"\bat\s+\d|@\s*\d|\b\d{1,2}:\d{2}\b|\b\d+\s*(?:am|pm)\b", value
+    ):
         return _unknown("unreadable clock time")
 
     # Sub-day offsets keep their exact instant.
@@ -353,6 +406,21 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
 
     explicit = _explicit_days(value, anchor.date())
     relative = _relative_day(value, anchor)
+
+    span = _date_range(value, anchor.date())
+    if span is not None:
+        # A range is ambiguous by construction: provisional first day (a
+        # reminder still fires early), both ends as candidates, flagged.
+        first, second = span
+        flags = ["date_range", "needs_review"]
+        if first < anchor.date():
+            flags.append("past_due")
+        return _finish(
+            first, anchor=anchor, timezone=timezone, clock=clock,
+            status="ambiguous", flags=tuple(flags),
+            candidates=(first.isoformat(), second.isoformat()),
+            reason="date is a range; which day is the deadline?",
+        )
 
     if explicit is not None:
         days, kind = explicit
@@ -429,7 +497,16 @@ def _resolve(value: str, anchor: datetime, timezone: ZoneInfo) -> DateResolution
 def _date_components(value: str) -> dict:
     """Explicit components a phrase asserts, for grounding a normalization."""
     normalized = _normalize(value)
-    components: dict = {"numbers": {int(n) for n in re.findall(r"\d+", normalized)}}
+    numbers = {int(n) for n in re.findall(r"\d+", normalized)}
+    # Char-class OCR misreads inside a number ("Jan l5", "Jan 1S", "Jan 1O"):
+    # the letter stands where a digit belongs, so a normalization that maps
+    # l/I->1, S->5, O->0 is grounded in the verbatim text, not invented.
+    for token in re.findall(r"\b[0-9lios]+\b", normalized):
+        if any(c.isdigit() for c in token) and any(c.isalpha() for c in token):
+            mapped = token.translate(str.maketrans({"l": "1", "i": "1", "s": "5", "o": "0"}))
+            if mapped.isdigit():
+                numbers.add(int(mapped))
+    components: dict = {"numbers": numbers}
     month = re.search(r"\b(" + _MONTH_TOKEN + r")(?![a-z])", normalized)
     components["month"] = _month_number(month.group(1)) if month else None
     weekday = re.search(r"\b(" + _WEEKDAY_TOKEN + r")\b", normalized)
@@ -442,6 +519,7 @@ def _date_components(value: str) -> dict:
         word for word in ("today", "tomorrow", "tonight", "weekend", "yesterday")
         if re.search(rf"\b{word}\b", normalized)
     }
+    # _normalize already expanded tmrw/EOD, so shorthand grounds its word.
     return components
 
 
@@ -568,7 +646,7 @@ def resolve_date_phrase(
 
 
 def _clock(value: str) -> time | None:
-    match = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", value)
+    match = re.search(r"(?:\bat\s+|@\s*)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", value)
     if not match:
         clock24 = re.search(r"\b(\d{1,2}):(\d{2})\b", value)
         if clock24 and int(clock24.group(1)) <= 23 and int(clock24.group(2)) <= 59:
@@ -688,7 +766,10 @@ _NEGATORS = re.compile(
     re.IGNORECASE,
 )
 _MONTH_ATOM = (
-    r"(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*\d{1,2}" + _ORDINAL
+    # Day may carry a char-class OCR misread ("Jan l5", "Jan 1S").
+    r"(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*(?:\d[0-9lIOS]?|[lIOS]\d)" + _ORDINAL
+    + r"(?:\s*[-\u2013\u2014]\s*(?:(?:" + _MONTH_TOKEN + r")(?![a-z])[\s\-/]*)?\d{1,2}"
+    + _ORDINAL + r")?"
     + r"(?:\s*,?\s*(?:\d{4}|'\d{2}))?"
 )
 _DAY_FIRST_ATOM = (
@@ -704,7 +785,7 @@ _NUMERIC_ATOM = r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"
 _DATE_ATOM = (
     r"(?:the\s+end\s+of\s+(?:the\s+)?(?:week|month)|end\s+of\s+(?:the\s+)?(?:week|month)"
     r"|this\s+weekend|next\s+weekend|weekend|this\s+week|next\s+week"
-    r"|tonight|today|tomorrow"
+    r"|tonight|today|tomorrow|tmrw|tmrrw|eod|end\s+of\s+(?:the\s+)?day"
     r"|" + _WEEKDAY_ATOM + r"[\s,]+(?:" + _MONTH_ATOM + r"|" + _DAY_FIRST_ATOM
     + r"|" + _NUMERIC_ATOM + r")"
     r"|" + _MONTH_ATOM + r"|" + _DAY_FIRST_ATOM + r"|" + _NUMERIC_ATOM

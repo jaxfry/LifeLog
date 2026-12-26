@@ -349,6 +349,11 @@ async def retry_processing_job(
         job.status = "pending"
         job.available_at = now + delay
         await queue_processing_job(session, job)
+        # Provider-down must be visible while retrying, not only after
+        # the retry budget exhausts (silent "processing…" otherwise).
+        from app.services.capture_failures import report_job_retrying
+
+        await report_job_retrying(session, job, error, next_retry_at=job.available_at)
     session.add(job)
     await session.flush()
     return True

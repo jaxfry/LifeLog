@@ -1159,35 +1159,58 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
                 actions = {"status": "completed", "commitment_ids": [], "review_required": False}
             capture.classification = {**capture.classification, "reading": state, "actions": actions}
             session.add(capture)
-            if output["coverage"] == "processed":
-                # Silent abstention guard: interpretation completed but
-                # produced no reading for this capture. If its text (or
-                # OCR spans) look obligation-bearing and nothing else is
-                # tracked, surface a quiet "nothing tracked — check?".
-                from app.services.abstention import maybe_surface_abstention
+    if not deferred:
+        # Silent abstention + per-line coverage guard, for every capture
+        # behind the scope — including board photos whose scope references
+        # only evidence documents (the old capture-ref loop never fired
+        # for them). Zero tracked -> abstention hint; some tracked but a
+        # dated line uncovered (omission/merge) -> coverage hint naming it.
+        from app.services.abstention import surface_abstention_for_scope
 
-                tracked = sum(
-                    len(reading.observations) for reading in readings
-                    if reading.capture_id == capture.id
+        doc_capture = {}
+        if deps.spans:
+            doc_capture = {
+                document.id: document.capture_id
+                for document in (await session.execute(
+                    select(EvidenceDocument).where(
+                        EvidenceDocument.id.in_(
+                            {span.document_id for span in deps.spans.values()})
+                    )
+                )).scalars().all()
+            }
+        text_by_capture: dict[uuid.UUID, str | None] = {}
+        for span in deps.spans.values():
+            owner_capture = doc_capture.get(span.document_id)
+            if owner_capture is not None:
+                prior = text_by_capture.get(owner_capture)
+                text_by_capture[owner_capture] = (
+                    f"{prior}\n{span.text}" if prior else span.text
                 )
-                span_text = None
-                if not capture.text_content:
-                    doc_ids = {
-                        span.document_id for span in deps.spans.values()
-                    }
-                    capture_docs = set((await session.execute(
-                        select(EvidenceDocument.id).where(
-                            EvidenceDocument.id.in_(doc_ids),
-                            EvidenceDocument.capture_id == capture.id,
-                        )
-                    )).scalars().all()) if doc_ids else set()
-                    span_text = "\n".join(
-                        span.text for span in deps.spans.values()
-                        if span.document_id in capture_docs
-                    ) or None
-                await maybe_surface_abstention(
-                    session, capture, tracked_count=tracked, text=span_text,
+        tracked_by_capture: dict[uuid.UUID, int] = {}
+        proposals_by_capture: dict[uuid.UUID, list[dict]] = {}
+        for reading in readings:
+            if reading.capture_id is None:
+                continue
+            tracked_by_capture[reading.capture_id] = (
+                tracked_by_capture.get(reading.capture_id, 0)
+                + len(reading.observations)
+            )
+            for observation in reading.observations:
+                action = (
+                    observation.get("proposed_action")
+                    or observation.get("action") or {}
                 )
+                if action.get("title"):
+                    proposals_by_capture.setdefault(reading.capture_id, []).append({
+                        "title": action["title"],
+                        "quote": observation.get("quote") or "",
+                        "due_expression": action.get("due_expression"),
+                    })
+        await surface_abstention_for_scope(
+            session, scope, tracked_by_capture=tracked_by_capture,
+            text_by_capture=text_by_capture,
+            proposals_by_capture=proposals_by_capture,
+        )
     scope.status = "resolved"
     session.add(scope)
     if output["coverage"] == "processed":
@@ -1221,30 +1244,58 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
 async def _review_local_text(
     session: AsyncSession, scope: DirtyScope, job: ProcessingJob, deps: InterpretationDeps,
 ) -> None:
-    from app.services.local_ocr import dated_lines
+    from app.services.local_ocr import char_class_normalized, dated_lines
 
     proposals = []
     seen: set[str] = set()
+    local_captures: dict[uuid.UUID, Capture] = {}
+    local_text: dict[uuid.UUID, str] = {}
+    local_proposals: dict[uuid.UUID, list[dict]] = {}
     for span in deps.spans.values():
         doc = await session.get(EvidenceDocument, span.document_id)
         capture = await session.get(Capture, doc.capture_id) if doc and doc.capture_id else None
         if (not capture or capture.user_id != deps.owner or _user_authored(doc)
                 or span.locator.get("quality_state") != "unreviewed"):
             continue
+        local_captures[capture.id] = capture
+        local_text[capture.id] = (
+            f"{local_text[capture.id]}\n{span.text}"
+            if capture.id in local_text else span.text
+        )
         for quote, title, due in dated_lines(span.text, capture.captured_at, capture.timezone or "UTC"):
             if quote in seen or len(seen) >= 12:
                 continue
             seen.add(quote)
+            local_proposals.setdefault(capture.id, []).append(
+                {"title": title, "quote": quote, "due_expression": due})
             proposals.append(GroundedProposal(span_id=span.id, observation=ProposedObservation(
                 kind="commitment", statement=quote, quote=quote, modality="reported", attribution="local_ocr",
                 confidence=0.5, requires_review=True, action=ReadingAction(
-                    title=title, intent="obligation", due_expression=due, deadline_quote=quote,
+                    title=title, intent="obligation", due_expression=due,
+                    due_expression_normalized=char_class_normalized(due),
+                    deadline_quote=quote,
                 ),
             )))
     await _apply_proposals(
         session, scope, deps, Interpretation(summary="", proposals=proposals), {},
         fingerprint(["local_ocr", str(scope.id)]), local_ocr=True,
     )
+    # Fallback drops must be visible per line: dated lines the local OCR
+    # could not suggest (shorthand, misreads) surface as a coverage hint,
+    # and a board with no suggestions at all gets the abstention hint.
+    from app.services.abstention import maybe_surface_abstention, surface_coverage_hint
+
+    for capture_id, capture in local_captures.items():
+        suggested = local_proposals.get(capture_id, [])
+        hint = await maybe_surface_abstention(
+            session, capture, tracked_count=len(suggested),
+            text=local_text.get(capture_id),
+        )
+        if hint is None or hint.status != "pending":
+            await surface_coverage_hint(
+                session, capture, text=local_text.get(capture_id),
+                proposals=suggested,
+            )
     await complete_job(session, job, output_refs={
         "coverage": "incomplete", "reason": "local_ocr", "pending_sources": scope.source_refs,
         "requests": 0, "semantic_completeness": "unverified",

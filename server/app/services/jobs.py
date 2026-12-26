@@ -131,6 +131,14 @@ async def complete_job(
     job.updated_at = _now()
     session.add(job)
     await session.flush()
+    if job.capture_id is not None:
+        # A loud stage succeeding clears its retrying/failure item
+        # (gated on genuine-read evidence inside resolve_capture_failure).
+        from app.services.capture_failures import LOUD_STAGES, resolve_capture_failure
+
+        if job.stage in LOUD_STAGES:
+            await resolve_capture_failure(
+                session, job.capture_id, resolved_by="successful_processing")
 
 
 async def fail_job(session: AsyncSession, job: ProcessingJob, error: Exception) -> None:

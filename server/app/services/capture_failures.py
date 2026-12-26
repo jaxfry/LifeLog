@@ -158,6 +158,8 @@ async def report_capture_failure(
     attempts: int | None = None,
     signature_key: str | None = None,
     priority: str = "high",
+    retrying: bool = False,
+    next_retry_at: datetime | None = None,
 ) -> ReviewItem | None:
     """Create/refresh the one loud Inbox item for a capture. Idempotent.
 
@@ -171,9 +173,15 @@ async def report_capture_failure(
     if capture.user_id is None or not capture_processable(capture):
         return None
     resolved_reason = classify_failure(error, stage=stage, reason=reason)
+    # Retrying and terminal are different information: a dismissed
+    # "retrying" item must not suppress the later terminal failure, and
+    # vice versa, so the state is part of the signature.
     signature = signature_key or ":".join([
         stage, resolved_reason, str(input_version or ""), str(file_id or ""),
+        "retrying" if retrying else "failed",
     ])
+    if signature_key and retrying:
+        signature = f"{signature_key}:retrying"
     item = (await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == capture.user_id,
         ReviewItem.source_type == FAILURE_SOURCE_TYPE,
@@ -190,6 +198,8 @@ async def report_capture_failure(
         "filename": filename,
         "input_version": input_version,
         "attempts": attempts,
+        "state": "retrying" if retrying else "failed",
+        "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
         "failure_signature": signature,
         "retry_endpoint": f"/api/v1/captures/{capture.id}/retry",
         "manual_entry_endpoint": f"/api/v1/captures/{capture.id}/manual-obligations",
@@ -223,11 +233,19 @@ async def report_capture_failure(
             await session.flush()
             return item
     item.kind = FAILURE_KIND
-    item.title = _title_for(capture)
-    item.summary = _REASON_SUMMARIES.get(resolved_reason, _REASON_SUMMARIES["extraction_failed"])
+    item.title = (
+        "Couldn't read this yet — retrying" if retrying else _title_for(capture)
+    )
+    item.summary = (
+        "The AI provider was unavailable, so this has not been read yet. "
+        "LifeLog is retrying automatically; the original is safe. You can "
+        "also type the obligations in yourself instead of waiting."
+        if retrying else
+        _REASON_SUMMARIES.get(resolved_reason, _REASON_SUMMARIES["extraction_failed"])
+    )
     item.choices = list(FAILURE_CHOICES)
     item.consequential = True
-    item.priority = priority
+    item.priority = "normal" if retrying else priority
     item.capture_id = capture.id
     item.updated_at = now
     session.add(item)
@@ -257,6 +275,52 @@ async def report_job_failure(session: AsyncSession, job: ProcessingJob, error: E
         session, capture, stage=job.stage, error=error, file_id=file_id,
         filename=filename, input_version=job.input_version, attempts=job.attempts,
     )
+
+
+async def report_job_retrying(
+    session: AsyncSession, job: ProcessingJob, error: Exception,
+    *, next_retry_at: datetime | None = None,
+) -> int:
+    """Provider-down visibility before retries exhaust (F02).
+
+    A scheduled retry used to look like silent "processing…" for minutes.
+    Surface the failure item in a retrying state after the first failed
+    attempt; success resolves it, terminal failure replaces it.
+    """
+    if classify_failure(error, stage=job.stage) not in {
+        "provider_unavailable", "timeout",
+    }:
+        return 0
+    if job.capture_id is not None and job.stage in LOUD_STAGES:
+        capture = await session.get(Capture, job.capture_id)
+        if capture is None:
+            return 0
+        file_id = job.target_id if job.target_type == "file_attachment" else None
+        item = await report_capture_failure(
+            session, capture, stage=job.stage, error=error, file_id=file_id,
+            input_version=job.input_version, attempts=job.attempts,
+            retrying=True, next_retry_at=next_retry_at,
+        )
+        return int(item is not None and item.status == "pending")
+    if job.stage == "incremental_interpretation":
+        from app.models.intelligence import DirtyScope
+
+        scope = await session.get(DirtyScope, job.target_id)
+        if scope is None:
+            return 0
+        surfaced = 0
+        for capture_id in await _scope_capture_ids(session, scope):
+            capture = await session.get(Capture, capture_id)
+            if capture is None or capture.user_id != scope.owner_user_id:
+                continue
+            item = await report_capture_failure(
+                session, capture, stage=job.stage, error=error,
+                signature_key=f"interpretation:{scope.id}:{type(error).__name__}",
+                attempts=job.attempts, retrying=True, next_retry_at=next_retry_at,
+            )
+            surfaced += int(item is not None and item.status == "pending")
+        return surfaced
+    return 0
 
 
 async def _scope_capture_ids(session: AsyncSession, scope) -> list[uuid.UUID]:
@@ -388,10 +452,19 @@ async def resolve_capture_failure(
     ))).scalars().first()
     if item is None:
         return False
-    if resolved_by == "successful_processing" and not await _genuine_success(
-        session, capture_id, item,
-    ):
-        return False
+    if resolved_by == "successful_processing":
+        payload = item.payload or {}
+        retry_recovered = (
+            payload.get("state") == "retrying"
+            and payload.get("reason") in {
+                "provider_unavailable", "timeout", "extraction_failed",
+                "interpretation_failed", "enrichment_unavailable",
+            }
+        )
+        if not retry_recovered and not await _genuine_success(
+            session, capture_id, item,
+        ):
+            return False
     item.status = "accepted"
     item.decided_at = _now()
     item.updated_at = _now()
@@ -536,11 +609,16 @@ async def processing_health(
 ) -> dict:
     config = config_health()
     stuck = await find_stuck_captures(session, user_id=user_id, now=now, threshold=threshold)
-    needs_attention = len(list((await session.execute(select(ReviewItem.id).where(
+    failure_items = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == user_id,
         ReviewItem.source_type == FAILURE_SOURCE_TYPE,
         ReviewItem.status == "pending",
-    ))).scalars().all()))
+    ))).scalars().all())
+    needs_attention = len(failure_items)
+    retrying_items = [
+        item for item in failure_items
+        if (item.payload or {}).get("state") == "retrying"
+    ]
     failed = len(list((await session.execute(select(Capture.id).where(
         Capture.user_id == user_id, Capture.status.in_(("failed", "partially_ready")),
     ))).scalars().all()))
@@ -548,7 +626,8 @@ async def processing_health(
 
     jobs = await job_health(session, user_id, now=now, threshold=threshold)
     attention = bool(
-        stuck or needs_attention or jobs["stuck_count"] or jobs["processing_failure_count"]
+        stuck or needs_attention or retrying_items
+        or jobs["stuck_count"] or jobs["processing_failure_count"]
         or not config["photo_reading_available"] or not config["llm_configured"]
     )
     return {
@@ -558,6 +637,8 @@ async def processing_health(
         "stuck_capture_ids": [str(capture.id) for capture in stuck],
         "stuck_threshold_minutes": int(stuck_threshold(threshold).total_seconds() // 60),
         "needs_attention_count": needs_attention,
+        "retrying_count": len(retrying_items),
+        "retrying_capture_ids": [str(item.source_id) for item in retrying_items],
         "failed_capture_count": failed,
         # Job-ledger truth (stuck by stage, failed incl. unsupported-stage,
         # oldest stuck age). Failure counts must never read zero while
