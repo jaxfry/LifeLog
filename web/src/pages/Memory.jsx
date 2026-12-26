@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Search } from 'lucide-react';
@@ -22,12 +23,19 @@ export default function Memory() {
     if (!byId.has(item.thread_id)) byId.set(item.thread_id, item);
   }
   const items = [...byId.values()];
-  const change = (q, scope) => setParams({ ...(q ? { q } : {}), ...(scope ? { area: scope } : {}) });
+  const change = (q, scope) => setParams({ ...(q ? { q } : {}), ...(scope ? { area: scope } : {}) }, { replace: true });
+  const [draft, setDraft] = useState(query);
+  const timer = useRef(null);
+  useEffect(() => { setDraft(query); }, [query]);
+  const type = (value) => {
+    setDraft(value);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => change(value.trim(), area), 300);
+  };
   return <div className="max-w-6xl mx-auto space-y-8">
     <header><p className="eyebrow">People, projects and ideas</p><h1 className="page-title mt-2">Memories</h1><p className="page-description">Open a subject to see what changed, find the original, or leave an update.</p></header>
-    <form className="flex flex-wrap gap-3" onSubmit={event => { event.preventDefault(); change(event.currentTarget.elements.q.value.trim(), area); }}>
-      <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" key={query} name="q" defaultValue={query} placeholder="Find a subject, including something from years ago…" aria-label="Find a subject" /></div>
-      <button className="btn-primary">Find</button>
+    <form className="flex flex-wrap gap-3" role="search" onSubmit={event => event.preventDefault()}>
+      <div className="relative flex-1 min-w-48"><Search size={18} className="absolute left-4 top-3.5 text-stone-400" /><input className="input-field pl-11" name="q" value={draft} onChange={event => type(event.target.value)} placeholder="Find a person, project or idea, including from years ago…" aria-label="Find a person, project or idea" /></div>
     </form>
     {!!kept.length && <section aria-label="Answers you kept" className="space-y-3">
       <h2 className="section-title">Answers you kept</h2>
@@ -41,7 +49,7 @@ export default function Memory() {
     </section>}
     {threads.isLoading && <p role="status">Finding the threads in your memory…</p>}
     {threads.isError && <p role="alert">Could not load your subjects. <button className="underline" onClick={() => threads.refetch()}>Try again</button></p>}
-    {threads.isSuccess && !items.length && !kept.length && <div className="memory-card py-12 text-center"><h2 className="text-xl font-semibold">{query ? 'No subjects matched yet' : 'Your subjects will take shape here'}</h2><p className="text-stone-600 mt-3">As LifeLog interprets your connected sources and captures, their people, projects and ideas become easier to return to.</p><div className="flex gap-5 justify-center mt-5"><Link className="text-teal-800 underline" to="/sources">Connect a source</Link><Link className="text-teal-800 underline" to="/captures">Add a memory</Link></div></div>}
+    {threads.isSuccess && !items.length && !kept.length && <div className="memory-card py-12 text-center"><h2 className="text-xl font-semibold">{query ? 'No subjects matched yet' : 'Your subjects will take shape here'}</h2><p className="text-stone-600 mt-3">As LifeLog interprets your connected sources and captures, their people, projects and ideas become easier to return to.</p><div className="flex gap-5 justify-center mt-5"><Link className="text-teal-800 underline" to="/sources">Let LifeLog read your calendar or mail</Link><Link className="text-teal-800 underline" to="/captures">Photograph or say one thing</Link></div></div>}
     <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">{items.map(item => <ThreadCard key={item.thread_id} item={item} areaId={area} />)}</div>
     {threads.hasNextPage && <button className="btn-secondary" disabled={threads.isFetchingNextPage} onClick={() => threads.fetchNextPage()}>{threads.isFetchingNextPage ? 'Loading…' : 'Explore older subjects'}</button>}
     <p className="text-sm text-stone-500">Sorted by when things happened. Similar names may belong to different subjects. <Link className="text-teal-800 underline" to={`/search${query ? `?q=${encodeURIComponent(query)}` : ''}`}>Search all your history →</Link></p>

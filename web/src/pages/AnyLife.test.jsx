@@ -199,12 +199,12 @@ describe('AnyLife surface', () => {
     expect(screen.getByText('Renouveler le passeport')).toBeTruthy();
   });
 
-  it('states voice status and that subject walls are enforced', async () => {
+  it('states voice status and that each person stays separate', async () => {
     mount();
     expect(await screen.findByText(/Solace clock — active/)).toBeTruthy();
     expect(screen.getByText(/at most 1 question a day/)).toBeTruthy();
     expect(screen.getByText(/never ratified by voice/)).toBeTruthy();
-    expect(screen.getByText(/subject walls are enforced partitions/))
+    expect(screen.getByText(/Each person's records stay separate/))
       .toBeTruthy();
     expect(screen.getByText(/subject tagging for derived claims/)).toBeTruthy();
   });

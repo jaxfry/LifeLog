@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, Pause, Play, Plug, RefreshCw, Unplug } from 'lucide-react';
+import { Pause, Play, RefreshCw, Unplug } from 'lucide-react';
 import { extensionsAPI, sourcesAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
 
@@ -47,9 +47,10 @@ function errorText(error) {
   return error?.response?.data?.detail || error?.message || 'Something went wrong.';
 }
 
-function ProviderCard({ provider, installed, source, onChanged }) {
+function ProviderCard({ provider, installed, source, onChanged, act }) {
   const [error, setError] = useState('');
   const [needsOwnApp, setNeedsOwnApp] = useState(false);
+  const [showOwnApp, setShowOwnApp] = useState(false);
   const [ownApp, setOwnApp] = useState({ clientId: '', clientSecret: '' });
   const status = useQuery({
     queryKey: ['source-oauth-status', source?.id],
@@ -128,8 +129,11 @@ function ProviderCard({ provider, installed, source, onChanged }) {
         </p>
       ) : connected ? (
         <p className="text-sm text-gray-600">
-          Reading on its own schedule. Disconnect or pause it below anytime;
-          disconnecting erases its sign-in.
+          Reading on its own schedule
+          {source.last_sync_completed_at
+            ? ` — last read ${formatDate(source.last_sync_completed_at, 'MMM d, yyyy · p')}`
+            : ''}. Pausing or disconnecting below erases nothing you
+          already saved; disconnecting erases its sign-in.
         </p>
       ) : (
         <>
@@ -150,14 +154,17 @@ function ProviderCard({ provider, installed, source, onChanged }) {
           </p>
         </>
       )}
-      {installed && !connected && (
-        <details
-          open={needsOwnApp}
-          className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3"
-        >
-          <summary className="cursor-pointer text-sm font-medium text-gray-700">
+      {installed && !connected && !needsOwnApp && !showOwnApp && (
+        <button type="button" className="text-xs text-gray-400 hover:text-gray-600 underline"
+          onClick={() => setShowOwnApp(true)}>
+          Self-hosting with your own sign-in app?
+        </button>
+      )}
+      {installed && !connected && (needsOwnApp || showOwnApp) && (
+        <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3">
+          <p className="text-sm font-medium text-gray-700">
             Use your own sign-in app (self-hosting)
-          </summary>
+          </p>
           <div className="space-y-2 mt-3">
             <p className="text-xs text-gray-600">
               Only needed when this LifeLog has no built-in app for{' '}
@@ -186,7 +193,38 @@ function ProviderCard({ provider, installed, source, onChanged }) {
               onChange={(e) => setOwnApp({ ...ownApp, clientSecret: e.target.value })}
             />
           </div>
-        </details>
+        </div>
+      )}
+      {source && act && (
+        <div className="flex flex-wrap gap-2 pt-1">
+          <button type="button" className="btn-secondary flex items-center gap-2 text-sm"
+            onClick={() => act(() => sourcesAPI.sync(source.id))}>
+            <RefreshCw size={15} /> Read now
+          </button>
+          <button type="button" className="btn-secondary flex items-center gap-2 text-sm"
+            onClick={() => act(() => sourcesAPI.update(
+              source.id, { is_active: !source.is_active }))}>
+            {source.is_active ? <Pause size={15} /> : <Play size={15} />}
+            {source.is_active ? 'Pause' : 'Resume'}
+          </button>
+          <button type="button"
+            className="px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-2"
+            onClick={() => act(async () => {
+              // Revoke upstream where supported, then erase the
+              // stored sign-in. Either step alone leaves the
+              // other half alive.
+              await sourcesAPI.oauthRevoke(source.id).catch(() => {});
+              await sourcesAPI.disconnect(source.id);
+            })}>
+            <Unplug size={15} /> Disconnect
+          </button>
+        </div>
+      )}
+      {source?.last_sync_error && (
+        <p className="text-sm text-amber-800">
+          The last read did not finish. LifeLog will try again on its
+          own; reconnect above if it keeps happening.
+        </p>
       )}
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     </article>
@@ -196,7 +234,7 @@ function ProviderCard({ provider, installed, source, onChanged }) {
 export default function Sources() {
   const client = useQueryClient();
   const [error, setError] = useState('');
-  const { data: sources = [], isLoading } = useQuery({
+  const { data: sources = [] } = useQuery({
     queryKey: ['sources'], queryFn: sourcesAPI.list,
   });
   const { data: extensions = [] } = useQuery({
@@ -234,96 +272,61 @@ export default function Sources() {
             installed={installedIds.has(provider.extensionId)}
             source={sources.find((s) => s.extension_id === provider.extensionId)}
             onChanged={refresh}
+            act={act}
           />
         ))}
       </section>
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
 
+      {otherSources.length > 0 && (
       <section>
-        <h2 className="text-xl font-semibold mb-3">Your sources</h2>
-        {isLoading ? <Loader2 className="animate-spin" /> : sources.length === 0 ? (
-          <div className="card text-center">
-            <Plug className="mx-auto text-gray-400 mb-3" />
-            <p className="text-gray-600">
-              Nothing connected yet. Connect one above and LifeLog starts
-              reading only what that connection is scoped to.
-            </p>
-          </div>
-        ) : (
-          <div className="grid md:grid-cols-2 gap-4">
-            {sources.map((source) => (
-              <article key={source.id} className="bg-white border border-gray-200 rounded-xl p-5">
-                <div className="flex justify-between gap-4">
-                  <div>
-                    <h3 className="font-semibold">{source.name}</h3>
-                    <p className="text-sm text-gray-500">
-                      {PROVIDERS.find((p) => p.extensionId === source.extension_id)?.label
-                        || 'Connected source'}
-                    </p>
-                  </div>
-                  <span className={`text-xs px-2.5 py-1 rounded-full h-fit ${
-                    source.status === 'error'
-                      ? 'bg-red-100 text-red-700'
-                      : source.is_active
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-gray-100 text-gray-700'}`}>
-                    {source.status}
-                  </span>
-                </div>
-                <p className="text-sm text-gray-600 mt-4">
-                  Last read: {source.last_sync_completed_at
-                    ? formatDate(source.last_sync_completed_at, 'MMM d, yyyy · p')
-                    : 'Not yet'}
-                </p>
-                {source.last_sync_error && (
-                  <p className="text-sm text-red-600 mt-2 line-clamp-2">
-                    {source.last_sync_error}
-                  </p>
-                )}
-                <div className="flex flex-wrap gap-2 mt-4">
-                  <button
-                    type="button"
-                    className="btn-secondary flex items-center gap-2 text-sm"
-                    onClick={() => act(() => sourcesAPI.sync(source.id))}
-                  >
-                    <RefreshCw size={15} /> Read now
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary flex items-center gap-2 text-sm"
-                    onClick={() => act(() => sourcesAPI.update(
-                      source.id, { is_active: !source.is_active }))}
-                  >
-                    {source.is_active ? <Pause size={15} /> : <Play size={15} />}
-                    {source.is_active ? 'Pause' : 'Resume'}
-                  </button>
-                  <button
-                    type="button"
-                    className="px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-2"
-                    onClick={() => act(async () => {
-                      // Revoke upstream where supported, then erase the
-                      // stored sign-in. Either step alone leaves the
-                      // other half alive.
-                      if (providerIds.has(source.extension_id)) {
-                        await sourcesAPI.oauthRevoke(source.id).catch(() => {});
-                      }
-                      await sourcesAPI.disconnect(source.id);
-                    })}
-                  >
-                    <Unplug size={15} /> Disconnect
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-        )}
-        {otherSources.length > 0 && (
-          <p className="text-xs text-gray-500 mt-3">
-            Sources without a sign-in button are managed by the device or
-            app that feeds them; pause or disconnect them here anytime.
-          </p>
-        )}
+        <h2 className="text-xl font-semibold mb-3">Also feeding LifeLog</h2>
+        <p className="text-sm text-gray-500 mb-3">
+          These are managed by the device or app that feeds them; pause
+          or disconnect them here anytime.
+        </p>
+        <div className="grid md:grid-cols-2 gap-4">
+          {otherSources.map((source) => (
+            <article key={source.id} className="bg-white border border-gray-200 rounded-xl p-5">
+              <div className="flex justify-between gap-4">
+                <h3 className="font-semibold">{source.name}</h3>
+                <span className={`text-xs px-2.5 py-1 rounded-full h-fit ${
+                  source.status === 'error'
+                    ? 'bg-amber-100 text-amber-800'
+                    : source.is_active
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-gray-100 text-gray-700'}`}>
+                  {source.status === 'error' ? 'Last read failed'
+                    : source.is_active ? 'Reading' : 'Paused'}
+                </span>
+              </div>
+              <p className="text-sm text-gray-600 mt-4">
+                Last read: {source.last_sync_completed_at
+                  ? formatDate(source.last_sync_completed_at, 'MMM d, yyyy · p')
+                  : 'Not yet'}
+              </p>
+              <div className="flex flex-wrap gap-2 mt-4">
+                <button type="button" className="btn-secondary flex items-center gap-2 text-sm"
+                  onClick={() => act(() => sourcesAPI.sync(source.id))}>
+                  <RefreshCw size={15} /> Read now
+                </button>
+                <button type="button" className="btn-secondary flex items-center gap-2 text-sm"
+                  onClick={() => act(() => sourcesAPI.update(
+                    source.id, { is_active: !source.is_active }))}>
+                  {source.is_active ? <Pause size={15} /> : <Play size={15} />}
+                  {source.is_active ? 'Pause' : 'Resume'}
+                </button>
+                <button type="button"
+                  className="px-3 py-2 text-sm text-red-600 hover:bg-red-50 rounded-lg flex items-center gap-2"
+                  onClick={() => act(() => sourcesAPI.disconnect(source.id))}>
+                  <Unplug size={15} /> Disconnect
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
       </section>
+      )}
     </div>
   );
 }

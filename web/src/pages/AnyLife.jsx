@@ -373,7 +373,7 @@ function AttributionSection({ queue, invalidate, labels }) {
                 disabled={correct.isPending}
                 onClick={() => correct.mutate({ id: item.capture_id, value: {
                   actor_kind: 'unknown', subject_kind: 'unknown' } })}>
-                Not sure — keep it quarantined</button>
+                Not sure — keep it out of my brief</button>
             </div>
           </li>)}
         </ul>}
@@ -408,7 +408,7 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
       </ul>
       <p className="text-xs text-stone-500">{voice.never_by_voice}</p>
     </section>
-    <section className="memory-card space-y-3" aria-label="Subjects and walls">
+    <section className="memory-card space-y-3" aria-label="People this is about">
       <h2 className="section-title">{labels?.people || 'People this is about'}</h2>
       {walls.subjects.length === 0
         ? <p className="text-sm text-stone-600">Only you so far.</p>
@@ -419,24 +419,25 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
                 {' '}· {subject.captures} capture(s)
                 {subject.commitments ? ` · ${subject.commitments} commitment(s)` : ''}
                 {subject.quarantined_captures
-                  ? ` · ${subject.quarantined_captures} quarantined from your brief`
+                  ? ` · ${subject.quarantined_captures} kept out of your brief`
                   : ''}
               </li>))}
           </ul>}
       <div className="rounded-xl bg-stone-50 border border-stone-200 p-3 space-y-1">
-        <p className="text-sm font-medium text-stone-800">
-          Honest state: subject walls are enforced partitions with
-          recorded consent.</p>
+        <p className="text-sm text-stone-800">
+          Each person's records stay separate, and only move with
+          recorded permission. When LifeLog is unsure whose something
+          is, it keeps it out rather than guessing.</p>
         <p className="text-xs text-stone-600">
-          Enforced today: {walls.enforced_today.join('; ')}.</p>
-        <p className="text-xs text-stone-600">
-          Not built yet: {walls.not_built.join('; ')}. Derived claims and
-          threads fail closed behind a wall rather than crossing it.</p>
-        <p className="text-xs text-stone-600">
-          Add a person, record their permission, scope an app to them, or
-          end a partition under{' '}
+          Add a person, record their permission, limit an app to just
+          them, or close their records under{' '}
           <Link className="underline" to="/settings?tab=clients">
             Connected Apps</Link>.</p>
+        <details className="text-xs text-stone-500">
+          <summary className="cursor-pointer">What is and isn't enforced, in detail</summary>
+          <p className="mt-1">Enforced today: {walls.enforced_today.join('; ')}.</p>
+          <p className="mt-1">Not built yet: {walls.not_built.join('; ')}.</p>
+        </details>
       </div>
     </section>
   </>;
@@ -457,7 +458,7 @@ function ReminderTimingSection({ data, labels, language }) {
                 ? `${learned.lead_days} jour(s) avant, ` : 'le jour même, '}
               vers {learned.local_time}. Touchez « Trop tôt » ou
               « Trop tard » sur un rappel et cela s’ajuste.</>
-            : <>From your habits ({learned.sample_count} signals), reminders
+            : <>From your habits, reminders
               land {learned.lead_days > 0
                 ? `${learned.lead_days} day(s) before, ` : 'the same day, '}
               around {learned.local_time}. Tap “Too early” or “Too late”

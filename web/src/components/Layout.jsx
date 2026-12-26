@@ -27,6 +27,7 @@ import {
   Download
 } from 'lucide-react';
 import { useAuth } from '../contexts/useAuth';
+import { developerEnabled, setDeveloperEnabled } from '../utils/developer';
 
 const Layout = ({ children }) => {
   const [desktop, setDesktop] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
@@ -70,12 +71,10 @@ const Layout = ({ children }) => {
   const features = useQuery({ queryKey: ['features'], queryFn: personalAPI.features });
   // Developer surfaces are behind a flag that is off by default
   // (REAUDIT-c3 items 18/30); routes still work by deep link.
-  const [developer, setDeveloper] = useState(() => {
-    try { return window.localStorage.getItem('lifelog:developer') === '1'; } catch { return false; }
-  });
+  const [developer, setDeveloper] = useState(developerEnabled);
   const toggleDeveloper = (on) => {
     setDeveloper(on);
-    try { window.localStorage.setItem('lifelog:developer', on ? '1' : '0'); } catch { /* flag just won't persist */ }
+    setDeveloperEnabled(on);
   };
 
   // Collapsed nav: four primary doors. Everything else lives under one

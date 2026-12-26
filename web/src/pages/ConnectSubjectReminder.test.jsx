@@ -221,7 +221,7 @@ describe('reminder maze deleted', () => {
       learned: { lead_days: 1, local_time: '19:00', sample_count: 6 },
     });
     mount(<Settings />, '/settings?tab=attention');
-    await screen.findByText(/From your habits \(6 signals\)/);
+    await screen.findByText(/From your habits,/);
     expect(screen.getByText(/nothing to configure here/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/Follow matching instructions/);
     expect(screen.queryByLabelText(/Remind me about new deadlines/)).toBeNull();

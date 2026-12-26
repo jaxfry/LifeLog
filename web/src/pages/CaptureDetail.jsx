@@ -87,7 +87,7 @@ export default function CaptureDetail() {
           Someone else’s</button>
         <button type="button" className="quiet-button" disabled={attribution.isPending}
           onClick={() => attribution.mutate({ actor_kind: 'unknown', subject_kind: 'unknown' })}>
-          Not sure — keep it quarantined</button>
+          Not sure — keep it out of my brief</button>
       </div>
       {attribution.isSuccess && <p role="status" className="text-sm text-stone-600 mt-2">
         Correction saved; it sticks and outranks inference.</p>}
@@ -96,7 +96,20 @@ export default function CaptureDetail() {
     </section>
     <label className="block text-sm text-stone-600">View understanding in <select className="input-field w-auto ml-3" value={area || ''} onChange={event => setParams(event.target.value ? { area: event.target.value } : {})}><option value="">Whole life</option>{areas.data?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
     <CaptureUnderstanding id={id} areaId={area} />
-    <details className="memory-card text-sm"><summary className="cursor-pointer font-medium">Processing & recovery</summary><div className="mt-4 space-y-2">{detail.data.jobs.map(job => <p key={job.id}>{job.stage.replaceAll('_', ' ')} · {job.status}</p>)}<button className="btn-secondary mt-3" disabled={retry.isPending} onClick={() => retry.mutate()}>{retry.isPending ? 'Requesting…' : 'Retry processing'}</button>{retry.isError && <p role="alert">{retry.error.response?.data?.detail || 'Could not retry processing.'}</p>}{retry.isSuccess && <p>Processing retry requested.</p>}</div></details>
+    {(() => {
+      const jobs = detail.data.jobs || [];
+      const failed = jobs.some(job => ['failed', 'incomplete'].includes(job.status));
+      const running = jobs.some(job => ['pending', 'running', 'deferred'].includes(job.status));
+      if (!failed && !running && !retry.isSuccess) return null;
+      return <section className="memory-card text-sm" aria-label="Reading this capture">
+        <p>{failed
+          ? 'LifeLog could not finish reading this one. The original above is safe.'
+          : retry.isSuccess ? 'Reading it again now.'
+            : 'Still reading this — the original above is safe either way.'}</p>
+        {failed && <button className="btn-secondary mt-3" disabled={retry.isPending} onClick={() => retry.mutate()}>{retry.isPending ? 'Trying again…' : 'Try reading it again'}</button>}
+        {retry.isError && <p role="alert" className="mt-2">{retry.error.response?.data?.detail || 'Could not retry. Please try again.'}</p>}
+      </section>;
+    })()}
   </div>;
 }
 

@@ -4,22 +4,31 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI, accountAPI } from '../services/api';
 import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug, Download } from 'lucide-react';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
+import { developerEnabled } from '../utils/developer';
 import { formatDate } from '../utils/dateUtils';
 
 const SYSTEM_SUBTABS = new Set(['config', 'health', 'scheduler']);
 
 const Settings = () => {
   const [searchParams, setSearchParams] = useSearchParams();
+  const developer = developerEnabled();
   const rawTab = searchParams.get('tab') || 'clients';
-  const initialTab = SYSTEM_SUBTABS.has(rawTab) ? 'system' : rawTab;
+  // System health/scheduler/configuration are developer tools, not
+  // user interface (item 24): no tab, no fetch, unless the flag is on.
+  const initialTab = SYSTEM_SUBTABS.has(rawTab) || rawTab === 'system'
+    ? (developer ? 'system' : 'clients') : rawTab;
   const [activeTab, setActiveTab] = useState(initialTab);
   const [systemView, setSystemView] = useState(SYSTEM_SUBTABS.has(rawTab) ? rawTab : 'health');
 
   useEffect(() => {
     const param = searchParams.get('tab') || 'clients';
-    if (SYSTEM_SUBTABS.has(param)) {
-      setActiveTab('system');
-      setSystemView(param);
+    if (SYSTEM_SUBTABS.has(param) || param === 'system') {
+      if (developerEnabled()) {
+        setActiveTab('system');
+        if (SYSTEM_SUBTABS.has(param)) setSystemView(param);
+      } else {
+        setActiveTab('clients');
+      }
     } else {
       setActiveTab(param);
     }
@@ -35,6 +44,7 @@ const Settings = () => {
   const { data: devices = [], isLoading: devicesLoading } = useQuery({
     queryKey: ['devices'],
     queryFn: devicesAPI.getDevices,
+    enabled: activeTab === 'devices',
   });
 
   const createDeviceMutation = useMutation({
@@ -65,18 +75,21 @@ const Settings = () => {
   const { data: config = [], isLoading: configLoading } = useQuery({
     queryKey: ['config'],
     queryFn: configAPI.getConfig,
+    enabled: developer && activeTab === 'system' && systemView === 'config',
   });
 
   // Health
   const { data: health, isLoading: healthLoading, refetch: refetchHealth } = useQuery({
     queryKey: ['health'],
     queryFn: healthAPI.getHealth,
+    enabled: developer && activeTab === 'system' && systemView === 'health',
   });
 
   // Scheduler
   const { data: jobs = [], isLoading: jobsLoading, refetch: refetchJobs } = useQuery({
     queryKey: ['scheduler-jobs'],
     queryFn: schedulerAPI.getJobs,
+    enabled: developer && activeTab === 'system' && systemView === 'scheduler',
   });
 
   const { data: attention, isLoading: attentionLoading } = useQuery({
@@ -148,7 +161,7 @@ const Settings = () => {
     { id: 'ownership', name: 'Your Data', icon: Download },
     { id: 'attention', name: 'Attention', icon: Bell },
     { id: 'devices', name: 'Devices', icon: Monitor },
-    { id: 'system', name: 'System', icon: SettingsIcon },
+    ...(developer ? [{ id: 'system', name: 'System', icon: SettingsIcon }] : []),
   ];
 
   return (
@@ -316,7 +329,7 @@ const Settings = () => {
                     reminder itself (too early / too late / never). */}
                 {reminderDefault.data?.learned && reminderDefault.data?.learned_applies ? (
                   <p className="text-sm text-stone-600 mt-2 max-w-2xl">
-                    From your habits ({reminderDefault.data.learned.sample_count} signals),
+                    From your habits,
                     reminders land {reminderDefault.data.learned.lead_days > 0
                       ? `${reminderDefault.data.learned.lead_days} day(s) before, `
                       : 'the same day, '}
@@ -442,7 +455,7 @@ const Settings = () => {
           )}
 
           {/* System Diagnostics (Health, Scheduler, Configuration) */}
-          {activeTab === 'system' && (
+          {developer && activeTab === 'system' && (
             <div className="space-y-6">
               <div className="flex flex-wrap gap-2 border-b border-stone-200 pb-4">
                 {[
