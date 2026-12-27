@@ -72,7 +72,7 @@ def _packet():
 
 
 @pytest.mark.asyncio
-async def test_parses_content_usage_cost_latency_and_floors_tokens(
+async def test_parses_content_usage_cost_latency_and_budgets_tokens(
         tmp_path):
     script, argv_file = _helper(tmp_path, _payload())
     client = FireworksHelperModelClient(FireworksConfig(
@@ -86,7 +86,9 @@ async def test_parses_content_usage_cost_latency_and_floors_tokens(
     assert resp.latency_ms is not None and resp.latency_ms >= 0
     argv = json.loads(argv_file.read_text())
     assert argv[0] == PINNED_MODEL and argv[1] == "synthetic"
-    assert argv[2] == "2000"  # reasoning floor, never honoured below
+    # DV: reasoning off by default, so the 2000 floor no longer
+    # inflates a small configured ceiling; effort rides argv[3].
+    assert argv[2] == "64" and argv[3] == "none"
 
 
 @pytest.mark.asyncio

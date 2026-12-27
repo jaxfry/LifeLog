@@ -14,9 +14,16 @@ Contract, enforced here so no caller can weaken it:
   not match the pin raises :class:`ModelUnavailable` -- evidence may
   never claim the pinned cheap model when a router served something
   else (or nothing identifiable).
-- Reasoning burns ``max_tokens`` on this model, so the floor is
-  2000; a smaller configured value is raised to the floor, never
-  honoured into an empty-content reply.
+- DV: reasoning is OFF by default. Probe 2026-12-27 (synthetic,
+  pinned model): ``reasoning_effort="none"`` is accepted, reasoning
+  tokens 0, and a 120-item synthetic nightly packet answered valid
+  JSON in 3.5s/649 out-tokens vs baseline 31s, finish=length,
+  truncated JSON (reasoning burned 6939 of 8192); "low" took 10.2s.
+  The helper takes the effort as argv[4]; an old helper ignores it
+  (reasoning stays on -- update the helper, see
+  scripts/fireworks_chat.py). With reasoning on, the 2000 floor
+  still applies; off, per-purpose budgets (model_layer
+  PURPOSE_MAX_TOKENS) cap each call under the configured ceiling.
 - Failure abstains loudly: helper missing, nonzero exit, timeout,
   unparseable stdout, empty content, or served-model mismatch all
   raise ``ModelUnavailable`` with a content-free reason. Callers
@@ -49,13 +56,16 @@ from app.services.model_layer import (
     ModelResponse,
     ModelUnavailable,
     build_prompt,
+    purpose_max_tokens,
 )
 
 PINNED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
 INPUT_USD_PER_1M = 0.15
 OUTPUT_USD_PER_1M = 0.60
-MIN_MAX_TOKENS = 2000
-DEFAULT_MAX_TOKENS = 8192
+MIN_MAX_TOKENS = 2000  # floor only while reasoning is on
+DEFAULT_MAX_TOKENS = 8192  # configured ceiling; purposes cap below it
+REASONING_EFFORTS = frozenset({"none", "low", "medium", "high"})
+DEFAULT_REASONING_EFFORT = "none"
 
 
 def _is_router(model: str) -> bool:
@@ -87,6 +97,7 @@ class FireworksConfig:
     model: str = PINNED_MODEL
     max_tokens: int = DEFAULT_MAX_TOKENS
     timeout_seconds: float = 180.0
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT
 
     @classmethod
     def from_settings(cls) -> "FireworksConfig":
@@ -100,6 +111,9 @@ class FireworksConfig:
             timeout_seconds=float(
                 getattr(settings, "FIREWORKS_TIMEOUT_SECONDS", None)
                 or 180.0),
+            reasoning_effort=str(
+                getattr(settings, "FIREWORKS_REASONING_EFFORT", None)
+                or DEFAULT_REASONING_EFFORT),
         )
 
 
@@ -116,23 +130,40 @@ class FireworksHelperModelClient:
                 "fireworks auto/router model refused: evidence must "
                 f"name a pinned model, got {self.config.model!r}")
         self.model = self.config.model
-        self.max_tokens = max(MIN_MAX_TOKENS, int(self.config.max_tokens))
+        effort = str(self.config.reasoning_effort or "none").strip().casefold()
+        if effort not in REASONING_EFFORTS:
+            raise ModelUnavailable(
+                f"fireworks reasoning_effort {effort!r} not in "
+                f"{sorted(REASONING_EFFORTS)}; refusing to guess")
+        self.reasoning_effort = effort
+        self.max_tokens = int(self.config.max_tokens)
+        if self.reasoning_effort != "none":
+            self.max_tokens = max(MIN_MAX_TOKENS, self.max_tokens)
         # Content-free per-call metadata for evidence aggregation.
         self.calls: list[dict[str, Any]] = []
 
+    def effective_max_tokens(self, purpose: str | None) -> int:
+        budget = min(self.max_tokens, purpose_max_tokens(purpose)) \
+            if purpose else self.max_tokens
+        if self.reasoning_effort != "none":
+            budget = max(MIN_MAX_TOKENS, budget)
+        return max(64, budget)
+
     async def complete(self, packet: EvidencePacket,
-                       prompt: str | None = None) -> ModelResponse:
+                       prompt: str | None = None,
+                       purpose: str | None = None) -> ModelResponse:
         helper = Path(self.config.helper_path)
         if not self.config.helper_path or not helper.is_file():
             raise ModelUnavailable(
                 "fireworks helper not configured/found "
                 "(FIREWORKS_HELPER_PATH); abstaining, no egress")
         text = prompt if prompt is not None else build_prompt(packet)
+        max_tokens = self.effective_max_tokens(purpose)
         started = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, str(helper), self.model, text,
-                str(self.max_tokens),
+                str(max_tokens), self.reasoning_effort,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await asyncio.wait_for(
@@ -181,11 +212,14 @@ class FireworksHelperModelClient:
         self.calls.append({
             "served_model": str(served), "input_tokens": input_tokens,
             "output_tokens": output_tokens, "cost_usd": cost_usd,
-            "cost_source": cost_source, "latency_ms": latency_ms})
+            "cost_source": cost_source, "latency_ms": latency_ms,
+            "purpose": purpose, "max_tokens": max_tokens,
+            "reasoning_effort": self.reasoning_effort})
         if not isinstance(content, str) or not content.strip():
             raise ModelUnavailable(
                 "fireworks reply had empty content (reasoning may "
-                f"have burned max_tokens={self.max_tokens}); "
+                f"have burned max_tokens={max_tokens} at "
+                f"effort={self.reasoning_effort}); "
                 f"usage in={input_tokens} out={output_tokens} "
                 f"cost_usd={cost_usd:.6f}; abstaining loudly")
         return ModelResponse(

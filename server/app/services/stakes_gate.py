@@ -30,7 +30,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from app.services.brief_quality import load_suppression_patterns, matches_suppression
-from app.services.model_layer import ModelResponse, ModelUnavailable
+from app.services.model_layer import (
+    ModelResponse,
+    ModelUnavailable,
+    complete_prompt,
+)
 
 PROMPT_VERSION = "bq-stakes-v1"
 PHRASE_PROMPT_VERSION = "bq-brief-phrase-v1"
@@ -236,7 +240,8 @@ class StakesModelClient(Protocol):
     model: str
     remote: bool
 
-    async def complete(self, prompt: str) -> ModelResponse: ...
+    async def complete(self, prompt: str,
+                       purpose: str | None = None) -> ModelResponse: ...
 
 
 class FakeStakesClient:
@@ -249,9 +254,12 @@ class FakeStakesClient:
     def __init__(self, responses: list[str] | str | Exception):
         self._responses = responses
         self.calls: list[str] = []
+        self.purposes: list[str | None] = []
 
-    async def complete(self, prompt: str) -> ModelResponse:
+    async def complete(self, prompt: str,
+                       purpose: str | None = None) -> ModelResponse:
         self.calls.append(prompt)
+        self.purposes.append(purpose)
         if isinstance(self._responses, Exception):
             raise self._responses
         raw = (self._responses.pop(0) if isinstance(self._responses, list)
@@ -273,7 +281,8 @@ class StubStakesClient:
     model = "stub-abstain"
     remote = False
 
-    async def complete(self, prompt: str) -> ModelResponse:
+    async def complete(self, prompt: str,
+                       purpose: str | None = None) -> ModelResponse:
         raise ModelUnavailable("no stakes model configured")
 
 
@@ -421,7 +430,8 @@ async def classify_stakes_candidates(
         return stats
     prompt = build_stakes_prompt(pending)
     try:
-        response = await client.complete(prompt)
+        response = await complete_prompt(
+            client, prompt, purpose="stakes_tier")
     except ModelUnavailable as exc:
         stats["status"] = "queued"
         stats["reason"] = str(exc)[:200]
@@ -1621,7 +1631,8 @@ async def phrase_admitted_brief(
             + json.dumps(admitted, ensure_ascii=False)
         )
         try:
-            response = await client.complete(prompt)
+            response = await complete_prompt(
+                client, prompt, purpose="brief_phrasing")
             measured = {
                 "input_tokens": int(response.input_tokens or 0),
                 "output_tokens": int(response.output_tokens or 0),

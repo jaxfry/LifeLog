@@ -84,7 +84,7 @@ from app.services.inference_signals import (
 from app.services.structure_labelling import (
     Labeller,
     resolve_production_labeller,
-    run_labelling,
+    run_labelling_batch,
 )
 from app.services.textnorm import canonical_key as _canonical_key
 from app.services.textnorm import slugify as _slugify
@@ -3490,18 +3490,17 @@ async def surface_proposals(
     # (4 x the former 3 slots). Candidates past the labeller bound
     # are still gated/surfaced on their deterministic label; a
     # weak-label hold there is recoverable on a later run.
-    labeller_calls = 0
+    # Model adjudication where wired (DK): the labeller sees ranked
+    # candidates BEFORE the quality gate, so it can lift a weak-label
+    # hold by naming the cluster. DV: the whole bounded waiting set
+    # is labelled in ONE batch call (was up to 12 sequential calls);
+    # absent/failing labeller leaves labels untouched.
+    if labeller is not None and waiting and await run_labelling_batch(
+            waiting, labeller, limit=12):
+        for structure in waiting:
+            session.add(structure)
+        await session.flush()
     for structure in waiting:
-        # Model adjudication where wired (DK): the labeller sees
-        # ranked candidates BEFORE the quality gate, so it can lift
-        # a weak-label hold by naming the cluster -- the old order
-        # only let it rename candidates that already passed.
-        # Absent/failing labeller leaves the label untouched.
-        if labeller is not None and labeller_calls < 12:
-            labeller_calls += 1
-            if await run_labelling(structure, labeller):
-                session.add(structure)
-                await session.flush()
         holds = proposal_quality_holds(structure)
         if holds:
             # Held, not deleted: reason persisted for audit/recovery.
