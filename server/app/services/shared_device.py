@@ -766,6 +766,14 @@ async def ensure_attribution_review_cards(
         payload = {
             "group_key": key, "guessed_label": label,
             "capture_ids": pile_ids,
+            # DD: reserve-expiry clock starts when the pile first
+            # asks, whether it surfaces at once or defers; retries
+            # preserve the first stamp.
+            "attribution_since": (
+                (pending.payload or {}).get("attribution_since")
+                if pending is not None else None)
+            or (now or datetime.now(UTC).replace(
+                tzinfo=None)).isoformat(),
             "reasons": sorted({
                 str(((c.context_hints or {}).get(
                     "attribution_proposal") or {}).get("reason") or "")
@@ -814,17 +822,26 @@ async def held_due_signal(
     Sensitive, conditional/negated, cancellation-announced, and
     unresolved-date rows are excluded (CZ2 walls), identity twins
     count once (CZ1), and suppressed topics are not even counted.
+
+    DD (smoke c20): the window is deadline-local -- due-tomorrow
+    must not read as day-after-tomorrow through the UTC date -- and
+    still-held rows keep counting after their pile is rejected
+    ("not mine" leaves them held; the hedge stays count-only and
+    its wording stops asking for a decision already made).
     """
     from app.services.amendments import sensitive_category_for
     from app.services.brief_quality import matches_suppression
-    from app.services.commitments import obligation_identity_match
+    from app.services.commitments import (
+        commitment_local_due_date,
+        obligation_identity_match,
+    )
 
     rows = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == user_id,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),  # type: ignore[attr-defined]
     ))).scalars())
     rows.sort(key=lambda r: (r.created_at, str(r.id)))
-    kept: list[tuple[str, date]] = []
+    kept: list[tuple[str, date, bool]] = []
     for row in rows:
         data = row.data or {}
         if not await commitment_link_quarantined(
@@ -844,42 +861,56 @@ async def held_due_signal(
                 or data.get("extraction_uncertain"):
             continue
         if str(data.get("modality") or "").casefold() in {
-                "possible", "uncertain"}:
+                "possible", "uncertain", "conditional"}:
             continue
         if str(data.get("polarity") or "").casefold() == "negative":
             continue
+        # DD: conditional/negated readings flagged on the row (the
+        # preview flags/blockers shape) are excluded, not just the
+        # modality/polarity fields.
+        row_flags = {
+            str(flag).casefold()
+            for key in ("flags", "blockers")
+            for flag in (data.get(key) or [])
+            if isinstance(flag, str)}
+        if row_flags & {"conditional", "conditional_obligation",
+                        "negated", "negative"} or data.get("conditional"):
+            continue
         # Integration-20 (DC x CZ2): weak readings are not even
         # counted, mirroring the escalation provisional gate.
+        # DD: gate on interpretation confidence only -- a held
+        # row's column confidence is its (weak-by-design)
+        # attribution confidence, and undecided attribution is
+        # exactly what the count hedge exists for.
         interpretation = data.get("interpretation_confidence")
         if interpretation is None and isinstance(
                 data.get("extraction"), dict):
             interpretation = data["extraction"].get(
                 "interpretation_confidence")
-        confidence = (
-            float(interpretation) if interpretation is not None
-            else row.confidence)
-        if confidence is not None and confidence < 0.70:
+        if interpretation is not None \
+                and float(interpretation) < 0.70:
             continue
-        raw_due = data.get("due_local_date") or data.get("due_date")
+        # DD: deadline-local due date, never the UTC date of due_at
+        # (a Jan 7 23:59 Vancouver deadline is Jan 8 in UTC and read
+        # as outside the due-tomorrow window in c20).
+        raw_due = commitment_local_due_date(row)
         due: date | None = None
         if raw_due:
             try:
                 due = date.fromisoformat(str(raw_due)[:10])
             except ValueError:
                 due = None
-        if due is None and row.due_at is not None:
-            due = row.due_at.date()
         if due is None or not (today - timedelta(days=7) <= due
                                <= today + timedelta(days=1)):
             continue
         if any(obligation_identity_match(kept_title, kept_due.isoformat(),
                                          title, due.isoformat())
-               for kept_title, kept_due in kept):
+               for kept_title, kept_due, _undecided in kept):
             continue
-        kept.append((title, due))
+        kept.append((title, due, bool(data.get("attribution_pending"))))
     if not kept:
         return None
-    earliest = min(due for _title, due in kept)
+    earliest = min(due for _title, due, _undecided in kept)
     if earliest < today:
         window, when = "overdue", "overdue"
     elif earliest == today:
@@ -887,12 +918,17 @@ async def held_due_signal(
     else:
         window, when = "tomorrow", "due tomorrow"
     count = len(kept)
+    # Post-reject still-held rows keep counting, but the decision
+    # was already made -- only undecided piles ask for attribution.
+    suffix = ("decide attribution"
+              if any(undecided for _t, _d, undecided in kept)
+              else "still held")
     return {
         "count": count,
         "window": window,
         "message": (
             f"{count} held item{'s' if count != 1 else ''} {when} "
-            "-- decide attribution"),
+            f"-- {suffix}"),
     }
 
 

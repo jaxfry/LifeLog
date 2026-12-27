@@ -116,7 +116,8 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     await decide_review_item(session, cards[0], "reject")
     await session.commit()
 
-    # Second pile same day: cold structure <=1/day defers it.
+    # Second pile same day: DD cold exemption surfaces it (the
+    # first pile is decided, so max-1-outstanding is satisfied).
     _cap, held2 = await _held_capture(
         session, mock_user, title="Finish Calculus problem set 2",
         due=date(2027, 1, 14), greeting="Maya Chen", at=BASE)
@@ -125,7 +126,7 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     await session.commit()
     pending = [c for c in cards if c.status == "pending"]
     assert len(pending) == 1
-    assert (pending[0].payload or {}).get("ask_deferred")
+    assert not (pending[0].payload or {}).get("ask_deferred")
 
     # Commitment digest is not reserve-blocked and cannot steal the
     # reserved structure slot (AB partition): it surfaces charged.
@@ -138,9 +139,9 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     await session.commit()
     assert len(accept_cards) == 1
     assert not (accept_cards[0].payload or {}).get("ask_deferred")
-    assert await _ledger_cards(session, mock_user) == 2
+    assert await _ledger_cards(session, mock_user) == 3
 
-    # Inferred structure waits behind the deferred re-ask.
+    # Inferred structure waits behind the pending attribution card.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -148,7 +149,9 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     await session.commit()
     assert entry is None and reason == "attribution_reserve", reason
 
-    # Window rolls: re-ask surfaces inside caps, reserve lifts.
+    # Decision lifts the reserve; structure resumes next day (the
+    # attribution charge counts against the structure daily cap on
+    # decision day -- caps exact).
     at = BASE + timedelta(days=8)
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=at)
@@ -157,6 +160,8 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     assert len(pending) == 1
     assert not (pending[0].payload or {}).get("ask_deferred")
     assert await _ledger_cards(session, mock_user) == 3
+    await decide_review_item(session, pending[0], "dismiss")
+    await session.commit()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -191,7 +196,7 @@ async def test_stale_deferred_card_reserve_lifts_after_correction(
         session, mock_user.id, now=BASE)
     await session.commit()
     pending = [c for c in cards if c.status == "pending"]
-    assert (pending[0].payload or {}).get("ask_deferred")
+    assert not (pending[0].payload or {}).get("ask_deferred")
 
     # Explicit correction on another door decides the whole pile.
     capture2.actor_kind = "owner"
@@ -199,12 +204,14 @@ async def test_stale_deferred_card_reserve_lifts_after_correction(
     session.add(capture2)
     await session.commit()
 
-    entry, reason = await check_and_record_ask(
+    # Reserve lifted (denial is the ordinary structure weekly cap
+    # from the two attribution charges, not attribution_reserve).
+    _entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=1))
     await session.commit()
-    assert entry is not None, reason
+    assert reason != "attribution_reserve", reason
 
     # Sweep ensuring retires the stale card instead of leaving a
     # pending deferred ask behind.

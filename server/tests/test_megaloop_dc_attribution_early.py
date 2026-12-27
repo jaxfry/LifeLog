@@ -104,12 +104,13 @@ async def test_attribution_displaces_pending_structure_day_one(
 ):
     """Caps spent by structure+digests: pile surfaces same day anyway.
 
-    The pending inferred-structure ask is displaced/deferred (its
-    ledger row stays as a measured deferred/displaced row); the two
-    commitment digest charges are never displaced; net visible cards
-    stay inside the cold all-cap (3/7d).
+    Forming phase (DD's cold exemption does not apply): the pending
+    inferred-structure ask is displaced/deferred (its ledger row
+    stays as a measured deferred/displaced row); the two commitment
+    digest charges are never displaced; net visible cards stay
+    inside the caps.
     """
-    await _profile(session, mock_user)
+    await _profile(session, mock_user, age_days=20)
     structure_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
@@ -149,8 +150,8 @@ async def test_attribution_displaces_pending_structure_day_one(
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     summary = ask_load_summary(ledger)
-    # Net visible cards inside cold all-cap; displaced row still in
-    # the ledger as a measured member row, verdict deferred.
+    # Net visible cards inside caps; displaced row still in the
+    # ledger as a measured member row, verdict deferred.
     assert summary["cards"] == 3, summary
     assert summary["member_rows"] == 4, summary
     displaced = [e for e in ledger
@@ -168,13 +169,13 @@ async def test_attribution_displaces_pending_structure_day_one(
 async def test_reserve_expires_bounded_structure_resumes(
     session, mock_user,
 ):
-    """No displaceable ask: reserve blocks structure, then expires.
+    """DD: attribution surfaces exempt; reserve blocks, then expires.
 
-    Deferred attribution (decided structure + 2 digests spent the
-    cap) denies inferred structure while the reserve is live; after
-    the bounded reserve window structure asks resume even though the
-    pile is still undecided (starvation bound), and a later ensure
-    still surfaces the attribution card inside caps.
+    Decided structure + 2 digests spent the cold cap, yet the pile
+    surfaces day 0 (cold exemption). Inferred structure is denied
+    while the attribution decision is pending; after the bounded
+    reserve window structure asks resume even though the pile is
+    still undecided (starvation bound).
     """
     await _profile(session, mock_user)
     decided_id = uuid.uuid4()
@@ -204,9 +205,9 @@ async def test_reserve_expires_bounded_structure_resumes(
     await session.commit()
     pending = [c for c in cards if c.status == "pending"]
     assert len(pending) == 1
-    assert (pending[0].payload or {}).get("ask_deferred"), pending[0].payload
+    assert not (pending[0].payload or {}).get("ask_deferred"), pending[0].payload
 
-    # Reserve live: inferred structure may not steal the slot.
+    # Reserve live: inferred structure may not jump the decision.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -215,7 +216,17 @@ async def test_reserve_expires_bounded_structure_resumes(
     assert entry is None and reason == "attribution_reserve", reason
 
     # Bounded expiry: structure resumes by day 11 (reserve max 10d
-    # from deferral) even though the pile is undecided.
+    # from first ask) even though the pile is undecided. Decide the
+    # digest cards first: outstanding depth is exact too, and the
+    # exempt attribution charge honestly occupies one slot.
+    for digest in list((await session.execute(select(AskLedgerEntry).where(
+            AskLedgerEntry.owner_user_id == mock_user.id,
+            AskLedgerEntry.ask_class == "commitment"))).scalars()):
+        await record_ask_verdict(
+            session, mock_user.id, subject_type="review_item",
+            subject_id=digest.subject_id, verdict="ratified",
+            now=BASE + timedelta(days=4))
+    await session.commit()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -265,10 +276,11 @@ async def test_brief_held_due_hedge_count_only(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_push_held_due_count_only_quiet_clamped(session, mock_user):
-    """Count-only held push under the same caps/quiet guard.
+    """Count-only held push appends to a named digest, quiet-clamped.
 
-    No named entries: the digest still fires hedged (count + window,
-    no held title/label), and a night sweep clamps to 08:00 local
+    DD: held-only never pushes standalone. With a named provisional
+    entry, the digest fires hedged (count + window appended, no
+    held title/label), and a night sweep clamps to 08:00 local
     instead of buzzing.
     """
     await _profile(session, mock_user)
@@ -276,6 +288,13 @@ async def test_push_held_due_count_only_quiet_clamped(session, mock_user):
     session.add_all([
         _held_row(mock_user, "Submit Physics lab report 1", due),
         _held_row(mock_user, "Finish Calculus problem set 3", due),
+        Commitment(
+            owner_user_id=mock_user.id, title="Submit history essay",
+            status="suggested",
+            data={"due_date": due.isoformat(),
+                  "due_local_date": due.isoformat(),
+                  "deadline_timezone": ZONE, "date_status": "resolved",
+                  "interpretation_confidence": 0.9}),
     ])
     await session.commit()
 
@@ -286,8 +305,9 @@ async def test_push_held_due_count_only_quiet_clamped(session, mock_user):
     assert result["notification_id"] is not None, result
     digest = await session.get(
         Notification, uuid.UUID(result["notification_id"]))
-    assert "2 held items due" in (digest.title or ""), digest.title
-    assert "decide attribution" in (digest.body or digest.title or "")
+    assert "history essay" in (digest.title or digest.body or "")
+    assert "2 held items due" in (digest.body or ""), digest.body
+    assert "decide attribution" in (digest.body or "")
     blob = json.dumps({
         "title": digest.title, "body": digest.body,
         "payload": digest.payload})
