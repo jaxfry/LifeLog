@@ -84,3 +84,28 @@ class RefreshToken(SQLModel, table=True):
     # logged-out token must not nuke the owner's other sessions.
     revoked_reason: str | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
+
+
+class RecoveryCode(SQLModel, table=True):
+    """One-time account-recovery code (CX).
+
+    LifeLog has no email provider, so there is no email password
+    reset and none is faked. Instead signup (and step-up-gated
+    regeneration) issues a batch of high-entropy codes shown to the
+    owner exactly once; only the SHA-256 hash is stored, so a
+    database leak does not hand out usable codes and the server
+    cannot re-show them. Presenting username + an unused code sets
+    a new password and burns that code (``used_at``); regenerating
+    burns every still-unused code from earlier batches. Losing the
+    password AND all codes means only the person who runs the
+    server can help, out of band -- that boundary is stated in the
+    UI, not papered over with a fake reset flow.
+    """
+
+    __tablename__ = "recovery_codes"
+
+    id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+    user_id: uuid.UUID = Field(foreign_key="users.id", index=True, nullable=False)
+    code_hash: str = Field(index=True, unique=True, nullable=False)
+    used_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_utcnow, nullable=False)

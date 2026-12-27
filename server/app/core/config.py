@@ -71,6 +71,16 @@ class Settings(BaseSettings):
     ALLOWED_HOSTS: str = "localhost,127.0.0.1"
     BACKEND_CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
 
+    # Self-serve account creation (CX). Fail-closed: on an instance
+    # that already has accounts, signup is OFF unless the operator
+    # explicitly enables it (family/shared instance). The one
+    # exception is first-run bootstrap -- with zero accounts there
+    # is nobody to pre-make one, so the first person creates their
+    # own (and becomes superuser of their own instance). There is
+    # no email provider, so there is no email reset: recovery is
+    # one-time recovery codes shown once at signup (hashed at rest).
+    SELF_SERVE_SIGNUP_ENABLED: bool = False
+
     # Rate Limiting
     RATE_LIMIT_LOGIN: str = "5/minute"
     RATE_LIMIT_INGEST: str = "60/minute"

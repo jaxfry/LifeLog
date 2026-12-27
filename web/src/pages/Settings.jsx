@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI, accountAPI, modelAPI } from '../services/api';
 import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug, Download } from 'lucide-react';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
+import RecoveryCodesPanel from '../components/RecoveryCodesPanel';
 import ModelStatusPanel from '../components/ModelStatusPanel';
 import EgressPanel from '../components/EgressPanel';
 import { DEVELOPER_EVENT, developerEnabled, setDeveloperEnabled } from '../utils/developer';
@@ -521,6 +522,7 @@ const Settings = () => {
                   </ul>
                 </details>
               </div>
+              <RecoveryCodesPanel />
             </div>
           )}
 

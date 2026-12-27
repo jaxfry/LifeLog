@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/useAuth';
 import { LogIn } from 'lucide-react';
 import { describeDraft, waitingWelcomeDrafts } from '../services/welcomeDraft';
+import { authAPI } from '../services/api';
 
 const Login = () => {
   const [username, setUsername] = useState('');
@@ -10,9 +11,15 @@ const Login = () => {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [waitingDrafts, setWaitingDrafts] = useState([]);
+  const [signupOpen, setSignupOpen] = useState(false);
   const { login } = useAuth();
   useEffect(() => {
     waitingWelcomeDrafts().then(setWaitingDrafts).catch(() => setWaitingDrafts([]));
+    // Fail-closed: only offer account creation when the server
+    // says it is open (first run, or operator-enabled).
+    authAPI.signupStatus()
+      .then((data) => setSignupOpen(Boolean(data.signup_open)))
+      .catch(() => setSignupOpen(false));
   }, []);
   const navigate = useNavigate();
 
@@ -117,10 +124,23 @@ const Login = () => {
         </form>
 
         <div className="mt-6 text-center text-sm text-stone-600">
-          <p>
-            First time here? Your account was created when this LifeLog
-            was set up — sign in with that username and password, and
-            Today will walk you in. Nothing else to configure.
+          {signupOpen ? (
+            <p>
+              <Link to="/create-account" className="text-xl font-semibold text-teal-700 underline">
+                No account yet? Create your own
+              </Link>
+            </p>
+          ) : (
+            <p>
+              First time here? Sign in with the username and password
+              for this LifeLog, and Today will walk you in. Nothing
+              else to configure.
+            </p>
+          )}
+          <p className="mt-4">
+            <Link to="/recover" className="text-xl font-semibold text-teal-700 underline">
+              Forgot your password?
+            </Link>
           </p>
           <p className="mt-4">
             <Link to="/welcome" className="text-xl font-semibold text-teal-700 underline">

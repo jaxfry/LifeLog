@@ -75,3 +75,63 @@ def generate_refresh_token() -> str:
 
 def hash_refresh_token(token: str) -> str:
     return hash_api_key(token)
+
+
+# --- Account creation / recovery (CX) ---------------------------------
+# Password policy: length over composition rules (NIST SP 800-63B).
+# 12+ characters, not the username, not on a tiny denylist of the
+# passwords credential-stuffing tries first. No forced symbols/digits:
+# a long passphrase a retiree can actually type beats "P@ssw0rd!".
+PASSWORD_MIN_LENGTH = 12
+_COMMON_PASSWORDS = frozenset({
+    "password1234", "password12345", "123456789012", "qwertyuiop12",
+    "letmein12345", "changeme1234", "lifelog12345", "iloveyou1234",
+    "admin1234567", "welcome12345",
+})
+
+
+def password_policy_error(password: str, username: str = "") -> str | None:
+    """Return a plain-language refusal, or None if acceptable."""
+    if len(password) < PASSWORD_MIN_LENGTH:
+        return (
+            f"Use a longer password — at least {PASSWORD_MIN_LENGTH} "
+            "characters. A short sentence you can remember works well."
+        )
+    if username and password.lower() == username.lower():
+        return "Your password cannot be the same as your username."
+    if password.lower() in _COMMON_PASSWORDS:
+        return "That password is one attackers try first. Pick a different one."
+    if len(set(password)) == 1:
+        return "That password is one repeated character. Pick a different one."
+    return None
+
+
+# Verified against when a login/recovery names a user that does not
+# exist, so "no such account" costs the same bcrypt time as "wrong
+# password" and timing does not enumerate accounts (CE residual).
+DUMMY_PASSWORD_HASH = hash_password("dummy-password-for-timing-only")
+
+# Recovery codes: 12 characters from a 31-symbol alphabet with the
+# look-alikes removed (no 0/O, 1/I/L), grouped XXXX-XXXX-XXXX for
+# reading aloud / copying off paper. 60 bits per code: online
+# guessing is rate-limited, and the stored SHA-256 hash is not a
+# practical offline target at that entropy.
+_RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+RECOVERY_CODE_COUNT = 8
+
+
+def generate_recovery_code() -> str:
+    raw = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(12))
+    return f"{raw[0:4]}-{raw[4:8]}-{raw[8:12]}"
+
+
+def normalize_recovery_code(code: str) -> str:
+    """Accept however the owner typed it off paper: any case, with
+    or without dashes/spaces. Look-alikes are NOT folded (the
+    alphabet excludes them, so an O typed is a typo, and folding
+    would silently widen the accepted space)."""
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def hash_recovery_code(code: str) -> str:
+    return hash_api_key(normalize_recovery_code(code))

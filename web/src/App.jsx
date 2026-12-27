@@ -7,6 +7,8 @@ import ProtectedRoute from './components/ProtectedRoute';
 
 const Login = lazy(() => import('./pages/Login'));
 const Welcome = lazy(() => import('./pages/Welcome'));
+const CreateAccount = lazy(() => import('./pages/CreateAccount'));
+const RecoverAccount = lazy(() => import('./pages/RecoverAccount'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Timeline = lazy(() => import('./pages/Timeline'));
 const DailySummaries = lazy(() => import('./pages/DailySummaries'));
@@ -49,6 +51,8 @@ function App() {
             <Routes>
             <Route path="/login" element={<Login />} />
             <Route path="/welcome" element={<Welcome />} />
+            <Route path="/create-account" element={<CreateAccount />} />
+            <Route path="/recover" element={<RecoverAccount />} />
             <Route path="/start" element={<Welcome />} />
             <Route
               path="/"

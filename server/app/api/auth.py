@@ -16,13 +16,24 @@ from app.core.dependencies import (
 )
 from app.core.rate_limit import limiter
 from app.core.security import (
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     generate_refresh_token,
     hash_password,
+    hash_recovery_code,
     hash_refresh_token,
+    password_policy_error,
     verify_password,
 )
-from app.models.auth import RefreshToken, User
+from app.models.auth import RecoveryCode, RefreshToken, User
+from app.services.account_recovery import (
+    RESERVED_USERNAMES,
+    issue_recovery_codes,
+    normalize_username,
+    remaining_recovery_codes,
+    signup_state,
+    username_error,
+)
 
 router = APIRouter()
 
@@ -62,7 +73,32 @@ class RefreshRequest(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     current_password: str
-    new_password: str = Field(min_length=8, max_length=1024)
+    new_password: str = Field(min_length=1, max_length=1024)
+
+
+class SignupRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class RecoveryResetRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    recovery_code: str = Field(min_length=1, max_length=64)
+    new_password: str = Field(min_length=1, max_length=1024)
+
+
+async def _find_user(session: AsyncSession, raw_username: str) -> User | None:
+    """Exact match first (legacy mixed-case accounts), then the
+    normalized lowercase form signup stores, so sign-in is not
+    case-sensitive for self-serve accounts."""
+    user = (await session.execute(
+        select(User).where(User.username == raw_username))).scalars().first()
+    if user is None and raw_username != normalize_username(raw_username):
+        user = (await session.execute(
+            select(User).where(
+                User.username == normalize_username(raw_username))
+        )).scalars().first()
+    return user
 
 
 @router.post("/token")
@@ -72,10 +108,12 @@ async def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     session: AsyncSession = Depends(get_session),
 ):
-    statement = select(User).where(User.username == form_data.username)
-    result = await session.execute(statement)
-    user = result.scalars().first()
+    user = await _find_user(session, form_data.username)
 
+    if user is None:
+        # Same bcrypt cost as a wrong password: timing must not
+        # reveal whether the account exists (CX/CE residual).
+        verify_password(form_data.password, DUMMY_PASSWORD_HASH)
     if not user or not verify_password(form_data.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -95,6 +133,222 @@ async def login(
         "token_type": "bearer",
     }
 
+
+# --- Self-serve signup + recovery codes (CX) --------------------------
+# No email provider exists, so there is deliberately no email reset
+# endpoint and the UI never promises one. Recovery = one-time codes
+# issued at signup, shown once, hashed at rest (see
+# services/account_recovery.py for the full design + boundaries).
+
+_GENERIC_USERNAME_REFUSAL = (
+    "That username can't be used. Try another one."
+)
+_GENERIC_RECOVERY_REFUSAL = (
+    "That username and recovery code don't match an account. "
+    "Check both and try again."
+)
+
+
+@router.get("/signup/status")
+@limiter.limit("30/minute")
+async def signup_status(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    """Whether account creation is open right now. Reveals only the
+    boolean the sign-in/welcome pages need to show or hide the
+    create-account door -- no counts, no names."""
+    open_, _first = await signup_state(session)
+    return {"signup_open": open_}
+
+
+@router.post("/signup", status_code=status.HTTP_201_CREATED)
+@limiter.limit("3/minute")
+async def signup(
+    request: Request,
+    body: SignupRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Create your own account (first-run bootstrap, or operator-
+    enabled self-serve). Returns a session plus the one-time
+    recovery codes -- the only time they are ever shown. A waiting
+    welcome draft is untouched here; the client ingests it exactly
+    once after signup, same as after sign-in (CJ)."""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services.audit import record_audit
+
+    username = normalize_username(body.username)
+    shape = username_error(username)
+    if shape:
+        raise HTTPException(status_code=400, detail=shape)
+    policy = password_policy_error(body.password, username)
+    if policy:
+        raise HTTPException(status_code=400, detail=policy)
+
+    # Serialize signup on Postgres so two concurrent first-run
+    # signups cannot both claim the empty-instance bootstrap.
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        from sqlalchemy import text
+
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext('lifelog-signup'))"))
+
+    open_, first = await signup_state(session)
+    if not open_:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Account creation is not open on this LifeLog. "
+                "Ask the person who runs it to create your account "
+                "or turn on self-serve signup."
+            ),
+        )
+    if username in RESERVED_USERNAMES:
+        raise HTTPException(status_code=409, detail=_GENERIC_USERNAME_REFUSAL)
+    existing = await _find_user(session, username)
+    if existing is not None:
+        # Same words as a reserved name: signup must not confirm
+        # which usernames already exist.
+        raise HTTPException(status_code=409, detail=_GENERIC_USERNAME_REFUSAL)
+
+    user = User(
+        username=username,
+        hashed_password=hash_password(body.password),
+        # Bootstrap owner administers their own instance; self-serve
+        # signup on a populated instance never mints a superuser.
+        is_superuser=first,
+    )
+    session.add(user)
+    try:
+        await session.flush()
+        codes = await issue_recovery_codes(session, user.id)
+        refresh_token = _issue_refresh_token(session, user.id)
+        await record_audit(
+            session, owner_user_id=user.id, actor_type="owner",
+            action="account_created_self_serve", target_type="account",
+            detail={"first_account": first})
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409, detail=_GENERIC_USERNAME_REFUSAL) from None
+    return {
+        "access_token": create_access_token(
+            subject=user.id, token_version=user.token_version or 0),
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "username": user.username,
+        "recovery_codes": codes,
+    }
+
+
+@router.post("/recovery/reset")
+@limiter.limit("3/minute")
+async def recovery_reset(
+    request: Request,
+    body: RecoveryResetRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Set a new password with username + one unused recovery code.
+
+    Enumeration-safe: unknown username, wrong/used code, code for a
+    different account, and inactive account all return the identical
+    401, and the bcrypt hash of the new password is computed before
+    any of those checks so timing does not separate them either.
+    Success burns the code atomically, revokes every session, and
+    returns a fresh session for this device."""
+    from app.services.audit import record_audit
+
+    policy = password_policy_error(
+        body.new_password, normalize_username(body.username))
+    if policy:
+        raise HTTPException(status_code=400, detail=policy)
+    new_hash = hash_password(body.new_password)
+
+    user = await _find_user(session, body.username)
+    record = (await session.execute(
+        select(RecoveryCode).where(
+            RecoveryCode.code_hash == hash_recovery_code(body.recovery_code))
+    )).scalars().first()
+
+    if (
+        user is None
+        or not user.is_active
+        or record is None
+        or record.user_id != user.id
+        or record.used_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=_GENERIC_RECOVERY_REFUSAL,
+        )
+
+    burned = await session.execute(
+        update(RecoveryCode)
+        .where(RecoveryCode.id == record.id,
+               RecoveryCode.used_at == None)  # noqa: E711
+        .values(used_at=_utcnow())
+    )
+    if burned.rowcount != 1:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=_GENERIC_RECOVERY_REFUSAL,
+        )
+    user.hashed_password = new_hash
+    await _revoke_all_sessions(session, user)
+    refresh_token = _issue_refresh_token(session, user.id)
+    remaining = await remaining_recovery_codes(session, user.id)
+    await record_audit(
+        session, owner_user_id=user.id, actor_type="owner",
+        action="password_reset_via_recovery_code", target_type="account",
+        detail={"recovery_codes_remaining": remaining})
+    await session.commit()
+    return {
+        "access_token": create_access_token(
+            subject=user.id, token_version=user.token_version or 0),
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "username": user.username,
+        "recovery_codes_remaining": remaining,
+    }
+
+
+@router.get("/recovery/codes/status")
+async def recovery_codes_status(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    return {
+        "recovery_codes_remaining": await remaining_recovery_codes(
+            session, current_user.id),
+    }
+
+
+@router.post("/recovery/codes/regenerate")
+@limiter.limit("3/minute")
+async def regenerate_recovery_codes(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+    step_up_password: str | None = Header(
+        default=None, alias=STEP_UP_PASSWORD_HEADER),
+):
+    """Replace every unused recovery code with a fresh batch, shown
+    once. Step-up gated: a stolen session alone cannot mint new
+    recovery keys or burn the owner's paper copy."""
+    from app.services.audit import record_audit
+
+    require_step_up(current_user, step_up_password,
+                    action="regenerate recovery codes")
+    codes = await issue_recovery_codes(session, current_user.id)
+    await record_audit(
+        session, owner_user_id=current_user.id, actor_type="owner",
+        action="recovery_codes_regenerated", target_type="account",
+        detail={"codes_issued": len(codes)})
+    await session.commit()
+    return {"recovery_codes": codes, "recovery_codes_remaining": len(codes)}
 
 @router.get("/me")
 async def get_me(current_user: User = Depends(get_current_user)):
@@ -215,6 +469,9 @@ async def change_password(
 ):
     """Change password (current password required) and revoke every
     existing session, returning a fresh token pair for this device."""
+    policy = password_policy_error(body.new_password, current_user.username)
+    if policy:
+        raise HTTPException(status_code=400, detail=policy)
     user = await session.get(User, current_user.id)
     if user is None or not verify_password(body.current_password, user.hashed_password):
         raise HTTPException(
