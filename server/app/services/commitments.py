@@ -1124,7 +1124,8 @@ def obligation_identity_match(
     """Same obligation by identity key, not by title/similarity alone.
 
     Identity = title core (or exact title, or a >=0.8-similar rename
-    with identical numbers) + same due date. With a shared source
+    with identical numbers) + same due date; an abbreviation rename
+    counts only with a shared source. With a shared source
     capture (the same capture re-extracted by a second path) one side
     may be dateless. Same title at a different due, or a paraphrase at
     a different due, is *not* identity: distinct same-title work (BJ)
@@ -1148,7 +1149,11 @@ def obligation_identity_match(
         title_core_variants(title)
     if any(len(core) >= 2 or shared_source for core in shared_cores):
         return True
-    if rename_match(existing_title, title):
+    if shared_source and rename_match(existing_title, title):
+        # Abbreviation rename alone is plausible, never proof
+        # (loop-c2: PS7 could be another PS7); only a shared source
+        # capture makes it identity. Otherwise find_obligation_match
+        # grades it uncertain / possible-duplicate, out of bulk.
         return True
     similarity = title_similarity(existing_title, title)
     shared = _content_tokens(existing_title) & _content_tokens(title)

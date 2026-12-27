@@ -953,7 +953,10 @@ async def compile_context_brief(
         _kept.append(pair)
     open_commitments = [e for e, review in _kept if not review]
     needs_review = [e for e, review in _kept if review]
-    _named_identities = [e["_identity"] for e, _review in _kept]
+    _named_identities = [
+        e["_identity"] | {"entry": e, "status": e.get("status"),
+                          "review": review, "bucket": e.get("bucket")}
+        for e, review in _kept]
     for entry, _review in _kept:
         entry.pop("_identity", None)
         entry.pop("_created_at", None)
@@ -1500,9 +1503,40 @@ async def compile_context_brief(
                 entry.get("subject_id"), entry.get("subject_kind"),
                 {str(entry["capture_id"])} if entry.get("capture_id")
                 else set())
-            if any(_is_identity_twin(_entry_identity, named)
-                   for named in _named_identities + _held_identities):
+            if any(_is_identity_twin(_entry_identity, held)
+                   for held in _held_identities):
                 continue
+            _twin_named = [
+                named for named in _named_identities
+                if _is_identity_twin(_entry_identity, named)]
+            if _twin_named:
+                if not all(named["status"] == "suggested"
+                           for named in _twin_named):
+                    continue  # planned twin owns the naming
+                # Hedged card naming wins over the unhedged open
+                # suggested entry (AB ignorer contract): swap the
+                # suggested entry out, keep counts/overflow exact.
+                for named in _twin_named:
+                    _entry = named["entry"]
+                    if named["review"]:
+                        if _entry in needs_review:
+                            needs_review.remove(_entry)
+                            counts["needs_review"] -= 1
+                            needs_review_total -= 1
+                    else:
+                        if _entry in open_commitments:
+                            open_commitments.remove(_entry)
+                        elif overflow.get(named["bucket"]):
+                            overflow[named["bucket"]] -= 1
+                            if not overflow[named["bucket"]]:
+                                del overflow[named["bucket"]]
+                        if _entry in all_open_commitments:
+                            all_open_commitments.remove(_entry)
+                        counts["open_commitments"] -= 1
+                        if named["bucket"] in counts:
+                            counts[named["bucket"]] -= 1
+                        total_open_commitments -= 1
+                    _named_identities.remove(named)
             if any(_is_identity_twin(
                     _entry_identity,
                     _identity_of(
