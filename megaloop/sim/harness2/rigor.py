@@ -108,6 +108,12 @@ def cmd_run(args) -> int:
     todo = cells()
     if args.only:
         todo = [c for c in todo if c["cell"] in args.only.split(",")]
+    if getattr(args, "select", None):
+        # Preserve select order: caller prioritises (cheap/essential
+        # cells first under contention); resumable skips still apply.
+        want = [tuple(x.split(":", 1)) for x in args.select.split(",")]
+        by_key = {(c["cell"], c["persona"]): c for c in todo}
+        todo = [by_key[k] for k in want if k in by_key]
     print(f"{len(todo)} cells, {args.streams} streams, server {args.server}")
     with ThreadPoolExecutor(max_workers=args.streams) as ex:
         results = list(ex.map(lambda c: run_cell(c, args.server, args.python), todo))
@@ -262,6 +268,23 @@ def aggregate() -> dict:
                         "churn_log": r["evidence"].get("churn_log"),
                         "ingest": r["evidence"].get("ingest"),
                     }
+    # aged-account churn (c6 feasibility substitute for 365d): life at
+    # steady budget phase (age seeded 270d), churn waves inside.
+    # aged45 = AV2 restart-proof compression (waves scale with days).
+    for tag in ("aged90", "aged45"):
+        for p in PERSONAS:
+            r = load(f"c6-churn-{tag}", p)
+            if r:
+                agg["cells"].setdefault(f"churn_{tag}", {})[p] = headline(r["score"])
+                agg["cells"][f"churn_{tag}"][p]["asks"] = ask_buckets(
+                    r["evidence"], r["score"]["days"])
+                agg["churn"][p + f"-{tag}"] = {
+                    "asks": agg["cells"][f"churn_{tag}"][p]["asks"],
+                    "snapshots": r["score"].get("snapshots"),
+                    "churn_log": r["evidence"].get("churn_log"),
+                    "ingest": r["evidence"].get("ingest"),
+                    "run_meta": r["evidence"].get("run_meta"),
+                }
     # multi-seed stats per persona over seeds 42(c5)/7/123 typical
     for p in PERSONAS:
         rows = [agg["cells"].get(k, {}).get(p) for k in
@@ -336,6 +359,8 @@ def main() -> int:
     r.add_argument("--server", required=True)
     r.add_argument("--streams", type=int, default=4)
     r.add_argument("--only", default=None, help="csv cell names")
+    r.add_argument("--select", default=None,
+                   help="csv cell:persona pairs (trimmed matrix under contention)")
     r.add_argument("--python", default=sys.executable)
     sub.add_parser("aggregate")
     args = ap.parse_args()

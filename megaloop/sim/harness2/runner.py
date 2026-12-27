@@ -165,8 +165,16 @@ async def boot(run: Run) -> dict:
     from app.core.security import create_access_token, hash_api_key, hash_password
     from app.models.auth import Device, User
     uid = uuid.uuid4()
+    # c6 aged-account fixture (--age-days): backdate account creation so
+    # ask-budget phase starts at steady (>90d) without simulating a year
+    # of ingestion. Measures steady-state ask rate under churn directly;
+    # does NOT measure 12-month accumulation (labelled in results).
+    age_days = getattr(run.args, "age_days", 0) or 0
+    user_kwargs = {}
+    if age_days:
+        user_kwargs["created_at"] = clock.naive_utc(clock.sim_now()) - timedelta(days=age_days)
     async with async_session_factory() as s:
-        s.add(User(id=uid, username="sim-persona",
+        s.add(User(id=uid, username="sim-persona", **user_kwargs,
                    hashed_password=hash_password("sim-pass-123"),
                    is_superuser=True, is_active=True))
         device_kwargs = {}
@@ -596,7 +604,8 @@ async def run_persona(args) -> dict:
         "churn_log": churn_log,
         "run_meta": {"seed": args.seed, "days": args.days, "actor": args.actor,
                      "profile": args.profile, "faults": fault_names,
-                     "churn": bool(getattr(args, "churn", False))},
+                     "churn": bool(getattr(args, "churn", False)),
+                     "age_days": getattr(args, "age_days", 0)},
     }
     inbox_all = []
     for status in ("pending", "accepted", "rejected", "dismissed"):
@@ -685,6 +694,8 @@ def main() -> int:
                     help="csv fault names overriding the sampled set (e.g. shared_device)")
     ap.add_argument("--churn", action="store_true",
                     help="inject 12-month churn waves (harness2.churn)")
+    ap.add_argument("--age-days", type=int, default=0,
+                    help="backdate account creation by N days (aged-account fixture)")
     ap.add_argument("--personas", default=None, help="csv persona ids for standard tier")
     ap.add_argument("--server", default=str(DEFAULT_SERVER))
     ap.add_argument("--out", default=None)
@@ -724,6 +735,8 @@ def main() -> int:
             cmd += ["--faults", args.faults]
         if getattr(args, "churn", False):
             cmd.append("--churn")
+        if getattr(args, "age_days", 0):
+            cmd += ["--age-days", str(args.age_days)]
         print(f"== {persona} ({days}d) ==", flush=True)
         procs[persona] = subprocess.Popen(cmd, cwd=str(SIM_DIR))
     scores = []
