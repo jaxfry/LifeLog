@@ -1,0 +1,322 @@
+# LifeLog smoke-tier proof design (lane CY, DECISIONS D6)
+
+Binding context: Jaxon directive 2026-12-26 ~21:06 MST. Routine proof
+is this smoke tier, **≤30 min wall, hard**. Anything larger needs
+Jaxon's explicit approval relayed through Finch. A proof lane past
+35 min is killed and reported partial. Proof judges a named frozen
+candidate; building continues elsewhere; the reviewer panel runs on
+candidate + smoke evidence without waiting for a mega-sim.
+
+This replaces the c7/c8 pattern (11 and 19 cells × 30d, multi-hour,
+stale tip by completion — audit in `CY-proof-discipline.md`).
+
+## 1. Shape of one smoke proof
+
+| Dimension | Smoke spec |
+|---|---|
+| Personas | **2 per cycle**, rotating (§3), all 5 covered over 5 cycles |
+| Simulated span | **14 days** (2027-01-04 + 14d, harness2 `START`) |
+| Arms | **Split across cycles** (§3): typical one cycle, then ignorer / hostile / fluent_bad rotating. Never all arms in one proof |
+| Cells | 2 sim cells (one per persona, same arm) + 2 arm-B inference packs (same personas) |
+| Event source | Scripted injection (§2), deterministic, seeded |
+| Real model | Only at inference / extraction / adjudication points, as agent-as-model packs (§4) |
+| Candidate | Frozen `candidate/<date>-<tip>` snapshot (§6) |
+| Wall budget | ≤30 min total (§7); per-cell kill 12 min; lane kill 35 min |
+
+Explicitly NOT in smoke: 30d spans, 5-persona matrices, multi-seed
+sweeps, churn/aged-45/365d, shared-device matrix, agent-played
+full-life simulation. Each of those is a "large sim" under D6 and
+needs Jaxon's explicit approval. Shared-device and multi-seed
+evidence, when needed, comes from targeted unit/verify packs or an
+approved large sim — not by quietly widening smoke.
+
+## 2. Scripted event injection format
+
+Reuse harness2 as-is; smoke is a *scope* restriction plus a probe
+schedule, not a new harness:
+
+- **Personas/seeds:** `harness2/personas.py` p1-student, p2-nurse,
+  p3-freelancer, p4-parent, p5-retiree, unchanged. Seed **42** for
+  comparability with c5/c7/c8; when the 5-cycle persona rotation
+  completes a full turn, the next turn uses the next seed in
+  7 → 123 → 42… so seed variance is sampled across cycles instead
+  of inside one proof (c6 showed single-seed noise ±0.05–0.15;
+  smoke reports carry that caveat, §5).
+- **World/render/faults:** `harness2/world.py` + `renderers.py` +
+  sampled `faults.py` set, exactly as c7 (fault set identical to
+  c1–c5 unless the arm says otherwise). Cold start unchanged:
+  account + device + source connections + kind-3 values only, no
+  life areas/tags/hints, asserted day 0.
+- **Runner invocation (per cell):**
+  `python -m harness2.runner persona --persona <p> --days 14
+  --seed <s> --actor <arm-actor> --profile <arm-profile>
+  --server runs/.tmp/<candidate>-server --out runs/smoke-<candidate>-<arm>`
+  with `TMPDIR=runs/.tmp/work` (c6 tmpfs disk-full lesson) and an
+  external `timeout 720` kill switch (§7).
+- **Probe schedule inside the 14d window** (the reason 14d still
+  measures the c7 gates): the persona ground truth already places
+  obligations, an S1 set, recall questions (incl. unanswerable),
+  decoy and change-point in the first 30d; smoke scoring only
+  counts probes whose due/change date falls in days 0–13, and the
+  report **must print every denominator**. If a persona's 14d
+  window contains no S1 due or no lemons change-point, that metric
+  is reported `UNMEASURED (window)` for that cycle — never silently
+  passed, never fixed by extending the span. The rotation (§3)
+  guarantees other personas/cycles cover it; a gate that is
+  UNMEASURED in 2 consecutive cycles for the same persona is
+  escalated to the manager as a probe-schedule bug to fix in the
+  persona spec (docs/harness change, separate lane), not by
+  widening the proof.
+- **Actor script:** deterministic `harness2/actor.py` styles only
+  (typical / ignorer / hostile). No agent plays the user. Ratification
+  decisions come from the seeded actor policy, so a smoke run is
+  reproducible bit-for-bit given candidate + seed + arm.
+
+## 3. Rotation schedule (personas × arms)
+
+Persona pairs, 5-cycle turn (each persona twice per turn, no pair
+repeated within a turn):
+
+| Cycle in turn | Personas |
+|---|---|
+| 1 | p1-student, p2-nurse |
+| 2 | p3-freelancer, p4-parent |
+| 3 | p5-retiree, p1-student |
+| 4 | p2-nurse, p3-freelancer |
+| 5 | p4-parent, p5-retiree |
+
+Arm rotation, 4-cycle turn, independent of persona turn (full
+persona×arm cross every 20 cycles; typical anchor recurs every
+4 cycles and arm-B inference packs run every cycle regardless):
+
+| Cycle mod 4 | Arm | Runner mapping |
+|---|---|---|
+| 1 | typical | `--actor typical --profile typical` |
+| 2 | ignorer | `--actor ignorer --profile typical` |
+| 3 | hostile | `--actor hostile --profile typical` |
+| 4 | fluent-bad | `--actor typical --profile fluent_bad` |
+
+fluent_bad is the D4 adversarial stand-in arm (bad-AI degradation);
+the other arms use the typical stand-in profile for the sim cells
+while headline inference quality comes from the real-model packs
+(§4). Manager records `(candidate, personas, arm, seed)` on BOARD
+at launch; the next cycle's slot is read off this table, not chosen
+ad hoc — ad-hoc scope choice is how c8 grew to 19 cells.
+
+## 4. Real model vs deterministic points
+
+Real model (agent-as-model packs, PROTOCOL.md §3 verbatim prompt,
+fresh pack-only workers, one persona each, spawned by manager —
+depth-2 lanes cannot spawn, c7 lesson):
+
+- **Inference (every cycle):** arm-B pack per persona — L3 eventlog
+  + L1 clusters + L2 cheap proposals + questions, built from the
+  14d smoke evidence by the existing pack builder, leakage audit
+  unchanged (no truth ids/aliases/decoy markers; worker never reads
+  `scoring/`, `sim/`, or the other persona's pack). Scored by
+  `experimental/scorer.py` exactly as BC / arm-B c7.
+- **Extraction / adjudication (only when the candidate changed
+  those subsystems):** one BH-style extraction pack or BJ-style
+  identity pack for ONE of the two personas, replacing — not
+  adding to — that cycle's second arm-B pack, so worker count
+  stays 2. Manager states the substitution on BOARD at launch.
+- Workers are frontier agents = upper bound for DeepSeek-cheap
+  (PROTOCOL §6.1); label every number as such. Cheap-model quality
+  remains unmeasured until a live-key lane runs; smoke does not
+  pretend otherwise.
+
+Deterministic (no model, no agent judgement): ingest/sessionization/
+clustering, candidate generation, brief assembly and token budget,
+push planning/stakes stamps/quiet hours, ask-budget ledger, actor
+policy, fault injection, and the scorer (`harness2/score.py`,
+DJ definitions §5.1). Walls/calc/ledger/permissions/egress/date arithmetic
+stay deterministic per D5.
+
+## 5. Scoring — c7 thresholds, DJ definitions (pre-registered 2026-12-27)
+
+Thresholds unchanged from `RESULTS-c7.md`; no gate is lowered for
+smoke. **Definitions changed by lane DJ** (`DISEASES-defaults-scorer.md`
+§2, implemented in `harness2/score.py`): the next candidate is judged
+by §5.1, and old candidates are NOT rescored into passes — c21/c22
+under DJ definitions are worked side-by-side in `megaloop/impl/DJ.md`
+(brief named FAIL everywhere; c22 counted-timely = 0). Per persona,
+report value + denominator + PASS/FAIL/UNMEASURED(window):
+
+- Facet F1 roles/projects/people ≥ 0.8; routines/places ≥ 0.7 —
+  **day-30 gates**: at 14d smoke they read UNMEASURED(window), with
+  the day-14 value printed as directional only (never PASS/FAIL).
+  Arm-B pack F1 / proposed precision / QA remains the headline
+  inference measurement.
+- Brief due **NAMED** recall ≥ 0.98 (denominator printed; counted
+  surfacing reported beside it, never inside it — §5.1), brief
+  tokens median ≤ 300.
+- Push S1 **NAMED** recall = 1.0 (in-window-due denominator;
+  all-open disclosed), push **warranted** precision ≥ 0.8 (§5.1),
+  night pushes = 0. Counted-surfaced / counted-timely day-windows
+  printed beside named, ungated until the panel pre-registers a
+  threshold.
+- Unanswerable hallucination = 0; wrong person merges = 0; decoy
+  never asserted.
+- S1 silent failures = 0 (silent total + by-type ledger printed).
+- Ask load: structure + commitment + total ledger asks for the
+  14d window, worst rolling 7d (c6 lesson: structure-only asks
+  hide the real load), admin median ≤ 2 min/day. 30d ask caps and
+  steady-state (90d phase) caps are UNMEASURED(window) in a 14d
+  smoke — the denominator cannot exist; do not print them as
+  inside/outside caps.
+- Lemons half-life ≤ 7d only where ≥7 post-change brief days were
+  observed (or an assertion >7d after change refutes it); otherwise
+  UNMEASURED(window), even if never re-asserted in 0–2 post days.
+- Cold start, 0 life areas; errors (http_409 class etc.) counted.
+- Any zero denominator (no pushes, no in-window S1, no due-soon
+  brief items) is UNMEASURED, never PASS or FAIL.
+
+### 5.1 Three-way credit: named / counted-surfaced / counted-timely
+
+Anonymous counts are not identity recall, in either direction.
+Brief and push each report all three, never collapsed into one
+number. Legacy pre-DJ numbers (`due_overflow_credited_recall_legacy`,
+`precision_legacy`, `s1_recall_legacy_all_open`) are kept in
+score.json for continuity and must not be gated on.
+
+**Brief** (per brief day, denominator = open obligations due
+today/tomorrow, announced by that day, summed over brief days):
+- *named* — title in brief text. `due_named_only_recall` is the
+  gate metric (≥0.98).
+- *counted-surfaced* — unnamed due-soon covered only by the
+  anonymous overflow count: `min(unnamed, overflow.unaccepted_due)`
+  per day. Upper bound (which items the count covers is
+  unknowable); reported as `due_counted_not_named` /
+  `due_counted_surfaced_num`, never added into recall.
+- *counted-timely* — conservative subset: overflow allocated
+  least-timely-first (due-today before due-tomorrow), so timely
+  counts only overflow beyond every unnamed due-today item,
+  credited to due-tomorrow items. Lower bound by construction.
+
+**Push**:
+- *named* — notification **title** title-matches the GT obligation
+  (body-only mentions are not named pushes). S1 named recall gate
+  denominator = open S1 due inside the span and announced inside
+  it; due-after-window S1s are disclosed, not denominator-inflated.
+- *counted-surfaced* — a count-only held push earns **one credit
+  per local fire day** (per-day-window, never per-obligation) iff
+  (i) payload carries `held_due` (count>0) or
+  `standalone_held_due`, (ii) ≥1 open GT S1 announced by fire day
+  is due in [fire−7d, fire+1d] and not already named-pushed
+  on/before that day, (iii) it is the first credited count push
+  that day (≤1/day; extras are imprecise). The claimed count
+  number earns nothing. Eligible day-windows (days with an unnamed
+  S1 in the due window) are printed as the per-day denominator.
+- *counted-timely* — conservative subset of credited day-windows:
+  an unnamed S1 due fire+1..+2d (≤48h horizon, before due day)
+  **and** no unnamed S1 due ≤fire day that could explain the count
+  instead. Overdue-framed counts are surfaced, never timely.
+- *warranted precision* ≥0.8: a push is warranted iff it is a
+  named push title-matching a non-cancelled GT obligation (first
+  push per obligation per local day; same-day duplicates and
+  cancelled-obligation pushes are imprecise) **or** a credited
+  count push per above. A count push with no GT S1 in the due
+  window, or a second count push the same day, is imprecise —
+  spamming counts cannot buy precision or surfacing credit.
+
+Caveats printed on every smoke report: 14d window, 2 personas,
+one seed, stand-in actor/profile for sim cells, frontier pack
+workers, candidate staleness vs current integration tip. A smoke
+PASS is "no regression detected at smoke scope", never "gate
+passed" — the 20-reviewer gate judges candidate + accumulated
+smoke evidence + evidence index, with unmeasured items named.
+
+## 6. Freeze-candidate naming and discipline
+
+- Name: `candidate/<YYYY-MM-DD>-<tip7>`, e.g.
+  `candidate/2026-12-26-945a30a`. One candidate per proof; the
+  name appears in BOARD launch entry, run dirs
+  (`runs/smoke-<candidate>-<arm>/`), pack dirs, and the report
+  title.
+- Freeze: `git archive <tip> server | tar -x -C
+  runs/.tmp/<candidate>-server` + manifest (tip, date, arm,
+  personas, seed, harness commit) written before any cell starts.
+  Snapshot is read-only for the proof; no product code is tuned
+  or touched by the proof lane.
+- Building continues on the child/integration branch in parallel.
+  A new integration landing mid-proof becomes the next candidate;
+  the running proof finishes (≤30 min) against its frozen tip and
+  reports staleness in one line. Re-basing, re-scoping, or
+  restarting a proof to chase a newer tip is prohibited (D6.4) —
+  that chase is what made c8 evidence stale *and* late.
+- Panel: convenes on the frozen candidate + smoke report +
+  evidence index. Missing large-sim evidence is listed as
+  unmeasured; it never delays the panel.
+
+## 7. Runtime budget — proving ≤30 min wall
+
+Measured anchors: c8 30d typical cells ran 494–917s wall each
+(score.json `wall_seconds`) at 4 streams on the shared 1.5-CPU
+cell; c7 30d cells 1222–4742s under heavier contention. Smoke
+cuts all three multipliers: 14d instead of 30d (interpretation
+cost is superlinear in history — c6 measured quadratic growth —
+so 14d is well under half the 30d cost; estimate, labelled:
+~3–6 min/cell), 2 cells instead of 11–19, 2 streams instead of 4
+(less self-contention on 1.5 CPU). Pack workers run **in
+parallel with** the cells, not after them (c7 serialized packs
+after the sim; arm-B c7 itself was 5 workers and scored same
+evening).
+
+| Phase | Budget (wall) | Notes |
+|---|---|---|
+| Freeze + manifest + BOARD launch entry | 2 min | git archive snapshot |
+| Injection/pack build from persona specs | 2 min | deterministic, seeded |
+| 2 sim cells, parallel, `timeout 720` each | ≤12 min | per-cell kill switch; expected 3–6 |
+| 2 pack workers, parallel with cells | ≤10 min | overlaps cells; hard cap, invalid/late JSON = finding, one re-ask max (PROTOCOL §7) and only inside budget |
+| Scoring + aggregate | 3 min | `score.py` + `scorer.py`, deterministic |
+| Report (gate table + denominators + caveats) | 5 min | template = §5; no new analysis prose |
+| Buffer | 6 min | contention/restart slack |
+| **Total** | **≤30 min** | phases overlap; worst case serial sum of non-overlapping phases = 2+2+12+3+5+6 = 30 |
+
+Kill switches, all mandatory:
+- Per-cell `timeout 720` (12 min): a killed cell is reported as
+  `CELL-TIMEOUT` with its partial evidence; the other cell and
+  packs still score. No cell is relaunched inside the same proof.
+- Per-worker 10-min cap: late pack = unmeasured inference that
+  cycle, stated plainly.
+- Lane watchdog 35 min (§8): whole proof killed, partial salvaged.
+
+Resumability: `score.json`-exists-skip is retained (c6/c7/c8
+pattern) but smoke scope makes it nearly moot — a restart loses
+at most one ≤12-min cell, and the correct response is to report
+the partial proof, not to relaunch a bigger one. Restart-drain
+respawns at the same scope are prohibited once the 35-min
+watchdog has fired; a fresh smoke proof on the next candidate is
+the recovery path.
+
+## 8. Watchdog implementation (manager-owned)
+
+1. At launch, manager writes BOARD entry: proof lane id,
+   `candidate/<date>-<tip>`, personas/arm/seed, start time,
+   25-min warn time, 35-min kill time.
+2. Manager checks lane age at every heartbeat / cycle event and
+   at least every 10 min while a proof lane is live. Checking is
+   the manager's job, not the proof lane's self-report.
+3. At 25 min: manager pings lane for salvage state (which cells/
+   packs have score files); lane writes partial report skeleton
+   immediately if not already written.
+4. At 35 min: manager kills the lane (no extension, no "almost
+   done"), salvages whatever `score.json`/pack responses exist,
+   and BOARD-records: killed at 35, what completed, what is
+   unmeasured, candidate judged. Partial results are labelled
+   partial in every downstream citation.
+5. An overrun triggers a one-line cause note in the next smoke
+   report (contention / restart / scope creep / pack latency).
+   Two overruns in a row = smoke scope is cut further (e.g.
+   1 persona or 10d) by manager decision recorded in DECISIONS —
+   scope shrinks to fit the cap, the cap never grows to fit scope.
+
+## 9. What smoke deliberately does not prove
+
+Long-horizon accumulation (churn, lemons over months, ask decay
+to steady state), multi-seed variance, shared-device absorption,
+cheap-model quality, iOS/APNs/live-provider behaviour. These stay
+on the evidence index as unmeasured until an approved large sim
+or a live lane measures them. Smoke's job is fast, current,
+candidate-frozen regression evidence every cycle — the thing
+c7/c8 failed to deliver by trying to prove everything at once.
