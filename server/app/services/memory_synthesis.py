@@ -85,7 +85,9 @@ async def synthesize_memory(
 
     await ensure_ai_budget(session, owner_user_id=owner, purpose=Purpose.SYNTHESIS)
     model, provider, model_name = _configured_model(ModelRole.SUMMARIZATION)
-    model = AccountedModel(model, provider)
+    model = AccountedModel(model, provider, egress_session=session,
+                           egress_owner_user_id=owner,
+                           egress_purpose="longitudinal_synthesis", egress_model=model_name)
     try:
         async with asyncio.timeout(settings.INTELLIGENCE_RUN_TIMEOUT_SECONDS):
             result = await agent.run(

@@ -5,6 +5,7 @@ import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalA
 import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug, Download } from 'lucide-react';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
 import ModelStatusPanel from '../components/ModelStatusPanel';
+import EgressPanel from '../components/EgressPanel';
 import { developerEnabled } from '../utils/developer';
 import { formatDate } from '../utils/dateUtils';
 
@@ -111,6 +112,13 @@ const Settings = () => {
   const modelStatus = useQuery({
     queryKey: ['model-status'],
     queryFn: modelAPI.status,
+    enabled: activeTab === 'model',
+  });
+  // CN egress record: fetched independently so a failure in either
+  // panel never hides the other.
+  const egress = useQuery({
+    queryKey: ['account-egress'],
+    queryFn: accountAPI.egress,
     enabled: activeTab === 'model',
   });
 
@@ -446,11 +454,19 @@ const Settings = () => {
           )}
 
           {activeTab === 'model' && (
-            <ModelStatusPanel
-              status={modelStatus.data}
-              isLoading={modelStatus.isLoading}
-              error={modelStatus.error}
-            />
+            <div className="space-y-10">
+              <ModelStatusPanel
+                status={modelStatus.data}
+                isLoading={modelStatus.isLoading}
+                error={modelStatus.error}
+              />
+              <EgressPanel
+                egress={egress.data}
+                modelStatus={modelStatus.data}
+                isLoading={egress.isLoading}
+                error={egress.error}
+              />
+            </div>
           )}
 
           {/* Connected Apps Tab */}

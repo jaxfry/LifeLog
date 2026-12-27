@@ -24,6 +24,7 @@ from app.services.cost_controls import (
     reserve_budget,
     settle_reservation,
 )
+from app.services.egress_ledger import is_remote_endpoint, record_model_egress
 from app.services.model_router import ModelRole, model_router
 
 __all__ = ["DailyBudgetReached"]
@@ -64,6 +65,16 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
         started = time.monotonic()
         response = None
         error_type = None
+        # CN packet ledger: hash/counts only, before the attempt.
+        # Outside the try: if the ledger write fails, no egress.
+        await record_model_egress(
+            db_session, owner_user_id, purpose="legacy_embedding",
+            provider=deployment.provider, model=deployment.model,
+            remote=is_remote_endpoint(
+                deployment.api_base, deployment.provider),
+            payload=json.dumps(texts, ensure_ascii=False).encode(),
+            evidence_items=len(texts), document_count=len(texts),
+            role=ModelRole.EMBEDDING.value, operation="embedding")
         try:
             client = AsyncOpenAI(
                 api_key=deployment.api_key,
@@ -182,6 +193,31 @@ async def call_llm(
                     return cached
             except Exception:
                 pass
+        # CN packet ledger: one row per provider attempt (fallback
+        # attempts egress too), hash/counts only, before the call and
+        # outside its try -- if the ledger write fails, nothing
+        # leaves. A cache hit above returns before this: no egress,
+        # no row. No owner/session = cannot owner-ledger (coverage
+        # in egress_ledger names that case, never hides it).
+        provider_name = provider.get("provider_name") or (
+            "hackclub"
+            if provider.get("api_base") == settings.HACK_CLUB_AI_BASE_URL
+            else (model.split("/")[0] if "/" in model else "unknown")
+        )
+        await record_model_egress(
+            db_session, owner_user_id, purpose="legacy_interpretation",
+            provider=provider_name, model=model,
+            remote=is_remote_endpoint(
+                provider.get("api_base"), provider_name),
+            payload=json.dumps(
+                {"model": model,
+                 "messages": [
+                     {"role": "system", "content": system_prompt},
+                     {"role": "user", "content": user_prompt}],
+                 "response_format": response_format},
+                sort_keys=True, default=str).encode(),
+            evidence_items=1, message_count=2, role=role.value,
+            operation=(session_context or {}).get("operation"))
         request_started = time.monotonic()
         recorded = False
         try:
@@ -216,12 +252,6 @@ async def call_llm(
             prompt_text = _prompt_to_text(system_prompt, user_prompt)
             input_tokens = usage.prompt_tokens if usage else count_tokens(prompt_text)
             output_tokens = usage.completion_tokens if usage else count_tokens(content)
-
-            provider_name = provider.get("provider_name") or (
-                "hackclub"
-                if provider.get("api_base") == settings.HACK_CLUB_AI_BASE_URL
-                else (model.split("/")[0] if "/" in model else "unknown")
-            )
 
             if db_session is not None:
                 actual_cost = (getattr(response, "_hidden_params", None) or {}).get("response_cost")
@@ -382,6 +412,23 @@ async def transcribe_audio(
             await ensure_ai_budget(db_session, owner_user_id=owner_user_id,
                                    purpose=Purpose.STT)
         started = time.monotonic()
+        # CN packet ledger: stream-hash the audio (never stored),
+        # before the attempt and outside its try.
+        digest = hashlib.sha256()
+        audio_bytes = 0
+        with open(file_path, "rb") as audio_file:
+            for chunk in iter(lambda: audio_file.read(65536), b""):
+                digest.update(chunk)
+                audio_bytes += len(chunk)
+        await record_model_egress(
+            db_session, owner_user_id, purpose="legacy_transcription",
+            provider=provider.get("provider_name") or "unknown",
+            model=provider["model"],
+            remote=is_remote_endpoint(
+                provider.get("api_base"), provider.get("provider_name")),
+            packet_hash=digest.hexdigest(), payload_bytes=audio_bytes,
+            evidence_items=1, role=ModelRole.TRANSCRIPTION.value,
+            operation="transcription")
         try:
             with open(file_path, "rb") as audio_file:
                 if provider.get("provider_name") == "openrouter":

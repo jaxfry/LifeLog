@@ -1260,7 +1260,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
     run_tokens = (budget.max_total_tokens if budget else min(settings.INTELLIGENCE_MAX_TOKENS,
                   3 * (estimated_input + settings.INTELLIGENCE_MAX_OUTPUT_TOKENS)))
     model, provider, model_name = _configured_model(ModelRole.EXTRACTION)
-    model = AccountedModel(model, provider, request_limit=settings.INTELLIGENCE_MAX_REQUESTS)
+    model = AccountedModel(model, provider, request_limit=settings.INTELLIGENCE_MAX_REQUESTS,
+                           egress_session=session, egress_owner_user_id=scope.owner_user_id,
+                           egress_purpose="incremental_interpretation", egress_model=model_name)
     run, attempt, should_run = await start_derivation(
         session, owner_user_id=scope.owner_user_id, purpose="incremental_interpretation",
         target_type="dirty_scope", target_id=scope.id,

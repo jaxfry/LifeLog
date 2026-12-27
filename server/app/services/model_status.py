@@ -179,9 +179,14 @@ async def model_status(
     enabled_lanes = [lane for lane in lanes if lane["enabled"]]
     if not enabled_lanes:
         overall = "all_off"
-        headline = ("All model lanes are off. LifeLog is running "
-                    "deterministically; nothing leaves this machine "
-                    "for model interpretation.")
+        # CN: scope the claim to these lanes. Legacy interpretation
+        # (note reading, embeddings, assistant) is a separate path
+        # with its own providers; the egress panel beside this one
+        # is where "did anything leave?" is answered for all paths.
+        headline = ("All model lanes are off, so nothing leaves this "
+                    "machine for these lanes. Other model paths (note "
+                    "reading, search embeddings, the assistant) are "
+                    "separate -- the egress record below covers them.")
         next_step = ("To try one lane: set DEEPSEEK_API_KEY and that "
                      "lane's flag (below) in the server environment, "
                      "then restart the server. Flags are read at "
