@@ -1,5 +1,7 @@
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -14,9 +16,18 @@ def test_core_runs_with_school_package_and_tables_unavailable(tmp_path: Path) ->
     environment = {**os.environ, "DATABASE_URL": url, "TEST_DATABASE_URL": url,
                    "SCHOOL_ENABLED": "false", "DEBUG": "true", "PYTHONPATH": str(server),
                    "SECRET_KEY": "isolated-domain-probe-fixture-only"}
+    # uv is the documented runner, but not every environment has it
+    # (megaloop VM); the probe only needs an interpreter with the
+    # server deps, which the test process itself is running under.
+    probe = str(server / "tests/probes/core_without_school.py")
+    command = (["uv", "run", "--no-sync", "python", probe]
+               if shutil.which("uv") else [sys.executable, probe])
     result = subprocess.run(
-        ["uv", "run", "--no-sync", "python", str(server / "tests/probes/core_without_school.py")],
-        cwd=server, env=environment, capture_output=True, text=True, timeout=45,
+        command,
+        cwd=server, env=environment, capture_output=True, text=True,
+        # Import-heavy fresh process; 45s flaked under swarm load
+        # (integration-12: probe passes direct, 156s wall contended).
+        timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS: School absent" in result.stdout
