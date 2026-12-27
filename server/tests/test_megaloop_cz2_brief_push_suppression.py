@@ -15,6 +15,7 @@ push hedged even when the ask budget is exhausted.
 Synthetic only; ``now`` injected. Silence never ratifies.
 """
 
+import json
 import uuid
 from datetime import date, datetime, timedelta
 
@@ -304,10 +305,15 @@ async def test_direct_suggested_guards_quarantine_and_low_reading(
     await session.commit()
     assert await pending_escalations(session, mock_user.id, now=now) == []
     result = await sweep_inbox_escalations(session, mock_user.id, now=now)
-    # DC/DD: the held row still never names and never pushes
-    # standalone -- the count-only held-due hedge is reported for
-    # the brief/digest-append only (weak/unresolved rows contribute
-    # nothing, not even to the count).
+    # DC/DD/DE: the held row still never names; DE allows one
+    # standalone count-only urgent push (undecided, due tomorrow,
+    # no digest to append to) -- weak/unresolved rows contribute
+    # nothing, not even to the count.
     assert result["held_due"]["count"] == 1
-    assert result["notification_id"] is None
-    assert result["suppressed_reason"] == "held_due_no_digest"
+    assert result["notification_id"] is not None, result
+    push = await session.get(
+        Notification, uuid.UUID(result["notification_id"]))
+    assert "1 held item due tomorrow" in (push.title or ""), push.title
+    blob = json.dumps({"t": push.title, "b": push.body, "p": push.payload})
+    for secret in ("Held other person", "Weakly read", "Unresolved"):
+        assert secret not in blob, secret

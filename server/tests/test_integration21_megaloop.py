@@ -294,7 +294,7 @@ async def test_dd_held_exclusions_and_scoped_no_leak(session, mock_user):
     signal = await held_due_signal(
         session, mock_user.id, today=date(2027, 1, 6))
     assert signal == {
-        "count": 1, "window": "tomorrow",
+        "count": 1, "undecided_count": 0, "window": "tomorrow",
         "message": "1 held item due tomorrow -- still held"}, signal
 
     scoped = ClientAccessGrant(

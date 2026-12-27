@@ -925,6 +925,12 @@ async def held_due_signal(
               else "still held")
     return {
         "count": count,
+        # DE: how many counted rows still await an attribution
+        # decision. A standalone count push (escalation sweep) is
+        # warranted only for undecided piles; post-reject still-held
+        # rows keep counting for brief/append but never stand alone.
+        "undecided_count": sum(
+            1 for _t, _d, undecided in kept if undecided),
         "window": window,
         "message": (
             f"{count} held item{'s' if count != 1 else ''} {when} "
