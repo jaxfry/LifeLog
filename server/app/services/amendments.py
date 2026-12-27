@@ -1132,6 +1132,10 @@ def build_s1_metadata(
     if tier not in _S1_TIERS:
         tier = None
         push = None
+    elif tier in {"A", "B"}:
+        push = True  # EP admission floor, incl. legacy B/false caches
+    elif tier == "none":
+        push = False
     if stakes_hash_value is None and tier is not None and clean_title:
         from app.services.stakes_gate import stakes_hash
 

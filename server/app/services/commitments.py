@@ -569,21 +569,21 @@ async def ensure_due_reminder(
         or data.get("attribution_confirmed")
         or data.get("explicit_reminder_requested") or not data.get("auto_activated")
     )
-    # Cached stakes push/no-push (BQ): the nightly model may silence a
-    # system-default reminder, bounded by code floors -- an explicit
-    # owner reminder request and tier A (serious consequence) always
-    # push; unknown/stale cache pushes (legacy floor). Timing and
-    # lead+main structure below remain code's, never the model's.
-    from app.services.stakes_gate import stakes_of
+    # Cached stakes (BQ/EP): push admission is deterministic
+    # (stakes_gate.push_admitted) -- explicit owner request and
+    # tiers A/B always push, only C/none no-push silences a
+    # system-default reminder, unknown/stale cache pushes (legacy
+    # floor). Timing and lead+main remain code's, never model's.
+    from app.services.stakes_gate import push_admitted, stakes_of
 
     _stakes = stakes_of(data, commitment.title,
                         commitment_local_due_date(commitment))
     stakes_no_push = bool(
         _stakes is not None
-        and _stakes.get("push") is False
-        and _stakes.get("tier") != "A"
-        and not data.get("explicit_reminder_requested")
-        and not data.get("reminder_at")
+        and not push_admitted(
+            _stakes.get("tier"), _stakes.get("push"),
+            explicit=bool(data.get("explicit_reminder_requested")
+                          or data.get("reminder_at")))
     )
     from app.services.shared_device import commitment_link_quarantined
 
@@ -819,12 +819,13 @@ async def ensure_due_reminder(
 
 
 def _stakes_lead(data: dict, commitment: Commitment) -> bool:
-    """Cached stakes verdict says push -> code gives lead+main (BQ)."""
-    from app.services.stakes_gate import stakes_of
+    """Admitted stakes verdict -> code gives lead+main (BQ/EP)."""
+    from app.services.stakes_gate import push_admitted, stakes_of
 
     stakes = stakes_of(data, commitment.title,
                        commitment_local_due_date(commitment))
-    return bool(stakes is not None and stakes.get("push") is True)
+    return bool(stakes is not None and push_admitted(
+        stakes.get("tier"), stakes.get("push")))
 
 
 async def _ensure_lead_reminder(
