@@ -275,7 +275,8 @@ async def test_merge_entities_reparents_relations(session):
         object_type="entity",
     )
 
-    await merge_entities(session, survivor_id=survivor.id, merged_id=merged.id)
+    await merge_entities(session, survivor_id=survivor.id, merged_id=merged.id,
+                         decided_by_user_id=uuid.uuid4())  # DO explicit decision
 
     result = await session.execute(select(Entity).where(Entity.id == merged.id))
     merged_row = result.scalars().first()
@@ -303,7 +304,8 @@ async def test_merge_entities_preserves_existing_data(session):
     )
     merged = await create_entity(session, entity_type="person", name="Alice A.")
 
-    await merge_entities(session, survivor_id=survivor.id, merged_id=merged.id)
+    await merge_entities(session, survivor_id=survivor.id, merged_id=merged.id,
+                         decided_by_user_id=uuid.uuid4())  # DO explicit decision
 
     result = await session.execute(select(Entity).where(Entity.id == survivor.id))
     survivor_row = result.scalars().first()

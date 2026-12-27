@@ -64,9 +64,10 @@ def test_token_subset_people_never_merge():
     })
     assert identities["Elena Brooks"] != identities["Elena Brooks-Smith"]
     assert identities["Leo Nova"] != identities["Leo Park (Nova)"]
-    # Initial-unique pre-merge survives (BJ: never wrong-merged).
+    # DO (c24 wrong merges): initial-unique is similarity, not exact
+    # identity -- it proposes a merge pair, never pre-merges.
     merged = _person_identities({"F. Hassan", "Fatima Hassan"})
-    assert merged["F. Hassan"] == merged["Fatima Hassan"]
+    assert merged["F. Hassan"] != merged["Fatima Hassan"]
     # Ambiguous initial stays separate (namesakes).
     ambiguous = _person_identities(
         {"C. Delaney", "Chris Delaney", "Clara Delaney"})

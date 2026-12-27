@@ -239,11 +239,12 @@ def test_person_name_forms_merge_without_merging_namesakes():
     people = [c for c in detect_people(units) if c.detector == "person"]
     labels = sorted(c.label for c in people)
     # BO/BJ: token-subset ("leo nova" in "leo park (nova)") no
-    # longer merges; both survive as a candidate pair.
-    assert labels == [
-        "Chris Delaney", "Chris Novak", "Fatima Hassan",
-        "J. Whitfield", "Jordan Lee", "Leo Nova", "Leo Park (Nova)",
-    ], labels
+    # longer merges; both survive as a candidate pair. DO (c24):
+    # initial forms are similarity too -- "F. Hassan"/"C. Delaney"
+    # stay distinct candidates for a merge card, never pre-merged
+    # into Fatima/Chris; namesakes stay distinct.
+    assert {"F. Hassan", "Fatima Hassan", "C. Delaney",
+            "Chris Delaney", "Chris Novak"} <= set(labels), labels
 
 
 def test_circle_permutations_become_candidate_pairs():

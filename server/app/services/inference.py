@@ -213,7 +213,7 @@ KIND_ENTITY_TYPES = {
     "place": "place",
     "household": "household",
     "person": "person",
-    "person_circle": "concept",
+    "person_circle": "person_circle",  # DO: a circle is not a person/concept identity
     "recurring_context": "concept",
 }
 # Weak label priors only; never membership rules. The total keyword /
@@ -1718,79 +1718,24 @@ def _canonical_person(identifier: str) -> str:
 
 
 def _person_identities(qualifying: set[str]) -> dict[str, str]:
-    """Raw identifier -> person identity, without merging namesakes.
+    """Raw identifier -> person identity, exact identity only (DO).
 
-    c.delaney@x.edu and "C. Delaney" are one person, not duplicate
-    structures; but sam@helios.example and sam@family.example are
-    two Sams and must never merge. Email identity keeps its domain;
-    a bare name form joins an email identity only when exactly one
-    email shares its canonical local part, else it stays separate.
-    First-name-only forms stay distinct from full names.
+    Panel c24 wrong-merge wall: similarity never joins identities.
+    "F. Hassan" beside "Fatima Hassan" (initial-unique) and a bare
+    name beside the one email sharing its local part are similarity,
+    not identity -- F. may be Farah. Those stay distinct candidates
+    and meet only as a merge pair for adjudication / a user merge
+    card (merge_adjudication). Only exact identity joins: the same
+    email, or case/space variants of the same full name. Namesakes
+    (sam@helios vs sam@family, two Mayas) likewise never merge.
     """
-    emails_by_local: dict[str, set[str]] = defaultdict(set)
-    for person in qualifying:
-        if "@" in person:
-            emails_by_local[_canonical_person(person)].add(person.casefold())
     identities: dict[str, str] = {}
     for person in qualifying:
         if "@" in person:
             identities[person] = person.casefold()
         else:
-            matches = emails_by_local.get(_canonical_person(person), set())
-            identities[person] = (
-                next(iter(matches)) if len(matches) == 1
-                else f"name:{_canonical_person(person)}"
-            )
-    # Name-form variants of one person (c5: "F. Hassan" + "Fatima
-    # Hassan" + "fatima_h" as three people; "C. Delaney" beside
-    # "Chris Delaney"). An abbreviated (initial) form joins a full
-    # form only when exactly one full form matches — ambiguous
-    # initials stay separate, so namesakes (Chris Delaney / Chris
-    # Novak, two Mayas) never merge. Wrong merges must stay 0.
-    # BO/BJ: the token-subset rule ("Leo Nova" inside "Leo Park
-    # (Nova)") is DELETED — it merged Elena Brooks with her cousin
-    # Elena Brooks-Smith in the BJ trap pack, a demonstrated
-    # wrong-merge source. Subset/nickname/handle variants are now
-    # candidate pairs for nightly LLM adjudication
-    # (merge_adjudication.person_candidate_pairs), never a rule.
-    honorifics = {"ms", "mr", "mrs", "miss", "dr"}
-
-    def _tokens(person: str) -> list[str]:
-        return [
-            t for t in _canonical_person(person).split()
-            if t not in honorifics
-        ]
-
-    full_forms: dict[str, list[str]] = {}
-    for person in qualifying:
-        if "@" in person:
-            continue
-        tokens = _tokens(person)
-        if len(tokens) >= 2 and len(tokens[0]) >= 2 and len(tokens[-1]) >= 2:
-            full_forms[person] = tokens
-    for person in qualifying:
-        if "@" in person or person in full_forms:
-            continue
-        tokens = _tokens(person)
-        if len(tokens) != 2:
-            continue
-        first, last = tokens
-        if len(first) == 1 and len(last) >= 2:
-            matches = [
-                p for p, t in full_forms.items()
-                if t[-1] == last and t[0].startswith(first)
-            ]
-        elif len(last) == 1 and len(first) >= 2:
-            matches = [
-                p for p, t in full_forms.items()
-                if t[0] == first and t[-1].startswith(last)
-            ]
-        else:
-            continue
-        if len(matches) == 1:
-            identities[person] = identities[matches[0]]
+            identities[person] = f"name:{_canonical_person(person)}"
     return identities
-
 
 def detect_people(units: list[UnitFeatures]) -> list[Candidate]:
     qualifying = _qualifying_people(units)
@@ -3055,6 +3000,11 @@ def _label_gate_ok(structure: InferredStructure) -> bool:
 
 def _proposal_title(structure: InferredStructure) -> str:
     descriptive = _descriptive(structure.pattern or {})
+    if structure.kind == "person_circle":
+        # DO: co-membership is grouping, never an identity merge;
+        # the card must say so before the user ratifies anything.
+        return (f"{descriptive} — a circle of people: {structure.label}. "
+                "They stay separate people; this only groups them.")
     if is_consequential_kind(structure.kind) and not _label_gate_ok(structure):
         # Existence confidence must not bleed into label phrasing (§2):
         # propose the cluster, kind left open, alternatives as choices.
@@ -3202,7 +3152,14 @@ def proposal_card(structure: InferredStructure) -> dict:
         "consequence_of_yes": (
             "briefs, reminders and grants may reference it, and hours "
             "are counted this way; you can correct or end it later"
+            + ("; members stay separate people, nobody is merged"
+               if structure.kind == "person_circle" else "")
         ),
+        # DO wrong-merge wall: structure ratification is never an
+        # identity merge decision.
+        "identity_merge": False,
+        "members": [str(m) for m in (pattern.get("people") or [])]
+        if structure.kind == "person_circle" else [],
         "choices": choices,
         "kind_distribution": pattern.get("kind_distribution"),
         "sensitive_category": pattern.get("sensitive_category")
@@ -4840,6 +4797,10 @@ DECISION_ALIASES = {
     "defer": "defer", "not_now": "defer", "dismiss": "defer",
     "rename": "rename", "wrong_kind": "wrong_kind",
     "merge": "merge", "split": "split", "end": "end", "ended": "end",
+    # DO split/undo: unmerge a merged structure, split a circle
+    # back to distinct members (undo its ratification projection).
+    "unmerge": "unmerge", "undo_merge": "unmerge",
+    "split_members": "split_members", "split_circle": "split_members",
     # §6.3 choice verdicts: choose:<kind> taps the label, cluster_only
     # ratifies the cluster with kind open, dont_infer_kind teaches a
     # category boundary (§4.3).
@@ -4859,8 +4820,76 @@ async def get_structure(
     return structure
 
 
+def _distinct_member_identities(structure: InferredStructure) -> list[str]:
+    pattern = structure.pattern or {}
+    members: list[str] = []
+    for raw in pattern.get("people") or []:
+        member = str(raw).strip()
+        if member and member not in members:
+            members.append(member)
+    return members
+
+
+async def _link_circle_members(
+        session: AsyncSession, structure: InferredStructure,
+        members: list[str]) -> None:
+    """member_of links for exact existing person entities only.
+
+    Exact identity = same canonical name key or same email external
+    identity. Similarity/co-membership mints nothing and merges
+    nobody (DO); unknown handles stay member strings on the circle.
+    """
+    if not members:
+        return
+    name_keys = {_canonical_person(m.removeprefix("name:"))
+                 for m in members if "@" not in m}
+    emails = {m.casefold() for m in members if "@" in m}
+    people = list((await session.execute(select(Entity).where(
+        Entity.owner_user_id == structure.owner_user_id,
+        Entity.entity_type == "person",
+        col(Entity.is_superseded).is_(False),
+    ))).scalars())
+    for person in people:
+        exact = (person.canonical_key in name_keys
+                 or (person.external_identity or "").casefold() in emails)
+        if not exact or person.id == structure.entity_id:
+            continue
+        existing = (await session.execute(select(Relation).where(
+            Relation.owner_user_id == structure.owner_user_id,
+            Relation.subject_id == person.id,
+            Relation.predicate == "member_of",
+            Relation.object_id == structure.entity_id,
+            col(Relation.is_superseded).is_(False),
+        ))).scalars().first()
+        if existing is None:
+            session.add(Relation(
+                owner_user_id=structure.owner_user_id,
+                subject_id=person.id, subject_type="entity",
+                predicate="member_of", object_id=structure.entity_id,
+                object_type="entity", confidence=structure.existence_confidence,
+                extractor="inference", extraction_version=DETECTOR_VERSION,
+                data={"structure_id": str(structure.id),
+                      "identity_merge": False},
+            ))
+    await session.flush()
+
+
 async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
-    """Project a ratified structure into Entity/Relation/LifeArea/ContextLink."""
+    """Project a ratified structure into Entity/Relation/LifeArea/ContextLink.
+
+    DO wrong-merge wall: ratifying a structure is never an identity
+    merge. A person structure carrying two distinct people cannot
+    ratify at all (that needs an explicit merge decision); a
+    person_circle ratifies as a grouping whose members stay distinct
+    people -- linked member_of when an exact person entity already
+    exists, never merged, superseded, or minted from a handle.
+    """
+    members = _distinct_member_identities(structure)
+    if structure.kind == "person" and len(members) > 1:
+        raise ValueError(
+            "person structure carries multiple distinct people; "
+            "ratifying it would silently merge them -- an explicit "
+            "merge decision is required")
     structure.state = "ratified"
     pattern = dict(structure.pattern or {})
     pattern["was_ratified"] = True
@@ -4877,7 +4906,10 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
             name=structure.label,
             canonical_key=_canonical_key(structure.label) or None,
             data={"source": "inferred_ratified", "structure_id": str(structure.id),
-                  "kind": structure.kind},
+                  "kind": structure.kind,
+                  **({"members": members, "members_distinct": True,
+                      "identity_merge": False}
+                     if structure.kind == "person_circle" else {})},
             confidence=structure.existence_confidence,
         )
         session.add(entity)
@@ -4885,9 +4917,21 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
         structure.entity_id = entity.id
     else:
         entity = await session.get(Entity, structure.entity_id)
-        if entity is not None and structure.label_source == "user":
-            entity.name = structure.label
+        if entity is not None:
+            if structure.label_source == "user":
+                entity.name = structure.label
+            if structure.kind == "person_circle":
+                # Repair pre-DO circles projected as one concept
+                # entity carrying every member's identity.
+                if entity.entity_type == "concept" and \
+                        (entity.data or {}).get("kind") == "person_circle":
+                    entity.entity_type = "person_circle"
+                entity.data = {**(entity.data or {}), "members": members,
+                               "members_distinct": True,
+                               "identity_merge": False}
             session.add(entity)
+    if structure.kind == "person_circle" and structure.entity_id:
+        await _link_circle_members(session, structure, members)
     if structure.life_area_id is None and structure.kind == "education":
         # Ratifying "this is my school" activates School itself (AU):
         # the slug-school area, not a lookalike area nothing checks.
@@ -5268,6 +5312,20 @@ async def decide_structure(
         survivor = await get_structure(session, owner_user_id, uuid.UUID(str(into_id)))
         if survivor is None or survivor.id == structure.id:
             raise ValueError("Merge target not found")
+        # DO: merging a person into a circle (or any non-person), or
+        # a circle into a person, collapses distinct identities.
+        # That needs an explicit identity-merge decision -- a merge
+        # card the user accepted (review_item_id) or the explicit
+        # flag -- never structure ratification/similarity alone.
+        identity_kinds = {"person", "person_circle"}
+        if (structure.kind in identity_kinds
+                or survivor.kind in identity_kinds) \
+                and structure.kind != survivor.kind \
+                and not value.get("explicit_identity_merge") \
+                and review_item_id is None:
+            raise ValueError(
+                "merging a person/circle into a different kind needs "
+                "an explicit identity merge decision")
         await _write_constraint(
             session, owner_user_id=owner_user_id, constraint_type="merge",
             structure=structure,
@@ -5386,6 +5444,81 @@ async def decide_structure(
                 session.add(membership)
         structure.state = "split"
         structure.superseded_by = halves[0].id if halves else None
+    elif normalized == "split_members":
+        # DO undo for a circle: retire the grouping projection,
+        # members stay exactly as distinct as they were. The
+        # structure returns to proposed so it can be re-ratified,
+        # renamed, or rejected on its own card.
+        if structure.kind != "person_circle":
+            raise ValueError("split_members requires a person_circle")
+        await _write_constraint(
+            session, owner_user_id=owner_user_id,
+            constraint_type="split", structure=structure,
+            payload={"split_members": True,
+                     "members": _distinct_member_identities(structure),
+                     "seed_features": seed_features},
+            fingerprint=fingerprint, review_item_id=review_item_id,
+        )
+        if structure.entity_id:
+            for relation in (await session.execute(select(Relation).where(
+                    Relation.object_id == structure.entity_id,
+                    Relation.predicate == "member_of",
+                    col(Relation.is_superseded).is_(False)))).scalars():
+                relation.is_superseded = True
+                session.add(relation)
+            circle_entity = await session.get(Entity, structure.entity_id)
+            if circle_entity is not None:
+                circle_entity.is_superseded = True
+                session.add(circle_entity)
+            structure.entity_id = None
+        pattern["members_split_at"] = _now().isoformat()
+        pattern.pop("was_ratified", None)
+        structure.pattern = pattern
+        structure.state = "proposed"
+    elif normalized == "unmerge":
+        # DO undo for a structure merge: restore this structure and
+        # its memberships, drop the merge-method copies on the
+        # survivor, reverse the entity merge if one was applied,
+        # and record known-different so the pair is not re-proposed.
+        if structure.state != "merged" or not structure.superseded_by:
+            raise ValueError("unmerge requires a merged structure")
+        survivor = await get_structure(
+            session, owner_user_id, structure.superseded_by)
+        if survivor is None:
+            raise ValueError("Merge survivor not found")
+        from app.services.merge_adjudication import pair_key, record_known_different
+        kind = {"person": "person", "person_circle": "circle"}.get(
+            structure.detector, "structure")
+        await record_known_different(
+            session, owner_user_id,
+            pair_key(kind, structure.id, survivor.id),
+            decided_by="user", note="unmerge")
+        own = list((await session.execute(
+            select(MembershipAssignment).where(
+                MembershipAssignment.structure_id == structure.id)
+        )).scalars())
+        own_targets = {(m.target_type, m.target_id) for m in own}
+        for membership in (await session.execute(
+                select(MembershipAssignment).where(
+                    MembershipAssignment.structure_id == survivor.id,
+                    MembershipAssignment.method == "merge"))).scalars():
+            if (membership.target_type, membership.target_id) in own_targets:
+                await session.delete(membership)
+        for membership in own:
+            membership.band = band_for(membership.p)
+            session.add(membership)
+        if structure.entity_id and survivor.entity_id:
+            from app.models.kernel import EntityMerge
+            from app.services.kernel import reverse_entity_merge
+            applied = (await session.execute(select(EntityMerge).where(
+                EntityMerge.survivor_id == survivor.entity_id,
+                EntityMerge.merged_id == structure.entity_id,
+                EntityMerge.status == "applied"))).scalars().first()
+            if applied is not None:
+                await reverse_entity_merge(
+                    session, applied.id, decided_by_user_id=owner_user_id)
+        structure.state = "proposed"
+        structure.superseded_by = None
     elif normalized == "still_there":
         # Answer to the dormant re-ask: back to ratified, and the
         # confirmation itself is evidence — no re-ask / re-dormant for
@@ -5452,6 +5585,7 @@ async def decide_structure(
         "wrong_kind": "corrected", "not_real": "rejected",
         "dont_infer_kind": "suppressed", "defer": "deferred",
         "merge": "corrected", "split": "corrected", "end": "corrected",
+        "unmerge": "corrected", "split_members": "corrected",
         "still_there": "ratified",
     }.get(normalized)
     if verdict is not None:

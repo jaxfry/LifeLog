@@ -41,6 +41,7 @@ class OntologyRegistry:
             "medication",
             "organization",
             "person",
+            "person_circle",  # DO: grouping, not a merged person
             "pet",
             "place",
             "household",

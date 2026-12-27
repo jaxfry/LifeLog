@@ -665,7 +665,9 @@ async def _merge_structures(session, item, left, right) -> None:
     session.add(survivor)
     await decide_structure(
         session, owner_user_id=item.user_id, structure_id=weaker.id,
-        decision="merge", value={"into_structure_id": str(survivor.id)},
+        decision="merge",
+        value={"into_structure_id": str(survivor.id),
+               "explicit_identity_merge": True},
         review_item_id=item.id)
 
 
