@@ -5,6 +5,7 @@ import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react
 import { ArrowUp, Check, Loader2, MessageCircle, Plus, X } from 'lucide-react';
 import { aiChatAPI, experienceAPI, inboxAPI } from '../services/api';
 import MarkdownMessage from '../components/MarkdownMessage';
+import VoiceAsk from '../components/VoiceAsk';
 import { formatDate } from '../utils/dateUtils';
 
 export default function AIInsights() {
@@ -21,6 +22,7 @@ export default function AIInsights() {
   if (!id && !fresh && items.length) return <Navigate replace to={`/ai-insights?conversation=${items[0].id}`} />;
   return <div className="max-w-6xl mx-auto space-y-6">
     <header><p className="eyebrow">One assistant, your whole life</p><h1 className="page-title mt-2">Talk with LifeLog</h1><p className="page-description">Remember, make sense of things, and pick up where you left off.</p></header>
+    <VoiceAsk />
     <div className="grid lg:grid-cols-[230px_minmax(0,1fr)] gap-6">
       <aside className="space-y-3">
         <button className="btn-secondary w-full flex items-center justify-center gap-2" disabled={busy} onClick={() => navigate('/ai-insights?new=1', { state: null })}><Plus size={16} /> New conversation</button>

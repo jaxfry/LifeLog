@@ -518,6 +518,12 @@ export const aiChatAPI = {
   },
 };
 
+// Voice Ask API (CU2): push-to-talk transcript -> spoken cited answer.
+// No life-area picker: whole-life ask, relevance inferred server-side.
+export const voiceAPI = {
+  ask: async (question) => (await api.post('/voice/ask', { question })).data,
+};
+
 // Scheduler API
 export const schedulerAPI = {
   getJobs: async () => {
