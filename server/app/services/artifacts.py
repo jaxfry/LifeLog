@@ -1264,6 +1264,7 @@ async def _persist_and_promote_memory(
                 due_at=_parse_datetime(item.due_at),
                 file_ids=[attachment.id],
                 timezone_name=source_capture.timezone if source_capture else None,
+                subject_id=source_capture.subject_id if source_capture else None,
             )
             if tracked is not None and tracked.status in {"planned", "in_progress"}:
                 # Still record this source as corroborating evidence, the

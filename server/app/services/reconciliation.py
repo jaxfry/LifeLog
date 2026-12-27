@@ -1018,7 +1018,20 @@ async def _project_accepted_claim(
                 due_at, due_date = None, None
         # A confirmed task must converge on the existing obligation instead of
         # creating a second copy of work the user already tracks.
+        # Identity key (CZ1): title core + due + subject partition --
+        # canonical-title alone both duplicated paraphrases and merged
+        # same-title distinct work at different dues.
+        from app.services.commitments import (
+            commitment_capture_ids,
+            commitment_held,
+            commitment_local_due_date,
+            obligation_identity_match,
+        )
+
         canonical = canonical_key(title)
+        claim_due = str(due_date) if due_date else (
+            due_at.date().isoformat() if due_at else None)
+        claim_capture = str((claim.data or {}).get("capture_id") or "")
         existing = (
             await session.execute(
                 select(Commitment).where(
@@ -1031,13 +1044,28 @@ async def _project_accepted_claim(
             (
                 candidate
                 for candidate in existing
-                if canonical_key(candidate.title)
-                == canonical
+                if not (
+                    candidate.subject_id is not None
+                    and candidate.subject_id != claim.subject_id
+                    and (claim.subject_id is not None
+                         or claim.subject_kind == "self"))
+                and (
+                    obligation_identity_match(
+                        candidate.title,
+                        commitment_local_due_date(candidate),
+                        title, claim_due,
+                        shared_source=bool(claim_capture) and claim_capture
+                        in commitment_capture_ids(candidate))
+                    or (canonical_key(candidate.title) == canonical
+                        and (claim_due is None
+                             or commitment_local_due_date(candidate)
+                             in (None, claim_due))))
             ),
             None,
         )
         if match is not None:
-            if due_at is not None and match.due_at is None:
+            if due_at is not None and match.due_at is None \
+                    and not commitment_held(match):
                 match.due_at = due_at
                 match.data = {
                     **(match.data or {}),

@@ -1084,21 +1084,102 @@ def rename_match(left: str, right: str) -> bool:
     return False
 
 
+def title_core_variants(title: str) -> set[frozenset[str]]:
+    """Content-token cores of a title, incl. the part after a label prefix.
+
+    "Submit Chemistry titration lab report" and "Chemistry titration
+    lab report" share a core (action/stop words carry no identity);
+    "Robin Ashford: Renew licence" also cores to "Renew licence", so a
+    held copy and its plain twin recognise each other. A core alone is
+    never identity -- callers must also key on due + subject/source.
+    """
+    variants = {frozenset(_content_tokens(title))}
+    if ":" in title:
+        variants.add(frozenset(_content_tokens(title.split(":", 1)[1])))
+    variants.discard(frozenset())
+    return variants
+
+
+def obligation_identity_match(
+    existing_title: str, existing_due: str | None,
+    title: str, due: str | None, *, shared_source: bool = False,
+) -> bool:
+    """Same obligation by identity key, not by title/similarity alone.
+
+    Identity = title core (or exact title, or a >=0.8-similar rename
+    with identical numbers) + same due date. With a shared source
+    capture (the same capture re-extracted by a second path) one side
+    may be dateless. Same title at a different due, or a paraphrase at
+    a different due, is *not* identity: distinct same-title work (BJ)
+    and moved deadlines stay user decisions, never silent merges.
+    Subject partition is the caller's scope check.
+    """
+    if existing_due and due:
+        if existing_due != due:
+            return False
+    elif not shared_source:
+        return False
+    if commitment_identity_tokens(existing_title) == \
+            commitment_identity_tokens(title):
+        return True
+    existing_numbers = _numeric_tokens(existing_title)
+    title_numbers = _numeric_tokens(title)
+    if existing_numbers and title_numbers and \
+            existing_numbers != title_numbers:
+        return False
+    shared_cores = title_core_variants(existing_title) & \
+        title_core_variants(title)
+    if any(len(core) >= 2 or shared_source for core in shared_cores):
+        return True
+    if rename_match(existing_title, title):
+        return True
+    similarity = title_similarity(existing_title, title)
+    shared = _content_tokens(existing_title) & _content_tokens(title)
+    return similarity >= 0.8 and len(shared) >= 3 and \
+        existing_numbers == title_numbers
+
+
+def commitment_capture_ids(record: Commitment) -> set[str]:
+    """Capture lineage recorded on a commitment, across minting paths."""
+    data = record.data or {}
+    ids = {str(raw) for raw in (data.get("capture_ids") or [])}
+    for key in ("source_capture_id", "capture_id"):
+        if data.get(key):
+            ids.add(str(data[key]))
+    if record.mapping_key and \
+            record.mapping_key.startswith("shared-device:"):
+        ids.add(record.mapping_key.split(":", 1)[1])
+    return ids
+
+
+def commitment_held(record: Commitment) -> bool:
+    data = record.data or {}
+    return bool(data.get("attribution_pending") or data.get("quarantined"))
+
+
 async def find_obligation_match(
     session: AsyncSession, *, owner: uuid.UUID, title: str,
     area_id: uuid.UUID | None = None,
     source_capture_id: uuid.UUID | None = None,
+    due_date: str | None = None,
 ) -> dict | None:
     """Best existing open commitment this title may restate, with grade.
 
-    Returns {record, match: confident|uncertain, similarity} or None.
-    Confident = exact normalized title only, unique (BO/BJ: title
-    similarity is simultaneously too strong and too weak — same-title
-    distinct obligations and implicit renames both break it).
-    Anything similar but non-exact (Jaccard >= 0.55, >= 2 shared,
-    abbreviation rename) is an uncertain candidate pair: kept
-    separate, flagged possible-duplicate, adjudicated nightly by
-    the model with both evidence quotes, merged only by the user.
+    Returns {record, match: confident|uncertain|ambiguous_exact,
+    similarity, quarantined} or None. Confident = identity key
+    (title core/exact + same due + same subject partition, or shared
+    source capture), unique -- CZ1: BO's exact-title-only confidence
+    made every paraphrased restatement mint a silent duplicate (c8:
+    6-17/cell), while title alone still must not merge same-title
+    distinct work (BJ), so due+subject+source carry the identity.
+    A unique exact title at a different due stays confident only as
+    the previewed moved-deadline decision (bulk-blocked, user-visible);
+    several exact titles resolve by due identity or stay ambiguous.
+    Anything merely similar is uncertain: kept separate, flagged
+    possible-duplicate, merged only by the user. Suggested rows are
+    candidates too -- a held (quarantined) or extraction-suggested
+    twin must absorb a restatement instead of spawning a plain copy;
+    ``quarantined`` tells callers never to name or promote it.
     Candidates are owner- and Life-Area-visibility scoped exactly
     like confirm.
     """
@@ -1126,7 +1207,7 @@ async def find_obligation_match(
 
     candidates = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner,
-        Commitment.status.in_(["planned", "in_progress"]),
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
     ))).scalars())
     if partition_scoped:
         # Self-subject row and NULL are the same partition.
@@ -1144,15 +1225,24 @@ async def find_obligation_match(
             return row.subject_id == partition_subject_id
 
         candidates = [row for row in candidates if _same_partition(row)]
-    scored: list[tuple[float, Commitment]] = []
+    # (grade rank, similarity, row, identity, exact); grade 2 = identity
+    # key match, 1 = exact title, 0 = merely similar.
+    scored: list[tuple[int, float, Commitment, bool, bool]] = []
     for row in candidates:
         if (row.data or {}).get("source_withdrawn"):
             continue
         if not await target_visible(session, user_id=owner, target_type="commitment",
                                     target_id=row.id, area_id=area_id):
             continue
-        if commitment_identity_tokens(row.title) == commitment_identity_tokens(title):
-            scored.append((1.0, row))
+        exact = commitment_identity_tokens(row.title) == \
+            commitment_identity_tokens(title)
+        shared_source = source_capture_id is not None and \
+            str(source_capture_id) in commitment_capture_ids(row)
+        identity = obligation_identity_match(
+            row.title, commitment_local_due_date(row), title, due_date,
+            shared_source=shared_source)
+        if identity or exact:
+            scored.append((2 if identity else 1, 1.0, row, identity, exact))
             continue
         # Conflicting numbers are distinct numbered work, never a
         # possible duplicate (c4 admin floor): "Comm obligation D01-0"
@@ -1165,30 +1255,38 @@ async def find_obligation_match(
         similarity = title_similarity(row.title, title)
         shared = _content_tokens(row.title) & _content_tokens(title)
         if similarity >= 0.55 and len(shared) >= 2:
-            scored.append((similarity, row))
+            scored.append((0, similarity, row, False, False))
         elif rename_match(row.title, title):
-            # Renamed restatement (PS7 for Problem set 7): plausible, never
-            # proof — uncertain grade flags possible-duplicate / moved
-            # deadline and keeps it out of bulk-accept and auto-merge.
-            scored.append((0.7, row))
+            # Renamed restatement (PS7 for Problem set 7) at a different
+            # or unknown due: plausible, never proof -- uncertain grade
+            # flags possible-duplicate / moved deadline and keeps it out
+            # of bulk-accept and auto-merge.
+            scored.append((0, 0.7, row, False, False))
     if not scored:
         return None
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    exact_matches = [row for _, row in scored
-                     if commitment_identity_tokens(row.title)
-                     == commitment_identity_tokens(title)]
-    if len(exact_matches) > 1:
+    # Identity first, then exact, then similarity; planned work before
+    # a suggested twin at the same grade (the ratified row is canonical).
+    scored.sort(key=lambda entry: (
+        entry[0], entry[1], entry[2].status != "suggested"), reverse=True)
+    identity_matches = [row for _, _, row, identity, _ in scored if identity]
+    exact_matches = [row for _, _, row, _, exact in scored if exact]
+    if len(identity_matches) > 1 or \
+            (len(exact_matches) > 1 and not identity_matches):
         # Ambiguous identity: confirm must fail loudly (existing contract),
         # never pick one. Preview flags it; bulk isolation reports it.
-        return {"record": exact_matches[0], "match": "ambiguous_exact",
-                "similarity": 1.0}
-    best_similarity, best = scored[0]
-    exact = commitment_identity_tokens(best.title) == commitment_identity_tokens(title)
-    # BO: similarity never confers confidence. A unique exact title
-    # is the only deterministic merge; every non-exact resemblance
-    # is a candidate pair for LLM adjudication / user decision.
-    confident = exact and len(exact_matches) == 1
-    if confident and area_id is None:
+        # Same-title distinct dues are not ambiguous when the due
+        # identity singles one out (identity_matches == 1 above).
+        ambiguous = identity_matches or exact_matches
+        return {"record": ambiguous[0], "match": "ambiguous_exact",
+                "similarity": 1.0,
+                "quarantined": commitment_held(ambiguous[0])}
+    _, best_similarity, best, best_identity, best_exact = scored[0]
+    # Confident = identity key, or a unique exact title (the previewed
+    # moved-deadline decision). Similarity alone never confers it (BO).
+    confident = best_identity or (best_exact and len(exact_matches) == 1)
+    if confident and area_id is None and not (
+            source_capture_id is not None
+            and str(source_capture_id) in commitment_capture_ids(best)):
         # An untagged source must not confidently merge into work that
         # lives in a specific Life Area (cross-area false merge); the
         # user can still accept it as a separate/possible-duplicate item.
@@ -1215,8 +1313,9 @@ async def find_obligation_match(
             if not (linked_areas & source_areas):
                 confident = False
     return {"record": best, "match": "confident" if confident else "uncertain",
-            "similarity": round(best_similarity, 3)}
-
+            "similarity": round(best_similarity, 3),
+            "identity": best_identity,
+            "quarantined": commitment_held(best)}
 
 async def confirm_source_obligation(
     session: AsyncSession, *, owner: uuid.UUID, claim_id: uuid.UUID,
@@ -1308,11 +1407,21 @@ async def confirm_source_obligation(
         _claim_capture = None
     match = await find_obligation_match(
         session, owner=owner, title=proposal.title, area_id=area_id,
-        source_capture_id=_claim_capture)
+        source_capture_id=_claim_capture,
+        due_date=local_due_date(resolution))
     if match is not None and match["match"] == "ambiguous_exact":
         raise ValueError(
             "Several existing obligations match; choose their identity before confirming")
     confident_match = match if match and match["match"] == "confident" else None
+    if confident_match is not None:
+        _twin = confident_match["record"]
+        if _twin.status == "suggested" and not commitment_held(_twin):
+            # Confirming ratifies an extraction-suggested twin instead
+            # of minting a plain copy beside it. A held/quarantined
+            # twin is never promoted by a restatement (BX): attribution
+            # correction alone releases it.
+            _twin.status = "planned"
+            session.add(_twin)
     created = confident_match is None
     record = confident_match["record"] if confident_match else Commitment(
         owner_user_id=owner, title=proposal.title,
@@ -1562,7 +1671,9 @@ async def reconcile_reading_commitment(
         return None
 
     matches = await matching_capture_commitments(
-        session, capture=capture, title=title, claim=claim, context=proposal.get("context"),
+        session, capture=capture, title=title, claim=claim,
+        context=proposal.get("context"),
+        due_date=local_due_date(resolution),
     )
     if len(matches) > 1:
         active = [candidate for candidate in matches if candidate.status in {"suggested", "planned", "in_progress"}]
@@ -1686,13 +1797,35 @@ async def reconcile_reading_commitment(
         # An owner-approved new occurrence retains the prior completed history.
         record = None
     created = record is None
-    if record is not None and not (record.data or {}).get("capture_ids") and not record.data.get("auto_activated"):
+    if record is not None and record.status == "suggested" \
+            and not commitment_held(record):
+        # An extraction-suggested twin (BN/BU double path) absorbs the
+        # reading: the reader would have auto-tracked this as planned,
+        # so promote the single row instead of minting a plain copy
+        # beside a suggested one. Held rows are never promoted here.
+        record.status = "planned"
+        session.add(record)
+    if record is not None and (commitment_held(record) or (
+            record.status != "suggested"
+            and not (record.data or {}).get("capture_ids")
+            and not record.data.get("auto_activated"))):
         # An independently entered task is not disposable derived data. Attach
         # support without overwriting its explicit fields or inheriting a new
         # source's privacy/deletion dependencies. Conflicting dates stay reviewable.
         claim.data = {**claim.data, "independent_target": True}
         await _link_claim_to_commitment(session, claim, record)
         return record
+    possible_duplicate = None
+    if created and not resolved_again:
+        # A mint that merely resembles open work (paraphrase at another
+        # due, cross-area identity) is flagged, never silent (c8
+        # silent duplicates): merge adjudication/user can resolve it.
+        _dup = await find_obligation_match(
+            session, owner=capture.user_id, title=title,
+            source_capture_id=capture.id,
+            due_date=local_due_date(resolution))
+        if _dup is not None and _dup["match"] != "ambiguous_exact":
+            possible_duplicate = _dup
     if created:
         record = Commitment(owner_user_id=capture.user_id, title=title, status="planned", data={})
         session.add(record)
@@ -1700,6 +1833,9 @@ async def reconcile_reading_commitment(
     previous_due, previous_not_before = record.due_at, record.not_before
     previous_due_date = (record.data or {}).get("due_date")
     data = dict(record.data or {})
+    if possible_duplicate is not None:
+        data["possible_duplicate_of"] = str(possible_duplicate["record"].id)
+        data["possible_duplicate_similarity"] = possible_duplicate["similarity"]
     if not older and proposal.get("due_expression"):
         if not (approved and resolution.status in {"conflict", "unknown"} and not created):
             # A committed date (or a fresh dateless obligation) takes the
@@ -1848,9 +1984,19 @@ def commitment_identity_tokens(value: str) -> tuple[str, ...]:
 
 
 async def matching_capture_commitments(
-    session: AsyncSession, *, capture: object, title: str, claim: object, context: str | None,
+    session: AsyncSession, *, capture: object, title: str, claim: object,
+    context: str | None, due_date: str | None = None,
 ) -> list[Commitment]:
-    """An explicit reader reference or exact normalized title can identify work."""
+    """Work this reading restates, by reader reference or identity key.
+
+    CZ1: exact title only (BO) minted a silent duplicate for every
+    paraphrased restatement ("Chemistry titration lab report" vs
+    "Submit Chemistry titration lab report", c8 duplicates 6-17/cell).
+    Identity is title core/exact + same due + same subject partition,
+    or a shared source capture; similarity at a different due, and
+    same-title work in another partition/context at a different due,
+    stay distinct (BJ).
+    """
     from app.models.claims import MemoryClaim
     from app.models.context import MemoryPolicy
     from app.services.context import target_visible
@@ -1884,12 +2030,38 @@ async def matching_capture_commitments(
                                           target_id=prior.id, area_id=area):
             cited = prior.canonical_target_id
     wanted = commitment_identity_tokens(title)
+    capture_subject_id = getattr(capture, "subject_id", None)
+    capture_subject_kind = getattr(capture, "subject_kind", None) or "self"
     matches = []
     records = (await session.execute(select(Commitment).where(
         Commitment.owner_user_id == capture.user_id,
     ).order_by(Commitment.created_at, Commitment.id))).scalars()
     for candidate in records:
-        if candidate.data.get("source_withdrawn") or signature(policies.get(candidate.id)) != signature(source_policy):
+        if candidate.data.get("source_withdrawn"):
+            continue
+        # Subject partition is part of identity: owner work never
+        # merges into a proxy partition, nor proxy work into owner's.
+        if candidate.subject_id is not None and \
+                candidate.subject_id != capture_subject_id and \
+                (capture_subject_id is not None
+                 or capture_subject_kind == "self"):
+            continue
+        if capture_subject_id is not None and candidate.subject_id is None \
+                and capture_subject_kind != "self":
+            continue
+        shared_source = str(capture.id) in commitment_capture_ids(candidate)
+        identity = obligation_identity_match(
+            candidate.title, commitment_local_due_date(candidate),
+            title, due_date, shared_source=shared_source)
+        exact = bool(wanted) and \
+            commitment_identity_tokens(candidate.title) == wanted
+        if not identity and not exact and cited != candidate.id:
+            continue
+        if signature(policies.get(candidate.id)) != signature(source_policy) \
+                and not (shared_source and commitment_held(candidate)):
+            # Privacy scope still gates identity, except the held row
+            # minted from this very capture: re-reading it after an
+            # attribution correction must find it, not mint a twin.
             continue
         if not await target_visible(session, user_id=capture.user_id, target_type="commitment",
                                     target_id=candidate.id, area_id=area):
@@ -1897,16 +2069,15 @@ async def matching_capture_commitments(
         if cited == candidate.id:
             return [candidate]
         existing_context = candidate.data.get("action_context")
-        if context and existing_context and context.casefold() != existing_context.casefold():
+        if context and existing_context and \
+                context.casefold() != existing_context.casefold() and \
+                not (identity and due_date is not None
+                     and commitment_local_due_date(candidate) == due_date):
+            # Different context at a different due may be distinct
+            # same-title work; a paraphrased context at the same due
+            # is the same obligation restated.
             continue
-        if wanted and commitment_identity_tokens(candidate.title) == wanted:
-            matches.append(candidate)
-    # BO/BJ: no similarity restatement match ("Chemistry titration
-    # lab report" vs "Submit Chemistry titration lab report" may be
-    # one assignment or two). Non-exact resemblance becomes a
-    # possible-duplicate candidate pair for nightly adjudication;
-    # a visible duplicate is fixable, a silent merge deletes a
-    # deadline.
+        matches.append(candidate)
     return matches
 
 

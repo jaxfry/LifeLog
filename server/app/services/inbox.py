@@ -909,6 +909,7 @@ async def obligation_previews(
         match = await find_obligation_match(
             session, owner=item.user_id, title=preview["title"],
             area_id=item.life_area_id, source_capture_id=item.capture_id,
+            due_date=preview.get("due_date"),
         )
         if match is None or str(match["record"].id) == preview.get("commitment_id"):
             continue
@@ -918,8 +919,12 @@ async def obligation_previews(
         from_due = commitment_local_due_date(record)
         to_due = preview.get("due_date")
         preview["moved_deadline"] = {
-            "commitment_id": str(record.id), "title": record.title,
+            "commitment_id": str(record.id),
+            # A quarantined twin is never named on an owner surface.
+            "title": "a held obligation" if match.get("quarantined")
+                     else record.title,
             "match": match["match"], "similarity": match["similarity"],
+            "quarantined": bool(match.get("quarantined")),
             "from_due_date": from_due, "to_due_date": to_due,
             "date_changed": bool(from_due and to_due and from_due != to_due),
         }
@@ -1310,15 +1315,20 @@ async def _surface_closure_card(
     if pending:
         return pending[0]
     from_due = commitment_local_due_date(record)
+    # A quarantined twin is never named on an owner surface (CZ1).
+    named = "a held obligation" if match.get("quarantined") \
+        else f'"{record.title}"'
     summary = (
-        f"{quote}\n{verb}: this matches tracked work \"{record.title}\""
+        f"{quote}\n{verb}: this matches tracked work {named}"
         f"{f' (due {from_due})' if from_due else ''}. "
         "Accepting cancels it and its reminder; rejecting keeps tracking it."
     )
     item = await upsert_review_item(
         session, user_id=owner, kind="source_obligation",
         source_type="memory_claim", source_id=claim.id,
-        title=f"{verb}? Stop tracking: {record.title}",
+        title=(f"{verb}? Stop tracking a held obligation"
+               if match.get("quarantined")
+               else f"{verb}? Stop tracking: {record.title}"),
         summary=summary, consequential=True, life_area_id=area_id,
         capture_id=capture_id,
         confidence=claim.conclusion_confidence,
@@ -1326,7 +1336,8 @@ async def _surface_closure_card(
             "claim_id": str(claim.id),
             "cancellation": {
                 "commitment_id": str(record.id),
-                "title": record.title,
+                "title": "a held obligation" if match.get("quarantined")
+                         else record.title,
                 "due_date": from_due,
                 "match": match["match"],
                 "similarity": match["similarity"],
@@ -1657,7 +1668,8 @@ async def review_source_obligation_claim(
     }
     match = await find_obligation_match(
         session, owner=owner, title=action["title"], area_id=area_id,
-        source_capture_id=resolved_capture_id)
+        source_capture_id=resolved_capture_id,
+        due_date=local_due_date(resolution))
     if match is not None:
         record = match["record"]
         from app.services.commitments import commitment_local_due_date
@@ -1665,15 +1677,21 @@ async def review_source_obligation_claim(
         from_due = commitment_local_due_date(record)
         to_due = local_due_date(resolution)
         payload["moved_deadline"] = {
-            "commitment_id": str(record.id), "title": record.title,
+            "commitment_id": str(record.id),
+            "title": "a held obligation" if match.get("quarantined")
+                     else record.title,
             "match": match["match"], "similarity": match["similarity"],
+            "quarantined": bool(match.get("quarantined")),
             "from_due_date": from_due, "to_due_date": to_due,
         }
         if match["match"] == "confident" and from_due and to_due and from_due != to_due:
             summary += (f"\nMoved deadline: {from_due} -> {to_due}. "
-                        f"Accepting updates \"{record.title}\" instead of duplicating it.")
+                        "Accepting updates the existing obligation "
+                        "instead of duplicating it.")
         elif match["match"] == "uncertain":
-            summary += (f"\nPossible duplicate of \"{record.title}\""
+            _named = ("a held obligation" if match.get("quarantined")
+                      else f'"{record.title}"')
+            summary += (f"\nPossible duplicate of {_named}"
                         f"{f' (due {from_due})' if from_due else ''}. "
                         "Accepting tracks it separately; nothing is auto-merged.")
     item = await upsert_review_item(
@@ -1991,13 +2009,23 @@ async def bulk_accept_confident(
                 # this run just created/merged is the same obligation
                 # restated, not a decision. Anything else (renamed,
                 # re-dated, merely similar) stays possible_duplicate.
-                from app.services.commitments import commitment_identity_tokens
+                from app.services.commitments import (
+                    commitment_identity_tokens,
+                    obligation_identity_match,
+                )
 
                 exact_duplicate = (
                     not fresh_moved.get("date_changed")
                     and fresh.get("title") and fresh_moved.get("title")
-                    and commitment_identity_tokens(str(fresh["title"]))
-                    == commitment_identity_tokens(str(fresh_moved["title"]))
+                    and (commitment_identity_tokens(str(fresh["title"]))
+                         == commitment_identity_tokens(
+                             str(fresh_moved["title"]))
+                         or obligation_identity_match(
+                             str(fresh_moved["title"]),
+                             fresh_moved.get("from_due_date"),
+                             str(fresh["title"]),
+                             fresh_moved.get("to_due_date")
+                             or fresh.get("due_date")))
                 )
                 if not exact_duplicate:
                     skipped.append({"item_id": str(item_id),
