@@ -240,8 +240,9 @@ async def test_az_ay_quarantined_attribution_not_recall_evidence(
     await session.commit()
     assert proposal["quarantined"] is True
     assert capture.actor_kind == "unknown"
-    # subject_kind still reads "self" — the AY tag alone would pass;
-    # AZ quarantine must win at the recall gate.
-    assert capture.subject_kind == "self"
+    # BX: quarantine also drops the subject tag to "unknown"
+    # (fail-closed; was "self" under AZ, when only the recall gate
+    # held it). Either way it must not be recall evidence.
+    assert capture.subject_kind == "unknown"
     assert await partition_visible(
         session, mock_user.id, "capture", capture.id) is False

@@ -466,7 +466,17 @@ async def test_bulk_gate_blocks_missing_confidence_and_ambiguous_exact_match(
     await session.commit()
 
     inbox = await async_client.get("/api/v1/inbox?status=pending&limit=50")
-    previews = {i["id"]: i["obligation"] for i in inbox.json() if i.get("obligation")}
+    rows = inbox.json()
+    # BW: both commitment asks coalesce into ONE digest card; members
+    # are named in its payload, not listed as individual cards.
+    digests = [i["payload"]["digest_card"] for i in rows
+               if (i.get("payload") or {}).get("digest_card")]
+    assert len(digests) == 1, rows
+    assert set(digests[0]["member_ids"]) == {str(no_conf.id), str(ambiguous.id)}
+    expanded = await async_client.get(
+        "/api/v1/inbox", params={"digest_batch_id": digests[0]["batch_id"]})
+    previews = {i["id"]: i["obligation"] for i in expanded.json()
+                if i.get("obligation")}
     assert previews[str(no_conf.id)]["confident"] is False, previews[str(no_conf.id)]
     assert previews[str(ambiguous.id)]["confident"] is False, previews[str(ambiguous.id)]
     assert previews[str(ambiguous.id)]["blockers"], previews[str(ambiguous.id)]
