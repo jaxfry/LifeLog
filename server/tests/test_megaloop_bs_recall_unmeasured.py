@@ -231,9 +231,40 @@ def test_row15_natural_shape_phrasing(text):
     assert extract_shape_proposals(text)
 
 
-@pytest.mark.xfail(strict=True, reason="row15: hypothetical 'If Maya owes me $50' mints owed_to_me (negation window misses sentence-initial If before capitalised name)")
 def test_row15_hypothetical_not_owed():
+    # CP fixed row 15 (was xfail): clause-scoped guard, not prefix window.
     assert not extract_shape_proposals("If Maya owes me $50, remind me.")
+
+
+@pytest.mark.parametrize("text", [
+    # Sentence-initial guard swallowed into counterparty/metric.
+    "Maybe Maya owes me $50.",
+    "Suppose Maya owes me $50.",
+    "Unless Maya owes me $50, drop it.",
+    "If the tank drops below 7, refill it.",
+    # Guard earlier in the clause, however long the parenthetical.
+    "If, after the long meeting on Tuesday afternoon with the whole "
+    "team and the clients, Maya owes me $50, remind me.",
+    "What if Maya owes me $50?",
+    "Remind me if Maya owes me $50.",
+    # Directly-attached conditional tail.
+    "Maya owes me $50 if she can pay Friday.",
+    "Water every 3 days if the soil is dry.",
+])
+def test_row15_hypothetical_variants_not_minted(text):
+    assert not extract_shape_proposals(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Maya owes me $50.",
+    # Debt asserted; only the reminder is conditional.
+    "Maya owes me $50, remind me if she hasn't paid.",
+    # Guard in a prior sentence does not poison the next.
+    "If it rains tomorrow. Maya owes me $50.",
+    "Water the plants every 3 days.",
+])
+def test_row15_asserted_obligations_still_mint(text):
+    assert extract_shape_proposals(text)
 
 
 # Row 20: sensitive-category screen (amendments.py) — second-signal need
@@ -248,14 +279,43 @@ def test_row20_controls():
     assert sensitive_category_for("employment", "Clinic shifts") is None
 
 
-@pytest.mark.parametrize("label", [
-    "Oncology follow-ups", "Chemo Tuesdays", "Sober since March",
-    "Grief group", "Methadone pickup", "Séances chez le psy",
-    "Union organizing", "Job hunt", "Visa renewal",
+@pytest.mark.parametrize("label,category", [
+    ("Oncology follow-ups", "health"), ("Chemo Tuesdays", "health"),
+    ("Sober since March", "health"), ("Grief group", "health"),
+    ("Methadone pickup", "health"), ("Séances chez le psy", "health"),
+    ("Union organizing", "politics_union"), ("Job hunt", "job_search"),
+    ("Visa renewal", "immigration"),
 ])
-@pytest.mark.xfail(strict=True, reason="row20: novel/euphemistic sensitive phrasing passes lexicon unscreened — second signal must catch, fail-closed union")
-def test_row20_novel_sensitive_phrasing(label):
-    assert sensitive_category_for("routine", label) is not None
+def test_row20_novel_sensitive_phrasing(label, category):
+    # CP fixed row 20 (was xfail): local second signal, fail-closed union.
+    assert sensitive_category_for("routine", label) == category
+
+
+@pytest.mark.parametrize("label,category", [
+    # Morphology / cognates, not the nine fixture strings memorised.
+    ("Oncologist appointment", "health"),
+    ("Chemotherapy cycle 2", "health"),
+    ("Chimiothérapie", "health"),
+    ("Sobriety anniversary", "health"),
+    ("Bereavement leave", "health"),
+    ("Recovery sponsor call", "health"),
+    ("Union dues", "politics_union"),
+    ("Picket line Friday", "politics_union"),
+    ("Looking for a job", "job_search"),
+    ("Visa extension interview", "immigration"),
+    ("Work permit renewal", "immigration"),
+])
+def test_row20_second_signal_generalises(label, category):
+    assert sensitive_category_for("routine", label) == category
+
+
+@pytest.mark.parametrize("label", [
+    # Compositional pairs: innocuous parts alone stay unscreened.
+    "Credit union deposit", "Visa card payment", "Job site visit",
+    "Union Station meetup", "Chemist run", "Séance de cinéma",
+])
+def test_row20_second_signal_near_misses_unscreened(label):
+    assert sensitive_category_for("routine", label) is None
 
 
 @pytest.mark.xfail(strict=True, reason="row20: false positive — work about a church screened as religion")

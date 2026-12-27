@@ -36,9 +36,22 @@ from app.services.commitment_shapes import validate_shape
 
 _MAX_PROPOSALS_PER_CAPTURE = 4
 
-_NEGATION = re.compile(
-    r"\b(not|never|no longer|don't|do not|isn't|aren't|wasn't|if|maybe|might|"
-    r"hypothetically|suppose)\b[^.;:]{0,40}$",
+# Guard words that make a clause negated/hypothetical rather than an
+# asserted obligation. CP (row 15): sentence-initial capitalised guards
+# ("If Maya owes me $50", "Maybe Maya owes...") were swallowed into the
+# owed_to_me counterparty / threshold metric, so a prefix-only window
+# never saw them and a hypothetical minted a proposal. The guard is
+# therefore clause-scoped (see _negated), not a fixed-width prefix.
+_GUARD_WORDS = frozenset({
+    "not", "never", "don't", "isn't", "aren't", "wasn't", "if", "maybe",
+    "might", "hypothetically", "suppose", "supposing", "assuming",
+    "unless", "whether", "possibly", "perhaps",
+})
+_GUARD_PHRASES = ("no longer", "do not")
+_GUARD = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(w) for w in sorted(_GUARD_WORDS | set(_GUARD_PHRASES))
+    ) + r")\b",
     re.IGNORECASE,
 )
 
@@ -87,8 +100,36 @@ def _sentence_around(text: str, start: int, end: int) -> str:
     return " ".join(text[left:right].split())[:300].strip()
 
 
-def _negated(text: str, start: int) -> bool:
-    return bool(_NEGATION.search(text[max(0, start - 60):start]))
+def _negated(text: str, start: int, end: int | None = None) -> bool:
+    """True when the match sits in a negated/hypothetical clause.
+
+    Three positions, all precision-first (a missed proposal is cheap;
+    a minted hypothetical obligation is not):
+    - a guard word anywhere earlier in the same sentence, however long
+      the parenthetical ("If, after the long meeting..., Maya owes");
+      ``.``/``;``/``:``/newline end the clause, commas do not;
+    - a guard word as the match's own first token, i.e. swallowed into
+      the counterparty/metric ("If Maya owes", "If the tank drops");
+    - a directly-attached conditional tail ("Maya owes me $50 if she
+      can pay") -- but not a comma-separated one ("Maya owes me $50,
+      remind me if she hasn't paid": the debt is asserted, only the
+      reminder is conditional).
+    """
+    clause_start = max(text.rfind(sep, 0, start) for sep in ".\n;:") + 1
+    if _GUARD.search(text[clause_start:start]):
+        return True
+    first = re.match(r"[A-Za-z']+", text[start:])
+    if first and first.group(0).casefold() in _GUARD_WORDS:
+        return True
+    if end is not None:
+        tail = text[end:]
+        stop = min(
+            (i for i in (tail.find(sep) for sep in ".\n;") if i != -1),
+            default=len(tail),
+        )
+        if re.match(r"\s+(?:if|unless)\b", tail[:stop], re.IGNORECASE):
+            return True
+    return False
 
 
 def _title_from(evidence: str, fallback: str) -> str:
@@ -145,7 +186,7 @@ def extract_shape_proposals(text: str | None) -> list[dict[str, Any]]:
         })
 
     for match in _INTERVAL.finditer(text):
-        if _negated(text, match.start()):
+        if _negated(text, match.start(), match.end()):
             continue
         unit = match.group("unit").lower().rstrip("s")
         every = int(float(match.group("n")) * _UNIT_MINUTES[unit])
@@ -159,7 +200,7 @@ def extract_shape_proposals(text: str | None) -> list[dict[str, Any]]:
     for pattern, comparator in ((_THRESHOLD_BELOW, "lte"),
                                 (_THRESHOLD_AT, "gte")):
         for match in pattern.finditer(text):
-            if _negated(text, match.start()):
+            if _negated(text, match.start(), match.end()):
                 continue
             metric = " ".join(match.group("metric").split()).strip(" -")
             # Trim leading verbs/articles the regex may have swallowed.
@@ -181,7 +222,7 @@ def extract_shape_proposals(text: str | None) -> list[dict[str, Any]]:
                 evidence, 0.72, "Threshold to watch")
 
     for match in _OWED.finditer(text):
-        if _negated(text, match.start()):
+        if _negated(text, match.start(), match.end()):
             continue
         evidence = _sentence_around(text, match.start(), match.end())
         shape: dict[str, Any] = {
@@ -196,7 +237,7 @@ def extract_shape_proposals(text: str | None) -> list[dict[str, Any]]:
         add(shape, evidence, 0.82, "Money owed to me")
 
     for match in _WINDOW.finditer(text):
-        if _negated(text, match.start()):
+        if _negated(text, match.start(), match.end()):
             continue
         evidence = _sentence_around(text, match.start(), match.end())
         add({"type": "window",

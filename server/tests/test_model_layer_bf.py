@@ -70,6 +70,32 @@ def test_packet_walls_sensitive_and_redaction_before_egress():
 
 
 @pytest.mark.unit
+def test_packet_second_signal_categories_blocked_before_egress():
+    # CP row 20: union/job-search/immigration labels screened by the
+    # local second signal must not egress; the old blocklist named
+    # categories the screen never returns, so they leaked as evidence.
+    items = [
+        EvidenceItem("src-union", "Union organizing meeting Thursday",
+                     source_kind="calendar", subject_kind="self"),
+        EvidenceItem("src-visa", "Visa renewal appointment downtown",
+                     source_kind="calendar", subject_kind="self"),
+        EvidenceItem("src-job", "Job hunt notes and applications",
+                     source_kind="note", subject_kind="self"),
+        EvidenceItem("src-ok", "Alpha Robotics build log",
+                     source_kind="note", subject_kind="self"),
+    ]
+    packet = build_evidence_packet(items)  # remote=True default
+    rendered = packet.render()
+    assert "Union organizing" not in rendered
+    assert "Visa renewal" not in rendered
+    assert "Job hunt" not in rendered
+    assert "Alpha Robotics" in rendered
+    assert packet.excluded["sensitive_politics_union"] == 1
+    assert packet.excluded["sensitive_immigration"] == 1
+    assert packet.excluded["sensitive_job_search"] == 1
+
+
+@pytest.mark.unit
 def test_validator_hallucinated_refs_rejected_quote_or_demote():
     packet = _packet()
     data = {"structures": [
