@@ -1360,17 +1360,29 @@ async def schedule_provisional_leads(
     by_key = {row.idempotency_key: row for row in existing}
     scheduled: list[dict[str, Any]] = []
 
-    def _budget_ok(day: date) -> bool:
-        if allocated.get(day, 0) >= daily_cap:
-            return False
+    def _weekly_full(day: date) -> bool:
         for start_offset in range(7):
             start = day - timedelta(days=start_offset)
             week = sum(
                 allocated.get(start + timedelta(days=back), 0)
                 for back in range(7))
             if week >= weekly_cap:
-                return False
-        return True
+                return True
+        return False
+
+    def _budget_ok(
+        day: date, *, waive_weekly: bool = False,
+        displaced_day: date | None = None,
+    ) -> bool:
+        # FS: daily cap strict, except the one-for-one displaced
+        # slot (victim already cancelled + decremented, so firing
+        # that day nets the day's interruptions unchanged even
+        # when ratified mains already fill it past the cap).
+        if allocated.get(day, 0) >= daily_cap and day != displaced_day:
+            return False
+        if waive_weekly:
+            return True
+        return not _weekly_full(day)
 
     for entry in candidates:
         key = f"provisional-lead:{entry['review_item_id']}:{entry['due_date']}"
@@ -1384,8 +1396,11 @@ async def schedule_provisional_leads(
         if keeper is not None and displaced_keeper is None:
             continue
         due = date.fromisoformat(entry["due_date"])
+        _waive_weekly = _weekly_waiver_entry(entry)
+        _displaced_victim_id: str | None = None
 
-        def _find_fire(due=due):
+        def _find_fire(due=due, waive_weekly=_waive_weekly,
+                       displaced_day=None):
             for offset in _LEAD_OFFSETS:
                 candidate_fire = _lead_fire_time(
                     due, offset, zone=zone, quiet_hours=quiet_hours,
@@ -1394,7 +1409,9 @@ async def schedule_provisional_leads(
                     continue
                 fire_day = candidate_fire.replace(tzinfo=UTC) \
                     .astimezone(zone).date()
-                if _budget_ok(fire_day):
+                if _budget_ok(
+                        fire_day, waive_weekly=waive_weekly,
+                        displaced_day=displaced_day):
                     return candidate_fire
             # FL (c33 shared p2): a provisional obligation that
             # surfaces inside the lead window after the last rung
@@ -1425,11 +1442,57 @@ async def schedule_provisional_leads(
             # names every escalating item (integration-34,
             # escalation_guard digest regression in FL).
             if catchup > moment and fire_day < due - timedelta(days=2) \
-                    and _budget_ok(fire_day):
+                    and _budget_ok(
+                        fire_day, waive_weekly=waive_weekly,
+                        displaced_day=displaced_day):
                 return catchup
             return None
 
         fire = _find_fire()
+        if fire is None and _displacement_entry(entry):
+            # FS density allocation: daily-full on every rung day
+            # (ratified lead+main already there) -- displace one
+            # pending lower-warranted lead on a rung/catch-up day
+            # one-for-one instead of adding an interruption or
+            # starving. Roll back if it frees no usable slot.
+            _possible_days = set()
+            for offset in _LEAD_OFFSETS:
+                _candidate = _lead_fire_time(
+                    due, offset, zone=zone, quiet_hours=quiet_hours,
+                    now=moment)
+                if _candidate is not None:
+                    _possible_days.add(
+                        _candidate.replace(tzinfo=UTC)
+                        .astimezone(zone).date())
+            if _lead_fire_time(
+                    due, min(_LEAD_OFFSETS), zone=zone,
+                    quiet_hours=quiet_hours, now=moment) is None:
+                _catchup = _clamp_provisional_fire(
+                    moment + timedelta(minutes=15),
+                    zone=zone, quiet_hours=quiet_hours)
+                _catchup_day = _catchup.replace(tzinfo=UTC) \
+                    .astimezone(zone).date()
+                if _catchup > moment and \
+                        _catchup_day < due - timedelta(days=2):
+                    _possible_days.add(_catchup_day)
+            _victim = await _displace_lower_warranted_lead(
+                session, owner_user_id, zone=zone,
+                days=_possible_days,
+                displaced_by=entry["review_item_id"])
+            if _victim is not None:
+                _victim_day = _victim.scheduled_for.replace(
+                    tzinfo=UTC).astimezone(zone).date()
+                allocated[_victim_day] = \
+                    allocated.get(_victim_day, 1) - 1
+                if allocated[_victim_day] <= 0:
+                    allocated.pop(_victim_day, None)
+                fire = _find_fire(displaced_day=_victim_day)
+                if fire is None:
+                    await _restore_displaced_lead(session, _victim)
+                    allocated[_victim_day] = \
+                        allocated.get(_victim_day, 0) + 1
+                else:
+                    _displaced_victim_id = str(_victim.id)
         _meta = entry.get("s1_metadata") or {}
         if fire is None and _meta.get("tier") == "A" \
                 and _meta.get("consequential") \
@@ -1492,6 +1555,17 @@ async def schedule_provisional_leads(
         expires = datetime.combine(
             due + timedelta(days=1), time(23, 59), tzinfo=zone) \
             .astimezone(UTC).replace(tzinfo=None)
+        # FS honest accounting: a weekly waiver / one-for-one
+        # displacement that allocated this lead is stamped, never
+        # silent cap-busting.
+        _fire_day = fire.replace(tzinfo=UTC).astimezone(zone).date()
+        _allocation: dict[str, Any] = {}
+        if _waive_weekly and _weekly_full(_fire_day):
+            _allocation["budget_waiver"] = \
+                "weekly_consequential_provisional"
+        if _displaced_victim_id:
+            _allocation["displaced_notification_id"] = \
+                _displaced_victim_id
         notice = displaced_keeper or Notification(
             owner_user_id=owner_user_id,
             kind=LEAD_KIND,
@@ -1546,6 +1620,7 @@ async def schedule_provisional_leads(
                     **(entry.get("s1_metadata") or {}),
                     "candidate_id": entry["review_item_id"],
                     "push_kind": "lead", "explicit": False,
+                    **_allocation,
                 },
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
             },
@@ -1568,6 +1643,7 @@ async def schedule_provisional_leads(
                     **(entry.get("s1_metadata") or {}),
                     "candidate_id": entry["review_item_id"],
                     "push_kind": "lead", "explicit": False,
+                    **_allocation,
                 },
             }
             notice.payload.pop("push_displaced", None)
@@ -1582,7 +1658,8 @@ async def schedule_provisional_leads(
             detail={"kind": LEAD_KIND, "priority": "P1",
                     "trigger": "unaccepted_lead",
                     "cap": daily_cap,
-                    "fire_day": fire_day.isoformat()},
+                    "fire_day": fire_day.isoformat(),
+                    **_allocation},
         )
         scheduled.append({
             "review_item_id": entry["review_item_id"],
@@ -1590,6 +1667,7 @@ async def schedule_provisional_leads(
             "due_date": entry["due_date"],
             "scheduled_for": fire.isoformat(),
             "notification_id": str(notice.id),
+            **_allocation,
         })
     return scheduled
 
@@ -1676,6 +1754,260 @@ def digest_has_named_s1(entries: list[dict[str, Any]]) -> bool:
     """
     return any(
         (e.get("s1_metadata") or {}).get("tier") == "A" for e in entries)
+
+
+def _entry_tier(entry: dict[str, Any]) -> str | None:
+    tier = (entry.get("s1_metadata") or {}).get("tier")
+    return tier if tier in {"A", "B", "C", "none"} else None
+
+
+def _weekly_waiver_entry(entry: dict[str, Any]) -> bool:
+    """FS: named consequential provisional waives the weekly ceiling.
+
+    FN density trace: the overtime S1-class card (consequential as
+    proposed, tier unknown in the cold lane) starved on the rolling
+    weekly ceiling on a day with zero allocations, then on the
+    daily cap every digest day. DP already waived weekly for a
+    named tier-A digest; the daily ~1/day cap is the interruption
+    budget, and a consequential due-soon provisional that would
+    name hedged on a silent day must not wait for the week to
+    clear. Tier C/none (model judged low / not an obligation) and
+    sensitive count-only entries earn no waiver -- privacy never
+    weakens, and lower-warranted work keeps the ceiling.
+    """
+    if not entry.get("broadcast_safe", True):
+        return False
+    tier = _entry_tier(entry)
+    return tier == "A" or (
+        bool(entry.get("consequential")) and tier in {"B", None})
+
+
+def _displacement_entry(entry: dict[str, Any]) -> bool:
+    """FS: may displace one pending lower-warranted lead (below)."""
+    return bool(
+        entry.get("broadcast_safe", True)
+        and entry.get("consequential")
+        and _entry_tier(entry) in {"A", "B", None})
+
+
+async def _push_is_explicit(session: AsyncSession, row: Notification) -> bool:
+    payload = row.payload or {}
+    if (payload.get("push_metadata") or {}).get("explicit"):
+        return True
+    if row.commitment_id is not None:
+        from app.models.files import Commitment
+
+        commitment = await session.get(Commitment, row.commitment_id)
+        data = (commitment.data or {}) if commitment else {}
+        return bool(
+            data.get("explicit_reminder_requested")
+            or data.get("reminder_at"))
+    return False
+
+
+async def _displace_lower_warranted_lead(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    zone: ZoneInfo,
+    days: set[date],
+    displaced_by: str,
+) -> Notification | None:
+    """Cancel one pending lower-warranted lead firing on ``days``.
+
+    FS one-for-one allocation under density: a named consequential
+    provisional may take the slot of a pending lead that is
+    lower-warranted (tier C/none, or not consequential as stamped)
+    instead of adding an interruption on a day ratified mains
+    already fill past the proactive cap. Net interruptions that
+    day are unchanged -- honest accounting, not a cap bust.
+    Never displaced: delivered/dismissed pushes, explicit owner
+    reminders, mains/due alerts (the due-day floor stays), tier-A
+    leads, and consequential tier-B/unknown leads (equal class).
+    A displaced ratified lead keeps its main + brief; a displaced
+    provisional lead keeps digest/brief and may re-take a freed
+    slot. The marker + audit row are the accounting record.
+    """
+    from app.services.audit import record_audit
+
+    tier_rank = {"A": 0, None: 1, "B": 2, "C": 3, "none": 4}
+    victims: list[tuple[tuple, Notification, date]] = []
+    for row in list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        Notification.kind.in_(["commitment_lead", LEAD_KIND]),
+        Notification.status == "pending",
+    ))).scalars()):
+        if row.scheduled_for is None:
+            continue
+        day = row.scheduled_for.replace(tzinfo=UTC) \
+            .astimezone(zone).date()
+        if day not in days:
+            continue
+        payload = row.payload or {}
+        metadata = payload.get("push_metadata") or {}
+        if metadata.get("candidate_id") == displaced_by:
+            continue
+        items = payload.get("items") or []
+        if items and isinstance(items[0], dict) and \
+                items[0].get("review_item_id") == displaced_by:
+            continue
+        tier = metadata.get("tier")
+        tier = tier if tier in tier_rank else None
+        consequential = bool(metadata.get("consequential"))
+        if tier == "A":
+            continue
+        if tier not in {"C", "none"} and consequential:
+            continue
+        if await _push_is_explicit(session, row):
+            continue
+        victims.append((
+            (-tier_rank[tier], 0 if not consequential else 1,
+             day, row.scheduled_for, str(row.id)),
+            row, day))
+    if not victims:
+        return None
+    victims.sort(key=lambda pair: pair[0])
+    _rank, victim, victim_day = victims[0]
+    victim.status = "cancelled"
+    victim.payload = {**(victim.payload or {}), "push_displaced": {
+        "displaced_by": displaced_by,
+        "reason": "consequential_provisional_displacement",
+        "fire_day": victim_day.isoformat(),
+    }}
+    session.add(victim)
+    await session.flush()
+    await record_audit(
+        session, owner_user_id=owner_user_id, actor_type="proactive",
+        action="proactive_suppressed",
+        target_type="notification", target_id=victim.id,
+        detail={"kind": victim.kind,
+                "reason": "consequential_provisional_displacement",
+                "displaced_by": displaced_by,
+                "fire_day": victim_day.isoformat()},
+    )
+    return victim
+
+
+async def _restore_displaced_lead(
+    session: AsyncSession, victim: Notification,
+) -> None:
+    """Undo a displacement that freed no usable slot."""
+    victim.status = "pending"
+    payload = dict(victim.payload or {})
+    payload.pop("push_displaced", None)
+    victim.payload = payload
+    session.add(victim)
+    await session.flush()
+
+
+# FS union count allocation: a sensitive count-only line may ride
+# an already-allocated pending push firing today (coalesced, no
+# new interruption) when the digest slot itself is cap-blocked.
+# Count-only exactly as the digest title: no title, no category.
+_SENSITIVE_APPEND_KINDS = (
+    "commitment_lead", "commitment_due", "reminder",
+    "schoolwork_due", LEAD_KIND, "memory_digest",
+    "attention_consequence",
+)
+
+
+def _strip_sensitive_append(row: Notification) -> bool:
+    payload = dict(row.payload or {})
+    marker = payload.pop("sensitive_count_append", None)
+    if not marker:
+        return False
+    line = str(marker.get("line") or "")
+    body = row.body or ""
+    if line and f"; {line}" in body:
+        body = body.replace(f"; {line}", "", 1)
+    elif line and line in body:
+        body = body.replace(line, "", 1).strip(" ;")
+    row.body = body or None
+    row.payload = payload
+    return True
+
+
+async def _reconcile_sensitive_count_append(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    zone: ZoneInfo,
+    today: date,
+    line: str | None,
+    count: int = 0,
+    review_item_ids: list[str] | None = None,
+    allow_new: bool = False,
+) -> str | None:
+    """Allocate/update/strip the coalesced sensitive count line.
+
+    One marker on one pending push at most: re-sweeps update the
+    count in place (never duplicate the line), a digest that
+    carries the count itself strips the append (no double push
+    of the same count), and a decided pile strips it before the
+    host push fires stale. Returns the host notification id when
+    the count is allocated on a pending push firing today.
+    """
+    from app.services.audit import record_audit
+
+    rows = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        Notification.kind.in_(list(_SENSITIVE_APPEND_KINDS)),
+        Notification.status == "pending",
+    ).order_by(
+        col(Notification.scheduled_for), col(Notification.id),
+    ))).scalars())
+
+    def _day(row: Notification) -> date | None:
+        moment = row.scheduled_for or row.created_at
+        return moment.replace(tzinfo=UTC).astimezone(zone).date() \
+            if moment else None
+
+    marked = [r for r in rows
+              if (r.payload or {}).get("sensitive_count_append")]
+    host: Notification | None = None
+    if line and allow_new:
+        host = next((r for r in marked if _day(r) == today), None)
+        if host is None:
+            for row in rows:
+                if _day(row) != today:
+                    continue
+                if await _push_is_explicit(session, row):
+                    continue
+                host = row
+                break
+    changed = False
+    for row in marked:
+        if row is host:
+            continue
+        if _strip_sensitive_append(row):
+            session.add(row)
+            changed = True
+    if host is None:
+        if changed:
+            await session.flush()
+        return None
+    marker = (host.payload or {}).get("sensitive_count_append") or {}
+    if marker.get("line") != line:
+        _strip_sensitive_append(host)
+        host.body = f"{host.body}; {line}" if host.body else line
+        host.payload = {**(host.payload or {}),
+                        "sensitive_count_append": {
+                            "count": count, "line": line,
+                            "review_item_ids": review_item_ids or [],
+                        }}
+        session.add(host)
+        await session.flush()
+        await record_audit(
+            session, owner_user_id=owner_user_id,
+            actor_type="proactive", action="proactive_appended",
+            target_type="notification", target_id=host.id,
+            detail={"kind": "sensitive_count_append",
+                    "count": count, "priority": "P1",
+                    "trigger": "sensitive_due_count"},
+        )
+    elif changed:
+        await session.flush()
+    return str(host.id)
 
 
 async def sweep_inbox_escalations(
@@ -1806,6 +2138,14 @@ async def sweep_inbox_escalations(
             session.add(row)
         await session.flush()
     if not entries and not held_due:
+        # FS: a decided sensitive pile strips its coalesced count
+        # line before the host push fires stale.
+        await _reconcile_sensitive_count_append(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=resolve_personal_day(
+                moment, _anchor_tz, _anchor).label,
+            line=None)
         return result
 
     # Priority rises in the Inbox itself, whatever the notification policy.
@@ -1834,6 +2174,14 @@ async def sweep_inbox_escalations(
 
     settings = await get_attention_settings(session, owner_user_id)
     if settings.level == AttentionLevel.OFF.value:
+        # FS: attention off strips any coalesced count line; the
+        # silence wall is never weakened by an earlier append.
+        await _reconcile_sensitive_count_append(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=resolve_personal_day(
+                moment, _anchor_tz, _anchor).label,
+            line=None)
         result["suppressed_reason"] = "attention_off"
         return result
 
@@ -1929,6 +2277,27 @@ async def sweep_inbox_escalations(
         standalone_fire_day = standalone_fire.replace(tzinfo=UTC) \
             .astimezone(_zone).date()
 
+    # FS: stamp before the cap decision (the stamp loop below the
+    # cap check meant tier/consequential were often unknown when
+    # the weekly waiver was decided). Allocation markers ride the
+    # digest payload + result -- honest accounting, never silent.
+    _digest_allocation: dict[str, Any] = {}
+    if entries:
+        from app.services.amendments import (
+            stamp_review_item_s1_metadata as _stamp_s1,
+        )
+
+        for entry in entries:
+            if "s1_metadata" in entry:
+                continue
+            try:
+                _item = await session.get(
+                    ReviewItem, uuid.UUID(entry["review_item_id"]))
+            except (ValueError, TypeError):
+                _item = None
+            if _item is not None and _item.user_id == owner_user_id:
+                entry["s1_metadata"] = await _stamp_s1(
+                    session, _item, now=moment)
     if existing is None:
         from app.services.attention import preempt_pending_digest, weekly_cap_for
 
@@ -2007,9 +2376,21 @@ async def sweep_inbox_escalations(
         # is exempt from the *weekly* ceiling by tier -- it may
         # take a day's slot in a full week, never a second slot in
         # a day. Non-S1 digests keep the weekly ceiling.
-        _named_s1 = digest_has_named_s1(entries)
-        weekly_full = not _named_s1 and weekly_created >= weekly_cap_for(
-            settings.proactive_daily_cap)
+        # FS: the weekly waiver extends to a named consequential
+        # provisional (tier B/unknown cold lane -- the overtime
+        # shape), broadcast members only; sensitive count-only
+        # entries earn no waiver. Daily cap still binds, rescued
+        # only one-for-one by displacing a pending lower-warranted
+        # lead/memory digest firing today (net interruptions
+        # unchanged on a day ratified mains already fill).
+        _waive_weekly = any(
+            _weekly_waiver_entry(e) for e in broadcast_entries)
+        weekly_full = not _waive_weekly and weekly_created >= \
+            weekly_cap_for(settings.proactive_daily_cap)
+        if _waive_weekly and weekly_created >= weekly_cap_for(
+                settings.proactive_daily_cap):
+            _digest_allocation["budget_waiver"] = \
+                "weekly_consequential_provisional"
         if daily_full or weekly_full:
             # Escalation is P1 (§4.3): a still-pending non-P1 digest yields
             # its slot rather than blocking an unaccepted deadline. Cap
@@ -2022,7 +2403,58 @@ async def sweep_inbox_escalations(
                 and await preempt_pending_digest(
                     session, owner_user_id,
                 )
+            if preempted:
+                _digest_allocation["preempted_memory_digest"] = True
+            if not preempted and daily_full \
+                    and settings.proactive_daily_cap > 0 \
+                    and (standalone_fire_day is None
+                         or standalone_fire_day == local_today) \
+                    and any(_displacement_entry(e)
+                            for e in broadcast_entries):
+                _victim = await _displace_lower_warranted_lead(
+                    session, owner_user_id,
+                    zone=await owner_timezone(session, owner_user_id),
+                    days={local_today},
+                    displaced_by=next(
+                        e["review_item_id"] for e in broadcast_entries
+                        if _displacement_entry(e)))
+                if _victim is not None:
+                    preempted = True
+                    _digest_allocation["displaced_notification_id"] = \
+                        str(_victim.id)
             if not preempted:
+                # FS union count allocation: the digest slot is
+                # cap-blocked, but the sensitive count may ride an
+                # already-allocated pending push firing today --
+                # coalesced, count-only, no new interruption.
+                # Cap 0 / attention off never append.
+                if sensitive_count_line \
+                        and settings.proactive_daily_cap <= 0:
+                    # Cap 0 strips an earlier append too: the
+                    # silence wall is never weakened by a marker
+                    # scheduled under a previous policy.
+                    await _reconcile_sensitive_count_append(
+                        session, owner_user_id,
+                        zone=await owner_timezone(
+                            session, owner_user_id),
+                        today=local_today, line=None)
+                if sensitive_count_line \
+                        and settings.proactive_daily_cap > 0:
+                    _appended = \
+                        await _reconcile_sensitive_count_append(
+                            session, owner_user_id,
+                            zone=await owner_timezone(
+                                session, owner_user_id),
+                            today=local_today,
+                            line=sensitive_count_line,
+                            count=len(sensitive_entries),
+                            review_item_ids=[
+                                e["review_item_id"]
+                                for e in sensitive_entries],
+                            allow_new=True)
+                    if _appended:
+                        result["sensitive_count_appended_to"] = \
+                            _appended
                 await _audit_suppressed_once(
                     session, owner_user_id, cap=settings.proactive_daily_cap,
                     day_start_utc=day_start_utc, day_end_utc=day_end_utc,
@@ -2064,6 +2496,11 @@ async def sweep_inbox_escalations(
             entry["s1_metadata"] = await stamp_review_item_s1_metadata(
                 session, _item, now=moment)
     payload = escalation_payload(broadcast_entries, now=moment)
+    if _digest_allocation:
+        payload["push_metadata"] = {
+            **(payload.get("push_metadata") or {}),
+            **_digest_allocation}
+        result.update(_digest_allocation)
     if sensitive_entries:
         # Count + ids + due dates only: titles/categories stay on
         # owner surfaces, never in a push payload.
@@ -2118,6 +2555,23 @@ async def sweep_inbox_escalations(
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
             # keeps naming the deadline and tomorrow gets a fresh digest.
+            # FS: a sensitive count that surfaced after today's
+            # digest delivered (and was not in it) may still ride
+            # a pending push firing today, count-only.
+            if sensitive_count_line \
+                    and settings.proactive_daily_cap > 0 \
+                    and not (existing.payload or {}).get(
+                        "sensitive_owner_count"):
+                _appended = await _reconcile_sensitive_count_append(
+                    session, owner_user_id,
+                    zone=await owner_timezone(session, owner_user_id),
+                    today=local_today, line=sensitive_count_line,
+                    count=len(sensitive_entries),
+                    review_item_ids=[
+                        e["review_item_id"] for e in sensitive_entries],
+                    allow_new=True)
+                if _appended:
+                    result["sensitive_count_appended_to"] = _appended
             result["suppressed_reason"] = "already_surfaced_today"
             return result
         existing.title = title
@@ -2125,6 +2579,13 @@ async def sweep_inbox_escalations(
         existing.payload = payload
         session.add(existing)
         await session.flush()
+        # FS: this digest carries the sensitive count (or there
+        # is none) -- strip any coalesced append elsewhere so
+        # the same count never pushes twice.
+        await _reconcile_sensitive_count_append(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=local_today, line=None)
         await record_audit(
             session, owner_user_id=owner_user_id, actor_type="proactive",
             action="proactive_appended", target_type="notification",
@@ -2167,13 +2628,19 @@ async def sweep_inbox_escalations(
     )
     session.add(notification)
     await session.flush()
+    # FS: digest carries the sensitive count itself -- strip any
+    # coalesced append so the count never pushes twice.
+    await _reconcile_sensitive_count_append(
+        session, owner_user_id, zone=zone, today=local_today,
+        line=None)
     await record_audit(
         session, owner_user_id=owner_user_id, actor_type="proactive",
         action="proactive_created", target_type="notification",
         target_id=notification.id,
         detail={"kind": NOTIFICATION_KIND, "count": len(entries),
                 "priority": "P1", "trigger": "unaccepted_due",
-                "cap": settings.proactive_daily_cap},
+                "cap": settings.proactive_daily_cap,
+                **_digest_allocation},
     )
     result["notification_id"] = str(notification.id)
     return result

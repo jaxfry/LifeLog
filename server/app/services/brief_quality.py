@@ -424,6 +424,16 @@ def overflow_line(
         f"+{overflow[key]} {msg(language, f'overflow_{key}')}"
         for key in _OVERFLOW_KEYS if overflow.get(key)
     ]
+    # FS: sensitive_due_count is a subset of unaccepted_due (the
+    # count-only hedge for owner-only rows, never a title), so it
+    # must not double-count in the spoken line when unaccepted
+    # already carries it. When a shape carries only the sensitive
+    # count, the line still says so -- counted, never named.
+    if overflow.get("sensitive_due_count") \
+            and not overflow.get("unaccepted_due"):
+        parts.append(
+            f"+{overflow['sensitive_due_count']} "
+            f"{msg(language, 'overflow_sensitive_due_count')}")
     return ", ".join(parts) if parts else None
 
 
@@ -978,11 +988,23 @@ def render_compact(
     # Compact overflow tracks only what a wake brief must not lose:
     # protected buckets and needs-review. Far/dateless omissions are in
     # the full brief's counts; here they would eat spoken-token budget.
+    # FS (FN trace): unaccepted_due + sensitive_due_count are wake
+    # honesty too -- FH's owner-only count was computed into the
+    # full-brief overflow, then this whitelist dropped both keys on
+    # the sim wake/compact path (counted 0/17, named wall by design).
+    # The sensitive count is count-only here exactly as in the full
+    # shape: a number, never a title/category. unaccepted_due is
+    # reconciled below against its parts (shown-cap + held +
+    # sensitive) so preserving the caller's value never double-counts
+    # the parts this renderer re-derives.
     counts = {
         key: value for key, value in (overflow or {}).items()
         if key in {"overdue", "due_today", "due_tomorrow", "needs_review",
-                   "calendar_today"} and value
+                   "calendar_today", "sensitive_due_count"} and value
     }
+    _caller_unaccepted = int((overflow or {}).get("unaccepted_due") or 0)
+    _sensitive_due = int(counts.get("sensitive_due_count") or 0)
+    _unaccepted_parts = 0
     if ancient_overflow:
         counts["overdue"] = counts.get("overdue", 0) + ancient_overflow
     # needs_review detail may already be capped by the caller; the total is
@@ -1057,10 +1079,7 @@ def render_compact(
             for entry in unaccepted
         ]
         if unaccepted_total > len(unaccepted):
-            counts["unaccepted_due"] = (
-                counts.get("unaccepted_due", 0)
-                + unaccepted_total - len(unaccepted)
-            )
+            _unaccepted_parts += unaccepted_total - len(unaccepted)
     # DC/DH: the compact/speakable shape is a broadcast/grant
     # surface -- held items are counted, never named here, even if
     # a caller hands in an owner-tier signal. Owner-tier hedged
@@ -1071,8 +1090,16 @@ def render_compact(
             "window": held_due.get("window"),
             "message": held_due.get("message"),
         }
-        counts["unaccepted_due"] = (
-            counts.get("unaccepted_due", 0) + int(held_due["count"]))
+        _unaccepted_parts += int(held_due["count"])
+    # FS reconciliation: the production caller already folded
+    # shown-cap + held + sensitive into overflow.unaccepted_due;
+    # a direct caller may pass only the parts (or only the total).
+    # max() preserves either without double-counting, and trim
+    # pops below increment from this honest base.
+    _unaccepted_overflow = max(
+        _caller_unaccepted, _unaccepted_parts + _sensitive_due)
+    if _unaccepted_overflow:
+        counts["unaccepted_due"] = _unaccepted_overflow
     sync_overflow()
     limit = effective_max - _budget_reserve(effective_max)
 
