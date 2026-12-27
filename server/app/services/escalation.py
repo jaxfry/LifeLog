@@ -631,7 +631,9 @@ async def provisional_entries_for_items(
                            for label in closed_labels)
                 and not closure_tombstone_matches(
                     tombstones, entry["title"],
-                    capture_times.get(str(entry.get("capture_id"))))
+                    capture_times.get(str(entry.get("capture_id"))),
+                    partition=(entry.get("subject_id"),
+                               entry.get("subject_kind") or "self"))
             ]
     return deduped
 
@@ -872,8 +874,11 @@ async def _suggested_commitment_entries(
         # broadcast/grant consumers read the annotation below.
         if commitment_quarantined(data) or data.get("cancellation"):
             continue
+        _partition = (
+            str(row.subject_id) if row.subject_id else None,
+            "other" if row.subject_id else "self")
         if tombstones and closure_tombstone_matches(
-                tombstones, title, None):
+                tombstones, title, None, partition=_partition):
             # Evidence time from linked captures, when known: a
             # new cycle captured after the closure still names.
             from app.models.captures import Capture
@@ -894,7 +899,8 @@ async def _suggested_commitment_entries(
                         or capture.captured_at > evidence_at):
                     evidence_at = capture.captured_at
             if closure_tombstone_matches(
-                    tombstones, title, evidence_at):
+                    tombstones, title, evidence_at,
+                    partition=_partition):
                 continue
         if data.get("date_status") in {"conflict", "unknown"}:
             continue
