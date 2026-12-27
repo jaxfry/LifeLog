@@ -193,7 +193,7 @@ describe('system health is not user UI (item 24)', () => {
       preset_chosen: false, learned_applies: false, learned: null,
     });
     mount(<Settings />, '/settings?tab=health');
-    await screen.findByRole('button', { name: /Connected Apps/ });
+    await screen.findByRole('button', { name: /Apps that can see this/ });
     expect(screen.queryByRole('button', { name: /^System$/ })).toBeNull();
     expect(document.body.textContent).not.toMatch(/System Health|Scheduler/);
     await waitFor(() => expect(healthAPI.getHealth).not.toHaveBeenCalled());

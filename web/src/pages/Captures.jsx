@@ -1,11 +1,9 @@
-import { requestId } from '../utils/requestId';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Camera, Download, EyeOff, FileUp, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { Download, EyeOff, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import { capturesAPI } from '../services/api';
-import PendingFiles from '../components/PendingFiles';
-import CaptureUnderstanding from '../components/CaptureUnderstanding';
+import CaptureComposer from '../components/CaptureComposer';
 import { formatDate } from '../utils/dateUtils';
 
 const statusStyle = {
@@ -18,32 +16,13 @@ const statusStyle = {
 };
 
 export default function Captures() {
-  const [note, setNote] = useState('');
   const [error, setError] = useState('');
-  const [saved, setSaved] = useState(null);
-  const [files, setFiles] = useState([]);
-  const noteRequest = useRef(null);
-  const uploadRequest = useRef(null);
-  const inputRef = useRef(null);
   const client = useQueryClient();
   const { data: captures = [], isLoading } = useQuery({
     queryKey: ['captures'], queryFn: capturesAPI.list, refetchInterval: 10000,
   });
-  // No scope/privacy picker at capture time (megaloop K): relevance is
-  // inferred, hiding is a post-hoc action on the capture itself.
-  const privacy = () => ({ visibility: 'global', allowed_area_ids: [] });
   const refresh = () => ['question-links', 'captures', 'threads', 'current-work', 'life-stream', 'inbox', 'capture-understanding']
     .forEach(key => client.invalidateQueries({ queryKey: [key] }));
-  const noteMutation = useMutation({
-    mutationFn: capturesAPI.createNote,
-    onSuccess: value => { noteRequest.current = null; setSaved({ id: value.capture.id, area: null }); setNote(''); setError(''); refresh(); },
-    onError: (e) => setError(e.response?.data?.detail || e.message),
-  });
-  const fileMutation = useMutation({
-    mutationFn: capturesAPI.createFiles,
-    onSuccess: value => { uploadRequest.current = null; setFiles([]); setSaved({ id: value.capture.id, area: null }); setError(''); refresh(); },
-    onError: (e) => setError(e.response?.data?.detail || e.message),
-  });
   const retryMutation = useMutation({ mutationFn: capturesAPI.retry, onSuccess: refresh,
     onError: (e) => setError(e.response?.data?.detail || e.message) });
   const privacyMutation = useMutation({
@@ -68,29 +47,6 @@ export default function Captures() {
     } catch (cause) { setError(cause.response?.data?.detail || cause.message); }
   };
 
-  const submitNote = (event) => {
-    event.preventDefault();
-    const options = {
-      text: note, intent: null, context_hints: {},
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      life_area_ids: [],
-      privacy: privacy(),
-    };
-    const fingerprint = JSON.stringify(options);
-    if (noteRequest.current?.fingerprint !== fingerprint) noteRequest.current = { fingerprint, id: requestId() };
-    noteMutation.mutate({ ...options, idempotency_key: noteRequest.current.id });
-  };
-  const upload = () => {
-    const kind = files.every(file => file.type.startsWith('image/')) ? 'photo'
-      : files.every(file => file.type.startsWith('audio/')) ? 'audio' : 'file';
-    const options = { kind, intent: null, caption: note, lifeAreaIds: [], privacy: privacy() };
-    const fingerprint = JSON.stringify(options);
-    if (uploadRequest.current?.files !== files || uploadRequest.current?.fingerprint !== fingerprint) {
-      uploadRequest.current = { files, fingerprint, id: requestId() };
-    }
-    fileMutation.mutate({ ...options, files, idempotencyKey: uploadRequest.current.id });
-  };
-
   return (
     <div className="max-w-6xl mx-auto space-y-7">
       <div>
@@ -99,44 +55,16 @@ export default function Captures() {
         <p className="text-gray-600 mt-1">Save it now. LifeLog can organize and understand it afterward.</p>
       </div>
 
-      <fieldset disabled={fileMutation.isPending || noteMutation.isPending} className="card min-w-0 border border-stone-200 shadow-sm space-y-4">
-        <p className="text-sm text-stone-600">
-          One save, no decisions first: no mode, area, or privacy picker.
-          LifeLog figures out what it is; you can hide or delete it afterward.
-        </p>
-        <form onSubmit={submitNote} className="space-y-3">
-          <textarea className="input-field min-h-28" value={note} onChange={(e) => setNote(e.target.value)}
-            placeholder="Write anything you want LifeLog to remember — or add words to the files below…" aria-label="Capture note" />
-          <div className="flex flex-wrap gap-3">
-            <button className="btn-primary" disabled={noteMutation.isPending || !note.trim()}>Save note</button>
-          </div>
-        </form>
-        <div className="border-2 border-dashed border-gray-300 rounded-xl p-9 text-center"
-          onDragOver={event => event.preventDefault()}
-          onDrop={event => { event.preventDefault(); setFiles([...files, ...event.dataTransfer.files]); setSaved(null); }}>
-          <input ref={inputRef} type="file" multiple className="hidden" aria-label="Choose photos, recordings or files" onChange={event => {
-            setFiles([...files, ...event.target.files]);
-            setSaved(null);
-            setError('');
-            event.target.value = '';
-          }} />
-          <Camera className="mx-auto text-teal-600" />
-          <p className="font-medium mt-3">Photograph it, or drop files here</p>
-          <p className="text-sm text-gray-500 mt-1">A board, a letter, a roster, a screenshot — then put it away.</p>
-          <PendingFiles files={files} onChange={setFiles} pending={fileMutation.isPending} />
-          <div className="mt-4 flex flex-wrap justify-center gap-3">
-            <button className="btn-secondary inline-flex items-center gap-2" onClick={() => inputRef.current?.click()}><FileUp size={16} /> Choose files</button>
-            {!!files.length && <button className="btn-primary" onClick={upload}>{fileMutation.isPending ? 'Saving…' : 'Save files'}</button>}
-          </div>
-        </div>
-        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
-      </fieldset>
+      {/* The same one hero capture as Today (CW): say it, photograph
+          it, or type it — one save, no mode/area/privacy picker, and
+          no second note-vs-files fork on this page. */}
+      <CaptureComposer hero />
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
 
-      {saved && <CaptureUnderstanding id={saved.id} areaId={saved.area} compact />}
       <section>
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-xl font-semibold">Recent captures</h2>
-          <button onClick={refresh} className="text-gray-500 hover:text-teal-600"><RefreshCw size={18} /></button>
+          <button onClick={refresh} aria-label="Refresh recent captures" className="min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-gray-500 hover:text-teal-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"><RefreshCw size={18} aria-hidden="true" /></button>
         </div>
         {isLoading ? <Loader2 className="animate-spin" /> : captures.length === 0 ? (
           <div className="card text-center text-gray-500">Your captures will appear here.</div>
@@ -154,7 +82,7 @@ export default function Captures() {
               {readFailed && <p className="text-sm text-amber-800 mt-2">Your original is safe. LifeLog could not finish reading it. You can retry anytime.</p>}
               {capture.text_content && <p className="text-sm text-stone-700 mt-2 line-clamp-2">{capture.text_content}</p>}
             </div>
-            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-stone-100 text-stone-700'}`}>{capture.status === 'ready' ? 'Saved' : capture.status === 'awaiting_review' ? 'Needs review' : capture.status.replaceAll('_', ' ')}</span>{readFailed ? <button className="btn-secondary text-xs" disabled={retryMutation.isPending} onClick={() => retryMutation.mutate(capture.id)}>Retry</button> : null}<button className="p-2 rounded-lg hover:bg-stone-100" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 rounded-lg hover:bg-stone-100" title="Hide from recall and connected apps" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 rounded-lg text-rose-600 hover:bg-rose-50" title="Delete memory" onClick={() => { if (window.confirm('Permanently delete this memory and its original files? Accepted commitments from it are kept. This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
+            <div className="flex flex-wrap items-center gap-2"><span className={`px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${statusStyle[capture.status] || 'bg-stone-100 text-stone-700'}`}>{capture.status === 'ready' ? 'Saved' : capture.status === 'awaiting_review' ? 'Needs review' : capture.status.replaceAll('_', ' ')}</span>{readFailed ? <button className="btn-secondary text-xs" disabled={retryMutation.isPending} onClick={() => retryMutation.mutate(capture.id)}>Retry</button> : null}<button className="p-2 min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg hover:bg-stone-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600" aria-label="Export original and evidence" title="Export original and evidence" onClick={() => exportCapture(capture)}><Download size={16} /></button>{!capture.privacy?.excluded && <button className="p-2 min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg hover:bg-stone-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600" aria-label="Hide from recall and connected apps" title="Hide from recall and connected apps" onClick={() => privacyMutation.mutate({ id: capture.id, value: { excluded: true, process: false, keep_local: true } })}><EyeOff size={16} /></button>}<button className="p-2 min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg text-rose-600 hover:bg-rose-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600" aria-label="Delete memory" title="Delete memory" onClick={() => { if (window.confirm('Permanently delete this memory and its original files? Accepted commitments from it are kept. This cannot be undone.')) deleteMutation.mutate(capture.id); }}><Trash2 size={16} /></button></div>
           </div>
           );
         })}</div>}

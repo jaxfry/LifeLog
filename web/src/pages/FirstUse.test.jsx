@@ -140,11 +140,18 @@ describe('First use without setup', () => {
     expect(capturesAPI.createNote.mock.calls[0][0].privacy.process).toBe(false);
   });
   it('hands a question to the existing assistant for review without silently sending it', async () => {
+    // CW: no Remember-vs-Talk fork up front. The words save first;
+    // Talk it through is a receipt action carrying the exact draft.
     const user = userEvent.setup();
+    capturesAPI.createNote.mockResolvedValue({ capture: { id: 'q-travel' } });
     view(<Dashboard />);
     await user.type(screen.getByLabelText('Add something to your life log'), 'What did I say about travel?');
-    await user.click(screen.getByRole('button', { name: 'Talk it through' }));
+    expect(screen.queryByRole('button', { name: 'Talk it through' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Talk it through' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Remember' }));
+    await user.click(await screen.findByRole('link', { name: 'Talk it through' }));
     await screen.findByDisplayValue('What did I say about travel?');
+    expect(capturesAPI.createNote).toHaveBeenCalledTimes(1);
     expect(aiChatAPI.sendMessage).not.toHaveBeenCalled();
   });
   it('adds an assignment with complete instructions before any School setup', async () => {
@@ -249,10 +256,15 @@ describe('First use without setup', () => {
     const { container } = view(<Captures />);
     expect(screen.queryByLabelText(/Privacy/)).toBeNull();
     expect(screen.queryByText(/Life Areas/)).toBeNull();
+    // CW: the Capture page is the same one hero capture as Today —
+    // say/photo/type, one save, no note-vs-files fork.
+    expect(screen.getByRole('button', { name: /Photograph it/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Say it/ })).toBeTruthy();
+    expect(screen.getByLabelText('Add something to your life log')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Save note' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save files' })).toBeNull();
     const file = new File(['a'], 'board.png', { type: 'image/png' });
-    await user.upload(container.querySelector('input[type=file]'), file);
-    expect(capturesAPI.createFiles).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Save files' }));
+    await user.upload(container.querySelector('input[capture="environment"]'), file);
     await screen.findByText('Saved to your life log');
     expect(capturesAPI.createFiles.mock.calls[0][0]).toMatchObject({
       files: [file], kind: 'photo', lifeAreaIds: [],

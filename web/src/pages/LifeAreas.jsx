@@ -40,7 +40,7 @@ export default function LifeAreas() {
   return <div className="max-w-6xl mx-auto space-y-7">
     <div>
       <p className="text-sm font-semibold uppercase tracking-wider text-teal-600">Inferred, not authored</p>
-      <h1 className="text-3xl font-bold text-gray-900">Life Areas</h1>
+      <h1 className="text-3xl font-bold text-gray-900">Parts of your life</h1>
       <p className="text-gray-600 mt-1">
         Parts of your life LifeLog has noticed from your captures and sources.
         Confirm or correct them on <Link className="text-teal-800 underline" to="/life-map">your life map</Link> —
