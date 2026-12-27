@@ -533,40 +533,6 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
-    func startSchoolFocus(commitmentID: UUID, plannedMinutes: Int = 25) async throws -> SchoolFocusSession {
-        struct Body: Encodable {
-            let commitmentID: UUID
-            let plannedMinutes: Int
-            enum CodingKeys: String, CodingKey {
-                case commitmentID = "commitment_id"
-                case plannedMinutes = "planned_minutes"
-            }
-        }
-        var request = try authenticatedRequest(path: "/api/v1/focus/start", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(Body(commitmentID: commitmentID, plannedMinutes: plannedMinutes))
-        return try decoder.decode(SchoolFocusSession.self, from: try await perform(request))
-    }
-
-    func finishSchoolFocus(
-        _ id: UUID,
-        status: String = "completed",
-        completeCommitment: Bool = false
-    ) async throws -> SchoolFocusSession {
-        struct Body: Encodable {
-            let status: String
-            let completeCommitment: Bool
-            enum CodingKeys: String, CodingKey {
-                case status
-                case completeCommitment = "complete_commitment"
-            }
-        }
-        var request = try authenticatedRequest(path: "/api/v1/focus/\(id)/finish", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(Body(status: status, completeCommitment: completeCommitment))
-        return try decoder.decode(SchoolFocusSession.self, from: try await perform(request))
-    }
-
     func reminderSettings() async throws -> ReminderSettings {
         try await read("/api/v1/commitments/reminder-default")
     }
@@ -1145,28 +1111,49 @@ extension LifeLogAPI {
         }
     }
 
-    func decideSchoolActivation(ratify: Bool) async throws -> SchoolActivation {
+    /// CI ratification parity: all pending asks in one shape, server
+    /// priority order. Owner JWT only (authenticatedRequest): cards
+    /// carry snippets/roster rows and must not ride a device key.
+    /// Listing applies nothing.
+    func ratificationProposals() async throws -> RatificationProposals {
         let request = try authenticatedRequest(
-            path: "/api/v1/school/activation/\(ratify ? "ratify" : "reject")",
-            method: "POST")
+            path: "/api/v1/ratification/proposals", method: "GET")
         return try decoder.decode(
-            SchoolActivation.self, from: try await perform(request))
+            RatificationProposals.self, from: try await perform(request))
     }
 
-    func lifeMap() async throws -> LifeMap {
-        try await read("/api/v1/lifemap")
-    }
-
-    func decideStructure(_ id: UUID, answer: ProposalAnswer) async throws {
-        struct Body: Encodable {
-            let decision: String
-            let value: [String: String] = [:]
-        }
+    func decideRatification(
+        _ proposal: RatificationProposal, decision: String,
+        value: [String: RatificationValue] = [:]
+    ) async throws {
         var request = try authenticatedRequest(
-            path: "/api/v1/inference/structures/\(id)/decision", method: "POST")
+            path: "/api/v1/ratification/proposals/decision", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try encoder.encode(Body(decision: answer.rawValue))
+        request.httpBody = try encoder.encode(RatificationDecision(
+            proposal: proposal, decision: decision, value: value))
         _ = try await perform(request)
+    }
+
+    /// Roster door (CI/AZ): pasted text or a saved, already-read
+    /// capture proposes shifts; nothing applies until the resulting
+    /// ratification card is answered. Returns the server's plain
+    /// sentence (unreadable roster is said so, never guessed).
+    func proposeRoster(text: String?, captureID: UUID?) async throws -> String {
+        struct Body: Encodable {
+            let text: String?
+            let captureID: UUID?
+            enum CodingKeys: String, CodingKey {
+                case text
+                case captureID = "capture_id"
+            }
+        }
+        struct Reply: Decodable { let sentence: String? }
+        var request = try authenticatedRequest(
+            path: "/api/v1/anylife/roster/propose", method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try encoder.encode(Body(text: text, captureID: captureID))
+        let reply = try decoder.decode(Reply.self, from: try await perform(request))
+        return reply.sentence ?? "LifeLog read that roster. Check the card above."
     }
 
     /// Pairing claim/redeem are unauthenticated by necessity: this phone

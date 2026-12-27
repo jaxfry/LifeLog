@@ -407,21 +407,6 @@ struct SchoolClassDetail: Codable, Sendable {
     }
 }
 
-struct SchoolFocusSession: Identifiable, Codable, Sendable {
-    let id: UUID
-    let commitmentID: UUID
-    let startedAt: Date
-    let plannedMinutes: Int?
-    let status: String
-
-    enum CodingKeys: String, CodingKey {
-        case id, status
-        case commitmentID = "commitment_id"
-        case startedAt = "started_at"
-        case plannedMinutes = "planned_minutes"
-    }
-}
-
 struct LifeLogNotification: Identifiable, Codable, Sendable {
     let id: UUID
     let kind: String

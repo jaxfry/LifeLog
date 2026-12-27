@@ -31,16 +31,6 @@ struct SchoolWorkDetailView: View {
                     }.font(.subheadline).foregroundStyle(.secondary)
                     if let description = detail.commitment.description { Text(description) }
                     HStack {
-                        Button("Start on this") {
-                            let item = SchoolWorkItem(
-                                academicWork: detail.academicWork,
-                                commitment: detail.commitment,
-                                course: detail.course,
-                                isOverdue: false
-                            )
-                            Task { await model.startFocus(item) }
-                        }.buttonStyle(.borderedProminent).tint(lifeLogPurple)
-                            .controlSize(.large)
                         if detail.commitment.status != "completed" {
                             Button("Mark finished") { Task { await model.completeSchoolWork(detail.commitment.id); await load() } }
                                 .buttonStyle(.bordered).controlSize(.large)
@@ -67,22 +57,6 @@ struct SchoolWorkDetailView: View {
                                 Button("Add") { Task { await addStep() } }.disabled(nextStep.trimmingCharacters(in: .whitespaces).isEmpty)
                             }.textFieldStyle(.roundedBorder)
                         }
-                    }
-                    GroupBox("Progress and plan") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(detail.progress) { progress in
-                                HStack { Text(progress.note ?? progress.origin ?? "Progress"); Spacer(); Text("\(progress.amount, specifier: "%.0f") \(progress.unit)") }
-                            }
-                            ForEach(detail.planBlocks) { block in
-                                VStack(alignment: .leading) {
-                                    Text(block.startAt.formatted(date: .abbreviated, time: .shortened)).font(.headline)
-                                    Text(block.rationale ?? block.status.capitalized).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            if detail.progress.isEmpty && detail.planBlocks.isEmpty {
-                                Text("No confirmed progress or planned blocks yet.").foregroundStyle(.secondary)
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     GroupBox("Submission history") {
                         if detail.submissionHistory.isEmpty {
@@ -273,7 +247,6 @@ struct SchoolMobileView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var composer: SchoolComposer?
-    @State private var deciding = false
 
     var body: some View {
         NavigationStack {
@@ -305,10 +278,9 @@ struct SchoolMobileView: View {
                         .buttonStyle(.bordered).controlSize(.large)
                     }
 
-                    if let activation = model.schoolActivation,
-                       activation.isProposed, !model.schoolProposalSnoozed {
-                        schoolProposalCard(activation)
-                    } else if !model.schoolIsPartOfLife {
+                    RatificationCards(scope: .school)
+                    if model.schoolActivation?.isProposed != true,
+                       !model.schoolIsPartOfLife {
                         // Default off, and that's fine: no setup, no gate.
                         // Captures still work; school appears only if the
                         // evidence earns a proposal and it is ratified.
@@ -354,9 +326,6 @@ struct SchoolMobileView: View {
                     } else if model.schoolIsPartOfLife {
                         emptyClass
                     }
-                    if let focus = model.activeFocus, let item = model.activeFocusItem {
-                        focusPanel(focus, item: item)
-                    }
                     if !model.schoolReviews.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("A few things need your call").font(.title3.bold())
@@ -367,10 +336,6 @@ struct SchoolMobileView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Needs attention").font(.title2.bold())
-                                if let today = model.schoolToday {
-                                    Text("\(today.openWork.count) open · \(today.overdueCount) overdue")
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                }
                             }
                             Spacer()
                             if model.schoolLoading { ProgressView() }
@@ -422,39 +387,6 @@ struct SchoolMobileView: View {
                 case .course: SchoolCourseForm()
                 case .timetable: SchoolTimetableForm()
                 case .work: SchoolWorkForm()
-                }
-            }
-        }
-    }
-
-    private func schoolProposalCard(_ activation: SchoolActivation) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Worth a quick check", systemImage: "graduationcap")
-                .font(.subheadline.bold()).foregroundStyle(lifeLogPurple)
-            Text(activation.proposalSentence)
-                .font(.title3.bold())
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Saying no is fine. Nothing changes until you say yes.")
-                .font(.body).foregroundStyle(.secondary)
-            proposalButtons
-        }
-        .padding(18)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
-        .accessibilityElement(children: .contain)
-    }
-
-    private var proposalButtons: some View {
-        RatificationButtons(disabled: deciding) { answer in
-            switch answer {
-            case .notNow:
-                model.schoolProposalSnoozed = true
-            case .right, .wrong:
-                deciding = true
-                Task {
-                    if !(await model.decideSchoolActivation(ratify: answer == .right)) {
-                        model.reportCaptureError("That answer didn't save. Try again.")
-                    }
-                    deciding = false
                 }
             }
         }
@@ -571,38 +503,12 @@ struct SchoolMobileView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Text(item.commitment.dueAt?.formatted(date: .abbreviated, time: .shortened) ?? "No due date yet")
                     .font(.subheadline).foregroundStyle(item.isOverdue ? lifeLogPink : .secondary)
-                HStack(spacing: 16) {
-                    Button("Start on this") { Task { await model.startFocus(item) } }
-                        .font(.body.bold()).foregroundStyle(lifeLogPurple)
-                        .disabled(model.activeFocus != nil)
-                    NavigationLink(value: item) { Text("Details") }
-                        .font(.body)
-                }
+                NavigationLink(value: item) { Text("Details") }
+                    .font(.body)
             }
             Spacer(minLength: 0)
         }
         .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private func focusPanel(_ focus: SchoolFocusSession, item: SchoolWorkItem) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Working on this", systemImage: "target")
-                .font(.subheadline.bold()).foregroundStyle(lifeLogGreen)
-            Text(item.commitment.title).font(.headline)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Started \(focus.startedAt.formatted(date: .omitted, time: .shortened))")
-                .font(.subheadline).foregroundStyle(.secondary)
-            Menu("Check in") {
-                Button("Done for now") { Task { await model.finishFocus() } }
-                Button("Finished it") { Task { await model.finishFocus(completeCommitment: true) } }
-                Button("I'm stuck") { Task { await model.finishFocus(status: "blocked") } }
-                Button("Skip it") { Task { await model.finishFocus(status: "abandoned") } }
-            }
-            .buttonStyle(.borderedProminent).tint(lifeLogGreen).foregroundStyle(.black)
-            .controlSize(.large)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private func reviewRow(_ item: SchoolReviewItem) -> some View {

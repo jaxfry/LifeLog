@@ -442,6 +442,32 @@ actor LocalVault {
         return changed
     }
 
+    /// Throw away guest/welcome drafts for good (CJ parity): tagged
+    /// notes and photo bytes are deleted, journalled as removals so
+    /// they cannot resurrect. Caller guarantees nothing was sent.
+    func discardWelcomeDrafts() throws {
+        let signalIDs = index.signals
+            .filter { $0.payload["welcome_draft"] == "true"
+                && $0.state != .serverVerified }
+            .map(\.id)
+        let artifacts = index.artifacts.filter {
+            $0.context["welcome_draft"] == "true"
+                && $0.state != .serverVerified && $0.serverCaptureID == nil
+        }
+        guard !signalIDs.isEmpty || !artifacts.isEmpty else { return }
+        index.signals.removeAll { signalIDs.contains($0.id) }
+        index.artifacts.removeAll { artifacts.map(\.id).contains($0.id) }
+        dedupeKeys = Set(index.signals.map(Self.dedupeKey))
+        try appendJournal(VaultJournalEntry(
+            removedSignalIDs: signalIDs,
+            removedArtifactIDs: artifacts.map(\.id)))
+        for artifact in artifacts {
+            try? FileManager.default.removeItem(
+                at: artifactsDirectory.appendingPathComponent(artifact.localFilename))
+        }
+        NotificationCenter.default.post(name: .lifeLogVaultChanged, object: nil)
+    }
+
     func pruneVerified(olderThan cutoff: Date) throws {
         let removedSignalIDs = index.signals
             .filter { $0.state == .serverVerified && $0.occurredAt < cutoff }
