@@ -158,13 +158,15 @@ async def run_batch_processing(target_day: date, process_at_utc: datetime | None
         event_orm_map = {str(event.id): event for event in orm_events_for_day}
 
         for pydantic_entry in timeline_pydantic_entries:
+            entry_id = uuid.uuid4()
             project_orm = None
             if pydantic_entry.project:
-                # This will return a project ID if it's a valid, manually created project.
-                # Otherwise, it will create a suggestion and return None.
+                # This will return a project ID if it's a valid, manually created project or alias.
+                # Otherwise, it will create/merge a suggestion with entry_id recorded and return None.
                 project_id = await project_resolver.handle_new_project_name(
                     name=pydantic_entry.project,
-                    timeline_entries=[pydantic_entry]
+                    timeline_entries=[pydantic_entry],
+                    timeline_entry_ids=[entry_id],
                 )
                 if project_id:
                     # If we got an ID, it means the project exists and is valid.
@@ -178,7 +180,7 @@ async def run_batch_processing(target_day: date, process_at_utc: datetime | None
                    pydantic_entry.start <= proc_event.start_time < pydantic_entry.end
             ]
             db_entry = TimelineEntryOrm(
-                id=uuid.uuid4(),
+                id=entry_id,
                 start_time=pydantic_entry.start,
                 end_time=pydantic_entry.end,
                 title=pydantic_entry.activity,

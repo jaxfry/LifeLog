@@ -1,11 +1,16 @@
-from typing import List, Optional
+from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 import uuid
 
 from central_server.api_service.core.database import get_db
-from central_server.api_service.core.models import Project as ProjectModel, ProjectSuggestion, SuggestionStatus
+from central_server.api_service.core.models import (
+    Project as ProjectModel,
+    ProjectSuggestion,
+    SuggestionStatus,
+    TimelineEntry,
+)
 from central_server.api_service.auth import require_auth
 from central_server.api_service import schemas
 
@@ -22,8 +27,32 @@ async def get_project_by_id(db: AsyncSession, project_id: str) -> ProjectModel:
     return project
 
 async def get_project_by_name(db: AsyncSession, name: str) -> ProjectModel | None:
-    result = await db.execute(select(ProjectModel).where(ProjectModel.name == name))
+    result = await db.execute(
+        select(ProjectModel).where(func.lower(ProjectModel.name) == func.lower(name))
+    )
     return result.scalar_one_or_none()
+
+
+def _extract_timeline_entry_ids(rationale: Optional[dict[str, Any]]) -> List[uuid.UUID]:
+    """Extracts valid timeline entry UUIDs from a suggestion's rationale."""
+    if not isinstance(rationale, dict):
+        return []
+
+    raw_ids = rationale.get("timeline_entry_ids")
+    if not isinstance(raw_ids, list):
+        return []
+
+    parsed_ids: List[uuid.UUID] = []
+    seen: set[uuid.UUID] = set()
+    for raw_id in raw_ids:
+        try:
+            entry_uuid = raw_id if isinstance(raw_id, uuid.UUID) else uuid.UUID(str(raw_id))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if entry_uuid not in seen:
+            seen.add(entry_uuid)
+            parsed_ids.append(entry_uuid)
+    return parsed_ids
 
 @router.post("", response_model=schemas.Project, status_code=status.HTTP_201_CREATED)
 async def create_project(
@@ -135,16 +164,37 @@ async def accept_project_suggestion(
             detail="Pending project suggestion not found"
         )
 
-    # Create new Project
-    new_project = ProjectModel(name=suggestion_obj.suggested_name, embedding=suggestion_obj.embedding, manual_creation=True)
-    db.add(new_project)
-    
-    # Update suggestion status
+    # Reuse existing project if one with the same name already exists, otherwise create it
+    project = await get_project_by_name(db, suggestion_obj.suggested_name)
+    if project is None:
+        project = ProjectModel(
+            name=suggestion_obj.suggested_name,
+            embedding=suggestion_obj.embedding,
+            manual_creation=True,
+        )
+        db.add(project)
+        await db.flush()
+    else:
+        if not project.manual_creation:
+            project.manual_creation = True
+        if project.embedding is None and suggestion_obj.embedding is not None:
+            project.embedding = suggestion_obj.embedding
+
+    # Retroactively link all existing timeline entries referenced in rationale
+    entry_uuids = _extract_timeline_entry_ids(suggestion_obj.rationale)
+    if entry_uuids:
+        await db.execute(
+            update(TimelineEntry)
+            .where(TimelineEntry.id.in_(entry_uuids))
+            .values(project_id=project.id)
+        )
+
+    # Update suggestion status in the same transaction
     suggestion_obj.status = SuggestionStatus.accepted
-    
+
     await db.commit()
-    await db.refresh(new_project)
-    return schemas.Project.model_validate(new_project)
+    await db.refresh(project)
+    return schemas.Project.model_validate(project)
 
 
 @router.post("/suggestions/{suggestion_id}/reject", status_code=status.HTTP_204_NO_CONTENT)

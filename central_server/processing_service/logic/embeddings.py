@@ -45,33 +45,28 @@ class EmbeddingService:
     def _resize_embedding(self, embedding) -> List[float]:
         if np is None:
             raise RuntimeError("Numpy is required for embedding resizing.")
-        
-        current_length = len(embedding)
-        if current_length == self.target_dimensions:
-            return embedding.tolist()
-        
-        if current_length > self.target_dimensions:
-            # Truncate
-            resized = embedding[:self.target_dimensions]
-        else:
-            # Pad with zeros
-            resized = np.pad(embedding, (0, self.target_dimensions - current_length), 'constant')
-        
-        # Normalize the resized embedding
-        norm = np.linalg.norm(resized)
-        if norm > 0:
-            resized = resized / norm
-        return resized.tolist()
 
-    def generate_project_embedding(self, project_name: str, description: Optional[str] = None) -> List[float]:
+        embedding_array = np.asarray(embedding, dtype=np.float32)
+        current_length = len(embedding_array)
+        if current_length == self.target_dimensions:
+            return embedding_array.tolist()
+
+        raise ValueError(
+            f"Embedding dimension mismatch: model produced {current_length} dimensions, "
+            f"expected {self.target_dimensions}. Slicing or padding semantic vectors is not supported."
+        )
+
+    def generate_project_embedding(self, project_name: str, description: Optional[str] = None) -> Optional[List[float]]:
         if not self.model or np is None or not hasattr(self.model, "encode"):
-            logger.warning("Embedding model or numpy not available, generating fallback embedding")
-            return self._generate_fallback_embedding(project_name)
-        
+            logger.warning(
+                "Embedding model or numpy not available; failing closed without generating semantic embedding."
+            )
+            return None
+
         text_to_embed = project_name
         if description:
             text_to_embed = f"{project_name}: {description}"
-        
+
         try:
             embedding = self.model.encode(text_to_embed, convert_to_numpy=True)
             resized_embedding = self._resize_embedding(embedding)
@@ -79,7 +74,7 @@ class EmbeddingService:
             return resized_embedding
         except Exception as e:
             logger.error(f"Failed to generate embedding for project '{project_name}': {e}")
-            return self._generate_fallback_embedding(project_name)
+            return None
 
     def _generate_fallback_embedding(self, project_name: str) -> List[float]:
         hash_obj = hashlib.md5(project_name.lower().encode())

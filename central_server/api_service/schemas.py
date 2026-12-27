@@ -40,6 +40,8 @@ class Project(ProjectBase):
 
     @validator("embedding", pre=True)
     def parse_embedding(cls, v):
+        if hasattr(v, "tolist"):
+            return v.tolist()
         if isinstance(v, str):
             try:
                 return json.loads(v)

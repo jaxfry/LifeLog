@@ -36,7 +36,7 @@ CREATE INDEX events_local_day_idx  ON events(local_day);
 CREATE TABLE projects (
   id        UUID PRIMARY KEY,
   name      CITEXT UNIQUE NOT NULL,      -- case-insensitive
-  embedding VECTOR(128),
+  embedding VECTOR(384),
   manual_creation BOOLEAN NOT NULL DEFAULT FALSE
 );
 
@@ -55,7 +55,7 @@ CREATE TYPE suggestion_status AS ENUM ('pending', 'accepted', 'rejected');
 CREATE TABLE project_suggestions (
     id               UUID PRIMARY KEY,
     suggested_name   CITEXT NOT NULL,
-    embedding        VECTOR(128), -- For semantic comparison
+    embedding        VECTOR(384), -- For semantic comparison
     confidence_score FLOAT NOT NULL,
     rationale        JSONB,
     status           suggestion_status NOT NULL DEFAULT 'pending',
