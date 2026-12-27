@@ -286,6 +286,76 @@ async def model_status(
                      "after the next scheduled run; ready is not the "
                      "same as proven.")
 
+    # FA: evidence-first one-tap consent ask. The cold user is not
+    # asked to ratify a bundle in the abstract: the ask leads with
+    # what the local tier already found on-machine (counts only),
+    # states exactly what changes if they tap yes (which lanes,
+    # what leaves, caps, revocation), and what happens if they do
+    # nothing (local protection keeps working; silence ratifies
+    # nothing, ever). One tap = the existing ratification POST.
+    consent_ask: dict[str, Any] | None = None
+    if not resolved["ratified"]:
+        from app.services.local_protection import (
+            local_protection_evidence,
+        )
+
+        evidence = await local_protection_evidence(
+            session, owner_id, now=moment)
+        found = evidence["local_obligations_tracked"]
+        due_soon = evidence["local_due_within_7d"]
+        consent_ask = {
+            "evidence_first": True,
+            "evidence": evidence,
+            "headline": (
+                f"On this machine only, LifeLog already found "
+                f"{found} dated obligation(s)"
+                + (f", {due_soon} due within 7 days" if due_soon
+                   else "")
+                + ". Nothing left this machine to find them, and "
+                  "they are already in your brief and reminders as "
+                  "unconfirmed items."),
+            "what_changes_if_yes": [
+                "The six model lanes turn on (each can be switched "
+                "off individually afterwards): " + ", ".join(
+                    lane["label"] for lane in lanes) + ".",
+                "Scoped, redacted packets leave this machine to "
+                "the configured provider -- per-lane egress text "
+                "below says exactly what. Sealed/revoked, "
+                "other-subject and sensitive-category content "
+                "never leaves.",
+                "Nested daily cost caps bind every lane before "
+                "egress (caps shown on this page); every call is "
+                "ledgered content-free before it happens.",
+                "Model output still only proposes: obligations "
+                "land unconfirmed, structure waits for your "
+                "ratification, nothing auto-applies or auto-sends.",
+                "Revoking ratification here turns the bundle back "
+                "off; local protection keeps working either way.",
+            ],
+            "what_happens_if_nothing": (
+                "Nothing is ratified by silence, and this ask does "
+                "not expire into consent. Deterministic local "
+                "protection keeps finding verbatim dated "
+                "obligations on-machine for brief/push; what you "
+                "give up is model reading of everything else "
+                "(undated, implied, or messy obligations and "
+                "structure inference)."),
+            "one_tap": {
+                "action": "ratify_model_lanes",
+                "method": "POST",
+                "endpoint": "/api/v1/model/ratification",
+                "body": {"ratified": True},
+                "label": "Turn on model lanes",
+            },
+            "decline": {
+                "action": "keep_local_only",
+                "label": "Keep local only",
+                "note": "No decision is recorded by ignoring "
+                        "this; declining is also not required "
+                        "for local protection to continue.",
+            },
+        }
+
     from app.services.cost_controls import caps_snapshot
 
     from app.services.fireworks_client import fireworks_configured
@@ -301,6 +371,20 @@ async def model_status(
             "ratified": resolved["ratified"],
             "ratified_at": resolved["ratified_at"],
             "ratified_lanes": resolved.get("ratified_lanes", []),
+        },
+        # FA: None once ratified; evidence-first ask while cold.
+        "consent_ask": consent_ask,
+        "local_protection": {
+            "active": not any(
+                lane["id"] == "capture_extraction" and lane["enabled"]
+                and lane["model_configured"] for lane in lanes),
+            "egress": "none",
+            "note": "Deterministic on-machine extraction of "
+                    "verbatim dated obligations for brief/push "
+                    "while the remote extraction lane is not "
+                    "serving you. No model call, nothing leaves, "
+                    "items stay unconfirmed until you ratify "
+                    "them; silence ratifies nothing.",
         },
         # Caps shown at ratification time and binding every lane run
         # (checked before egress; see model_lanes.lane_budget_gate).

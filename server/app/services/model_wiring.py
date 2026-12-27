@@ -557,14 +557,28 @@ async def run_extraction_sweep(
     ratified (or switched extraction off) are skipped, not egressed.
     DV: prepared captures are batched per owner into one model call
     per <=8 captures (was one sequential call per capture).
+
+    FA: owners the remote lane is not serving (never-ratified,
+    switched off, ratified-but-no-model) get the deterministic
+    local protection tier in the same sweep -- verbatim dated
+    obligations minted suggested, zero model calls, zero egress.
+    It runs even when no lane is enabled for anyone: that is
+    exactly the cold cell. An injected client is a test seam that
+    bypasses lane enablement, so local minting stands down there.
     """
+    moment = now or _now()
+    local: dict[str, Any] = {}
+    if client is None:
+        from app.services.local_protection import local_protection_sweep
+
+        local = await local_protection_sweep(session, now=moment)
+        await session.commit()
     if client is None:
         from app.services.model_lanes import any_lane_enabled
 
         if not await any_lane_enabled(session, "capture_extraction"):
             return {"enabled": False, "captures": 0, "failed": 0,
-                    "results": {}}
-    moment = now or _now()
+                    "results": {}, "local_protection": local}
     captures = list((await session.execute(
         select(Capture).where(
             col(Capture.user_id).is_not(None),
@@ -614,7 +628,8 @@ async def run_extraction_sweep(
                 await session.rollback()
                 failed += len(chunk)
     return {"enabled": True, "captures": len(results),
-            "failed": failed, "results": results}
+            "failed": failed, "results": results,
+            "local_protection": local}
 
 
 # ------------------------------------------------- nightly stakes + brief
