@@ -7,6 +7,11 @@ are never reused, so an archive cannot claim another account's rows).
 
 Never restored, by design: connected-app grants, tokens, passwords or any
 secret (none are in the archive) — connected apps must be re-granted.
+Consent state (DS) restores deterministically to the archive's state --
+DI ratification/switches, DL sensitive consent, DH owner aliases -- so a
+revoked consent cannot resurrect from whatever the target account had
+toggled before the restore; a legacy archive without consent_state.json
+resets consent to off rather than leaving the target's standing.
 Derived projections (search documents, evidence spans, readings, embeddings)
 are also not restored; originals and captures are, and reprocessing rebuilds
 the projections. Open commitments get fresh due reminders so a restored life
@@ -20,6 +25,7 @@ over a non-empty account is refused rather than merged/duplicated.
 import hashlib
 import io
 import json
+import re
 import uuid
 import zipfile
 from datetime import UTC, datetime
@@ -40,9 +46,10 @@ from app.models.ask_ledger import (
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import Device, User
 from app.models.brief import SuppressedTopic
-from app.models.captures import Capture, CaptureArtifact
+from app.models.captures import Capture, CaptureArtifact, CaptureTombstone
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
+from app.models.config import SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.inference import (
@@ -293,11 +300,235 @@ def _scrub_classification(classification: dict) -> dict:
     return cleaned
 
 
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _parse_consent_state(payloads: dict[str, bytes]) -> dict | None:
+    """Validate consent_state.json up front (DS); None = legacy archive.
+
+    Strict on purpose: this file authorizes egress, so an unknown lane,
+    category or non-bool value rejects the whole restore before any
+    row is written rather than being silently coerced.
+    """
+    raw = payloads.get("consent_state.json")
+    if raw is None:
+        return None
+    state = _json(payloads, "consent_state.json", None)
+    if not isinstance(state, dict):
+        raise ImportRejected("consent_state.json has the wrong shape")
+    from app.services.amendments import SENSITIVE_CATEGORIES
+    from app.services.model_lanes import (
+        LANES,
+        RATIFICATION_ACTION,
+        SWITCH_ACTION,
+    )
+
+    lanes = state.get("model_lanes")
+    if not isinstance(lanes, dict) or not isinstance(
+            lanes.get("ratified"), bool) \
+            or not isinstance(lanes.get("switches"), dict) \
+            or not isinstance(lanes.get("decisions"), list):
+        raise ImportRejected("consent_state.json model_lanes has the wrong shape")
+    for lane, enabled in lanes["switches"].items():
+        if lane not in LANES or not isinstance(enabled, bool):
+            raise ImportRejected(
+                f"consent_state.json has an invalid lane switch: {lane!r}")
+    if len(lanes["decisions"]) > 10_000:
+        raise ImportRejected("consent_state.json has too many decisions")
+    last_seq = 0
+    for entry in lanes["decisions"]:
+        if not isinstance(entry, dict):
+            raise ImportRejected("consent_state.json decision has the wrong shape")
+        seq = entry.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= last_seq:
+            raise ImportRejected(
+                "consent_state.json decisions are not in seq order")
+        last_seq = seq
+        if entry.get("action") == RATIFICATION_ACTION:
+            if not isinstance(entry.get("ratified"), bool):
+                raise ImportRejected(
+                    "consent_state.json ratification is not a bool")
+        elif entry.get("action") == SWITCH_ACTION:
+            if entry.get("lane") not in LANES \
+                    or not isinstance(entry.get("enabled"), bool):
+                raise ImportRejected(
+                    "consent_state.json lane switch is invalid")
+        else:
+            raise ImportRejected(
+                f"consent_state.json has an unknown decision: "
+                f"{entry.get('action')!r}")
+    consent = state.get("sensitive_consent")
+    if not isinstance(consent, dict) or any(
+            category not in SENSITIVE_CATEGORIES
+            or not isinstance(enabled, bool)
+            for category, enabled in consent.items()):
+        raise ImportRejected(
+            "consent_state.json sensitive_consent is invalid")
+    aliases = state.get("owner_aliases")
+    if not isinstance(aliases, list) or len(aliases) > 100 or any(
+            not isinstance(a, str) or not a.strip() or len(a) > 200
+            for a in aliases):
+        raise ImportRejected("consent_state.json owner_aliases is invalid")
+    tombstones = state.get("capture_tombstones")
+    if not isinstance(tombstones, list) or any(
+            not isinstance(row, dict)
+            or not _HEX64.match(str(row.get("key_hash") or ""))
+            for row in tombstones):
+        raise ImportRejected(
+            "consent_state.json capture_tombstones is invalid")
+    return state
+
+
+async def _apply_consent_state(
+        session: AsyncSession, user: User, state: dict | None,
+        skipped: list[str]) -> dict[str, Any]:
+    """Land consent exactly as the archive recorded it (DS).
+
+    DI decisions replay in order onto the target's audit ledger, then
+    corrective decisions close any gap between the replayed state and
+    the archive snapshot -- so pre-existing target consent (ratified
+    then wiped, toggled before import) can neither resurrect a revoked
+    bundle nor keep a lane switched off/on against the archive. A
+    legacy archive (state None) fails closed: ratification revoked,
+    sensitive consent off, aliases cleared.
+    """
+    from app.services.amendments import (
+        SENSITIVE_CATEGORIES,
+        sensitive_consent,
+        set_sensitive_consent,
+    )
+    from app.services.model_lanes import (
+        LANES,
+        RATIFICATION_ACTION,
+        SWITCH_ACTION,
+        _owner_decisions,
+    )
+
+    if state is None:
+        skipped.append(
+            "legacy archive has no consent_state.json: model-lane "
+            "ratification, sensitive consent and owner aliases were "
+            "reset to off rather than left as the target had them")
+        state = {
+            "model_lanes": {"ratified": False, "switches": {},
+                            "decisions": []},
+            "sensitive_consent": {},
+            "owner_aliases": [],
+            "capture_tombstones": [],
+        }
+    lanes_state = state["model_lanes"]
+    prior = await _owner_decisions(session, user.id)
+    seq = prior["decisions"]
+    replayed = 0
+    for entry in lanes_state["decisions"]:
+        seq += 1
+        if entry["action"] == RATIFICATION_ACTION:
+            detail = {"ratified": entry["ratified"], "lanes": list(LANES),
+                      "seq": seq, "restored_from_export": True}
+        else:
+            detail = {"lane": entry["lane"], "enabled": entry["enabled"],
+                      "seq": seq, "restored_from_export": True}
+        event = await record_audit(
+            session, owner_user_id=user.id, actor_type="owner",
+            action=entry["action"], target_type="model_lanes",
+            detail=detail)
+        if _dt(entry.get("created_at")) is not None:
+            event.created_at = _dt(entry["created_at"])  # type: ignore[assignment]
+            session.add(event)
+        replayed += 1
+    # Corrective pass: final state must equal the archive snapshot even
+    # when the target had decisions of its own. An absent switch and a
+    # switch-on are enabled-equivalent in every ratification state, so
+    # correcting an absent switch to on loses nothing.
+    current = await _owner_decisions(session, user.id)
+    corrections = 0
+    if current["ratified"] != lanes_state["ratified"]:
+        seq += 1
+        await record_audit(
+            session, owner_user_id=user.id, actor_type="owner",
+            action=RATIFICATION_ACTION, target_type="model_lanes",
+            detail={"ratified": lanes_state["ratified"],
+                    "lanes": list(LANES), "seq": seq,
+                    "restored_from_export": True})
+        corrections += 1
+    for lane in LANES:
+        wanted = lanes_state["switches"].get(lane)
+        if current["switches"].get(lane) != wanted:
+            seq += 1
+            await record_audit(
+                session, owner_user_id=user.id, actor_type="owner",
+                action=SWITCH_ACTION, target_type="model_lanes",
+                detail={"lane": lane,
+                        "enabled": wanted if wanted is not None else True,
+                        "seq": seq, "restored_from_export": True})
+            corrections += 1
+    await session.flush()
+
+    # DL: full-map write (explicit offs) when a profile exists or any
+    # category is on; all-off with no profile is already the state.
+    wanted_consent = {c: bool(state["sensitive_consent"].get(c))
+                      for c in SENSITIVE_CATEGORIES}
+    from app.models.planning import PlanningProfile
+
+    profile = await session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == user.id))
+    if profile is not None or any(wanted_consent.values()):
+        await set_sensitive_consent(session, user.id, wanted_consent)
+    consent_now = await sensitive_consent(session, user.id)
+
+    # DH aliases: overwrite, never merge -- a target alias the archive
+    # does not carry must not keep absorbing another person's mail.
+    aliases = list(dict.fromkeys(
+        a.strip() for a in state["owner_aliases"]))
+    alias_key = f"owner_labels:{user.id}"
+    alias_row = await session.get(SystemConfig, alias_key)
+    if aliases:
+        if alias_row is None:
+            session.add(SystemConfig(
+                key=alias_key, value=json.dumps(aliases),
+                description="Confirmed owner name aliases for "
+                            "attribution cues"))
+        else:
+            alias_row.value = json.dumps(aliases)
+            session.add(alias_row)
+    elif alias_row is not None:
+        await session.delete(alias_row)
+
+    # Erased-capture tombstones merge (forget only ever accumulates).
+    existing_hashes = {
+        row.key_hash for row in (await session.execute(
+            select(CaptureTombstone).where(
+                CaptureTombstone.user_id == user.id))).scalars()
+    }
+    restored_tombstones = 0
+    for row in state["capture_tombstones"]:
+        if row["key_hash"] in existing_hashes:
+            continue
+        existing_hashes.add(row["key_hash"])
+        tombstone = CaptureTombstone(
+            user_id=user.id, key_hash=row["key_hash"])
+        if _dt(row.get("created_at")) is not None:
+            tombstone.created_at = _dt(row["created_at"])  # type: ignore[assignment]
+        session.add(tombstone)
+        restored_tombstones += 1
+    await session.flush()
+    return {
+        "consent_decisions_restored": replayed,
+        "consent_corrections": corrections,
+        "model_lanes_ratified": lanes_state["ratified"],
+        "sensitive_consent_on": sum(
+            1 for v in consent_now.values() if v),
+        "owner_aliases_restored": len(aliases),
+        "capture_tombstones_restored": restored_tombstones,
+    }
+
+
 async def import_account_export(
     session: AsyncSession, user: User, content: bytes
 ) -> dict[str, Any]:
     """Restore ``content`` (export ZIP bytes) for ``user``. Caller commits."""
     payloads = _read_archive(content)
+    consent_state = _parse_consent_state(payloads)
     await _assert_fresh(session, user)
 
     areas_payload = _json(payloads, "life_areas.json", [])
@@ -390,6 +621,14 @@ async def import_account_export(
         await session.flush()
         subject_ids[str(row["id"])] = subject.id
         id_map[str(row["id"])] = str(subject.id)
+
+    # Sealed partitions (consent not granted, or ended): restore keeps
+    # their content partitioned but must not resurrect actionable
+    # cards, reminders or search projections for them (DS).
+    sealed_subject_ids = {
+        subject_ids[str(row["id"])] for row in subjects_payload
+        if row.get("consent_status") != "granted" or row.get("ended_at")
+    }
 
     def _partition_id(row: dict) -> uuid.UUID | None:
         raw = row.get("subject_id")
@@ -600,6 +839,8 @@ async def import_account_export(
     # Pending Inbox decisions: unaccepted obligations must survive restore
     # or be reported in skipped by title — never silently dropped.
     restored_review_items = 0
+    restored_captures_for_cards = list((await session.execute(
+        select(Capture).where(Capture.user_id == user.id))).scalars())
     if review_items_payload is None:
         # Legacy archive: re-derive pending obligations from restored
         # claims that were never decided and never became commitments.
@@ -644,10 +885,36 @@ async def import_account_export(
                 skipped.append(
                     f"pending agent proposal not restored (grant not restored): {title}")
                 continue
+            # Sealed subject's pending card stays retired (DS): sealing
+            # scrubbed it in the source; restore must not resurrect it.
+            card_capture = capture_ids.get(str(row.get("capture_id")))
+            payload_subject = str(payload.get("subject_id") or "")
+            if (payload_subject in id_map
+                    and uuid.UUID(id_map[payload_subject])
+                    in sealed_subject_ids) or (
+                    card_capture is not None and any(
+                        c.id == card_capture
+                        and c.subject_id in sealed_subject_ids
+                        for c in restored_captures_for_cards)):
+                skipped.append(
+                    "pending review item not restored (sealed subject)")
+                continue
+            status = row.get("status") or "pending"
+            if status not in {"pending", "accepted", "rejected",
+                              "dismissed"} or (
+                    status != "pending"
+                    and kind != "attribution_correction"):
+                skipped.append(
+                    f"pending review item not restored: {title}")
+                continue
             source_raw = str(row.get("source_id") or "")
             source_id = id_map.get(source_raw)
-            if source_id is None and kind == "proposed_action":
-                source_id = str(uuid.uuid4())  # owner-staged, no source row
+            if source_id is None and kind in {
+                    "proposed_action", "attribution_correction"}:
+                # Owner-staged / attribution pile: source id names no
+                # row (DH pile id), so mint a fresh one; the payload's
+                # remapped capture_ids carry the pile membership.
+                source_id = str(uuid.uuid4())
             if source_id is None:
                 skipped.append(f"pending review item not restored: {title}")
                 continue
@@ -668,7 +935,7 @@ async def import_account_export(
                           if row.get("priority") in {"low", "normal", "high"}
                           else "normal"),
                 expires_at=_dt(row.get("expires_at")),
-                status="pending",
+                status=status,
             )
             if _dt(row.get("created_at")):
                 item.created_at = _dt(row["created_at"])  # type: ignore[assignment]
@@ -1096,7 +1363,8 @@ async def import_account_export(
     for capture in restored_captures:
         privacy = capture.privacy or {}
         if not capture.text_content or privacy.get("visibility") == "private" \
-                or privacy.get("excluded") or privacy.get("process") is False:
+                or privacy.get("excluded") or privacy.get("process") is False \
+                or capture.subject_id in sealed_subject_ids:
             continue
         await upsert_search_document(
             session, source_type="capture", source_id=capture.id,
@@ -1108,10 +1376,15 @@ async def import_account_export(
 
     reminders = 0
     for commitment in restored_commitments:
+        if commitment.subject_id in sealed_subject_ids:
+            continue  # sealed partition: no reminder resurrection (DS)
         if commitment.status in {"planned", "in_progress"} and (
             await ensure_due_reminder(session, commitment) is not None
         ):
             reminders += 1
+
+    consent_summary = await _apply_consent_state(
+        session, user, consent_state, skipped)
 
     summary: dict[str, Any] = {
         "life_areas": len(areas_payload),
@@ -1134,6 +1407,7 @@ async def import_account_export(
         "forget_tombstones": restored_tombstones,
         "ask_ledger_entries": restored_ask_ledger,
         "subjects": len(subject_ids),
+        **consent_summary,
         "reminders_recreated": reminders,
         "grants_not_restored": len(grants_payload),
         "skipped": skipped,
