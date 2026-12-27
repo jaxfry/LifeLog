@@ -109,6 +109,12 @@ async def _shaped_commitments(
             col(Commitment.status).in_(("suggested", "planned", "in_progress")),
         ).order_by(col(Commitment.created_at).desc()).limit(200)
     )).scalars())
+    # EV: held/quarantined/not-mine rows never render by title on
+    # the anylife surface; count-only honesty rides along.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    held_ids = await surface_held_commitment_ids(session, user_id, rows)
+    rows = [row for row in rows if row.id not in held_ids]
     shaped, plain = [], 0
     for row in rows:
         state = shape_state(row.data, due_at=row.due_at,
@@ -126,7 +132,8 @@ async def _shaped_commitments(
             "due_at": _iso(row.due_at),
             "not_before": _iso(row.not_before),
         })
-    return {"shaped": shaped, "plain_due_count": plain}
+    return {"shaped": shaped, "plain_due_count": plain,
+            "held_commitments_count": len(held_ids)}
 
 
 async def _open_loops(session: AsyncSession, user_id: uuid.UUID) -> list[dict[str, Any]]:

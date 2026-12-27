@@ -59,6 +59,44 @@ async def search(
         # and all agent recall remain scope-bound.
         include_selected_areas=life_area_id is None,
     )
+    # EV: held/quarantined material never returns as a search hit --
+    # a commitment projection of a held row, or the quarantined
+    # capture itself. (Agent recall filtering is ET's lane; this is
+    # the owner search surface.) Suppressed own records still
+    # return on explicit search; another person's held work does not.
+    from app.models.captures import Capture
+    from app.models.files import Commitment
+    from app.services.shared_device import surface_held_commitment_ids
+
+    commitment_hit_ids = [hit.source_id for hit in hits
+                          if hit.source_type == "commitment"]
+    held_hit_ids: set = set()
+    if commitment_hit_ids:
+        hit_rows = list((await db_session.execute(select(Commitment).where(
+            Commitment.owner_user_id == current_user.id,
+            Commitment.id.in_(commitment_hit_ids),  # type: ignore[attr-defined]
+        ))).scalars())
+        held_hit_ids = await surface_held_commitment_ids(
+            db_session, current_user.id, hit_rows)
+    capture_hit_ids = [hit.source_id for hit in hits
+                       if hit.source_type == "capture"]
+    quarantined_hit_ids: set = set()
+    if capture_hit_ids:
+        capture_rows = list((await db_session.execute(select(Capture).where(
+            Capture.user_id == current_user.id,
+            Capture.id.in_(capture_hit_ids),  # type: ignore[attr-defined]
+        ))).scalars())
+        # Same predicate as commitment link-quarantine: subject-other
+        # alone (owner's capture about their baby) is not quarantine.
+        quarantined_hit_ids = {
+            row.id for row in capture_rows
+            if row.subject_id is None and (
+                row.actor_kind != "owner"
+                or (row.subject_kind or "self") == "unknown")}
+    if held_hit_ids or quarantined_hit_ids:
+        hits = [hit for hit in hits
+                if hit.source_id not in held_hit_ids
+                and hit.source_id not in quarantined_hit_ids]
     graph = (
         await graph_context(
             db_session,

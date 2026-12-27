@@ -383,6 +383,7 @@ def _apply_shape_fields(
 
 @router.get("/commitments", response_model=list[Commitment])
 async def list_commitments(
+    response: Response,
     status_filter: CommitmentStatus | None = None,
     pagination: Pagination = Depends(),
     db_session: AsyncSession = Depends(get_session),
@@ -395,9 +396,18 @@ async def list_commitments(
     )
     if status_filter:
         statement = statement.where(Commitment.status == status_filter)
-    return (
-        await db_session.execute(statement.offset(pagination.offset).limit(pagination.limit))
-    ).scalars().all()
+    rows = list((await db_session.execute(statement)).scalars())
+    # EV: held/quarantined/not-mine rows are excluded from the owner
+    # list (the attribution card + this count header are the honest
+    # exceptions); own suggested rows stay. Filtering precedes
+    # pagination so pages never shrink around hidden rows.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    held_ids = await surface_held_commitment_ids(
+        db_session, current_user.id, rows)
+    response.headers["X-Held-Commitments-Count"] = str(len(held_ids))
+    visible = [row for row in rows if row.id not in held_ids]
+    return visible[pagination.offset:pagination.offset + pagination.limit]
 
 
 @router.post("/commitments", response_model=Commitment, status_code=201)
@@ -482,6 +492,9 @@ async def keep_memory(
 ) -> Commitment:
     from app.services.commitments import keep_as_memory
 
+    # EV: held rows are unaddressable here too (see _owned_commitment).
+    if await _owned_commitment(db_session, commitment_id, current_user.id) is None:
+        raise HTTPException(status_code=404, detail="Commitment not found")
     try:
         record = await keep_as_memory(db_session, current_user.id, commitment_id)
     except ValueError as exc:
@@ -943,6 +956,14 @@ async def list_plan_blocks(
     if end_at is not None:
         statement = statement.where(PlanBlock.start_at < _normalize_dt(end_at))
     statement = statement.order_by(col(PlanBlock.start_at).asc())
+    # EV: a stale block for a now-held commitment never lists (its
+    # rationale can name the held work).
+    from app.services.shared_device import open_held_commitment_ids
+
+    held_ids = await open_held_commitment_ids(db_session, current_user.id)
+    if held_ids:
+        statement = statement.where(
+            col(PlanBlock.commitment_id).notin_(list(held_ids)))
     return (
         await db_session.execute(statement.offset(pagination.offset).limit(pagination.limit))
     ).scalars().all()
@@ -1014,6 +1035,17 @@ async def list_notifications(
     )
     if due_only:
         statement = statement.where(Notification.scheduled_for <= _utcnow())
+    # EV: pending alerts naming held work never list (hold cancels
+    # the held row's own; a plain twin's stale alert is caught here).
+    from sqlalchemy import or_ as _or
+
+    from app.services.shared_device import open_held_commitment_ids
+
+    held_ids = await open_held_commitment_ids(db_session, current_user.id)
+    if held_ids:
+        statement = statement.where(_or(
+            Notification.commitment_id.is_(None),
+            col(Notification.commitment_id).notin_(list(held_ids))))
     statement = statement.order_by(col(Notification.scheduled_for).asc())
     return (
         await db_session.execute(statement.offset(pagination.offset).limit(pagination.limit))
@@ -1133,10 +1165,18 @@ async def device_schedule(
         delivery_json["fired_at"].as_string().is_(None),
         never_acked_by_client,
     )
+    # EV: held work (incl. a plain twin of a held row) never reaches
+    # a device queue, even via a stale pre-hold alert.
+    from app.services.shared_device import open_held_commitment_ids
+
+    held_ids = await open_held_commitment_ids(db_session, current_user.id)
     conditions = [
         Notification.owner_user_id == current_user.id,
         or_(outstanding_notifications(), reoffer),
         or_(Notification.commitment_id.is_(None), Notification.commitment_id.in_(active)),
+        or_(Notification.commitment_id.is_(None),
+            col(Notification.commitment_id).notin_(list(held_ids)))
+        if held_ids else Notification.owner_user_id == current_user.id,
         # First fired report suppresses everywhere: a fired alert never
         # re-enters any phone's schedule (re-adding a delivered-future
         # row would fire it a second time).
@@ -2288,7 +2328,7 @@ async def _owned_commitment(
     commitment_id: uuid.UUID,
     owner_user_id: uuid.UUID,
 ) -> Commitment | None:
-    return (
+    record = (
         await session.execute(
             select(Commitment).where(
                 Commitment.id == commitment_id,
@@ -2296,6 +2336,20 @@ async def _owned_commitment(
             )
         )
     ).scalar_one_or_none()
+    if record is None:
+        return None
+    # EV: a held/quarantined/not-mine row is not addressable through
+    # detail or any sibling mutation (patch/outcome/reminder/
+    # progress/breakdown/focus/keep-memory) -- 404 like a missing
+    # row, so no title leaks and no generic accept can promote it
+    # around the attribution decision. DELETE (forget) does not go
+    # through here and stays available.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    if record.id in await surface_held_commitment_ids(
+            session, owner_user_id, [record]):
+        return None
+    return record
 
 
 def _normalize_dt(value: datetime | None) -> datetime | None:
