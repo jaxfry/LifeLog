@@ -62,7 +62,7 @@ _SAFE_DETAIL_KEYS = (
 _COVERAGE = {
     "packet_ledgered": [
         "nightly_inference", "obligation_extraction", "stakes_gate",
-        "brief_phrasing", "ask_pipeline",
+        "brief_phrasing", "ask_pipeline", "structure_labelling",
         # CN: legacy paths, ledgered at their shared choke points
         # before each provider attempt (fallbacks included).
         "legacy_interpretation", "legacy_embedding",

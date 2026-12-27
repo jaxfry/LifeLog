@@ -15,8 +15,9 @@ Detectors generate candidates; they do not veto. The old stack --
 0.70/0.80 propose bars, 0.69 ceilings (inbound/label/merge/
 descriptive), label-quality 0.55 eligibility, below-0.35 deletion --
 is removed: weaknesses are named holds on the structure/card, weak
-labels persist tentative and recoverable, and an injected model
-labeller (structure_labelling, where wired) adjudicates labels of
+labels persist tentative and recoverable, and the model
+labeller (structure_labelling, DQ-wired in surface_proposals for
+ratified owners) adjudicates labels of
 ranked candidates before the quality gate, with deterministic
 fallback when absent.
 Silence never ratifies, engagement never ratifies, dwelling never
@@ -80,7 +81,11 @@ from app.services.inference_signals import (
     build_units,
     is_people_bearing_source,
 )
-from app.services.structure_labelling import Labeller, run_labelling
+from app.services.structure_labelling import (
+    Labeller,
+    resolve_production_labeller,
+    run_labelling,
+)
 from app.services.textnorm import canonical_key as _canonical_key
 from app.services.textnorm import slugify as _slugify
 from app.services.textnorm import tokens as _unicode_tokens
@@ -3391,7 +3396,7 @@ def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
 
 async def surface_proposals(
     session: AsyncSession, owner_user_id: uuid.UUID,
-    *, labeller: Labeller | None = None,
+    *, labeller: Labeller | bool | None = None,
 ) -> int:
     """Surface Inbox proposal cards, recorded in the ask ledger (DG).
 
@@ -3402,6 +3407,11 @@ async def surface_proposals(
     (descriptive-only / below-floor label / below forming floor /
     consequential provenance). No 0.70/0.80 bar, no 0.69 ceiling,
     no 0.55 label eligibility, no ask-budget visibility denial.
+
+    DQ labeller wiring: ``labeller=None`` (every production caller)
+    resolves the production labeller for this owner -- ratified
+    bundle + configured model, else deterministic. A callable is an
+    injected test/harness labeller; ``False`` forces deterministic.
     """
     from app.services.inbox import upsert_review_item
 
@@ -3504,6 +3514,11 @@ async def surface_proposals(
     # Value desc, then oldest candidate first (§1.4 ranking), with
     # snapshot-fitted calibration correcting the ranking once the
     # owner has answered enough asks to fit it.
+    if labeller is None:
+        labeller = await resolve_production_labeller(
+            session, owner_user_id)
+    elif labeller is False:
+        labeller = None
     fit = await _owner_calibration_fit(session, owner_user_id)
     waiting.sort(
         key=lambda s: (-_calibrated_value_score(s, fit), s.created_at))
@@ -4032,9 +4047,12 @@ async def run_inference(
     *,
     owner_user_id: uuid.UUID,
     reference_time: datetime | None = None,
-    labeller: Labeller | None = None,
+    labeller: Labeller | bool | None = None,
 ) -> dict:
     """One deterministic detector pass over the owner's events.
+
+    ``labeller=None`` = production resolution in surface_proposals
+    (DQ); callable = injected; False = deterministic only.
 
     Idempotent by stable anchor identity (derivation_key + legacy
     reconciliation). Corrections (constraints) are read before

@@ -46,7 +46,9 @@ _LANES: dict[str, dict[str, str]] = {
         "egress": "Scoped evidence packet: non-sensitive, self-partition "
                   "snippets with emails/phones/account numbers redacted. "
                   "Sealed, revoked, other-subject and sensitive items "
-                  "never enter the packet.",
+                  "never enter the packet. Includes structure-label "
+                  "adjudication: proposed cluster label/kind/evidence "
+                  "shape only (never sensitive or user-named).",
         "fallback": "Deterministic inference only; similarity lookalikes "
                     "stay unmerged candidates, never silently merged.",
     },
@@ -80,6 +82,20 @@ _LANES: dict[str, dict[str, str]] = {
         "fallback": "Deterministic template lines; a cached model line "
                     "is re-validated at serve time or not shown.",
     },
+    "memory_synthesis": {
+        "flag": "AUTOMATIC_MEMORY_SYNTHESIS_ENABLED",
+        "purpose": "longitudinal_synthesis",
+        "label": "Longitudinal memory synthesis",
+        "egress": "Attributed claim observations (statement + exact "
+                  "quote) for one dirty scope, to the configured "
+                  "general provider. Sensitive text is screened at "
+                  "the egress choke point and withheld without "
+                  "per-category consent; private/withdrawn claims "
+                  "never enter the scope.",
+        "fallback": "Deterministic claim-list summary; synthesis is "
+                    "revisable interpretation, never a profile or a "
+                    "preference change.",
+    },
     "ask_pipeline": {
         "flag": "MODEL_ASK_PIPELINE_ENABLED",
         "purpose": "ask_pipeline",
@@ -98,6 +114,8 @@ def _now() -> datetime:
 
 
 def _schedule(lane_id: str) -> str:
+    if lane_id == "memory_synthesis":
+        return "Consolidation sweep every 15 minutes"
     if lane_id == "capture_extraction":
         minutes = getattr(settings, "MODEL_EXTRACTION_INTERVAL_MINUTES", 15)
         return f"Scheduler sweep every {minutes} minutes"
@@ -116,7 +134,7 @@ async def model_status(
     what actually left, by purpose, inside the window.
     """
     moment = now or _now()
-    from app.services.model_lanes import resolve_lanes
+    from app.services.model_lanes import lane_model_configured, resolve_lanes
     from app.services.model_layer import interpretation_status
 
     resolved = await resolve_lanes(session, owner_id)
@@ -149,9 +167,10 @@ async def model_status(
         pending = int(lane_state.get("pending") or 0)
         stale = bool(lane_state.get("stale"))
         last_success = lane_state.get("last_success_at")
+        configured = lane_model_configured(lane_id)
         if not enabled:
             state = "off"
-        elif not key_configured:
+        elif not configured:
             state = "on_no_key"
         elif pending and stale:
             state = "on_stale"
@@ -165,6 +184,7 @@ async def model_status(
             "label": spec["label"],
             "flag": spec["flag"],
             "enabled": enabled,
+            "model_configured": configured,
             "source": lane_info["source"],
             "env_override": lane_info["env_override"],
             "switch": lane_info["switch"],
@@ -194,7 +214,7 @@ async def model_status(
                     "separate -- the egress record below covers them.")
         if not resolved["ratified"]:
             next_step = ("Turn model lanes on here: ratifying enables "
-                         "all five lanes on schedule (each can be "
+                         "all model lanes on schedule (each can be "
                          "switched off individually below). What would "
                          "leave, and the cost caps that bind, are shown "
                          "on this page before you decide."
@@ -207,16 +227,18 @@ async def model_status(
                          "server-environment override (shown per lane "
                          "below). Switch a lane back on here unless an "
                          "override holds it.")
-    elif not key_configured:
+    elif all(not lane["model_configured"] for lane in enabled_lanes):
         names = ", ".join(lane["label"] for lane in enabled_lanes)
         overall = "enabled_no_key"
-        headline = (f"Enabled but not working: {names}. No model key "
-                    "is configured, so these lanes abstain and send "
-                    "nothing. Deterministic fallbacks are carrying "
-                    "the product.")
-        next_step = ("Set DEEPSEEK_API_KEY in the server environment "
-                     "and restart the server. Until then this is "
-                     "configured intent, not a running model.")
+        headline = (f"Enabled but not working: {names}. No model is "
+                    "configured for these lanes, so they abstain and "
+                    "send nothing. Deterministic fallbacks are "
+                    "carrying the product.")
+        next_step = ("Configure a model key in the server environment "
+                     "(DEEPSEEK_API_KEY for the DeepSeek lanes; a "
+                     "general provider for ask/synthesis) and restart. "
+                     "Until then this is configured intent, not a "
+                     "running model.")
     elif any(lane["state"] == "on_stale" for lane in enabled_lanes):
         overall = "stale"
         headline = ("A model lane is stale: work is queued and no run "
@@ -232,6 +254,18 @@ async def model_status(
                     "fallbacks are in use meanwhile.")
         next_step = ("It retries on schedule. If it stays paused, "
                      "check the provider/key in server logs.")
+    elif any(not lane["model_configured"] for lane in enabled_lanes):
+        # DQ honest partial: DeepSeek lanes ready does not make
+        # general-provider lanes (ask/synthesis) ready.
+        names = ", ".join(lane["label"] for lane in enabled_lanes
+                          if not lane["model_configured"])
+        overall = "partial_no_key"
+        headline = (f"Some model lanes are configured; these are "
+                    f"enabled but have no model configured and abstain: "
+                    f"{names}.")
+        next_step = ("Configure the missing provider in the server "
+                     "environment and restart, or switch those lanes "
+                     "off below.")
     else:
         overall = "ready"
         never = [lane["label"] for lane in enabled_lanes
@@ -255,6 +289,7 @@ async def model_status(
         "ratification": {
             "ratified": resolved["ratified"],
             "ratified_at": resolved["ratified_at"],
+            "ratified_lanes": resolved.get("ratified_lanes", []),
         },
         # Caps shown at ratification time and binding every lane run
         # (checked before egress; see model_lanes.lane_budget_gate).

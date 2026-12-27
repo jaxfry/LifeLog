@@ -1,6 +1,6 @@
-"""DI: model lanes default ON once the owner ratifies (+ key present).
+"""DI+DQ: model lanes default ON once the owner ratifies (+ key present).
 
-Disease (DISEASES-defaults-scorer.md s1): five env-only default-off
+Disease (DISEASES-defaults-scorer.md s1): env-only default-off
 flags meant the shipped product was the deterministic pipeline whose
 F1 fails every gate, while the model quality that justifies the
 product was never in the product path. The egress packet walls,
@@ -55,6 +55,10 @@ LANE_FLAGS: dict[str, str] = {
     "nightly_stakes": "MODEL_STAKES_ENABLED",
     "brief_phrasing": "MODEL_BRIEF_PHRASING_ENABLED",
     "ask_pipeline": "MODEL_ASK_PIPELINE_ENABLED",
+    # DQ: longitudinal memory synthesis joins the bundle (was env-only
+    # default-off, DI residual / R17). Its flag keeps the legacy env
+    # name; tri-state semantics are identical to the other lanes.
+    "memory_synthesis": "AUTOMATIC_MEMORY_SYNTHESIS_ENABLED",
 }
 LANES = tuple(LANE_FLAGS)
 
@@ -66,6 +70,7 @@ LANE_PURPOSES: dict[str, str] = {
     "nightly_stakes": "stakes_tier",
     "brief_phrasing": "brief_phrasing",
     "ask_pipeline": "ask_pipeline",
+    "memory_synthesis": "longitudinal_synthesis",
 }
 
 # Which nested-cap purpose each lane spends against. All background:
@@ -76,6 +81,7 @@ LANE_COST_PURPOSE: dict[str, Purpose] = {
     "nightly_stakes": Purpose.INTERPRET,
     "brief_phrasing": Purpose.BRIEF,
     "ask_pipeline": Purpose.INTERPRET,
+    "memory_synthesis": Purpose.SYNTHESIS,
 }
 
 # Conservative per-run token estimates for the pre-flight cap check
@@ -89,6 +95,7 @@ LANE_TOKEN_ESTIMATE: dict[str, tuple[int, int]] = {
     "nightly_stakes": (8_000, 2_000),
     "brief_phrasing": (4_000, 1_000),
     "ask_pipeline": (8_000, 512),
+    "memory_synthesis": (12_000, 2_000),
 }
 
 RATIFICATION_ACTION = "model_lanes_ratification"
@@ -107,6 +114,27 @@ def key_configured() -> bool:
     return bool(getattr(settings, "DEEPSEEK_API_KEY", None))
 
 
+# Lanes whose model is the general provider stack (call_llm /
+# _configured_model), not the DeepSeek-direct client. Their "key"
+# story is a configured general deployment, stated per lane in
+# model_status instead of collapsing into the DeepSeek flag.
+GENERAL_PROVIDER_LANES = frozenset({"ask_pipeline", "memory_synthesis"})
+
+
+def lane_model_configured(lane: str) -> bool:
+    """Is a model actually configured for this lane? (No key material.)"""
+    if lane not in GENERAL_PROVIDER_LANES:
+        return key_configured()
+    try:
+        from app.services.model_router import ModelRole, model_router
+
+        role = (ModelRole.SUMMARIZATION if lane == "memory_synthesis"
+                else ModelRole.GENERAL)
+        return bool(model_router.deployments_for(role))
+    except Exception:
+        return False
+
+
 async def _owner_decisions(
         session: AsyncSession, owner_id: uuid.UUID) -> dict[str, Any]:
     """Latest ratification + per-lane switches from the audit ledger."""
@@ -122,15 +150,29 @@ async def _owner_decisions(
                              r.created_at))
     ratified = False
     ratified_at = None
+    ratified_lanes: set[str] = set()
     switches: dict[str, bool] = {}
     for row in rows:
         detail = row.detail or {}
         if row.action == RATIFICATION_ACTION:
             ratified = bool(detail.get("ratified"))
             ratified_at = row.created_at if ratified else None
+            # DQ consent scope: a ratification covers exactly the lanes
+            # named when the owner decided. A lane added later (memory
+            # synthesis) does NOT silently join an old ratification;
+            # it needs re-ratification or an explicit per-lane switch.
+            # Legacy rows without a lane list cover the original five.
+            named = detail.get("lanes")
+            ratified_lanes = (
+                {str(x) for x in named if str(x) in LANE_FLAGS}
+                if isinstance(named, list) and named
+                else set(LANE_FLAGS) - {"memory_synthesis"})
+            if not ratified:
+                ratified_lanes = set()
         elif detail.get("lane") in LANE_FLAGS:
             switches[str(detail["lane"])] = bool(detail.get("enabled"))
     return {"ratified": ratified, "ratified_at": ratified_at,
+            "ratified_lanes": ratified_lanes,
             "switches": switches, "decisions": len(rows)}
 
 
@@ -152,8 +194,14 @@ async def resolve_lanes(
                 "env_force_on" if override else "env_hard_off")
         elif switch is False:
             enabled, source = False, "switched_off"
-        elif decisions["ratified"]:
+        elif decisions["ratified"] and lane in decisions["ratified_lanes"]:
             enabled, source = True, "ratified"
+        elif decisions["ratified"] and switch is True:
+            # Explicit per-lane switch-on after bundle ratification is
+            # consent for a lane added after that ratification (DQ).
+            enabled, source = True, "switched_on"
+        elif decisions["ratified"]:
+            enabled, source = False, "not_in_ratified_bundle"
         elif switch is True:
             # A per-lane switch-on without bundle ratification is not
             # consent to egress; the bundle decision comes first.
@@ -171,6 +219,7 @@ async def resolve_lanes(
         }
     return {
         "ratified": decisions["ratified"],
+        "ratified_lanes": sorted(decisions["ratified_lanes"]),
         "ratified_at": (decisions["ratified_at"].isoformat()
                         if decisions["ratified_at"] else None),
         "key_configured": key_configured(),

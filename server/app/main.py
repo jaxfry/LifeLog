@@ -205,13 +205,16 @@ async def _run_workflow_outbox() -> None:
 
 
 async def _run_consolidation() -> None:
-    """Run scheduled gap checks and optional LLM memory synthesis when enabled."""
+    """Run scheduled gap checks + per-owner memory synthesis (DQ).
+
+    Synthesis enablement resolves per owner inside consolidation
+    (ratified bundle / per-lane switch / env override), like the DI
+    lanes; unratified owners' scopes stay pending, never egress.
+    """
     async with async_session_factory() as session:
         from app.services.consolidation import consolidate_dirty_scopes
 
-        count = await consolidate_dirty_scopes(
-            session, allow_llm_synthesis=settings.AUTOMATIC_MEMORY_SYNTHESIS_ENABLED
-        )
+        count = await consolidate_dirty_scopes(session)
         await session.commit()
         from app.services.investigation import investigate_pending_gaps
 

@@ -125,6 +125,19 @@ depth-2 lanes cannot spawn, c7 lesson):
   remains unmeasured until a live-key lane runs; smoke does not
   pretend otherwise.
 
+**Model-on cells (DQ, panel #1 fix).** Every smoke cell declares
+`--model-on off|fake|cheap` and the label travels in evidence,
+score, and report header. `off` = OFF-BY-DEFAULT (c24-comparable,
+not the intended config). `fake` = ratification call at cold start
+(all lanes asserted enabled) + synthetic client at the model points
+(nightly/extraction/stakes/phrasing/labeller/ask/synthesis, daily
+23:50 tick): measures wiring, ledger, gates, ask load -- NOT model
+quality. `cheap` = ratified + real configured cheap model, keys
+from environment only, ledger+caps binding: the only cheap-quality
+evidence. A smoke that claims intended-config evidence must run
+fake (wiring) or cheap (quality); an off cell must say
+OFF-BY-DEFAULT in its title. Arm-B c24 protocol: `ARM-B-C24.md`.
+
 Deterministic (no model, no agent judgement): ingest/sessionization/
 clustering, candidate generation, brief assembly and token budget,
 push planning/stakes stamps/quiet hours, ask-budget ledger, actor
