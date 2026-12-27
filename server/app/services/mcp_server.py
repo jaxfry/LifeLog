@@ -867,6 +867,10 @@ async def compile_context_brief(
             "id": str(item.id),
             "title": item.title,
             "status": item.status,
+            # DB: unratified suggested rows name hedged, never as
+            # tracked fact (AT/BY provisional semantics).
+            **({"provisional": True, "unaccepted": True}
+               if item.status == "suggested" else {}),
             "due_at": item.due_at.isoformat() if item.due_at else None,
             "due_date": due_date.isoformat() if due_date else None,
             "deadline_timezone": data.get("deadline_timezone"),

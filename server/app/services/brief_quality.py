@@ -791,6 +791,10 @@ def render_compact(
                 "title": entry["title"],
                 "due": entry.get("due_date") or entry.get("due_at"),
                 "ref": entry.get("source_ref") or entry["id"],
+                # DB: suggested = unratified; compact shape must not
+                # strip the hedge the full brief carries (AT/BY).
+                **({"provisional": True}
+                   if entry.get("status") == "suggested" else {}),
                 # CC: validated cached model line only; template lines
                 # restate title+due and would burn speakable budget.
                 **({"line": entry["brief_line"]}
