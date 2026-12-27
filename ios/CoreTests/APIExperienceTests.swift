@@ -67,7 +67,7 @@ struct APIExperienceTests {
         let settings = try await api.reminderSettings()
         assertEqual(settings.preset.rawValue, "instructions")
         try await api.saveReminderSettings(.previousEvening)
-        let queue = try await api.deviceSchedule()
+        let queue = try await api.deviceSchedule().notifications
         let first = try require(queue.first)
         assertEqual(first.status, "delivered")
         try await api.setReminder(first.id, preset: nil, timezone: "America/Vancouver")

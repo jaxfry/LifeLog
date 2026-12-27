@@ -1,5 +1,37 @@
 import Foundation
 
+/// Notification category/action identifiers. Foundation-only on purpose:
+/// `ScheduledAlert.matches` (core target) needs `reminder`, while the
+/// UserNotifications registration lives in AppModel as an extension.
+/// Keeping the constants here is what lets the core package compile
+/// without AppModel (CH2; Swift not run on this VM, no Xcode).
+enum LifeLogNotificationCategory {
+    static let reminder = "LIFELOG_REMINDER"
+    static let snooze10 = "LIFELOG_SNOOZE_10"
+    static let snooze60 = "LIFELOG_SNOOZE_60"
+    static let dismiss = "LIFELOG_DISMISS"
+}
+
+/// Once-only claim gate: BGTask `setTaskCompleted` must fire exactly
+/// once even when expiration races normal completion.
+final class OnceOnlyGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+/// Explicit, auditable escape hatch for handing a non-Sendable system
+/// object (BGTask) across an actor hop. Use sparingly, at the boundary.
+struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
 /// One snooze/dismiss tap on a delivered alert, persisted before any
 /// network attempt.
 ///

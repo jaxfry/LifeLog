@@ -135,7 +135,7 @@ extension BackgroundUploadManager: URLSessionTaskDelegate, URLSessionDelegate {
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
             await waitForPersistence()
-            let completion = LifeLogAppDelegate.backgroundCompletionHandlers.removeValue(forKey: Self.identifier)
+            let completion = BackgroundCompletionHandlers.shared.take(Self.identifier)
             await LifeLogApp.sharedModel?.refreshSnapshot()
             await LifeLogApp.sharedModel?.syncEngine.syncNow()
             completion?()

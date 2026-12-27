@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 private struct BatchIngestBody: Encodable {
@@ -630,10 +631,43 @@ struct LifeLogAPI: Sendable {
         }
     }
 
+    /// Same scope hash alerts are scheduled under (ExperienceStore).
+    var alertScope: String {
+        let identity = configuration.accountScope
+            ?? configuration.serverURL + "#local"
+        return SHA256.hash(data: Data(identity.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Secondary-phone warning is scoped per account/server: a warning
+    /// from a previous sign-in must never leak into the next account.
+    static func alertsSuppressedKey(scope: String) -> String {
+        "lifelog.alerts_suppressed_primary_name.\(scope)"
+    }
+
     /// Name of the primary alert phone when this install is suppressed
     /// as a secondary, so the UI can say where alerts actually go.
-    static var alertsSuppressedPrimaryName: String? {
-        UserDefaults.standard.string(forKey: "lifelog.alerts_suppressed_primary_name")
+    var alertsSuppressedPrimaryName: String? {
+        UserDefaults.standard.string(
+            forKey: Self.alertsSuppressedKey(scope: alertScope))
+    }
+
+    // APNs token for this install (CH2). Token in Keychain, never
+    // logged; environment/bundle are not secret. Forwarded to the
+    // server on notification-client registration when present. No
+    // token (no entitlement/team/device) = local alerts only, as before.
+    static func storePushToken(_ hex: String, environment: String, bundleID: String) {
+        try? KeychainStore.set(hex, for: "apns-device-token")
+        UserDefaults.standard.set(environment, forKey: "lifelog.apns_environment")
+        UserDefaults.standard.set(bundleID, forKey: "lifelog.apns_bundle_id")
+    }
+
+    static var pushToken: String? { KeychainStore.string(for: "apns-device-token") }
+    static var pushEnvironment: String? {
+        UserDefaults.standard.string(forKey: "lifelog.apns_environment")
+    }
+    static var pushBundleID: String? {
+        UserDefaults.standard.string(forKey: "lifelog.apns_bundle_id")
     }
 
     /// Register this install as a notification device (idempotent) and
@@ -649,24 +683,44 @@ struct LifeLogAPI: Sendable {
                 path: "/api/v1/notifications/clients/register", method: "POST")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue(nil, forHTTPHeaderField: "X-API-Key")
-            request.httpBody = try encoder.encode([
-                "client_id": Self.notificationClientID,
-                "client_kind": "phone",
-                "name": "iPhone",
-            ])
+            struct Body: Encodable {
+                let clientID: String
+                let clientKind: String
+                let name: String
+                let pushToken: String?
+                let pushEnvironment: String?
+                let pushBundleID: String?
+                enum CodingKeys: String, CodingKey {
+                    case name
+                    case clientID = "client_id"
+                    case clientKind = "client_kind"
+                    case pushToken = "push_token"
+                    case pushEnvironment = "push_environment"
+                    case pushBundleID = "push_bundle_id"
+                }
+            }
+            request.httpBody = try encoder.encode(Body(
+                clientID: Self.notificationClientID, clientKind: "phone",
+                name: "iPhone", pushToken: Self.pushToken,
+                pushEnvironment: Self.pushEnvironment,
+                pushBundleID: Self.pushBundleID))
             let result = try decoder.decode(
                 NotificationClientRegistration.self, from: try await perform(request))
             if let apiKey = result.apiKey {
                 try? KeychainStore.set(
                     apiKey, for: "notification-device-key-\(Self.notificationClientID)")
             }
+            // Legacy unscoped key: drop it so it can never leak across
+            // accounts; only the scoped key below is read.
+            UserDefaults.standard.removeObject(
+                forKey: "lifelog.alerts_suppressed_primary_name")
             if result.alertsEnabled == false {
                 UserDefaults.standard.set(
                     result.primaryAlertDevice?.name ?? "your primary phone",
-                    forKey: "lifelog.alerts_suppressed_primary_name")
+                    forKey: Self.alertsSuppressedKey(scope: alertScope))
             } else {
                 UserDefaults.standard.removeObject(
-                    forKey: "lifelog.alerts_suppressed_primary_name")
+                    forKey: Self.alertsSuppressedKey(scope: alertScope))
             }
         } catch {
             // Offline or older server: reconcile proceeds; the server
@@ -683,7 +737,15 @@ struct LifeLogAPI: Sendable {
         return request
     }
 
-    func deviceSchedule() async throws -> [LifeLogNotification] {
+    /// One schedule fetch. `truncated` means the retained set is NOT
+    /// complete (server X-Truncated, or the paging cap was hit with a
+    /// full last page): callers must not prune local alerts against it.
+    struct DeviceSchedule: Sendable {
+        let notifications: [LifeLogNotification]
+        let truncated: Bool
+    }
+
+    func deviceSchedule() async throws -> DeviceSchedule {
         await ensureNotificationDeviceRegistered()
         // The schedule is paged (48/page, unacked future first); walk every
         // page so a backlog can never hide later alerts, and so the
@@ -693,18 +755,32 @@ struct LifeLogAPI: Sendable {
         let pageSize = 48
         var all: [LifeLogNotification] = []
         var offset = 0
+        var truncated = false
         while offset < pageSize * 100 {
             let request = try notificationRequest(
                 path: "/api/v1/notifications/schedule?client_id=\(Self.notificationClientID)"
                     + "&client_kind=phone&limit=\(pageSize)&offset=\(offset)",
                 method: "GET")
+            let (data, headers) = try await performWithHeaders(request)
             let page: [LifeLogNotification] = try decoder.decode(
-                [LifeLogNotification].self, from: try await perform(request))
+                [LifeLogNotification].self, from: data)
             all += page
-            if page.count < pageSize { break }
+            if headers["x-truncated"]?.lowercased() == "true" {
+                // More pages exist beyond this one; keep paging, but if
+                // we stop for any reason the set stays marked incomplete.
+                truncated = true
+            }
+            if page.count < pageSize {
+                truncated = false
+                break
+            }
             offset += page.count
+            if offset >= pageSize * 100 {
+                // Cap hit on a full page: there may be more we never saw.
+                truncated = true
+            }
         }
-        return all
+        return DeviceSchedule(notifications: all, truncated: truncated)
     }
 
     func pendingNotifications() async throws -> [LifeLogNotification] {
@@ -807,6 +883,12 @@ struct LifeLogAPI: Sendable {
     }
 
     private func perform(_ request: URLRequest) async throws -> Data {
+        try await performWithHeaders(request).data
+    }
+
+    private func performWithHeaders(
+        _ request: URLRequest
+    ) async throws -> (data: Data, headers: [String: String]) {
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode == 410 {
             throw APIError.erasedCapture
@@ -821,7 +903,11 @@ struct LifeLogAPI: Sendable {
                 http.statusCode,
                 detail ?? "LifeLog couldn't complete this request (\(http.statusCode)). Try again.")
         }
-        return data
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            headers[String(describing: key).lowercased()] = String(describing: value)
+        }
+        return (data, headers)
     }
 
     private func serverKind(for kind: SignalKind) -> String {
@@ -900,6 +986,22 @@ extension LifeLogAPI {
         struct Body: Encodable { let refresh_token: String }
         return try decoder.decode(AccountTokens.self, from: try await perform(
             request(path: "/api/v1/token/refresh", method: "POST", body: Body(refresh_token: configuration.refreshToken))))
+    }
+
+    /// Spoken Ask: transcript in, cited speakable line (or abstention) out.
+    func voiceAsk(_ question: String, areaID: UUID? = nil) async throws -> VoiceAskReply {
+        struct Body: Encodable {
+            let question: String
+            let lifeAreaID: UUID?
+            enum CodingKeys: String, CodingKey {
+                case question
+                case lifeAreaID = "life_area_id"
+            }
+        }
+        var value = try authenticatedRequest(path: "/api/v1/voice/ask", method: "POST")
+        value.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        value.httpBody = try encoder.encode(Body(question: question, lifeAreaID: areaID))
+        return try decoder.decode(VoiceAskReply.self, from: try await perform(value))
     }
 
     func account() async throws -> LifeLogAccount { try await read("/api/v1/me") }

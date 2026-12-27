@@ -55,6 +55,18 @@ class Settings(BaseSettings):
     SPOTIFY_OAUTH_CLIENT_ID: str | None = None
     SPOTIFY_OAUTH_CLIENT_SECRET: str | None = None
 
+    # APNs push (CH2): env-gated OFF by default. Token-based auth with a
+    # .p8 key from environment only (path or PEM contents) -- never in
+    # the repo. Without all of enabled+key id+team id+key, the sender
+    # is a no-op and local notifications remain the only channel.
+    APNS_ENABLED: bool = False
+    APNS_KEY_ID: str | None = None
+    APNS_TEAM_ID: str | None = None
+    APNS_KEY_PATH: str | None = None
+    APNS_KEY_PEM: str | None = None
+    # Default topic when a device did not report its bundle id.
+    APNS_TOPIC: str = "com.lifelog.ios"
+
     # CORS
     ALLOWED_HOSTS: str = "localhost,127.0.0.1"
     BACKEND_CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173"

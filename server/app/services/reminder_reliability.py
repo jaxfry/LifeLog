@@ -775,6 +775,8 @@ async def register_notification_client(
     client_id: str, client_kind: str | None = None, name: str | None = None,
     rotate_key: bool = False, make_primary: bool = False,
     alerts_opt_in: bool | None = None,
+    push_token: str | None = None, push_environment: str | None = None,
+    push_bundle_id: str | None = None,
 ) -> dict:
     """Bind a phone install id to a registered Device record for the owner.
 
@@ -824,6 +826,25 @@ async def register_notification_client(
         device.device_type = device.device_type or device_type
     if alerts_opt_in is not None:
         device.alerts_opt_in = alerts_opt_in
+    # APNs token (CH2): validated, stored, never echoed. Empty string
+    # clears (sign-out / push revoked); omitted leaves it untouched so
+    # older clients re-registering cannot wipe a fresh token.
+    if push_token is not None or push_environment is not None \
+            or push_bundle_id is not None:
+        from app.services.apns import (
+            normalize_push_environment,
+            validate_push_token,
+        )
+
+        token = validate_push_token(push_token)
+        if token is not None:
+            device.push_token = token or None
+        environment = normalize_push_environment(push_environment)
+        if environment is not None:
+            device.push_environment = environment
+        if push_bundle_id is not None:
+            device.push_bundle_id = push_bundle_id.strip()[:200] or None
+        device.push_updated_at = utcnow()
     device.updated_at = utcnow()
     session.add(device)
     await session.flush()
@@ -838,6 +859,8 @@ async def register_notification_client(
             "alerts_opt_in": bool(device.alerts_opt_in),
             "alerts_enabled": bool(device.is_primary_alert_device
                                    or device.alerts_opt_in),
+            # Presence only: the token itself is never returned.
+            "push_registered": bool(device.push_token),
             "primary_alert_device": state["primary_alert_device"]}
 
 

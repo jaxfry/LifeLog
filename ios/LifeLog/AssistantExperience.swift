@@ -22,6 +22,7 @@ struct AssistantView: View {
     @State private var pending: PendingQuestion?
     @State private var pendingAnswer: AssistantReply?
     @FocusState private var focused: Bool
+    @StateObject private var spoken = SpokenAskController()
     private struct PendingQuestion { let id: String; let text: String; let conversationID: UUID?; let area: UUID?; let mode: String; let anchorID: UUID? }
     var body: some View {
         NavigationStack {
@@ -42,6 +43,14 @@ struct AssistantView: View {
                                 messageView(message.content, user: message.role == "user")
                                 if message.status == "failed" { Text("This reply didn't complete. Your question was preserved.").font(.caption).foregroundStyle(.orange) }
                                 if message.role == "assistant" {
+                                    Button {
+                                        if spoken.speaking { spoken.stopSpeaking() }
+                                        else { spoken.speak(message.content) }
+                                    } label: {
+                                        Label(spoken.speaking ? "Stop speaking" : "Read aloud",
+                                              systemImage: "speaker.wave.2")
+                                            .font(.caption)
+                                    }.buttonStyle(.borderless)
                                     let proposals = message.result["proposed_actions"].array.compactMap(Self.parseProposal)
                                     ForEach(proposals) { proposal in
                                         ProposedActionCardView(proposal: proposal)
@@ -67,6 +76,9 @@ struct AssistantView: View {
                         }.padding(20)
                     }.onChange(of: messages.count) { _, _ in withAnimation { scroll.scrollTo("bottom", anchor: .bottom) } }
                         .onChange(of: sending) { _, _ in withAnimation { scroll.scrollTo("bottom", anchor: .bottom) } }
+                }
+                if spoken.listening || spoken.reply != nil || spoken.error != nil {
+                    SpokenAskCard(spoken: spoken).padding(.horizontal, 16)
                 }
                 composer
             }.background(Color.secondary.opacity(0.04)).lifeLogPage("Ask LifeLog")
@@ -124,6 +136,14 @@ struct AssistantView: View {
             TextField("Ask LifeLog…", text: $input, axis: .vertical).lineLimit(1...6).focused($focused)
                 .padding(13).background(.background, in: RoundedRectangle(cornerRadius: 18))
                 .disabled(sending || loadingHistory || pending != nil || !life.signedIn).accessibilityLabel("Question for LifeLog")
+            Button {
+                Task { await spoken.toggleListening(api: life.api, areaID: area) }
+            } label: {
+                Image(systemName: spoken.listening ? "mic.fill" : "mic")
+                    .font(.headline).frame(width: 46, height: 46)
+            }.buttonStyle(.bordered).clipShape(Circle())
+                .accessibilityLabel(spoken.listening ? "Stop and ask" : "Ask out loud")
+                .disabled(sending || loadingHistory || !life.signedIn)
             Button { Task { await send() } } label: {
                 Image(systemName: "arrow.up").font(.headline).frame(width: 46, height: 46)
             }.buttonStyle(.borderedProminent).clipShape(Circle()).accessibilityLabel("Send question")
@@ -133,7 +153,8 @@ struct AssistantView: View {
     private func messageView(_ text: String, user: Bool) -> some View {
         HStack {
             if user { Spacer(minLength: 26) }
-            Text(.init(text)).textSelection(.enabled).padding(16)
+            // Plain text: server markdown/links must not render tappable.
+            Text(text).textSelection(.enabled).padding(16)
                 .background(user ? Color.teal.opacity(0.12) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
                 .accessibilityLabel("\(user ? "You" : "LifeLog"): \(text)")
             if !user { Spacer(minLength: 12) }
@@ -228,7 +249,7 @@ struct ProposedActionCardView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(proposal.kindLabel.uppercased())
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.teal)
                 Spacer()
                 if status != "pending" {
@@ -285,7 +306,7 @@ struct CitationList: View {
                         if let original = citation.originalCard {
                             NavigationLink("Open original") { SavedMemoryView(item: original) }.font(.caption.bold())
                         } else if let kind = citation["source_type"].string {
-                            Text(kind.replacingOccurrences(of: "_", with: " ")).font(.caption2).foregroundStyle(.secondary)
+                            Text(kind.replacingOccurrences(of: "_", with: " ")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }

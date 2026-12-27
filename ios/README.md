@@ -7,8 +7,12 @@ collection. The app targets iOS 18 and builds with Xcode 26.
 
 1. Open `LifeLog.xcodeproj` in Xcode.
 2. Select your personal development team for the LifeLog target.
-3. Enable HealthKit and Background Modes (`Audio`, `Location updates`,
-   and `Background processing`) in Signing & Capabilities.
+3. Enable HealthKit, Push Notifications, and Background Modes (`Audio`,
+   `Location updates`, `Background processing`, and `Remote
+   notifications`) in Signing & Capabilities. Push needs a paid
+   developer team and server APNs settings (`APNS_ENABLED` + `.p8` key,
+   see server config); without them the app still works with local
+   alerts only.
 4. Install on your iPhone. Pair it: on a signed-in device make a pairing
    code, then in the app open **Settings → Connect LifeLog → Scan pairing
    code** and confirm the matching digits on the other device. Pairing

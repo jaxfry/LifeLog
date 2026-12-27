@@ -107,6 +107,9 @@ final class AppModel: ObservableObject {
         switch phase {
         case .active:
             Task {
+                // Seen the app: badge clears; reconcile re-sets it only
+                // for alerts already due and still outstanding.
+                try? await UNUserNotificationCenter.current().setBadgeCount(0)
                 await refreshSnapshot()
                 await syncEngine.syncNow()
                 await deliverPendingNotifications()
@@ -625,7 +628,8 @@ final class AppModel: ObservableObject {
             let api = experience.api
             // Only reconcile against a successful, complete device queue. Offline
             // failures must preserve the alarms that are already on this phone.
-            let schedule = try await api.deviceSchedule()
+            let fetched = try await api.deviceSchedule()
+            let schedule = fetched.notifications
             guard identity == experience.connectionID else { return }
             // Alerts iOS already delivered fired on this phone; report them so
             // the server ledger can tell fired from merely presumed-fired.
@@ -637,34 +641,55 @@ final class AppModel: ObservableObject {
                       let firedID = UUID(uuidString: raw) else { continue }
                 try? await api.reportNotificationFired(firedID)
             }
-            let retained = Set(schedule.map { $0.id.uuidString })
+            // Truncated fetch: retained set is incomplete, so prune
+            // nothing (retained: nil) — unknown is not gone. Fetched
+            // alerts still schedule/ack below.
+            let retained: Set<String>? = fetched.truncated
+                ? nil : Set(schedule.map { $0.id.uuidString })
             let stale = managed.filter { $0.shouldRemove(scope: scope, retained: retained, now: .now) }
             center.removePendingNotificationRequests(withIdentifiers: stale.map(\.id))
             // Unreplayed taps stay visible, never silently pending.
             reminderWarning = unreplayedActions > 0
                 ? "A snooze or dismiss from earlier hasn't reached LifeLog yet. It will retry when you're back online."
                 : nil
-            if let primaryName = LifeLogAPI.alertsSuppressedPrimaryName {
+            if let primaryName = api.alertsSuppressedPrimaryName {
                 // Secondary phone: schedule is empty by design and the
                 // prune above removed duplicate local alerts. Say where
                 // alerts go instead of silently never buzzing.
                 reminderWarning = "Reminder alerts go to \(primaryName), your primary phone. This phone won't buzz for reminders."
             }
-            guard !schedule.isEmpty else { return }
+            // Ask even when the schedule is currently empty (foreground
+            // only): waiting for the first non-empty fetch meant some
+            // users were never asked until an alert was already due.
             if await center.notificationSettings().authorizationStatus == .notDetermined {
                 // Background processing cannot present the authorization
                 // prompt; leave alerts unacked (server keeps reporting
                 // awaiting_phone_sync) until the app is opened.
                 guard requestAuthorization else {
-                    reminderWarning = "Allow notifications for LifeLog in iPhone Settings to receive alerts."
+                    if !schedule.isEmpty {
+                        reminderWarning = "Allow notifications for LifeLog in iPhone Settings to receive alerts."
+                    }
                     return
                 }
                 _ = try await center.requestAuthorization(options: [.alert, .badge, .sound])
             }
-            guard await center.notificationSettings().authorizationStatus != .denied else {
+            let authorization = await center.notificationSettings().authorizationStatus
+            guard authorization != .denied else {
                 reminderWarning = "Allow notifications for LifeLog in iPhone Settings to receive alerts."
                 return
             }
+            if authorization == .authorized || authorization == .provisional
+                || authorization == .ephemeral {
+                // APNs registration (CH2): harmless without the Push
+                // capability/team — didFailToRegister just leaves local
+                // alerts as the only channel, exactly as before.
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+            // Badge = alerts already due and outstanding; future alerts
+            // don't badge, and foregrounding clears it (handleScenePhase).
+            let dueCount = schedule.filter { $0.scheduledFor <= .now }.count
+            try? await center.setBadgeCount(dueCount)
+            guard !schedule.isEmpty else { return }
             for notification in schedule {
                 guard identity == experience.connectionID else { return }
                 let content = UNMutableNotificationContent()
@@ -778,12 +803,9 @@ extension Notification.Name {
     static let lifeLogDeepLink = Notification.Name("LifeLogDeepLink")
 }
 
-enum LifeLogNotificationCategory {
-    static let reminder = "LIFELOG_REMINDER"
-    static let snooze10 = "LIFELOG_SNOOZE_10"
-    static let snooze60 = "LIFELOG_SNOOZE_60"
-    static let dismiss = "LIFELOG_DISMISS"
-
+// Identifiers live in PendingNotificationActions.swift (Foundation-only,
+// core target); registration needs UserNotifications, so it stays here.
+extension LifeLogNotificationCategory {
     static func register() {
         let category = UNNotificationCategory(
             identifier: reminder,
@@ -799,8 +821,23 @@ enum LifeLogNotificationCategory {
     }
 }
 
+/// Lock-backed store for background URL-session completion handlers
+/// (Swift 6: a bare static dictionary is not concurrency-safe).
+final class BackgroundCompletionHandlers: @unchecked Sendable {
+    static let shared = BackgroundCompletionHandlers()
+    private let lock = NSLock()
+    private var handlers: [String: () -> Void] = [:]
+    func set(_ handler: @escaping () -> Void, for identifier: String) {
+        lock.lock(); defer { lock.unlock() }
+        handlers[identifier] = handler
+    }
+    func take(_ identifier: String) -> (() -> Void)? {
+        lock.lock(); defer { lock.unlock() }
+        return handlers.removeValue(forKey: identifier)
+    }
+}
+
 final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
-    static var backgroundCompletionHandlers: [String: () -> Void] = [:]
 
     func application(
         _ application: UIApplication,
@@ -809,10 +846,12 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         UNUserNotificationCenter.current().delegate = self
         LifeLogNotificationCategory.register()
         BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.lifelog.ios.processing", using: nil) { task in
+            // BGTask is not Sendable; box it explicitly for the hop.
+            let boxed = UncheckedSendableBox(task)
             Task { @MainActor in
-                guard let processing = task as? BGProcessingTask,
+                guard let processing = boxed.value as? BGProcessingTask,
                       let model = LifeLogApp.sharedModel else {
-                    task.setTaskCompleted(success: false)
+                    boxed.value.setTaskCompleted(success: false)
                     return
                 }
                 model.syncEngine.handleBackgroundProcessing(processing) {
@@ -892,6 +931,9 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
             Task { @MainActor in
                 guard let model = LifeLogApp.sharedModel else { return }
                 await model.replayPendingNotificationActions()
+                // Reconcile so the dismissed alert's local copy goes now,
+                // not whenever the app next opens (snooze already did).
+                await model.deliverPendingNotifications(requestAuthorization: false)
             }
             return
         default:
@@ -904,12 +946,58 @@ final class LifeLogAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency
         }
     }
 
+    // APNs (CH2): token forward + silent-push reconcile. Delivery itself
+    // needs a paid team, entitlement provisioning and a real device —
+    // none of that is claimed by this code existing.
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        #if DEBUG
+        let environment = "sandbox"
+        #else
+        let environment = "production"
+        #endif
+        LifeLogAPI.storePushToken(
+            hex, environment: environment,
+            bundleID: Bundle.main.bundleIdentifier ?? "com.lifelog.ios")
+        Task { @MainActor in
+            // Forward the fresh token to the server promptly.
+            await LifeLogApp.sharedModel?.experience.api
+                .ensureNotificationDeviceRegistered()
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        // No push capability/team/device: local alerts remain the
+        // channel. Nothing user-facing to fix in-app.
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        Task { @MainActor in
+            guard let model = LifeLogApp.sharedModel else {
+                completionHandler(.noData)
+                return
+            }
+            await model.deliverPendingNotifications(requestAuthorization: false)
+            completionHandler(.newData)
+        }
+    }
+
     func application(
         _ application: UIApplication,
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
         _ = BackgroundUploadManager.shared
-        Self.backgroundCompletionHandlers[identifier] = completionHandler
+        BackgroundCompletionHandlers.shared.set(completionHandler, for: identifier)
     }
 }
