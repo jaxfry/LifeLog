@@ -440,11 +440,15 @@ async def current_workload(
     next_action = None
     if eligible and not unavailable and available_minutes >= 5:
         item = eligible[0]
+        # No profile preference on record: the start duration is a
+        # proposal, not a preference the owner stated.
         preferred = profile.preferred_block_minutes if profile else [5, 15, 25]
+        minutes_source = "inferred" if profile else "proposed"
         minutes = max((value for value in preferred if 5 <= value <= available_minutes), default=5)
         if item["remaining_minutes"] is not None:
             minutes = max(5, min(minutes, item["remaining_minutes"]))
         next_action = {"commitment_id": item["id"], "title": item["title"], "start_minutes": minutes,
+                       "start_minutes_source": minutes_source,
                        "reason": " · ".join(item["priority_reasons"]),
                        "estimate_minutes": item["estimate_minutes"],
                        "remaining_minutes": item["remaining_minutes"],
@@ -452,7 +456,8 @@ async def current_workload(
         from app.services.next_steps import suggest_next_step
 
         record = next(record for record in rows if str(record.id) == item["id"])
-        next_action["step"] = await suggest_next_step(session, record, minutes)
+        next_action["step"] = await suggest_next_step(
+            session, record, minutes, minutes_source=minutes_source)
     pending = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner_user_id, ReviewItem.status == "pending",
     ).order_by(ReviewItem.consequential.desc(), ReviewItem.created_at, ReviewItem.id))).scalars())

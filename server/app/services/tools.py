@@ -102,7 +102,8 @@ class FindConflictsArgs(BaseModel):
 
 class GeneratePlanArgs(BaseModel):
     horizon_days: int = Field(default=7, ge=1, le=90)
-    daily_capacity_minutes: int = Field(default=120, ge=15, le=1440)
+    # None = unknown: planner infers from evidence or proposes.
+    daily_capacity_minutes: int | None = Field(default=None, ge=15, le=1440)
     block_minutes: int | None = Field(default=None, ge=5, le=1440)
 
 
@@ -792,6 +793,18 @@ async def _generate_plan(session, args: GeneratePlanArgs, *, user_id, area_id=No
                 )
             ).scalars().all()
         }
+        planner_output = (
+            await session.execute(
+                select(PlannerRun)
+                .where(
+                    PlannerRun.owner_user_id == user_id,
+                    PlannerRun.window_start_at == start_at,
+                    PlannerRun.window_end_at == end_at,
+                )
+                .order_by(PlannerRun.created_at.desc())
+                .limit(1)
+            )
+        ).scalars().one().output
         result = {
             "blocks": [
                 {
@@ -802,18 +815,10 @@ async def _generate_plan(session, args: GeneratePlanArgs, *, user_id, area_id=No
                 }
                 for block in blocks
             ],
-            "infeasible": (
-                await session.execute(
-                    select(PlannerRun)
-                    .where(
-                        PlannerRun.owner_user_id == user_id,
-                        PlannerRun.window_start_at == start_at,
-                        PlannerRun.window_end_at == end_at,
-                    )
-                    .order_by(PlannerRun.created_at.desc())
-                    .limit(1)
-                )
-            ).scalars().one().output.get("infeasible", []),
+            "infeasible": planner_output.get("infeasible", []),
+            # Unknown capacity stays unknown: this says whether the
+            # scheduling capacity was stated, inferred, or proposed.
+            "daily_capacity": planner_output.get("daily_capacity"),
             "note": "Simulation only; no blocks or state changes were saved.",
         }
     finally:

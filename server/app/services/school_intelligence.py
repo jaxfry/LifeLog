@@ -103,7 +103,7 @@ async def calculate_school_workload(
 async def simulate_school_plan(
     ctx: RunContext[IntelligenceDeps],
     horizon_days: int = 7,
-    daily_capacity_minutes: int = 120,
+    daily_capacity_minutes: int | None = None,
     block_minutes: int | None = None,
 ) -> dict[str, Any]:
     """Simulate a deterministic plan without changing saved planning state."""

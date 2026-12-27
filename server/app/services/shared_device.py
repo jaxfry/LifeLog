@@ -30,6 +30,7 @@ uncertain. Rules, end to end:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -853,11 +854,155 @@ async def _retag_derived(session: AsyncSession, capture: Capture) -> int:
         source_type="capture", source_id=capture.id)
 
 
+# --- CO: paged backfill cursor beyond the recent window ---------------
+# CB bounded each sweep to the 500 most recent captures, so older
+# legacy rows never re-entered the window once newer captures kept
+# arriving. Each advancing pass now also scans one keyset page older
+# than a persisted per-user cursor (captured_at, id), wrapping to the
+# top when the oldest page is reached: per pass at most 2*limit
+# captures (recent window + one backfill page), and every capture is
+# reached once per cycle regardless of arrival rate below the page
+# size. Cursor + evidence live in SystemConfig (no migration) and are
+# written in the sweep's own transaction, so a rollback rolls the
+# cursor back with the mutations it describes.
+#
+# Decisions need evidence that may live on another page (a source is
+# shared/established because of captures neither recent nor on the
+# current page), so each pass merges a bounded per-source evidence
+# summary: named actors, distinct owner-evidence capture ids (capped;
+# rescanning a capture can never inflate establishment), and whether
+# anyone else was ever named. Two buckets -- previous completed cycle
+# (frozen) and current cycle (building) -- mean stale evidence from
+# deleted/corrected captures expires after at most one full cycle
+# instead of becoming permanent. Changing owner labels resets the
+# summary, since cues must be re-read under the new names.
+_SWEEP_STATE_MAX_SOURCES = 200
+_SWEEP_STATE_MAX_ACTORS = 20
+_SWEEP_STATE_MAX_OWNER_IDS = 8
+
+
+def _sweep_state_key(user_id: uuid.UUID) -> str:
+    return f"shared_source_sweep_cursor:{user_id}"
+
+
+def _labels_fingerprint(labels) -> str:
+    return hashlib.sha256(json.dumps(
+        sorted({str(label).casefold() for label in labels if label}),
+        separators=(",", ":")).encode()).hexdigest()
+
+
+def _empty_evidence() -> dict:
+    return {}
+
+
+def _merge_evidence(evidence: dict, captures, *, owner_labels) -> dict:
+    """Fold captures into a per-source evidence summary (idempotent)."""
+    merged = {
+        key: {"actors": list(value.get("actors") or []),
+              "owner_evidence_ids": list(
+                  value.get("owner_evidence_ids") or []),
+              "other_named": bool(value.get("other_named"))}
+        for key, value in (evidence or {}).items()
+        if isinstance(value, dict)
+    }
+    for capture in captures:
+        key = source_key(capture)
+        if key is None:
+            continue
+        entry = merged.get(key)
+        if entry is None:
+            if len(merged) >= _SWEEP_STATE_MAX_SOURCES:
+                continue
+            entry = merged[key] = {"actors": [], "owner_evidence_ids": [],
+                                   "other_named": False}
+        # Other people's names are hashed in the summary: shared
+        # detection only needs distinctness, and the summary must not
+        # keep a name alive after its capture is deleted. The owner
+        # marker stays readable.
+        actors = set(entry["actors"]) | {
+            name if name == "__owner__" else "actor:" + hashlib.sha256(
+                name.encode()).hexdigest()[:16]
+            for name in named_actors(capture, owner_labels=owner_labels)}
+        # Keep the owner marker plus a bounded actor sample; shared
+        # detection only needs to know there are at least two.
+        entry["actors"] = sorted(
+            actors, key=lambda name: (name != "__owner__", name),
+        )[:_SWEEP_STATE_MAX_ACTORS]
+        cues = textual_cues(_capture_text(capture),
+                            owner_labels=owner_labels, external=True)
+        proposal = (getattr(capture, "context_hints", None) or {}).get(
+            "attribution_proposal") or {}
+        if cues["other"] or getattr(capture, "actor_kind", None) == "other" \
+                or proposal.get("guessed_label"):
+            entry["other_named"] = True
+        explicit_owner = capture.attribution_source == "explicit" \
+            and (capture.subject_kind or "self") == "self"
+        if capture.actor_kind == "owner" \
+                and (explicit_owner or cues["owner_named"]):
+            capture_id = str(capture.id)
+            if capture_id not in entry["owner_evidence_ids"] \
+                    and len(entry["owner_evidence_ids"]) \
+                    < _SWEEP_STATE_MAX_OWNER_IDS:
+                entry["owner_evidence_ids"].append(capture_id)
+    return merged
+
+
+def _evidence_established(evidence: dict, key: str | None) -> bool:
+    if not key:
+        return False
+    entry = (evidence or {}).get(key) or {}
+    return not entry.get("other_named") and len(
+        entry.get("owner_evidence_ids") or []) >= ESTABLISHED_OWNER_EVIDENCE
+
+
+async def _load_sweep_state(session: AsyncSession, user_id: uuid.UUID,
+                            labels) -> tuple[object | None, dict]:
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _sweep_state_key(user_id))
+    state: dict = {}
+    if row is not None:
+        try:
+            parsed = json.loads(row.value)
+            state = parsed if isinstance(parsed, dict) else {}
+        except (ValueError, TypeError):
+            state = {}
+    fingerprint = _labels_fingerprint(labels)
+    if state.get("labels_fingerprint") != fingerprint:
+        # Cues read under different owner names: evidence must be
+        # rebuilt, but the paging position is still valid.
+        state = {"cursor": state.get("cursor"),
+                 "cycle": state.get("cycle") or 0}
+    state.setdefault("cursor", None)
+    state.setdefault("cycle", 0)
+    state.setdefault("evidence_prev", _empty_evidence())
+    state.setdefault("evidence_cur", _empty_evidence())
+    state["labels_fingerprint"] = fingerprint
+    return row, state
+
+
+async def _store_sweep_state(session: AsyncSession, user_id: uuid.UUID,
+                             row, state: dict) -> None:
+    from app.models.config import SystemConfig
+
+    value = json.dumps(state, separators=(",", ":"), sort_keys=True)
+    if row is None:
+        session.add(SystemConfig(
+            key=_sweep_state_key(user_id), value=value,
+            description="Shared-source sweep backfill cursor + evidence"))
+    else:
+        row.value = value
+        row.updated_at = datetime.now(UTC).replace(tzinfo=None)
+        session.add(row)
+    await session.flush()
+
+
 async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
                                owner_label: str | None = None, *,
                                owner_labels=None, limit: int = 500,
-                               commit: bool = True) -> dict:
-    """Quarantine un-attributed captures; backfill pre-BX rows (CB).
+                               commit: bool = True,
+                               advance_backfill: bool = True) -> dict:
+    """Quarantine un-attributed captures; backfill pre-BX rows (CB/CO).
 
     One bounded, idempotent pass, safe to schedule:
     * shared sources (>=2 named actors): non-explicit, non-owner-named
@@ -874,13 +1019,85 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
     Explicit owner corrections -- capture-level or derived-row-level --
     are never overridden. Held obligations stay tracked, never
     briefed/pushed; batched correction restores them.
+
+    CO paging: an advancing pass scans the ``limit`` most recent
+    captures (the CB window, so detection/release behaviour for new
+    material is unchanged) plus one keyset page of ``limit`` captures
+    older than the persisted backfill cursor, wrapping at the oldest
+    capture. ``limit`` is clamped to 500, so a pass touches at most
+    1000 captures. ``advance_backfill=False`` (the in-request
+    detection sweep) scans only the recent window and neither reads
+    nor moves the cursor, preserving request-path cost/behaviour.
     """
+    from sqlalchemy import and_, or_
+
     labels = list(owner_labels) if owner_labels else (
         [owner_label] if owner_label else [])
-    captures = list((await session.execute(select(Capture).where(
-        Capture.user_id == user_id).order_by(
-        Capture.captured_at.desc()).limit(limit))).scalars())  # type: ignore[attr-defined]
-    shared = detect_shared_sources(captures, owner_labels=labels)
+    limit = max(1, min(int(limit), 500))
+    order = (Capture.captured_at.desc(), Capture.id.desc())  # type: ignore[attr-defined]
+    recent = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id).order_by(*order).limit(limit))).scalars())
+    backfill: list = []
+    state_row = None
+    state: dict | None = None
+    wrapped = False
+    if advance_backfill:
+        state_row, state = await _load_sweep_state(session, user_id, labels)
+        anchor = state.get("cursor")
+        if anchor is None and len(recent) == limit:
+            anchor = {"captured_at": recent[-1].captured_at.isoformat(),
+                      "id": str(recent[-1].id)}
+        if anchor is not None:
+            try:
+                anchor_at = datetime.fromisoformat(str(anchor["captured_at"]))
+                anchor_id = uuid.UUID(str(anchor["id"]))
+            except (KeyError, TypeError, ValueError):
+                anchor_at = anchor_id = None
+            if anchor_at is not None and anchor_id is not None:
+                backfill = list((await session.execute(select(Capture).where(
+                    Capture.user_id == user_id,
+                    or_(Capture.captured_at < anchor_at,
+                        and_(Capture.captured_at == anchor_at,
+                             Capture.id < anchor_id)),
+                ).order_by(*order).limit(limit))).scalars())
+        # A short page means the oldest capture was reached (or the
+        # whole corpus fits the recent window): the cycle completes
+        # and the next pass starts again below the recent window.
+        wrapped = len(backfill) < limit
+    seen_ids: set[uuid.UUID] = set()
+    captures = []
+    for capture in [*recent, *backfill]:
+        if capture.id not in seen_ids:
+            seen_ids.add(capture.id)
+            captures.append(capture)
+    if state is not None:
+        evidence_cur = _merge_evidence(
+            state.get("evidence_cur") or {}, captures, owner_labels=labels)
+        source_evidence = _merge_evidence(
+            state.get("evidence_prev") or {}, captures, owner_labels=labels)
+        # Current-cycle evidence from earlier pages counts too.
+        for key, entry in evidence_cur.items():
+            base = source_evidence.setdefault(key, {
+                "actors": [], "owner_evidence_ids": [], "other_named": False})
+            base["actors"] = sorted(
+                set(base["actors"]) | set(entry["actors"]),
+                key=lambda name: (name != "__owner__", name),
+            )[:_SWEEP_STATE_MAX_ACTORS]
+            for capture_id in entry["owner_evidence_ids"]:
+                if capture_id not in base["owner_evidence_ids"] \
+                        and len(base["owner_evidence_ids"]) \
+                        < _SWEEP_STATE_MAX_OWNER_IDS:
+                    base["owner_evidence_ids"].append(capture_id)
+            base["other_named"] = base["other_named"] or entry["other_named"]
+    else:
+        evidence_cur = {}
+        source_evidence = _merge_evidence({}, captures, owner_labels=labels)
+    shared = {
+        key: {"actors": entry["actors"],
+              "capture_ids": [str(c.id) for c in captures
+                              if source_key(c) == key]}
+        for key, entry in source_evidence.items() if len(entry["actors"]) >= 2
+    }
     quarantined = backfilled = released = held = 0
     commitments_held = cards_held = derived_retagged = 0
     for capture in captures:
@@ -890,7 +1107,7 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         key = source_key(capture)
         # Release provisional holds whose source proved the owner's.
         if _provisional(capture) and key not in shared \
-                and source_established(captures, key, owner_labels=labels):
+                and _evidence_established(source_evidence, key):
             hints = dict(capture.context_hints or {})
             hints.pop("attribution_proposal", None)
             capture.context_hints = hints
@@ -927,8 +1144,7 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
             guessed = cues["other"][0][0]
             evidence = [e for _, e in cues["other"]]
         elif legacy and capture.source_connection_id and key \
-                and not source_established(captures, key,
-                                           owner_labels=labels):
+                and not _evidence_established(source_evidence, key):
             reason = "unestablished_source"
             evidence = ["this source is not yet established as yours"]
         if reason is None:
@@ -959,6 +1175,27 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
 
     derived_retagged += await retag_self_derived_with_quarantined_lineage(
         session, user_id)
+    next_cursor = None
+    cycle = None
+    if state is not None:
+        if wrapped:
+            # Cycle complete: current evidence becomes the frozen
+            # previous cycle, and paging restarts below the recent
+            # window next pass.
+            state["evidence_prev"] = evidence_cur
+            state["evidence_cur"] = _empty_evidence()
+            state["cursor"] = None
+            state["cycle"] = int(state.get("cycle") or 0) + 1
+        else:
+            state["evidence_cur"] = evidence_cur
+            next_cursor = {
+                "captured_at": backfill[-1].captured_at.isoformat(),
+                "id": str(backfill[-1].id)}
+            state["cursor"] = next_cursor
+        cycle = state["cycle"]
+        # Same transaction as the mutations above: a rollback or a
+        # crash before commit rescans this page instead of skipping it.
+        await _store_sweep_state(session, user_id, state_row, state)
     if commit:
         await session.commit()
     else:
@@ -968,7 +1205,14 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
             "obligations_held": held,
             "commitments_held": commitments_held,
             "review_items_held": cards_held,
-            "derived_retagged": derived_retagged}
+            "derived_retagged": derived_retagged,
+            "scanned": len(captures),
+            "recent_scanned": len(recent),
+            "backfill_scanned": len(backfill),
+            "backfill_cursor": next_cursor,
+            "backfill_cycle": cycle,
+            "backfill_wrapped": wrapped if state is not None else None,
+            "page_limit": limit}
 
 
 async def run_scheduled_sweep(session: AsyncSession, *,
@@ -983,7 +1227,8 @@ async def run_scheduled_sweep(session: AsyncSession, *,
     users = list((await session.execute(select(User).where(
         User.is_active.is_(True)).limit(user_limit))).scalars())
     totals = {"users": 0, "quarantined": 0, "backfilled": 0,
-              "released": 0, "errors": 0}
+              "released": 0, "errors": 0, "backfill_scanned": 0,
+              "backfill_wrapped": 0}
     for user in users:
         try:
             labels = await load_owner_labels(session, user)
@@ -994,8 +1239,10 @@ async def run_scheduled_sweep(session: AsyncSession, *,
             totals["errors"] += 1
             continue
         totals["users"] += 1
-        for field in ("quarantined", "backfilled", "released"):
+        for field in ("quarantined", "backfilled", "released",
+                      "backfill_scanned"):
             totals[field] += result[field]
+        totals["backfill_wrapped"] += bool(result["backfill_wrapped"])
     return totals
 
 

@@ -293,8 +293,10 @@ export default function School() {
     mutationFn: () => schoolAPI.generatePlan({
       start_at: new Date().toISOString(),
       end_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-      daily_capacity_minutes: planningProfile.data?.daily_capacity_minutes?.[['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][new Date().getDay()]] || 120,
-      block_minutes: planningProfile.data?.preferred_block_minutes?.includes(25) ? 25 : planningProfile.data?.preferred_block_minutes?.[0] || 25,
+      // Unknown stays unknown (null): the planner infers capacity
+      // from evidence or proposes one, labelled as such.
+      daily_capacity_minutes: (() => { const stated = planningProfile.data?.daily_capacity_minutes?.[['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][new Date().getDay()]]; return stated >= 15 ? stated : null; })(),
+      block_minutes: planningProfile.data?.preferred_block_minutes?.includes(25) ? 25 : (planningProfile.data?.preferred_block_minutes?.[0] ?? null),
     }),
     onSuccess: () => client.invalidateQueries({ queryKey: ['school-plan'] }),
   });

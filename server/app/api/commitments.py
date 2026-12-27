@@ -282,7 +282,9 @@ class PlanGenerate(BaseModel):
 
     start_at: datetime
     end_at: datetime
-    daily_capacity_minutes: int = Field(default=120, ge=15, le=1440)
+    # None = unknown capacity: inferred from evidence or proposed
+    # by the planner, never silently invented as a stated limit.
+    daily_capacity_minutes: int | None = Field(default=None, ge=15, le=1440)
     block_minutes: int | None = Field(default=None, ge=5, le=720)
 
 
@@ -327,7 +329,9 @@ class FocusStart(BaseModel):
 
     commitment_id: uuid.UUID
     breakdown_item_id: uuid.UUID | None = None
-    planned_minutes: int | None = Field(default=25, ge=1, le=720)
+    # None = unknown plan duration; a suggested start may propose
+    # one, but it is not recorded as the owner's plan.
+    planned_minutes: int | None = Field(default=None, ge=1, le=720)
     step_token: str | None = Field(default=None, min_length=64, max_length=64)
 
 
@@ -2149,7 +2153,7 @@ async def start_focus(
     if body.step_token:
         from app.services.next_steps import suggest_next_step
 
-        suggestion = await suggest_next_step(db_session, commitment, body.planned_minutes or 25)
+        suggestion = await suggest_next_step(db_session, commitment, body.planned_minutes)
         if suggestion["token"] != body.step_token:
             raise HTTPException(status_code=409, detail="The suggested step changed; refresh before starting")
         work_session.data = {"suggested_step": suggestion}
