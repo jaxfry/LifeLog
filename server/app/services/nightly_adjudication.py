@@ -219,6 +219,12 @@ async def l2_seed_candidates(
         "evidence_holds": list(
             (r.pattern or {}).get("evidence_holds") or []),
         "existence_confidence": r.existence_confidence,
+        # GC hysteresis inputs: prior verdict + its evidence-day
+        # count only; the judge reason text never re-egresses.
+        "judge_verdict": ((r.pattern or {}).get("judge") or {}).get(
+            "verdict"),
+        "judge_evidence_days": ((r.pattern or {}).get("judge")
+                                or {}).get("evidence_days"),
     } for r in rows])
 
 
