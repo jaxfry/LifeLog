@@ -553,10 +553,14 @@ async def _drop_closure_retired_rescues(
     tombstones = await closure_tombstones(session, capture.user_id)
     if not tombstones:
         return rescues
+    partition = (
+        str(capture.subject_id) if capture.subject_id else None,
+        capture.subject_kind or "self")
     return [
         rescue for rescue in rescues
         if not closure_tombstone_matches(
-            tombstones, rescue.get("title"), capture.captured_at)
+            tombstones, rescue.get("title"), capture.captured_at,
+            partition=partition)
     ]
 
 
@@ -581,6 +585,14 @@ async def maybe_surface_abstention(
 
     if capture.user_id is None or not capture_processable(capture):
         return None
+    # FQ (aged c34): explicit closure language in this capture
+    # retires the provisional card/suggested row even when no
+    # model closure claim was produced for it.
+    from app.services.inbox import (
+        retire_closure_announcements_from_capture,
+    )
+
+    await retire_closure_announcements_from_capture(session, capture)
     item = (await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == capture.user_id,
         ReviewItem.source_type == ABSTENTION_SOURCE_TYPE,
@@ -960,6 +972,11 @@ async def surface_coverage_hint(
 
     if capture.user_id is None or not capture_processable(capture) or not text:
         return None
+    from app.services.inbox import (
+        retire_closure_announcements_from_capture,
+    )
+
+    await retire_closure_announcements_from_capture(session, capture)
     # Already-surfaced/tracked work for this capture covers its lines too,
     # so a re-read or rephoto does not re-nag for accepted obligations.
     known = list(proposals)
@@ -1095,6 +1112,20 @@ async def surface_abstention_for_scope(
     proposals_by_capture: dict[uuid.UUID, list[dict]] | None = None,
 ) -> list[ReviewItem]:
     """Abstention + per-line coverage for every capture behind a scope."""
+    # FQ: retire closure announcements from every capture in the
+    # scope before any rescue mints, so same-scope order (obligation
+    # clip listed before the cancellation clip) cannot mint a card
+    # for work the scope itself announces cancelled.
+    from app.services.inbox import (
+        retire_closure_announcements_from_capture,
+    )
+
+    for capture_id in await capture_ids_for_scope(session, scope):
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and capture.user_id == getattr(
+                scope, "owner_user_id", None):
+            await retire_closure_announcements_from_capture(
+                session, capture)
     items: list[ReviewItem] = []
     for capture_id in await capture_ids_for_scope(session, scope):
         capture = await session.get(Capture, capture_id)

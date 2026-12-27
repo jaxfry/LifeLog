@@ -1308,10 +1308,133 @@ def _closure_time(value: object) -> datetime | None:
     return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
+def _partition_of(subject_id: object, subject_kind: object) -> tuple:
+    """(subject_id|None, kind) partition key for closure walls."""
+    kind = str(subject_kind or "self")
+    return (str(subject_id) if subject_id else None, kind)
+
+
+def _partitions_compatible(a: tuple | None, b: tuple | None) -> bool:
+    """Same subject partition? None = unpartitioned legacy record.
+
+    A legacy persisted tombstone (no partition) matches as before.
+    A caller that does not know the entry partition (b None) only
+    matches self announcements -- another subject's cancellation
+    never suppresses the owner's work by default.
+    """
+    if a is None:
+        return True
+    if b is None:
+        return a[1] == "self"
+    if a[1] == "self" and b[1] == "self":
+        return True
+    if a[0] and b[0]:
+        return a[0] == b[0]
+    return a[1] == b[1] == "other" and not a[0] and not b[0]
+
+
+def capture_closure_announcements(capture: object) -> list[dict]:
+    """Explicit closure/reinstatement announcements in one capture.
+
+    FQ (aged c34): FI/FM retirement keyed on a model closure claim
+    reaching review; the aged path guarantees no such claim (no
+    proposal for the cancellation span, or a paraphrase the narrow
+    patterns cannot govern), so the cancelled provisional named
+    overdue day15 and counted in overflow identically to c33. The
+    verbatim evidence is explicit ("Cancelled: X", "The X is
+    cancelled and no longer required"), so deterministic
+    enforcement reads it directly -- no model judgment involved.
+    Quarantined (unknown actor/subject) and non-processable
+    captures announce nothing.
+    """
+    if getattr(capture, "status", None) == "cancelled":
+        return []
+    if getattr(capture, "actor_kind", "owner") == "unknown":
+        return []
+    if (getattr(capture, "subject_kind", "self") or "self") == "unknown":
+        return []
+    privacy = getattr(capture, "privacy", {}) or {}
+    if privacy.get("excluded") or privacy.get("process") is False \
+            or privacy.get("visibility") == "private":
+        return []
+    from app.services.subject_identity import subject_tokens
+
+    partition = _partition_of(
+        getattr(capture, "subject_id", None),
+        getattr(capture, "subject_kind", "self"))
+    observed = _closure_time(getattr(capture, "captured_at", None))
+    lines = [str(getattr(capture, "intent", "") or "")]
+    lines += str(getattr(capture, "text_content", "") or "").splitlines()
+    events: list[dict] = []
+    seen: set[tuple] = set()
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        reinstated = reinstatement_candidate(line)
+        if reinstated is not None:
+            key = ("reinstatement", subject_tokens(reinstated))
+            if key not in seen:
+                seen.add(key)
+                events.append({
+                    "candidate": reinstated, "verb": "Reinstated",
+                    "observed_at": observed, "partition": partition,
+                    "reinstatement": True, "source": "capture"})
+            continue
+        closure = closure_candidate(line)
+        if closure is None:
+            continue
+        verb, candidate = closure
+        key = ("closure", subject_tokens(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append({
+            "candidate": candidate, "verb": verb,
+            "observed_at": observed, "partition": partition,
+            "reinstatement": False, "source": "capture"})
+    return events
+
+
+_CLOSURE_VOCAB = (
+    "cancel", "no longer", "has ended", "completed", "done:",
+    "finished", "withdrawn", "called off", "back on", "reinstat",
+    "uncancel", "will go ahead",
+)
+
+
+async def _capture_announcement_events(
+    session: AsyncSession, owner: uuid.UUID,
+) -> list[dict]:
+    """Closure/reinstatement events from verbatim capture evidence."""
+    from sqlalchemy import or_
+
+    from app.models.captures import Capture
+
+    clauses = []
+    for word in _CLOSURE_VOCAB:
+        clauses.append(col(Capture.text_content).ilike(f"%{word}%"))
+        clauses.append(col(Capture.intent).ilike(f"%{word}%"))
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == owner, or_(*clauses),
+    ))).scalars())
+    events: list[dict] = []
+    for capture in captures:
+        events.extend(capture_closure_announcements(capture))
+    return events
+
+
 async def closure_tombstones(
     session: AsyncSession, owner: uuid.UUID,
 ) -> list[dict]:
-    """Active closure tombstones: [{candidate, verb, observed_at}]."""
+    """Active closure tombstones: [{candidate, verb, observed_at}].
+
+    Persisted FI tombstones plus FQ verbatim capture announcements
+    (partition-tagged), so mint/entry/overflow suppression fires
+    even when no model closure claim was ever produced. Last event
+    wins: a reinstatement announcement after a closure retires
+    that closure, persisted or verbatim.
+    """
     from app.models.inference import UserConstraint
 
     rows = list((await session.execute(select(UserConstraint).where(
@@ -1319,17 +1442,47 @@ async def closure_tombstones(
         UserConstraint.constraint_type == CLOSURE_TOMBSTONE_TYPE,
         col(UserConstraint.active).is_(True),
     ))).scalars())
-    return [{
+    tombstones = [{
         "candidate": str((row.payload or {}).get("candidate") or ""),
         "verb": (row.payload or {}).get("verb"),
         "observed_at": _closure_time(
             (row.payload or {}).get("observed_at")),
+        "partition": None, "source": "tombstone",
     } for row in rows if (row.payload or {}).get("candidate")]
+    events = await _capture_announcement_events(session, owner)
+    reinstatements = [e for e in events if e["reinstatement"]]
+    closures = [e for e in events if not e["reinstatement"]]
+
+    def superseded(candidate: str, observed: datetime | None,
+                   partition: tuple | None) -> bool:
+        for event in reinstatements:
+            # FP x FQ: reinstating instance 2 does not supersede
+            # the closure of instance 1 (different work).
+            if not closure_subject_match(candidate, event["candidate"]):
+                continue
+            if not _partitions_compatible(
+                    event["partition"], partition):
+                continue
+            if observed is None or event["observed_at"] is None \
+                    or event["observed_at"] >= observed:
+                return True
+        return False
+
+    tombstones = [
+        t for t in tombstones
+        if not (t["observed_at"] is not None and superseded(
+            t["candidate"], t["observed_at"], None))]
+    tombstones.extend(
+        e for e in closures
+        if not superseded(e["candidate"], e["observed_at"],
+                          e["partition"]))
+    return tombstones
 
 
 def closure_tombstone_matches(
     tombstones: list[dict], title: object,
     evidence_at: object = None,
+    partition: tuple | None = None,
 ) -> bool:
     """Subject retired by a closure at/after this evidence?
 
@@ -1337,9 +1490,19 @@ def closure_tombstone_matches(
     cycle (or a reinstatement the announcement lane has not read
     yet) and is never blocked. Unknown evidence/closure times
     match on subject alone -- the FG stamp defence's behaviour.
+    Partition-tagged verbatim announcements only retire work in
+    their own subject partition (unknown caller partition matches
+    self announcements only).
     """
     evidence_time = _closure_time(evidence_at)
     for tombstone in tombstones:
+        # FP x FQ (integration-35): partition wall AND instance-aware
+        # closure identity -- a verbatim closure of instance 1 in
+        # this partition never suppresses instance 2, and a closure
+        # in another partition suppresses nothing here.
+        if not _partitions_compatible(
+                tombstone.get("partition"), partition):
+            continue
         if not closure_subject_match(title, tombstone["candidate"]):
             continue
         observed = tombstone.get("observed_at")
@@ -1353,9 +1516,11 @@ def closure_tombstone_matches(
 async def closure_retired_subject(
     session: AsyncSession, *, owner: uuid.UUID, title: object,
     evidence_at: object = None,
+    partition: tuple | None = None,
 ) -> bool:
     return closure_tombstone_matches(
-        await closure_tombstones(session, owner), title, evidence_at)
+        await closure_tombstones(session, owner), title, evidence_at,
+        partition=partition)
 
 
 async def closure_suppressed_commitment_ids(
@@ -1400,13 +1565,18 @@ async def closure_suppressed_commitment_ids(
         }
     suppressed: set[str] = set()
     for row in rows:
-        if not closure_tombstone_matches(tombstones, row.title, None):
+        subject_id = getattr(row, "subject_id", None)
+        partition = _partition_of(
+            subject_id, "other" if subject_id else "self")
+        if not closure_tombstone_matches(
+                tombstones, row.title, None, partition=partition):
             continue
         times = [capture_times[raw] for raw in linked[str(row.id)]
                  if raw in capture_times]
         evidence_at = max(times) if times else None
         if closure_tombstone_matches(
-                tombstones, row.title, evidence_at):
+                tombstones, row.title, evidence_at,
+                partition=partition):
             suppressed.add(str(row.id))
     return suppressed
 
@@ -1631,9 +1801,38 @@ async def _retire_closure_claim_twins(
 
         await prune_escalation_digests(
             session, owner, remove_review_item_ids=retired)
+async def retire_closure_announcements_from_capture(
+    session: AsyncSession, capture: object,
+) -> int:
+    """FQ retirement: explicit closure language in verbatim capture
+    evidence retires the provisional card/suggested row and
+    persists the tombstone, whether or not a model closure claim
+    was ever produced for this capture (aged c34). Reinstatement
+    language deactivates the tombstone (last event wins). Tracked
+    planned work is untouched -- its closure still waits for the
+    owner's verdict on the deliberate closure card."""
+    owner = getattr(capture, "user_id", None)
+    if owner is None:
+        return 0
+    retired = 0
+    for event in capture_closure_announcements(capture):
+        if event["reinstatement"]:
+            await _deactivate_closure_tombstones(
+                session, owner=owner, candidate=event["candidate"])
+            continue
+        observed = event["observed_at"]
+        retired += await _retire_provisional_closure(
+            session, owner=owner, candidate=event["candidate"],
+            verb=event["verb"],
+            observed_at=observed.isoformat() if observed else None,
+            partition=event["partition"])
+    return retired
+
+
 async def _retire_provisional_closure(
     session: AsyncSession, *, owner: uuid.UUID, candidate: str,
     verb: str, observed_at: str | None,
+    partition: tuple | None = None,
 ) -> int:
     """FG cancelled-obligation retirement (aged c32 defect 3).
 
@@ -1662,7 +1861,25 @@ async def _retire_provisional_closure(
             "claim_confirmation", "commitment_acceptance",
         ]),
     ))).scalars())
+    # FQ partition wall: a verbatim announcement from another
+    # subject's partition never retires this partition's cards.
+    card_captures = {}
+    if partition is not None:
+        from app.models.captures import Capture as _Capture
+
+        capture_ids = [i.capture_id for i in items if i.capture_id]
+        if capture_ids:
+            card_captures = {
+                row.id: row for row in (await session.execute(
+                    select(_Capture).where(
+                        col(_Capture.id).in_(capture_ids)))).scalars()}
     for item in items:
+        if partition is not None and item.capture_id in card_captures:
+            card_capture = card_captures[item.capture_id]
+            if not _partitions_compatible(partition, _partition_of(
+                    card_capture.subject_id,
+                    card_capture.subject_kind)):
+                continue
         payload = dict(item.payload or {})
         if payload.get("cancellation") or payload.get("reinstatement"):
             continue  # the closure decision card itself stays
@@ -1708,6 +1925,11 @@ async def _retire_provisional_closure(
         Commitment.owner_user_id == owner,
         Commitment.status == "suggested",
     ))).scalars():
+        if partition is not None and not _partitions_compatible(
+                partition, _partition_of(
+                    record.subject_id,
+                    "other" if record.subject_id else "self")):
+            continue
         if not closure_subject_match(record.title, candidate):
             continue
         record.status = "cancelled"
