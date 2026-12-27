@@ -129,10 +129,17 @@ def _structure_side(s: InferredStructure) -> dict:
 def _structure_pair_reason(
         a: InferredStructure, b: InferredStructure) -> tuple[str, float] | None:
     from app.services.inference import (
+        _is_multi_person,
         _normalized_label,
         _project_containment_dup,
     )
 
+    if a.kind != b.kind and (_is_multi_person(a) or _is_multi_person(b)):
+        # I28 (DZ x EB): never propose merging a multi-person
+        # grouping into a different kind -- the card's accept sets
+        # explicit_identity_merge, which would collapse distinct
+        # members into one identity. Circle+circle pairs still pair.
+        return None
     pa, pb = a.pattern or {}, b.pattern or {}
     for pattern, other in ((pa, b), (pb, a)):
         mark = pattern.get("merge_candidate") or {}
@@ -665,7 +672,18 @@ async def _merge_commitments(session, item, left, right) -> None:
 
 
 async def _merge_structures(session, item, left, right) -> None:
-    from app.services.inference import decide_structure
+    from app.services.inference import _is_multi_person, decide_structure
+
+    if left.kind != right.kind and (
+            _is_multi_person(left) or _is_multi_person(right)):
+        # I28 (DZ x EB): a stale/pre-existing merge card (duplicate-
+        # area or adjudication) is not an explicit identity-merge
+        # decision for circle members. Refuse before any mutation;
+        # the owner can still reject/keep both, and a genuine
+        # identity merge needs the explicit decide_structure flag.
+        raise ValueError(
+            "merging a multi-person person_circle grouping into a "
+            "different kind needs an explicit identity merge decision")
 
     # Survivor: ratified/dormant first, then more evidence days.
     rank = {"ratified": 3, "dormant": 2, "proposed": 1, "candidate": 0}

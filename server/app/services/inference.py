@@ -3939,6 +3939,13 @@ async def _reconcile_duplicate_structures(
     def _near_duplicate_reason(
         a: InferredStructure, b: InferredStructure,
     ) -> str | None:
+        if a.kind != b.kind and (_is_multi_person(a)
+                                 or _is_multi_person(b)):
+            # I28 (DZ x EB): a multi-person side is a grouping of
+            # distinct people; marking it a merge candidate against a
+            # different kind would let a merge card identity-merge
+            # its members. Same-kind circle pairs still mark.
+            return None
         if a.detector != b.detector:
             # EB: cross-detector same-label life-area kinds (org_role
             # employment "Sunshine Daycare" + project "Sunshine
@@ -5363,6 +5370,12 @@ async def _project_life_area(
     except (ValueError, TypeError):
         return
     if other is None or other.owner_user_id != structure.owner_user_id:
+        return
+    if _is_multi_person(structure) or _is_multi_person(other):
+        # I28 (DZ x EB): duplicate name stays stamped owner-visible,
+        # but no merge card against a multi-person side -- accepting
+        # "are these areas the same" must not identity-merge the
+        # circle members into the other kind.
         return
     from app.services.merge_adjudication import (
         known_different_keys,

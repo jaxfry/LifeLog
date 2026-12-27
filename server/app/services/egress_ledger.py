@@ -289,8 +289,13 @@ async def record_model_withheld(
         detail["operation"] = operation
     if excluded_items is not None:
         detail["excluded_items"] = int(excluded_items)
-    if aggregate_window_hours and session is not None \
-            and owner_user_id is not None:
+    # I28 (DY x EB): aggregation folds only into a prior aggregated,
+    # untargeted row. A per-capture targeted withheld row (DY
+    # sensitive split) is provenance for that capture; folding a
+    # standing-state count into it (or folding a targeted withhold
+    # into the aggregate) destroys both accountings.
+    if aggregate_window_hours and target_id is None \
+            and session is not None and owner_user_id is not None:
         since = datetime.now(UTC).replace(tzinfo=None) - timedelta(
             hours=float(aggregate_window_hours))
         rows = list((await session.execute(
@@ -306,6 +311,9 @@ async def record_model_withheld(
                 continue
             if sorted(prior.get("sensitive_categories") or []) \
                     != sorted(categories):
+                continue
+            if row.target_id is not None \
+                    or "aggregated_count" not in prior:
                 continue
             row.detail = {
                 **prior,

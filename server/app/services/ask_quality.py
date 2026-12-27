@@ -250,6 +250,10 @@ def _proposal_key(item) -> tuple[str, frozenset[str]] | None:
     if not label or not kind:
         return None
     tokens = title_tokens(str(label))
+    if str(kind) == "person_circle":
+        # I28 (EA x DZ): DZ grouping framing ("Circle: a, b") and a
+        # bare LLM enumeration ("a, b") are the same proposal.
+        tokens = tokens - {"circle", "group"}
     return (str(kind), tokens) if tokens else None
 
 
@@ -439,6 +443,7 @@ def plan_asks(items, *, now: datetime | None = None,
     by_digest: dict[str, AskCard] = {}
     by_structure: dict[str, AskCard] = {}
     by_proposal: dict[tuple, AskCard] = {}
+    by_pair: dict[tuple, AskCard] = {}
     for item in live:
         batch = _digest_batch(item)
         if batch is not None and _groupable(item, now=moment):
@@ -453,15 +458,41 @@ def plan_asks(items, *, now: datetime | None = None,
         structure = _structure_key(item)
         if structure is not None and _groupable(item, now=moment):
             card = by_structure.get(structure)
+            proposal = _proposal_key(item)
+            if card is None and proposal is not None:
+                # I28 (EA x DZ): rank order must not defeat dedupe --
+                # an llm card ranked first registers the proposal, so
+                # the det structure card joins it instead of minting
+                # a second card for the same circle/proposal.
+                card = by_proposal.get(proposal)
+                if card is not None:
+                    by_structure[structure] = card
             if card is None:
                 card = AskCard(item, [item], "same_structure")
                 by_structure[structure] = card
                 cards.append(card)
-                proposal = _proposal_key(item)
                 if proposal is not None:
                     by_proposal.setdefault(proposal, card)
             else:
                 card.members.append(item)
+                if card.reason == "single":
+                    card.reason = "same_proposal"
+            continue
+        # I28 (EA x EB): the EB duplicate-area card and the nightly
+        # adjudication card for the same pair_key are one decision,
+        # however their titles phrase it. Same kind only: a conflict
+        # card and a merge card for one pair stay separate choices.
+        pair_key = _payload(item).get("pair_key")
+        if pair_key and _groupable(item, now=moment):
+            pair_slot = (getattr(item, "kind", None), str(pair_key))
+            card = by_pair.get(pair_slot)
+            if card is not None:
+                card.members.append(item)
+                if card.reason == "single":
+                    card.reason = "same_proposal"
+                continue
+            cards.append(AskCard(item, [item]))
+            by_pair[pair_slot] = cards[-1]
             continue
         proposal = _proposal_key(item)
         if proposal is not None and _groupable(item, now=moment):

@@ -57,6 +57,20 @@ def __getattr__(name: str):  # PEP 562 lazy module attributes (DX perf)
         return AsyncOpenAI
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
+def _async_openai():
+    # I28 (DX equivalence): call sites must resolve AsyncOpenAI
+    # through the module global, not a local `from openai import` --
+    # the local import bypassed the ai.AsyncOpenAI seam (tests and
+    # overrides) and sent embedding/transcription calls to the real
+    # client. Lazy load + cache on first real use, as DX intended.
+    cls = globals().get("AsyncOpenAI")
+    if cls is None:
+        from openai import AsyncOpenAI as cls
+
+        globals()["AsyncOpenAI"] = cls
+    return cls
+
 _PROVIDERS: list[dict[str, Any]] = []  # Explicit compatibility/test override.
 _CIRCUITS: dict[tuple[str, str], tuple[int, float]] = {}
 
@@ -175,9 +189,7 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
             sensitive_screening="consent_checked",
             sensitive_categories=detected)
         try:
-            from openai import AsyncOpenAI
-
-            client = AsyncOpenAI(
+            client = _async_openai()(
                 api_key=deployment.api_key,
                 base_url=deployment.api_base,
                 max_retries=0,
@@ -578,9 +590,7 @@ async def transcribe_audio(
                     model = provider["model"].removeprefix("openrouter/")
                     if "/" not in model:
                         model = f"openai/{model}"
-                    from openai import AsyncOpenAI
-
-                    client = AsyncOpenAI(
+                    client = _async_openai()(
                         api_key=provider.get("api_key"), base_url=provider.get("api_base"),
                         max_retries=0, timeout=60,
                     )
