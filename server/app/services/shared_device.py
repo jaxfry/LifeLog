@@ -34,7 +34,7 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -797,6 +797,91 @@ async def ensure_attribution_review_cards(
         cards.append(card)
     await session.flush()
     return cards
+
+
+
+async def held_due_signal(
+    session: AsyncSession, user_id: uuid.UUID, *, today: date,
+    suppression_patterns: list | None = None,
+) -> dict | None:
+    """Count-only hedged signal for still-held due items (DC, c19).
+
+    Held titles/labels never leak -- the signal is exactly a count
+    plus a due window ("2 held items due tomorrow -- decide
+    attribution"). Window: recent-overdue (<=7d, AD decay) through
+    tomorrow, matching the brief/push due-soon horizon; ancient held
+    overdue decays to silence like every other provisional surface.
+    Sensitive, conditional/negated, cancellation-announced, and
+    unresolved-date rows are excluded (CZ2 walls), identity twins
+    count once (CZ1), and suppressed topics are not even counted.
+    """
+    from app.services.amendments import sensitive_category_for
+    from app.services.brief_quality import matches_suppression
+    from app.services.commitments import obligation_identity_match
+
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == user_id,
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),  # type: ignore[attr-defined]
+    ))).scalars())
+    rows.sort(key=lambda r: (r.created_at, str(r.id)))
+    kept: list[tuple[str, date]] = []
+    for row in rows:
+        data = row.data or {}
+        if not await commitment_link_quarantined(
+                session, user_id, data, row.mapping_key):
+            continue
+        title = str(row.title or "").strip()
+        if not title or sensitive_category_for(None, title) is not None:
+            continue
+        if suppression_patterns and matches_suppression(
+                title, suppression_patterns):
+            continue
+        if data.get("cancellation"):
+            continue
+        if data.get("date_status") in {"conflict", "unknown", "ambiguous"}:
+            continue
+        if data.get("date_needs_review") or data.get("requires_review") \
+                or data.get("extraction_uncertain"):
+            continue
+        if str(data.get("modality") or "").casefold() in {
+                "possible", "uncertain"}:
+            continue
+        if str(data.get("polarity") or "").casefold() == "negative":
+            continue
+        raw_due = data.get("due_local_date") or data.get("due_date")
+        due: date | None = None
+        if raw_due:
+            try:
+                due = date.fromisoformat(str(raw_due)[:10])
+            except ValueError:
+                due = None
+        if due is None and row.due_at is not None:
+            due = row.due_at.date()
+        if due is None or not (today - timedelta(days=7) <= due
+                               <= today + timedelta(days=1)):
+            continue
+        if any(obligation_identity_match(kept_title, kept_due.isoformat(),
+                                         title, due.isoformat())
+               for kept_title, kept_due in kept):
+            continue
+        kept.append((title, due))
+    if not kept:
+        return None
+    earliest = min(due for _title, due in kept)
+    if earliest < today:
+        window, when = "overdue", "overdue"
+    elif earliest == today:
+        window, when = "today", "due today"
+    else:
+        window, when = "tomorrow", "due tomorrow"
+    count = len(kept)
+    return {
+        "count": count,
+        "window": window,
+        "message": (
+            f"{count} held item{'s' if count != 1 else ''} {when} "
+            "-- decide attribution"),
+    }
 
 
 # --- BX: default-self hole -------------------------------------------------

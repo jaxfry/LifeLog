@@ -3362,6 +3362,13 @@ async def surface_proposals(
     from app.services.inbox import upsert_review_item
 
     now = _now()
+    # DC: the attribution card surfaces when the pile forms -- ensure
+    # it before charging any inferred-structure ask in this run, so
+    # structure inference never spends the slot attribution needs
+    # (displacement in amendments covers already-spent caps).
+    from app.services.shared_device import ensure_attribution_review_cards
+
+    await ensure_attribution_review_cards(session, owner_user_id, now=now)
     pending = list((
         await session.execute(
             select(ReviewItem).where(

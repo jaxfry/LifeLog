@@ -508,6 +508,15 @@ BUDGET_CAPS: dict[str, dict[str, int]] = {
                "structure_reserve_7d": 1, "structure_reserve_30d": 1},
 }
 VOICE_QUESTIONS_PER_DAY = 1
+# DC (smoke c19): the attribution reserve is bounded. It lifts on
+# decision (decided/dismissed piles never reserve) or after this many
+# days from the card's deferral, whichever comes first, so inferred
+# structure is delayed at most this long by an undecided held pile.
+ATTRIBUTION_RESERVE_MAX_DAYS = 10
+
+
+def _attribution_displaced(entry: AskLedgerEntry) -> bool:
+    return bool((entry.snapshot or {}).get("attribution_displaced"))
 
 
 def _now() -> datetime:
@@ -611,8 +620,25 @@ async def budget_denial_reason(
             ReviewItem.kind == "attribution_correction",
             ReviewItem.status == "pending",
         ))).scalars())
-        deferred = [card for card in waiting
-                    if (card.payload or {}).get("ask_deferred")]
+        deferred = []
+        for card in waiting:
+            deferral = (card.payload or {}).get("ask_deferred")
+            if not deferral:
+                continue
+            # DC: bounded reserve -- an undecided pile may delay
+            # inferred structure at most ATTRIBUTION_RESERVE_MAX_DAYS
+            # from deferral; after that structure asks resume (the
+            # attribution card itself still surfaces when caps allow,
+            # and displacement below still gives it priority).
+            try:
+                deferred_at = datetime.fromisoformat(
+                    str(deferral.get("at") or ""))
+            except ValueError:
+                deferred_at = None
+            if deferred_at is not None and moment - deferred_at \
+                    > timedelta(days=ATTRIBUTION_RESERVE_MAX_DAYS):
+                continue
+            deferred.append(card)
         if deferred:
             # Integration-19 (DB x DA/CV): only a pile that is still
             # undecided reserves. If every capture in the deferred
@@ -649,7 +675,11 @@ async def budget_denial_reason(
         e for e in await _ledger_entries(
             session, owner_user_id, since=moment - timedelta(days=30)
         )
-        if e.surfaced_at <= moment
+        # DC: a displaced inferred-structure ask was withdrawn before
+        # decision to free its slot for the attribution card; it does
+        # not consume cap (its row stays, verdict deferred, measured
+        # in ask_load_summary member_rows).
+        if e.surfaced_at <= moment and not _attribution_displaced(e)
     ]
     if batch_id is not None and any(e.batch_id == batch_id for e in entries):
         return None  # batch already charged once
@@ -1302,6 +1332,8 @@ def ask_load_summary(entries: list[AskLedgerEntry]) -> dict:
     """
     cards: dict = {}
     for entry in entries:
+        if _attribution_displaced(entry):
+            continue  # withdrawn pre-decision; member_rows still counts it
         cards.setdefault(entry.batch_id or entry.id, entry.ask_class)
     by_class: dict[str, int] = {}
     for ask_class in cards.values():
@@ -1650,6 +1682,76 @@ async def charge_commitment_digest_ask(
     return entry, None, batch_id
 
 
+async def _displace_pending_structure_ask(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, moment: datetime,
+) -> bool:
+    """Withdraw one pending inferred-structure ask for attribution (DC).
+
+    Smoke c19 diagnosis: DB's reserve only blocked *future* structure
+    asks, so when the cold all-cap was already spent (1 structure +
+    2 commitment digests) the attribution card waited for the rolling
+    window to expire (release day 9-10, brief dues days 4-8 missed).
+    The attribution decision gates the owner's real deadlines, so it
+    displaces the most recent pending, undecided structure-class ask
+    -- never a commitment digest, never a named-S1 card, never
+    another attribution card. The displaced card returns to
+    ask_deferred (invisible, re-surfaces on a later proposal run when
+    budget allows, charged then); its ledger row is retained with
+    verdict ``deferred`` and an ``attribution_displaced`` snapshot so
+    the charge stays measured while net visible cards stay inside
+    the exact BW caps (steady <=4/30d arithmetic unchanged).
+    """
+    from app.models.context import ReviewItem
+
+    entries = list((await session.execute(select(AskLedgerEntry).where(
+        AskLedgerEntry.owner_user_id == owner_user_id,
+        col(AskLedgerEntry.verdict).is_(None),
+        col(AskLedgerEntry.surfaced_at) <= moment,
+        col(AskLedgerEntry.surfaced_at) > moment - timedelta(days=30),
+    ).order_by(col(AskLedgerEntry.surfaced_at).desc()))).scalars())
+    for entry in entries:
+        if entry.ask_class not in STRUCTURE_ASK_CLASSES:
+            continue  # commitment digests / S1 are never displaced
+        if (entry.snapshot or {}).get("s1_named_exempt"):
+            continue
+        card = None
+        if entry.subject_type == "review_item":
+            card = await session.get(ReviewItem, entry.subject_id)
+            if card is not None and (
+                    card.user_id != owner_user_id
+                    or card.kind == "attribution_correction"
+                    or card.status != "pending"):
+                continue
+        elif entry.subject_type == "inferred_structure":
+            card = (await session.execute(select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "inferred_structure",
+                ReviewItem.source_id == entry.subject_id,
+                ReviewItem.status == "pending",
+            ))).scalars().first()
+        else:
+            continue
+        entry.verdict = "deferred"
+        entry.verdict_at = moment
+        entry.snapshot = {
+            **(entry.snapshot or {}),
+            "attribution_displaced": True,
+            "displaced_at": moment.isoformat(),
+        }
+        session.add(entry)
+        if card is not None:
+            card.payload = {
+                **(card.payload or {}),
+                "ask_deferred": {"reason": "attribution_displaced",
+                                 "at": moment.isoformat()},
+            }
+            card.updated_at = moment
+            session.add(card)
+        await session.flush()
+        return True
+    return False
+
+
 async def charge_review_item_ask(
     session: AsyncSession,
     item,
@@ -1759,6 +1861,20 @@ async def charge_review_item_ask(
         value_score=value_score, now=moment,
         attribution_exempt=item.kind == "attribution_correction",
     )
+    # DC: attribution surfaces when the pile forms, not when the
+    # rolling window expires -- displace pending inferred-structure
+    # asks (bounded retries; caps themselves never move).
+    attempts = 0
+    while entry is None and item.kind == "attribution_correction" \
+            and attempts < 3 and await _displace_pending_structure_ask(
+                session, item.user_id, moment=moment):
+        attempts += 1
+        entry, reason = await check_and_record_ask(
+            session, item.user_id, ask_class=ask_class,
+            subject_type="review_item", subject_id=item.id,
+            surface="inbox", value_score=value_score, now=moment,
+            attribution_exempt=True,
+        )
     if entry is None:
         item.payload = {
             **(item.payload or {}),

@@ -79,6 +79,22 @@ async def upsert_review_item(
     from app.services.amendments import charge_review_item_ask
 
     await charge_review_item_ask(session, item)
+    # DC: a structure card displaced for attribution re-surfaces when
+    # a later proposal run charges it again (inferred_structure kinds
+    # charge via check_and_record_ask before upsert, so
+    # charge_review_item_ask above does not clear the deferral).
+    _deferred = (item.payload or {}).get("ask_deferred") or {}
+    if _deferred.get("reason") == "attribution_displaced":
+        from app.services.amendments import outstanding_ask
+
+        if await outstanding_ask(
+                session, user_id, subject_type=source_type,
+                subject_id=source_id) is not None:
+            item.payload = {
+                k: v for k, v in (item.payload or {}).items()
+                if k != "ask_deferred"}
+            session.add(item)
+            await session.flush()
     _payload = item.payload or {}
     _due_raw = _payload.get("due_date") or _payload.get("due_local_date")
     _due_soon = False
