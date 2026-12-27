@@ -11,7 +11,7 @@ import Settings from './Settings';
 import Sources from './Sources';
 import Login from './Login';
 import {
-  attentionAPI, configAPI, devicesAPI, experienceAPI,
+  attentionAPI, authAPI, configAPI, devicesAPI, experienceAPI,
   extensionsAPI, healthAPI, historyAPI, lifemapAPI, personalAPI, ratificationAPI,
   schedulerAPI, sourcesAPI, summariesAPI, timelineAPI,
 } from '../services/api';
@@ -25,6 +25,7 @@ vi.mock('../contexts/useAuth', () => ({
 }));
 
 vi.mock('../services/api', () => ({
+  authAPI: { signupStatus: vi.fn(), recoveryCodesStatus: vi.fn(), regenerateRecoveryCodes: vi.fn() },
   personalAPI: {
     workload: vi.fn(), features: vi.fn(), activeFocus: vi.fn(),
     startFocus: vi.fn(), progress: vi.fn(), outcome: vi.fn(),
@@ -84,6 +85,8 @@ afterEach(cleanup);
 beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.removeItem('lifelog:developer');
+  authAPI.signupStatus.mockResolvedValue({ signup_open: true });
+  authAPI.recoveryCodesStatus.mockResolvedValue({ recovery_codes_remaining: 8 });
   personalAPI.workload.mockResolvedValue({
     items: [], next_action: null, calendar_today: [],
   });
@@ -118,10 +121,13 @@ describe('first 10 minutes', () => {
       .toBeTruthy();
   });
 
-  it('login says what LifeLog is and lets password managers in', () => {
+  it('login says what LifeLog is and lets password managers in', async () => {
     mount(<Login />, '/login');
     expect(screen.getByText(/Photograph or say the things/)).toBeTruthy();
-    expect(screen.getByText(/First time here\?/)).toBeTruthy();
+    // CX: self-serve creation (server says open) + recovery doors,
+    // no pre-made-account dead end.
+    expect(await screen.findByRole('link', { name: /Create your own/ })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Forgot your password/ })).toBeTruthy();
     expect(screen.getByLabelText('Username').getAttribute('autocomplete'))
       .toBe('username');
     expect(screen.getByLabelText('Password').getAttribute('autocomplete'))

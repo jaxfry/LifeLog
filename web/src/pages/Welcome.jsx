@@ -370,8 +370,9 @@ export default function Welcome() {
           {helper && !receiptSaved && (
             <p className="rounded-2xl bg-white p-6 text-2xl leading-relaxed">
               Signing in is for you alone: a helper should look away and
-              never type or keep your password. The account was made when
-              this LifeLog was set up.
+              never type or keep your password or your recovery codes.
+              You can create your own account next — nobody else needs
+              to make one for you.
             </p>
           )}
           {receiptSaved && savedDraft?.captureId ? (
@@ -380,10 +381,16 @@ export default function Welcome() {
               See it in LifeLog
             </Link>
           ) : (
-            <Link to="/login"
-              className={`${bigButton} block bg-teal-700 text-center text-white`}>
-              I already have an account — sign in
-            </Link>
+            <>
+              <Link to="/create-account"
+                className={`${bigButton} block bg-teal-700 text-center text-white`}>
+                Create my account and add this
+              </Link>
+              <Link to="/login"
+                className={`${bigButton} block border-2 border-teal-700 bg-white text-center text-teal-800`}>
+                I already have an account — sign in
+              </Link>
+            </>
           )}
           <button type="button"
             onClick={() => {

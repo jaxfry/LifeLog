@@ -67,7 +67,8 @@ api.interceptors.response.use(
   async (error) => {
     if (error.response?.status === 401) {
       const original = error.config;
-      const isAuthEndpoint = original?.url?.includes('/token');
+      const isAuthEndpoint = ['/token', '/signup', '/recovery/reset']
+        .some((path) => original?.url?.includes(path));
       if (original && !original._retried && !isAuthEndpoint) {
         original._retried = true;
         const refreshed = await tryRefreshToken();
@@ -109,6 +110,50 @@ export const authAPI = {
     }
 
     return response.data;
+  },
+
+  // Self-serve account creation + recovery codes (CX). No email
+  // reset exists -- LifeLog has no email provider -- so recovery
+  // is a one-time code issued at signup, shown once.
+  signupStatus: async () => {
+    const response = await api.get('/signup/status');
+    return response.data;
+  },
+
+  signup: async (username, password) => {
+    const response = await api.post('/signup', { username, password });
+    if (response.data.access_token) {
+      localStorage.setItem('token', response.data.access_token);
+    }
+    if (response.data.refresh_token) {
+      localStorage.setItem('refresh_token', response.data.refresh_token);
+    }
+    return response.data; // includes recovery_codes, shown once
+  },
+
+  recoveryReset: async (username, recoveryCode, newPassword) => {
+    const response = await api.post('/recovery/reset', {
+      username, recovery_code: recoveryCode, new_password: newPassword,
+    });
+    if (response.data.access_token) {
+      localStorage.setItem('token', response.data.access_token);
+    }
+    if (response.data.refresh_token) {
+      localStorage.setItem('refresh_token', response.data.refresh_token);
+    }
+    return response.data;
+  },
+
+  recoveryCodesStatus: async () => {
+    const response = await api.get('/recovery/codes/status');
+    return response.data;
+  },
+
+  regenerateRecoveryCodes: async (stepUpPassword) => {
+    const response = await api.post('/recovery/codes/regenerate', null, {
+      headers: { 'X-LifeLog-Step-Up-Password': stepUpPassword },
+    });
+    return response.data; // includes recovery_codes, shown once
   },
 
   logout: async () => {

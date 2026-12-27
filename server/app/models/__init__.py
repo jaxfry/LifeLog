@@ -6,7 +6,7 @@ from app.models.accounting import AIBudgetReservation, AIUsage
 from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.attention import AttentionPolicy, QuestionEvidence, QuestionLinkDecision
-from app.models.auth import Device, User
+from app.models.auth import Device, RecoveryCode, User
 from app.models.brief import BriefGrant, SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone, ProcessingJob, UploadSession, WorkflowOutbox
 from app.models.claims import (
@@ -98,6 +98,7 @@ __all__ = [
     "DerivationAttempt",
     "DerivationRun",
     "Device",
+    "RecoveryCode",
     "DirtyScope",
     "EmbeddingRecord",
     "Entity",
