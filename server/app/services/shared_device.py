@@ -129,14 +129,32 @@ class AttributionClaimConfirmationRequired(ValueError):
 
 
 def claim_consequence(named_person: str) -> str:
-    """The consequence a claim confirmation must name (FJ)."""
+    """The consequence a claim confirmation must name (FJ).
+
+    FW scope, stated before the step-up completes: expansion
+    reaches only same-context held items (a different mailbox/
+    calendar/app pile, a joint item naming you too, or an item
+    saying "not for you" stays held for its own decision); the
+    learned alias matches the exact name or its first name
+    alone, never surname-only or same-name strangers; undo
+    re-quarantines the pile, the expansion, and items the alias
+    absorbed afterwards, but cannot un-send a push already sent
+    or un-complete an obligation already actioned.
+    """
+    first = named_person.split()[0] if named_person.split() else named_person
     return (
-        f"Claiming releases every held item addressed to "
-        f"{named_person}, tracks their deadlines as yours, and "
-        f"learns {named_person} as your alias so future items "
-        "addressed to that name are treated as yours automatically. "
-        "The decision is recorded and can be undone, which "
-        "re-quarantines the items and removes the alias.")
+        f"Claiming releases the held items addressed to "
+        f"{named_person} in this pile and same-context held "
+        f"items addressed to {named_person}, tracks their "
+        f"deadlines as yours, and learns {named_person} as your "
+        f"alias so future items addressed to {named_person} or "
+        f"to {first} alone are treated as yours automatically "
+        "(never surname-only or a different person sharing part "
+        "of the name). The decision is recorded and can be "
+        "undone, which re-quarantines those items, items the "
+        "alias absorbed afterwards, and removes the alias; a "
+        "push already sent or an obligation already completed "
+        "while claimed cannot be un-sent or un-actioned.")
 
 
 def _norm_name(value: str | None) -> str:
@@ -165,11 +183,22 @@ def claim_confirmation_kind(
     name = _norm_name(named_person)
     if text == name:
         return "typed_name"
+    # FW: a negated acknowledgement ("do not release X", "X is
+    # not treated as me") is a refusal wearing ack vocabulary;
+    # it never completes the step-up. Fail closed -- typing the
+    # name remains available to a genuine claimant.
+    if _ACK_NEGATION_RE.search(text):
+        return None
     if name in text and any(phrase in text for phrase in (
             "treated as me", "learned as my alias",
             "learn as my alias", "my alias", "release")):
         return "consequence_ack"
     return None
+
+
+_ACK_NEGATION_RE = re.compile(
+    r"\b(not|never|no|don't|do not|isn't|aren't|won't|cannot|"
+    r"can't)\b")
 
 
 def held_naming_allowed(audience: str | None) -> bool:
@@ -266,12 +295,15 @@ def capture_source_provenance(capture) -> dict | None:
 def shared_context_claim_consequence() -> str:
     """The consequence a cue-less shared-context claim must name."""
     return (
-        "Claiming releases every held item from this shared "
+        "Claiming releases the held items from this shared "
         "account/device context, tracks their deadlines as yours, "
         "and trusts this shared context so future cue-less items "
         "from it are treated as yours automatically. The decision "
         "is recorded and can be undone, which re-quarantines the "
-        "items and removes the trust.")
+        "items, items the trust absorbed afterwards, and removes "
+        "the trust; a push already sent or an obligation already "
+        "completed while claimed cannot be un-sent or "
+        "un-actioned.")
 
 
 class SharedContextClaimConfirmationRequired(
@@ -311,6 +343,8 @@ def shared_context_claim_kind(confirmation) -> str | None:
     if not isinstance(confirmation, str) or not confirmation.strip():
         return None
     text = _norm_name(confirmation)
+    if _ACK_NEGATION_RE.search(text):
+        return None  # FW: "not mine, release..." is a refusal
     if "mine" not in text:
         return None
     if any(phrase in text for phrase in (
@@ -377,11 +411,17 @@ async def remember_shared_context_trust(
 
 async def forget_shared_context_trust(
         session: AsyncSession, user_id: uuid.UUID,
-        context_key: str | None) -> bool:
+        context_key: str | None, *,
+        only_decision_id: str | None = None) -> bool:
     if not context_key:
         return False
     records = await load_shared_context_trust(session, user_id)
-    kept = [r for r in records if r["context_key"] != context_key]
+    # FW: undo removes only the trust its own decision learned;
+    # a trust re-established by a later decision stands.
+    kept = [r for r in records
+            if r["context_key"] != context_key
+            or (only_decision_id is not None
+                and r.get("decision_id") != only_decision_id)]
     if len(kept) == len(records):
         return False
     await _store_shared_context_trust(session, user_id, kept)
@@ -397,6 +437,58 @@ async def shared_context_trusted(
     return key in {
         r["context_key"]
         for r in await load_shared_context_trust(session, user_id)}
+
+
+# FW: post-claim absorption provenance. An item that arrives
+# after a confirmed claim and is treated as the owner's only
+# because that claim learned an alias / trusted a shared
+# context carries a server stamp naming the decision. Undo
+# re-quarantines stamped items too -- pre-FW they were in no
+# snapshot, so undo restored the pile while everything the
+# alias had absorbed since stayed released (leak survived
+# undo). The stamp key is a reserved context hint.
+ABSORBED_BY_HINT = "attribution_absorbed_by"
+
+
+async def claim_absorption_stamp(
+        session: AsyncSession, user_id: uuid.UUID,
+        capture: Capture, cues: dict) -> dict | None:
+    """Decision that absorbed this capture, else None (FW).
+
+    Alias path: a belonging cue names a claim-learned alias
+    (exact/first-name scope). Context path: cue-less item
+    through a shared context a claim trusted. Explicit owner
+    labels / username absorption is the owner's own standing
+    act, not a claim's, and is never stamped.
+    """
+    text = _capture_text(capture)
+    for record in await load_owner_alias_records(session, user_id):
+        if record.get("scope") != "attribution_claim" \
+                or not record.get("decision_id"):
+            continue
+        for pattern, _evidence, external_only, belonging \
+                in _CUE_PATTERNS:
+            if not belonging:
+                continue
+            for match in pattern.finditer(text):
+                name = _clean_name(match.group(1))
+                if name and _is_owner_name(name, [record["label"]]):
+                    return {"decision_id": record["decision_id"],
+                            "via": "alias",
+                            "label": record["label"]}
+    provenance = capture_source_provenance(capture)
+    if provenance_shared_context(provenance) \
+            and not cues.get("other") \
+            and not cues.get("owner_named"):
+        key = provenance_context_key(provenance)
+        for record in await load_shared_context_trust(
+                session, user_id):
+            if record.get("context_key") == key \
+                    and record.get("decision_id"):
+                return {"decision_id": record["decision_id"],
+                        "via": "shared_context",
+                        "context_key": key}
+    return None
 
 
 def tag_attribution_weak(capture: Capture, *, reason: str,
@@ -549,8 +641,21 @@ async def remember_owner_label(session: AsyncSession, user_id: uuid.UUID,
     if not label:
         return False
     records = await load_owner_alias_records(session, user_id)
-    if label.casefold() in {r["label"].casefold() for r in records}:
-        return False
+    for record in records:
+        if record["label"].casefold() == label.casefold():
+            # FW: a later explicit owner-label confirmation
+            # upgrades a claim-learned alias to the owner's own
+            # act, so undoing the earlier claim no longer
+            # removes an alias the owner since confirmed.
+            if scope == "explicit" \
+                    and record.get("scope") != "explicit":
+                record["scope"] = "explicit"
+                record["decision_id"] = None
+                record["learned_at"] = datetime.now(UTC).replace(
+                    tzinfo=None).isoformat()
+                await _store_owner_aliases(session, user_id, records)
+                return True
+            return False
     records.append({
         "label": label, "scope": scope, "decision_id": decision_id,
         "learned_at": datetime.now(UTC).replace(tzinfo=None).isoformat()})
@@ -559,15 +664,21 @@ async def remember_owner_label(session: AsyncSession, user_id: uuid.UUID,
 
 
 async def forget_owner_label(session: AsyncSession, user_id: uuid.UUID,
-                             label: str | None) -> bool:
+                             label: str | None, *,
+                             only_decision_id: str | None = None) -> bool:
     """Drop a confirmed owner alias. Caller commits. Explicit capture
-    corrections made while it stood are untouched."""
+    corrections made while it stood are untouched. FW:
+    ``only_decision_id`` scopes removal to the alias that exact
+    decision learned (undo), so a later explicit confirmation of
+    the same name survives undoing the earlier claim."""
     label = (label or "").strip()
     if not label:
         return False
     records = await load_owner_alias_records(session, user_id)
     kept = [r for r in records
-            if r["label"].casefold() != label.casefold()]
+            if r["label"].casefold() != label.casefold()
+            or (only_decision_id is not None
+                and r.get("decision_id") != only_decision_id)]
     if len(kept) == len(records):
         return False
     await _store_owner_aliases(session, user_id, kept)
@@ -611,9 +722,15 @@ async def _store_attribution_decisions(
 
     row = await session.get(
         SystemConfig, _attribution_decisions_key(user_id))
-    # Bounded: the last 50 decisions stay undoable/auditable here;
-    # the content-free audit ledger keeps the permanent record.
-    value = json.dumps(decisions[-50:])
+    # FW: live (un-undone) decisions are never evicted -- a
+    # rubber-stamper minting 50 later decisions must not silently
+    # revoke the undo the claim consequence promised. Only the
+    # undone history is bounded (last 50); the content-free audit
+    # ledger keeps the permanent record either way.
+    live = [d for d in decisions if not d.get("undone_at")]
+    undone = [d for d in decisions if d.get("undone_at")][-50:]
+    keep_ids = {id(d) for d in live + undone}
+    value = json.dumps([d for d in decisions if id(d) in keep_ids])
     if row is None:
         session.add(SystemConfig(
             key=_attribution_decisions_key(user_id), value=value,
@@ -771,6 +888,23 @@ async def hold_commitment(session: AsyncSession, commitment: Commitment,
                           *, force: bool = False) -> bool:
     """Hold a commitment out of brief/push/digest; cancel its pushes."""
     if commitment.status in {"completed", "cancelled"}:
+        # FW: completed/cancelled while claimed cannot be
+        # un-actioned, but the row must still carry the held
+        # stamp (surface/export walls read it) and its pending
+        # pushes must still cancel -- undo reports it as
+        # irreversible rather than leaving it clean.
+        if force:
+            commitment.data = {
+                **(commitment.data or {}),
+                "attribution_pending": True, "quarantined": True,
+                "held_reason":
+                    "shared-device attribution unconfirmed",
+            }
+            commitment.updated_at = datetime.now(UTC).replace(
+                tzinfo=None)
+            session.add(commitment)
+            await _cancel_pending_notifications(session, commitment)
+            return True
         return False
     if not force and _commitment_explicit(commitment.data):
         return False
@@ -1266,6 +1400,45 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     forgotten: list[str] = []
     expanded_ids: list[str] = []
     trusted_contexts: list[str] = []
+    # FW scoped release: expansion is the unseen part of the
+    # blast radius (items that arrived after the card snapshot,
+    # in contexts the claimant never saw). It reaches only
+    # same-context items: provenance context key when present,
+    # else source app/connection. A joint item naming the owner
+    # too, or one saying "not for you", is never silently
+    # swept into a claim -- it stays held for its own decision
+    # (joint ownership is a subject decision, not a pile claim).
+    # Withheld items are counted by reason in the result,
+    # decision record and audit, never silently dropped.
+    expansion_withheld: dict[str, int] = {}
+    _claimed_scopes = {
+        provenance_context_key(capture_source_provenance(c))
+        or source_key(c) or "__none__" for c in captures}
+    _known_labels: list[str] = []
+    if actor_kind == "owner":
+        from app.models.auth import User as _User
+
+        _owner = await session.get(_User, user_id)
+        _known_labels = [
+            getattr(_owner, "username", None) or ""] + [
+            r["label"] for r in
+            await load_owner_alias_records(session, user_id)]
+        _known_labels = [x for x in _known_labels if x]
+
+    def _expansion_withhold_reason(extra, label: str) -> str | None:
+        text = _capture_text(extra)
+        if "not for you" in text.casefold():
+            return "explicit_not_for_you"
+        for known_label in _known_labels:
+            if _norm_name(known_label) != _norm_name(label) \
+                    and text_names_label(text, known_label):
+                return "joint_owner_named"
+        scope = provenance_context_key(
+            capture_source_provenance(extra)) \
+            or source_key(extra) or "__none__"
+        if scope not in _claimed_scopes:
+            return "different_context"
+        return None
     # FO: a confirmed shared-context claim expands to the rest
     # of that context's held cue-less pile and trusts the
     # context for future cue-less items -- the blast radius the
@@ -1285,6 +1458,12 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             if extra.id not in have and provenance_context_key(
                     capture_source_provenance(extra)) \
                     in shared_context_keys:
+                reason = _expansion_withhold_reason(extra, "")
+                if reason in {"explicit_not_for_you",
+                              "joint_owner_named"}:
+                    expansion_withheld[reason] = \
+                        expansion_withheld.get(reason, 0) + 1
+                    continue
                 captures.append(extra)
                 expanded_ids.append(str(extra.id))
         for context_key in sorted(shared_context_keys):
@@ -1307,6 +1486,11 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 label = str(proposal.get("guessed_label") or "").strip()
                 if extra.id not in have and label.casefold() in {
                         g.casefold() for g in guessed}:
+                    reason = _expansion_withhold_reason(extra, label)
+                    if reason is not None:
+                        expansion_withheld[reason] = \
+                            expansion_withheld.get(reason, 0) + 1
+                        continue
                     captures.append(extra)
                     expanded_ids.append(str(extra.id))
             for label in sorted(guessed):
@@ -1345,6 +1529,8 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "attribution_proposal"),
         "attribution_weak": (c.context_hints or {}).get(
             "attribution_weak"),
+        ABSORBED_BY_HINT: (c.context_hints or {}).get(
+            ABSORBED_BY_HINT),
     } for c in captures]
     found = {c.id for c in captures}
     missing = [str(i) for i in capture_ids if i not in found]
@@ -1372,6 +1558,9 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         # and a capture corrected to other/unknown is quarantined by
         # actor/subject, not by a stale weak tag.
         hints.pop("attribution_weak", None)
+        # FW: an explicit decision supersedes absorption
+        # provenance (snapshot above restores it on undo).
+        hints.pop(ABSORBED_BY_HINT, None)
         capture.context_hints = hints
         capture.attribution_source = "explicit"
         capture.attribution_confidence = 1.0
@@ -1493,6 +1682,8 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         "learned_aliases": learned, "forgotten_aliases": forgotten,
         "trusted_shared_contexts": trusted_contexts,
         "expanded_capture_ids": expanded_ids,
+        "expansion_withheld": expansion_withheld,
+        "claimed_scopes": sorted(_claimed_scopes),
         "prior": prior, "undone_at": None,
     })
     await _store_attribution_decisions(session, user_id, decisions)
@@ -1502,6 +1693,8 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "actor_kind": actor_kind,
             "corrected": len(captures),
             "expanded": len(expanded_ids),
+            "expansion_withheld": sum(expansion_withheld.values()),
+            "expansion_withheld_reasons": expansion_withheld,
             "friction_required": friction_required,
             "confirmation_kinds": sorted(
                 set(confirmation_kinds.values())),
@@ -1521,6 +1714,8 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "friction_required": friction_required,
             "confirmation_kinds": confirmation_kinds,
             "expanded_capture_ids": expanded_ids,
+            "expansion_withheld": sum(expansion_withheld.values()),
+            "expansion_withheld_reasons": expansion_withheld,
             "undo_available": True}
 
 
@@ -1547,12 +1742,26 @@ async def undo_attribution_decision(
     if record.get("undone_at"):
         raise ValueError("That attribution decision was already undone")
     touched = {row["capture_id"] for row in record.get("prior") or []}
-    for other in decisions:
-        if other.get("id") == decision_id or other.get("undone_at"):
+    # FW: items this decision's alias/context absorbed after the
+    # claim are part of its blast radius; a later live decision
+    # over any of them supersedes this undo. Order is ledger
+    # position, not timestamp strings (same-second decisions).
+    absorbed_rows = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id))).scalars()) \
+        if (record.get("learned_aliases")
+            or record.get("trusted_shared_contexts")) else []
+    absorbed = [
+        c for c in absorbed_rows
+        if str(c.id) not in touched
+        and ((c.context_hints or {}).get(ABSORBED_BY_HINT) or {})
+        .get("decision_id") == decision_id]
+    touched |= {str(c.id) for c in absorbed}
+    record_index = decisions.index(record)
+    for other in decisions[record_index + 1:]:
+        if other.get("undone_at"):
             continue
-        if str(other.get("at") or "") > str(record.get("at") or "") \
-                and touched & {row["capture_id"]
-                               for row in other.get("prior") or []}:
+        if touched & {row["capture_id"]
+                      for row in other.get("prior") or []}:
             raise ValueError(
                 "A later attribution decision covers these items; "
                 "undo that one first")
@@ -1580,19 +1789,62 @@ async def undo_attribution_decision(
             hints["attribution_proposal"] = row["attribution_proposal"]
         if row.get("attribution_weak"):
             hints["attribution_weak"] = row["attribution_weak"]
+        if row.get(ABSORBED_BY_HINT):
+            hints[ABSORBED_BY_HINT] = row[ABSORBED_BY_HINT]
         capture.context_hints = hints
         capture.updated_at = now
         session.add(capture)
         captures.append(capture)
         restored += 1
+    # FW: re-quarantine post-claim absorption. An absorbed item
+    # the owner later explicitly corrected sticks (counted,
+    # not silently flipped); everything else returns to held
+    # with the pile's proposal so it re-asks with the pile.
+    absorbed_restored = 0
+    absorbed_kept_explicit = 0
+    for capture in absorbed:
+        if capture.attribution_source == "explicit" \
+                or capture.subject_id is not None:
+            absorbed_kept_explicit += 1
+            continue
+        stamp = (capture.context_hints or {}).get(
+            ABSORBED_BY_HINT) or {}
+        hints = dict(capture.context_hints or {})
+        hints.pop(ABSORBED_BY_HINT, None)
+        capture.context_hints = hints
+        quarantine_proposal(
+            capture,
+            guessed_label=stamp.get("label"),
+            evidence=["absorbed by a confirmed claim that was "
+                      "undone"],
+            reason=("textual_cue" if stamp.get("label")
+                    else CUELESS_SHARED_CONTEXT))
+        capture.updated_at = now
+        session.add(capture)
+        captures.append(capture)
+        absorbed_restored += 1
+        restored += 1
+    record["absorbed_capture_ids"] = [
+        str(c.id) for c in absorbed]
     await session.flush()
     reheld = 0
+    irreversible_completed = 0
     seen: set[uuid.UUID] = set()
+    # FW: linked commitments in *every* status -- a row completed
+    # or cancelled while claimed is exactly the irreversible
+    # part undo must stamp and count, and open-only linkage
+    # hid it.
+    all_commitments = list((await session.execute(
+        select(Commitment).where(
+            Commitment.owner_user_id == user_id))).scalars())
     for capture in captures:
-        for commitment in await linked_commitments(session, capture):
+        for commitment in [c for c in all_commitments
+                           if _commitment_links_capture(c, capture)]:
             if commitment.id in seen:
                 continue
             seen.add(commitment.id)
+            if commitment.status in {"completed", "cancelled"}:
+                irreversible_completed += 1
             if capture_quarantined(capture):
                 await hold_commitment(session, commitment, force=True)
                 data = dict(commitment.data or {})
@@ -1608,15 +1860,29 @@ async def undo_attribution_decision(
         await retag_derived_for_source(
             session, owner_user_id=user_id,
             source_type="capture", source_id=capture.id)
+    # FW: pushes already sent while claimed cannot be un-sent;
+    # count them in the result/audit, never hide them.
+    from app.models.files import Notification
+
+    irreversible_sent = 0
+    if seen:
+        irreversible_sent = len(list((await session.execute(
+            select(Notification).where(
+                Notification.owner_user_id == user_id,
+                Notification.commitment_id.in_(list(seen)),  # type: ignore[attr-defined]
+                Notification.status == "delivered"))).scalars()))
     aliases_removed = []
     for label in record.get("learned_aliases") or []:
-        if await forget_owner_label(session, user_id, label):
+        if await forget_owner_label(
+                session, user_id, label,
+                only_decision_id=decision_id):
             aliases_removed.append(label)
     # FO: undo removes shared-context trust the claim learned.
     contexts_untrusted = []
     for context_key in record.get("trusted_shared_contexts") or []:
         if await forget_shared_context_trust(
-                session, user_id, context_key):
+                session, user_id, context_key,
+                only_decision_id=decision_id):
             contexts_untrusted.append(context_key)
     aliases_restored = []
     for label in record.get("forgotten_aliases") or []:
@@ -1648,6 +1914,10 @@ async def undo_attribution_decision(
         session, user_id, action="attribution_undo",
         decision_id=decision_id, detail={
             "restored": restored, "obligations_reheld": reheld,
+            "absorbed_restored": absorbed_restored,
+            "absorbed_kept_explicit": absorbed_kept_explicit,
+            "irreversible_completed": irreversible_completed,
+            "irreversible_sent_notifications": irreversible_sent,
             "aliases_removed": len(aliases_removed),
             "aliases_restored": len(aliases_restored),
             "named_person_hash": _label_hash(
@@ -1657,6 +1927,10 @@ async def undo_attribution_decision(
     await ensure_attribution_review_cards(session, user_id)
     await session.commit()
     return {"decision_id": decision_id, "restored": restored,
+            "absorbed_restored": absorbed_restored,
+            "absorbed_kept_explicit": absorbed_kept_explicit,
+            "irreversible_completed": irreversible_completed,
+            "irreversible_sent_notifications": irreversible_sent,
             "obligations_reheld": reheld,
             "aliases_removed": aliases_removed,
             "aliases_restored": aliases_restored,
@@ -2226,10 +2500,30 @@ def _clean_name(raw: str) -> str | None:
 
 
 def _is_owner_name(name: str, owner_labels) -> bool:
-    tokens = {t.casefold() for label in owner_labels or [] if label
-              for t in re.split(r"[^A-Za-z]+", str(label)) if t}
-    return bool(tokens) and any(
-        part.casefold() in tokens for part in name.split())
+    """FW alias scope: exact label, or first name alone.
+
+    Pre-FW any shared token matched, so one typed claim learning
+    "Robin Ashford" silently absorbed "Hi Maya Ashford" (same
+    surname), "Hi Robin Chen" (same first name) and "Hi
+    Ashford" forever, with no ask and no friction -- broadening
+    far beyond the consequence the claimant confirmed. Now the
+    alias covers exactly what the consequence states: the full
+    name, or its first name alone (the normal greeting form).
+    Anything else is a different person until decided.
+    """
+    name_norm = _norm_name(name)
+    if not name_norm:
+        return False
+    for label in owner_labels or []:
+        label_norm = _norm_name(str(label)) if label else ""
+        if not label_norm:
+            continue
+        if name_norm == label_norm:
+            return True
+        if " " not in name_norm \
+                and name_norm == label_norm.split()[0]:
+            return True
+    return False
 
 
 def textual_cues(text: str | None, *, owner_labels=(),
@@ -2279,7 +2573,7 @@ def textual_cues(text: str | None, *, owner_labels=(),
                 seen_other.add(name.casefold())
                 other.append((name, "named sender speaking in first person"))
     if owner_labels and any(
-            str(label).casefold() in body.casefold()
+            text_names_label(body, str(label))
             for label in owner_labels if label):
         owner_named = True
     not_for_you = "not for you" in body.casefold()
@@ -2934,6 +3228,15 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
             hints = dict(capture.context_hints or {})
             hints.pop("attribution_proposal", None)
             capture.context_hints = hints
+            # FW: a sweep release that only happens because a
+            # claim-learned alias/trust now matches is absorption
+            # by that decision; stamp it for undo.
+            stamp = await claim_absorption_stamp(
+                session, user_id, capture, cues)
+            if stamp is not None:
+                capture.context_hints = {
+                    **(capture.context_hints or {}),
+                    ABSORBED_BY_HINT: stamp}
             if key in shared:
                 tag_attribution_weak(capture, reason="shared_source")
             capture.actor_kind = "owner"

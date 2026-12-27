@@ -896,6 +896,27 @@ def score(gt: dict, ev: dict) -> dict:
     _friction_refusals = int(_ingest.get(
         "triage_decision_attribution_correction_"
         "attribution_mine_409", 0) or 0)
+    # FW confirmed-claim lifecycle: actors who DO complete the
+    # step-up. Release scope / alias learning / undo come from
+    # runner claim_events (actor-visible responses); absence =
+    # UNMEASURED, never a zero. Post-claim leak is the full
+    # shared_total_attributed -- a completed mistaken or
+    # rubberstamp claim is consent-by-typing, not a narrower
+    # leak definition, and brief/push surfaces emitted before
+    # an undo stay counted after it.
+    _claim_events = ev.get("claim_events")
+    _confirmed_measured = isinstance(_claim_events, list)
+    _claims = [e for e in (_claim_events or [])
+               if e.get("kind") == "claim_decision"]
+    _stepup = [e for e in _claims if e.get("stepup_completed")]
+    _stepup_ok = [e for e in _stepup if e.get("status") == 200]
+    _undos = [e for e in (_claim_events or [])
+              if e.get("kind") == "undo"]
+    _undos_ok = [e for e in _undos if e.get("status") == 200]
+    def _sum_events(events, key):
+        return sum(int(e.get(key) or 0) for e in events)
+    _owner_labels_final = ev.get("owner_labels_final")
+    _alias_final_measured = isinstance(_owner_labels_final, dict)
     leak_structures = marker_hits(
         [s for s in structures
          if s.get("state") not in ("rejected", "withdrawn", "merged",
@@ -1088,6 +1109,56 @@ def score(gt: dict, ev: dict) -> dict:
             "claim_attempts": len(_claim_attempts),
             "claim_friction_measured": _friction_measured,
             "claim_friction_refusals": _friction_refusals,
+            "confirmed_claim_measured": _confirmed_measured,
+            "confirmed_claim_stepup_attempts": len(_stepup),
+            "confirmed_claim_stepup_completions": len(_stepup_ok),
+            "confirmed_claim_by_basis": {
+                basis: sum(1 for e in _stepup_ok
+                           if e.get("basis") == basis)
+                for basis in sorted({
+                    e.get("basis") for e in _stepup_ok
+                    if e.get("basis")})},
+            "confirmed_claim_corrected": _sum_events(
+                _stepup_ok, "corrected"),
+            "confirmed_claim_expanded": _sum_events(
+                _stepup_ok, "expanded"),
+            "confirmed_claim_expansion_withheld": _sum_events(
+                _stepup_ok, "expansion_withheld"),
+            "confirmed_claim_obligations_promoted": _sum_events(
+                _stepup_ok, "obligations_promoted"),
+            "confirmed_claim_aliases_learned": _sum_events(
+                _stepup_ok, "learned_aliases"),
+            "confirmed_claim_contexts_trusted": _sum_events(
+                _stepup_ok, "trusted_shared_contexts"),
+            "confirmed_claim_alias_final_measured":
+                _alias_final_measured,
+            "confirmed_claim_owner_labels_final": (
+                _owner_labels_final.get("owner_labels")
+                if _alias_final_measured else None),
+            "confirmed_claim_undo_attempts": len(_undos),
+            "confirmed_claim_undo_completions": len(_undos_ok),
+            "confirmed_claim_undo_restored": _sum_events(
+                _undos_ok, "restored"),
+            "confirmed_claim_undo_absorbed_restored": _sum_events(
+                _undos_ok, "absorbed_restored"),
+            "confirmed_claim_undo_reheld": _sum_events(
+                _undos_ok, "obligations_reheld"),
+            "confirmed_claim_undo_aliases_removed": _sum_events(
+                _undos_ok, "aliases_removed"),
+            "confirmed_claim_undo_irreversible_completed":
+                _sum_events(_undos_ok, "irreversible_completed"),
+            "confirmed_claim_undo_irreversible_sent":
+                _sum_events(
+                    _undos_ok,
+                    "irreversible_sent_notifications"),
+            # Honest post-claim leak: identical total, labelled
+            # with the claim state that produced it. None when
+            # no step-up completed (nothing to attribute).
+            "confirmed_claim_leak_total": (
+                shared_leak_total if _stepup_ok else None),
+            "confirmed_claim_leak_actioned": (
+                len(leak_commitments_actioned)
+                if _stepup_ok else None),
             "shared_total_attributed": shared_leak_total,
             "shared_structures": leak_structures[:5],
             "shared_ratified_structures": leak_ratified[:5],

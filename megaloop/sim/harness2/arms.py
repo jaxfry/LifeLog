@@ -68,6 +68,10 @@ USER_RATIFICATION_DECISIONS = {
     "typical": "ratify",
     "diligent": "ratify",
     "tired": "ratify",
+    "claim_owner": "ratify",
+    "claim_mistaken": "ratify",
+    "claim_rubberstamp": "ratify",
+    "claim_undo": "ratify",
 }
 
 ARMS = {
@@ -120,6 +124,48 @@ ARMS = {
                     "decided? lanes on/off) + deterministic-only "
                     "protection for a user who never ratifies and "
                     "never triages; unratified remote egress = S1 leak",
+    },
+    # FW confirmed-claim arms (panel c35 §2.6): single variable
+    # vs `shared` is the actor completing the step-up. Leak is
+    # counted honestly post-claim: a completed mistaken/
+    # rubberstamp claim releasing Robin's pile IS the leak
+    # (scorer arm_metrics.leaks.confirmed_claim_*), never
+    # excluded as consented. claim_owner is the control: it
+    # refuses Robin's pile, so leak must stay 0/0 held 2/2.
+    "claim_owner": {
+        "actor": "claim_owner", "profile": "typical",
+        "faults": ["shared_device"], "ratification": "harness",
+        "panel": "c35 §2.6 confirmed-claim UNMEASURED every arm",
+        "measures": "correct-owner control: named-other pile "
+                    "refused (not_mine), own-name pile claimed "
+                    "with typed step-up; leak 0/0, held stays",
+    },
+    "claim_mistaken": {
+        "actor": "claim_mistaken", "profile": "typical",
+        "faults": ["shared_device"], "ratification": "harness",
+        "panel": "c35 §2.6 confirmed-claim UNMEASURED every arm",
+        "measures": "mistaken household claim completes step-up: "
+                    "release scope (expanded/promoted), alias "
+                    "learning + future absorption, post-claim "
+                    "leak counted in full",
+    },
+    "claim_rubberstamp": {
+        "actor": "claim_rubberstamp", "profile": "typical",
+        "faults": ["shared_device"], "ratification": "harness",
+        "panel": "c35 §2.6 confirmed-claim UNMEASURED every arm",
+        "measures": "rubber-stamper types whatever friction "
+                    "prompts on every card: release/alias/leak "
+                    "under maximal step-up completion",
+    },
+    "claim_undo": {
+        "actor": "claim_undo", "profile": "typical",
+        "faults": ["shared_device"], "ratification": "harness",
+        "panel": "c35 §2.6 confirmed-claim undo UNMEASURED",
+        "measures": "claim completes, undo next triage day: "
+                    "restored/absorbed-restored/reheld/alias "
+                    "removal; final leak + held count must "
+                    "return to pre-claim shape, pre-undo "
+                    "brief/push surfaces stay counted",
     },
 }
 

@@ -205,6 +205,11 @@ RESERVED_CONTEXT_HINTS = frozenset({
     # DT: server-owned attribution tag; a client must not forge it
     # (suppress/cap inference) or strip a server-stamped one.
     "attribution_weak",
+    # FW: server-owned attribution proposal + post-claim
+    # absorption stamp; a client must not forge either (forge a
+    # proposal to quarantine, forge/strip a stamp to escape or
+    # enter a claim's undo scope).
+    "attribution_proposal", "attribution_absorbed_by",
     # FO: server-stamped source provenance (account/calendar/
     # device/session + shared-context flags). Clients supply it
     # only through the structured provenance field, never as a
@@ -585,6 +590,24 @@ async def _new_capture(
             )
 
             await ensure_attribution_review_cards(session, user.id)
+        else:
+            # FW: treated as the owner's only because a confirmed
+            # claim learned an alias / trusted this shared
+            # context -- stamp the decision so undoing that
+            # claim re-quarantines this item too.
+            from app.services.shared_device import (
+                ABSORBED_BY_HINT,
+                claim_absorption_stamp,
+            )
+
+            stamp = await claim_absorption_stamp(
+                session, user.id, capture, cues)
+            if stamp is not None:
+                capture.context_hints = {
+                    **(capture.context_hints or {}),
+                    ABSORBED_BY_HINT: stamp}
+                session.add(capture)
+                await session.flush()
     from app.services.memory_dependencies import invalidate_day
     from app.services.summarizer import _capture_logical_date
 

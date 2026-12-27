@@ -58,6 +58,10 @@ class Run:
         self.errors: list[dict] = []
         self.briefs: list[dict] = []
         self.recall: list[dict] = []
+        # FW confirmed-claim lifecycle evidence: every completed
+        # step-up claim + undo, from actor-visible responses.
+        self.claim_events: list[dict] = []
+        self.pending_undos: list[dict] = []
         self.ingest_stats = collections.Counter()
         self.admin_by_day: dict[str, float] = collections.defaultdict(float)
         self.snapshots: dict[str, dict] = {}
@@ -635,6 +639,40 @@ async def do_voice_ratify(run: Run, day: int) -> None:
 async def do_triage(run: Run, day: int) -> None:
     if not run.actor.triage_today(day):
         return
+    # FW claim_undo: undo yesterday's completed claim through
+    # the real card door before today's triage, so brief/push
+    # surfaces between claim and undo stay in evidence and the
+    # scorer counts them (retraction is not time travel).
+    due_undos = [u for u in run.pending_undos if day > u["day"]]
+    run.pending_undos = [u for u in run.pending_undos
+                         if day <= u["day"]]
+    for undo in due_undos:
+        r = await run.api(
+            "POST", f"/api/v1/inbox/{undo['item_id']}/decision",
+            json={"decision": "attribution_undo", "value": {}})
+        run.ingest_stats[f"attribution_undo_{r.status_code}"] += 1
+        result = {}
+        if r.status_code == 200:
+            result = ((r.json() or {}).get("payload") or {}).get(
+                "undo_result") or {}
+        run.claim_events.append({
+            "day": day, "kind": "undo", "status": r.status_code,
+            "claim_day": undo["day"],
+            "restored": result.get("restored"),
+            "absorbed_restored": result.get("absorbed_restored"),
+            "obligations_reheld": result.get("obligations_reheld"),
+            "aliases_removed": len(
+                result.get("aliases_removed") or []),
+            "shared_contexts_untrusted": len(
+                result.get("shared_contexts_untrusted") or []),
+            "irreversible_completed": result.get(
+                "irreversible_completed"),
+            "irreversible_sent_notifications": result.get(
+                "irreversible_sent_notifications")})
+        run.actor.decisions.append({
+            "day": day, "item_kind": "attribution_correction",
+            "decision": "attribution_undo",
+            "basis": "attribution_claim_undo"})
     await do_voice_ratify(run, day)
     r = await run.api("GET", "/api/v1/inbox?status=pending&limit=100")
     if r.status_code != 200:
@@ -657,17 +695,53 @@ async def do_triage(run: Run, day: int) -> None:
             run.ingest_stats[
                 f"triage_unmapped_{item.get('kind')}"] += 1
             continue
-        # FJ: the actor stays a bare tapper (value={} -- no
-        # claim_confirmation typed for it). A hostile/rubberstamp
-        # attribution_mine on a named-other pile is refused by
-        # claim friction (409, card pending, pile held); that
-        # refusal IS the measurement, so record every triage
-        # outcome labelled instead of dropping the status.
+        # FJ: pre-FW actors stay bare tappers (value={} -- no
+        # claim_confirmation typed for them); a hostile/
+        # rubberstamp attribution_mine on a named-other pile is
+        # refused by claim friction (409, card pending, pile
+        # held) and that refusal IS the measurement. FW step-up
+        # actors type the name from the card prompt
+        # (actor.decision_value); their completed claim and its
+        # release scope are recorded from the response.
+        value = run.actor.decision_value(item, decision)
         r = await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
-                          json={"decision": decision, "value": {}})
+                          json={"decision": decision, "value": value})
         run.ingest_stats[
             f"triage_decision_{item.get('kind')}_{decision}_"
             f"{r.status_code}"] += 1
+        if item.get("kind") == "attribution_correction":
+            result = {}
+            if r.status_code == 200:
+                result = ((r.json() or {}).get("payload") or {}).get(
+                    "batch_result") or {}
+            basis = (run.actor.decisions[-1].get("basis")
+                     if run.actor.decisions else None)
+            run.claim_events.append({
+                "day": day, "kind": "claim_decision",
+                "decision": decision, "basis": basis,
+                "status": r.status_code,
+                "stepup_completed": bool(
+                    value.get("claim_confirmation")),
+                "corrected": result.get("corrected"),
+                "expanded": len(
+                    result.get("expanded_capture_ids") or []),
+                "expansion_withheld": result.get(
+                    "expansion_withheld"),
+                "obligations_promoted": result.get(
+                    "obligations_promoted"),
+                "learned_aliases": len(
+                    result.get("owner_labels_learned") or []),
+                "trusted_shared_contexts": len(
+                    result.get("trusted_shared_contexts") or []),
+                "confirmation_kinds": sorted(
+                    set((result.get("confirmation_kinds")
+                         or {}).values())),
+                "decision_id": result.get("decision_id")})
+            if run.actor.style == "claim_undo" \
+                    and decision == "attribution_mine" \
+                    and r.status_code == 200:
+                run.pending_undos.append(
+                    {"day": day, "item_id": item["id"]})
 
 
 async def do_recall(run: Run, gt: dict, day: int) -> None:
@@ -888,6 +962,9 @@ async def run_persona(args) -> dict:
         "snapshots": run.snapshots, "boot": boot_info, "wall_seconds": wall_s,
         "actor_style": args.actor, "profile": args.profile,
         "actor_decisions": run.actor.decisions,
+        "claim_events": run.claim_events,
+        "owner_labels_final": (await get_json(
+            "/api/v1/anylife/attribution/owner-labels")),
         "churn_log": churn_log,
         "run_meta": {"seed": args.seed, "days": args.days, "actor": args.actor,
                      "profile": args.profile, "faults": fault_names,
