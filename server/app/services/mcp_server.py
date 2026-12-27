@@ -1256,6 +1256,12 @@ async def compile_context_brief(
             ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
             ReviewItem.source_id, ReviewItem.capture_id,
             ReviewItem.life_area_id, ReviewItem.title,
+            # CZ2/c8 crash: the loop below reads row.payload
+            # (rescue_obligations) -- it must be selected, or a
+            # pending reader_abstention raises AttributeError on
+            # the row (PG) / silently reads as no-rescue (SQLite),
+            # killing or emptying the brief.
+            ReviewItem.payload,
         ).where(ReviewItem.user_id == owner, ReviewItem.status == "pending")
     )).all())
     _anchor_types = {
