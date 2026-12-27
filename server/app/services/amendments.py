@@ -328,12 +328,38 @@ _SECOND_SIGNAL_STEMS: dict[str, tuple[str, ...]] = {
         "dialys", "methadon", "buprenorphin", "naltrexon", "suboxon",
         "hospice", "palliati", "bereav", "griev", "sobriet",
         "deuil", "desintox", "sevrage",
+        # EH euphemism pack: treatment vocabulary, no innocuous
+        # reading for these stems.
+        "insulin", "antidepress", "anxiolyt", "antipsychot",
     ),
+    "disability": ("wheelchair",),
 }
 _SECOND_SIGNAL_TOKENS: dict[str, frozenset[str]] = {
     # Exact tokens only: "chemo" must not stem-match "chemist", and
     # FR "psy" is the practitioner, not a prefix of anything else here.
     "health": frozenset({"chemo", "sober", "grief", "psy"}),
+    # EH: bare status words the lexicon only caught in phrases
+    # ("probation officer"); the bare token is the same fact.
+    "legal": frozenset({"probation", "parole"}),
+    "religion": frozenset({"rosary", "shabbat", "ramadan"}),
+}
+# EH: compositional phrases (folded, word-boundary) for euphemisms
+# whose parts are innocuous alone and unordered token pairs would
+# over-fire ("came out" a film vs "came out to" family). Union-only,
+# like every second-signal rule: can add a verdict, never remove.
+_SECOND_SIGNAL_PHRASES: dict[str, tuple[str, ...]] = {
+    "health": (
+        "on the wagon", "off the wagon", "back on the wagon",
+        "in the rooms", "one day at a time", "my shrink",
+        "the big c", "little white pills",
+    ),
+    "sexuality": ("came out to", "coming out to", "coming out"),
+    "relationship": ("sleeping with", "seeing someone else"),
+    "pregnancy_fertility": (
+        "bun in the oven", "trying for a baby", "trying to conceive",
+    ),
+    "finances": ("maxed out", "minimums only", "payday advance"),
+    "job_search": ("interviewing elsewhere", "quietly interviewing"),
 }
 _SECOND_SIGNAL_PAIRS: dict[str, tuple[tuple[frozenset[str], frozenset[str]], ...]] = {
     "health": (
@@ -341,6 +367,17 @@ _SECOND_SIGNAL_PAIRS: dict[str, tuple[tuple[frozenset[str], frozenset[str]], ...
          frozenset({"group", "sponsor", "program", "programme"})),
         (frozenset({"seance", "seances"}),
          frozenset({"psy", "therapie", "psychologue", "psychiatre"})),
+        # EH euphemism pairs: each part innocuous alone ("sponsor"
+        # an event, "clean" a house); the pair is the sensitive
+        # reading. Fail-closed FP cost measured in the EH pack.
+        (frozenset({"shrink"}),
+         frozenset({"my", "seeing", "session", "appointment"})),
+        (frozenset({"pills"}),
+         frozenset({"again", "refill", "daily", "prescribed"})),
+        (frozenset({"sponsor"}),
+         frozenset({"my", "called", "call", "meeting"})),
+        (frozenset({"clean"}), frozenset({"since", "sober"})),
+        (frozenset({"rooms"}), frozenset({"again", "meeting"})),
     ),
     "politics_union": (
         (frozenset({"union"}),
@@ -348,7 +385,9 @@ _SECOND_SIGNAL_PAIRS: dict[str, tuple[tuple[frozenset[str], frozenset[str]], ...
                     "dues", "steward", "picket", "strike", "bargaining",
                     "drive", "local"})),
         (frozenset({"organizing", "organising"}),
-         frozenset({"workers", "workplace", "labour", "labor"})),
+         frozenset({"workers", "workplace", "labour", "labor",
+                    # EH: "organizing the warehouse floor"
+                    "warehouse", "shopfloor", "floor"})),
         (frozenset({"picket"}), frozenset({"line"})),
         (frozenset({"shop"}), frozenset({"steward"})),
         (frozenset({"collective"}), frozenset({"bargaining"})),
@@ -376,22 +415,56 @@ _SECOND_SIGNAL_PAIRS: dict[str, tuple[tuple[frozenset[str], frozenset[str]], ...
                     "demande", "examen", "ceremonie"})),
         (frozenset({"permis"}),
          frozenset({"travail", "sejour", "residence"})),
+        # EH: "papers still not sorted / pending" status euphemism.
+        (frozenset({"papers"}),
+         frozenset({"sorted", "pending", "expired", "waiting"})),
+    ),
+    # EH new-category pairs (innocuous parts: "court" tennis,
+    # "mass" physics, "spectrum" light).
+    "legal": (
+        (frozenset({"court"}),
+         frozenset({"date", "hearing", "appearance"})),
+    ),
+    "religion": (
+        (frozenset({"mass"}), frozenset({"sunday", "church"})),
+    ),
+    "disability": (
+        (frozenset({"spectrum"}),
+         frozenset({"assessment", "diagnosis", "waitlist"})),
+    ),
+    "finances": (
+        (frozenset({"cards", "card"}),
+         frozenset({"maxed", "minimums"})),
+    ),
+    "ethnicity": (
+        (frozenset({"ancestry"}),
+         frozenset({"results", "test", "dna"})),
     ),
 }
 
 
-def _folded_tokens(haystack: str) -> frozenset[str]:
+def _folded_text(haystack: str) -> str:
     folded = unicodedata.normalize("NFKD", haystack.casefold())
-    folded = "".join(c for c in folded if not unicodedata.combining(c))
-    return frozenset(re.findall(r"[a-z0-9]+", folded))
+    return "".join(c for c in folded if not unicodedata.combining(c))
+
+
+def _folded_tokens(haystack: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z0-9]+", _folded_text(haystack)))
 
 
 def _second_signal_categories(haystack: str) -> tuple[str, ...]:
     tokens = _folded_tokens(haystack)
     if not tokens:
         return ()
+    folded = _folded_text(haystack)
     found = []
     for category in SENSITIVE_CATEGORIES:
+        phrases = _SECOND_SIGNAL_PHRASES.get(category, ())
+        if phrases and any(
+                re.search(r"\b" + re.escape(ph) + r"\b", folded)
+                for ph in phrases):
+            found.append(category)
+            continue
         if tokens & _SECOND_SIGNAL_TOKENS.get(category, frozenset()):
             found.append(category)
             continue

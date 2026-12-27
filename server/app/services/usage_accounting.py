@@ -113,6 +113,9 @@ class AccountedModel(WrapperModel):
         # naming); user/tool-return content is.
         from app.services.egress_ledger import (
             SensitiveEgressBlocked,
+            media_blocked_categories,
+            media_egress_reason,
+            media_withheld_reason,
             record_model_withheld,
             sensitive_egress_decision,
         )
@@ -137,6 +140,42 @@ class AccountedModel(WrapperModel):
                     out.extend(_texts(item))
             return out
 
+        def _media_kind(value: Any) -> str | None:
+            # EH: binary/image/audio/document parts (pydantic-ai
+            # BinaryContent / ImageUrl / AudioUrl / DocumentUrl
+            # dumps) are unscreenable media, however spelled.
+            dump = getattr(value, "model_dump", None)
+            data = dump(mode="json") if callable(dump) else value
+            if isinstance(data, dict):
+                if data.get("part_kind") == "system-prompt":
+                    return None
+                kind = str(data.get("part_kind") or data.get("type")
+                           or "").casefold()
+                media_type = str(data.get("media_type") or "")
+                if ("audio" in kind or media_type.startswith("audio/")):
+                    return "audio"
+                if ("image" in kind or media_type.startswith("image/")):
+                    return "image"
+                if kind in {"binary", "document", "video", "file"} \
+                        or media_type:
+                    return "file"
+                for item in data.values():
+                    found = _media_kind(item)
+                    if found:
+                        return found
+            elif isinstance(data, (list, tuple)):
+                for item in data:
+                    found = _media_kind(item)
+                    if found:
+                        return found
+            elif isinstance(data, str) and data.casefold().startswith(
+                    ("data:image/", "data:audio/", "data:video/",
+                     "data:application/pdf")):
+                return "file"
+            return None
+
+        media_kind = next(
+            (k for m in messages if (k := _media_kind(m))), None)
         consent = None
         if self.egress_session is not None \
                 and self.egress_owner_user_id is not None:
@@ -146,17 +185,27 @@ class AccountedModel(WrapperModel):
                 self.egress_session, self.egress_owner_user_id)
         detected, blocked = sensitive_egress_decision(
             [t for m in messages for t in _texts(m)], consent)
+        media_blocked = (media_blocked_categories(consent)
+                         if media_kind else ())
+        remote_blocked = tuple(
+            dict.fromkeys((*blocked, *media_blocked)))
         remote = _is_remote(None, self.accounting_provider)
-        if remote and blocked:
+        if remote and remote_blocked:
             await record_model_withheld(
                 self.egress_session, self.egress_owner_user_id,
                 purpose=self.egress_purpose or "accounted_model",
                 provider=self.accounting_provider,
                 model=self.egress_model, remote=True,
-                sensitive_categories=blocked,
+                sensitive_categories=remote_blocked,
                 fallback="local_or_none",
-                operation=self.egress_purpose)
-            raise SensitiveEgressBlocked(blocked)
+                operation=self.egress_purpose,
+                screening=("unscreenable_media_blocked"
+                           if media_kind and media_blocked
+                           else "consent_checked"),
+                media_kind=media_kind if media_blocked else None,
+                reason=(media_withheld_reason(media_kind, media_blocked)
+                        if media_kind and media_blocked else None))
+            raise SensitiveEgressBlocked(remote_blocked)
         if self.egress_purpose is not None:
             # CN packet ledger BEFORE the provider attempt (the 402
             # retry re-enters here and ledger its own row: it egresses
@@ -190,8 +239,15 @@ class AccountedModel(WrapperModel):
                     evidence_items=1 if target else len(messages),
                     message_count=len(messages),
                     operation=self.egress_purpose,
-                    sensitive_screening="consent_checked",
+                    sensitive_screening=(
+                        "media_all_consent" if media_kind and remote
+                        else "unscreenable_media_local" if media_kind
+                        else "consent_checked"),
                     sensitive_categories=detected,
+                    media_kind=media_kind,
+                    egress_reason=(media_egress_reason(
+                                       media_kind, remote=remote)
+                                   if media_kind else None),
                     batch_size=len(targets) if target else None,
                     target_type=target[0] if target else None,
                     target_id=target[1] if target else None)

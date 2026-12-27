@@ -18,10 +18,14 @@ screened at their choke points before egress, with a local/template
 fallback or a ``model_withheld`` ledger row when consent is absent.
 The screen is a lexicon floor, not a proof of absence: a row says
 ``sensitive_screening=consent_checked`` and lists detected
-categories, never "clean". Media that cannot be lexicon-screened
-before egress (audio transcription, image vision) is ledgered as
-``sensitive_screening=unscreenable_media`` -- explicitly not
-screened, never claimed otherwise.
+categories, never "clean". EH: media that cannot be screened before
+egress (audio transcription, image/file vision) is no longer merely
+ledgered ``unscreenable_media`` and sent -- it is local-only unless
+every sensitive category is consented (unscreened media could
+contain any category, so partial consent cannot clear it), with a
+``model_withheld`` row naming the off categories and the reason
+when a remote attempt is skipped. Consented/local media egress
+rows carry the same owner-visible reason.
 
 No payload text is ever stored or returned: the writer below accepts
 only counts and a payload to hash (never a free-form detail dict, so
@@ -62,6 +66,8 @@ _SAFE_DETAIL_KEYS = (
     # EB: aggregated withheld accounting (count + owner-visible reason,
     # never content).
     "aggregated_count", "excluded_items", "withheld_reason",
+    # EH: media kind + owner-visible egress/withheld reason.
+    "media_kind", "egress_reason",
 )
 
 _COVERAGE = {
@@ -88,9 +94,11 @@ _COVERAGE = {
         "and legacy raw paths screened at their choke points; "
         "absent consent = local/template fallback or a withheld "
         "ledger row). The lexicon screen is a floor, not a proof "
-        "of absence. Audio/image media cannot be lexicon-screened "
-        "before egress and is ledgered unscreenable_media, never "
-        "claimed screened"
+        "of absence. Audio/image/file media cannot be screened "
+        "before egress, so it is local-only unless EVERY sensitive "
+        "category is consented (it could contain any of them); "
+        "otherwise the remote attempt is withheld and ledgered "
+        "with the reason, never merely ledgered and sent"
     ),
     "not_covered": (
         "connector pollers talk to their own providers with the "
@@ -167,6 +175,48 @@ def sensitive_egress_decision(
     blocked = tuple(
         c for c in detected if sensitive_blocks_remote(c, consent))
     return tuple(detected), blocked
+
+
+def media_blocked_categories(
+    consent: dict[str, bool] | None,
+) -> tuple[str, ...]:
+    """EH: categories keeping unscreenable media off remote models.
+
+    Media (audio/image/file) cannot be screened before egress, so
+    its category is unknown and could be any of them: remote media
+    needs EVERY category consented. ``consent=None`` (no owner /
+    no session / never set) blocks on all of them. Partial consent
+    never clears media -- that would weaken the consent wall for
+    exactly the content nobody screened.
+    """
+    from app.services.amendments import SENSITIVE_CATEGORIES
+
+    return tuple(c for c in SENSITIVE_CATEGORIES
+                 if not (consent or {}).get(c))
+
+
+def media_withheld_reason(
+        media_kind: str, blocked: tuple[str, ...]) -> str:
+    """Owner-visible, content-free reason a remote media call held."""
+    return (
+        f"{media_kind} cannot be screened for sensitive content "
+        "before sending, so it stays on this machine (local model "
+        "or no model) unless every sensitive category is consented "
+        "in sensitive-consent settings; consent is off for: "
+        + ", ".join(blocked or ("unknown",))
+        + "; nothing was sent to the remote model")
+
+
+def media_egress_reason(media_kind: str, *, remote: bool) -> str:
+    """Owner-visible reason media egressed (local or all-consent)."""
+    if remote:
+        return (
+            f"{media_kind} was sent to a remote model without "
+            "screening because every sensitive category is "
+            "consented in sensitive-consent settings")
+    return (
+        f"{media_kind} stayed on this machine (local model); it "
+        "was not screened and nothing left the machine")
 
 
 async def _write_ledger_row(
@@ -255,6 +305,9 @@ async def record_model_withheld(
     target_id: uuid.UUID | None = None,
     excluded_items: int | None = None,
     aggregate_window_hours: float | None = None,
+    screening: str = "consent_checked",
+    media_kind: str | None = None,
+    reason: str | None = None,
 ) -> bool:
     """Ledger a withheld remote attempt. Content-free by type.
 
@@ -274,15 +327,18 @@ async def record_model_withheld(
         "provider": provider or "unknown",
         "model": model or "unknown",
         "remote": bool(remote),
-        "sensitive_screening": "consent_checked",
+        "sensitive_screening": str(screening)[:40],
         "sensitive_categories": categories,
         # Owner-visible reason, closed vocabulary only: which
-        # categories are off, never what the text said.
-        "withheld_reason": (
+        # categories are off, never what the content said. EH
+        # media withholds pass their own reason (unscreenable).
+        "withheld_reason": reason or (
             "sensitive category consent is off for: "
             + ", ".join(categories or ["unknown"])
             + "; nothing was sent to the remote model"),
     }
+    if media_kind is not None:
+        detail["media_kind"] = str(media_kind)[:20]
     if fallback is not None:
         detail["fallback"] = str(fallback)[:60]
     if operation is not None:
@@ -311,6 +367,9 @@ async def record_model_withheld(
                 continue
             if sorted(prior.get("sensitive_categories") or []) \
                     != sorted(categories):
+                continue
+            if str(prior.get("sensitive_screening") or "") \
+                    != str(screening):
                 continue
             if row.target_id is not None \
                     or "aggregated_count" not in prior:
@@ -354,6 +413,8 @@ async def record_model_egress(
     target_type: str | None = None,
     target_id: uuid.UUID | None = None,
     excluded: dict[str, int] | None = None,
+    media_kind: str | None = None,
+    egress_reason: str | None = None,
 ) -> bool:
     """Write the pre-egress packet-ledger row. Content-free by type.
 
@@ -407,6 +468,12 @@ async def record_model_egress(
         # for items withheld from an otherwise-egressing packet.
         detail["excluded"] = {
             str(k)[:60]: int(v) for k, v in excluded.items() if int(v)}
+    if media_kind is not None:
+        detail["media_kind"] = str(media_kind)[:20]
+    if egress_reason is not None:
+        # EH owner-visible reason (closed vocabulary from
+        # media_egress_reason), never content.
+        detail["egress_reason"] = str(egress_reason)[:300]
     # Side-session commit when possible so the row survives a caller
     # rollback; SQLite single-writer falls back to the caller's
     # transaction (ordering -- row before egress -- still holds).
@@ -484,7 +551,19 @@ async def egress_summary(
         usage_by_operation[str(usage.operation or "unknown")] += 1
         usage_tokens += int(usage.input_tokens or 0)
 
+    media_remote_calls = sum(
+        1 for r in egress
+        if (r.detail or {}).get("media_kind")
+        and (r.detail or {}).get("remote"))
+    media_local_calls = sum(
+        1 for r in egress
+        if (r.detail or {}).get("media_kind")
+        and not (r.detail or {}).get("remote"))
     withheld_rows = [r for r in rows if r.action == "model_withheld"]
+    withheld_media_calls = sum(
+        int((r.detail or {}).get("aggregated_count") or 1)
+        for r in withheld_rows
+        if (r.detail or {}).get("media_kind"))
     withheld_by_purpose: Counter = Counter()
     withheld_categories: Counter = Counter()
     withheld_calls = 0
@@ -521,6 +600,9 @@ async def egress_summary(
         "withheld_by_purpose": dict(withheld_by_purpose),
         "withheld_categories": dict(withheld_categories),
         "withheld_excluded_items": withheld_excluded_items,
+        "withheld_media_calls": withheld_media_calls,
+        "media_remote_calls": media_remote_calls,
+        "media_local_calls": media_local_calls,
         "withheld_reason": (
             "Remote model calls were withheld because sensitive "
             "category consent is off for: "
@@ -529,6 +611,10 @@ async def egress_summary(
             "category on in sensitive-consent settings lets it "
             "egress, leaving it off keeps the local/deterministic "
             "fallback."
+            + (" Unscreenable media (audio/image/file) was also "
+               "held local: it needs every category consented "
+               "before it can go to a remote model."
+               if withheld_media_calls else "")
             if withheld_categories else None),
         "queued_calls": sum(1 for r in rows if r.action == "model_queue"),
         "last_egress_at": (
