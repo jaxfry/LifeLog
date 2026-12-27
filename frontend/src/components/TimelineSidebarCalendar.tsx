@@ -3,14 +3,14 @@ import { useSidebar } from "@/components/ui/sidebar"
 import { cn } from "@/lib/utils"
 
 export function TimelineSidebarCalendar({ date, onDateChange }: { date: Date, onDateChange: (date: Date) => void }) {
-  const { state } = useSidebar()
+  const { state, isMobile } = useSidebar()
 
-  if (state === "collapsed") {
+  if (state === "collapsed" && !isMobile) {
     return null
   }
 
   return (
-    <div className={cn("flex justify-center py-4", state === "expanded" && "animate-in fade-in")}>
+    <div className={cn("flex justify-center py-4", (state === "expanded" || isMobile) && "animate-in fade-in")}>
       <Calendar
         mode="single"
         selected={date}

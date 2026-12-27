@@ -26,8 +26,13 @@ import { useProjects } from "@/hooks/useProjects";
 import { Skeleton } from "@/components/ui/skeleton";
 
 export function NavProjects() {
-  const { isMobile } = useSidebar()
+  const { isMobile, setOpenMobile } = useSidebar()
   const { projects, isLoading } = useProjects();
+  const handleNavClick = () => {
+    if (isMobile) {
+      setOpenMobile(false)
+    }
+  }
 
   if (isLoading) {
     return (
@@ -52,7 +57,7 @@ export function NavProjects() {
         {projects.map((item) => (
           <SidebarMenuItem key={item.id}>
             <SidebarMenuButton asChild>
-              <Link to={`/projects/${item.id}`}>
+              <Link to={`/projects/${item.id}`} onClick={handleNavClick}>
                 <Folder />
                 <span>{item.name}</span>
               </Link>
@@ -88,7 +93,7 @@ export function NavProjects() {
         ))}
         <SidebarMenuItem>
           <SidebarMenuButton className="text-sidebar-foreground/70" asChild>
-            <Link to="/projects">
+            <Link to="/projects" onClick={handleNavClick}>
               <MoreHorizontal className="text-sidebar-foreground/70" />
               <span>More</span>
             </Link>
