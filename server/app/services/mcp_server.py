@@ -1768,8 +1768,14 @@ async def compile_context_brief(
     # named waiting count), top is the best value x unlock nameable
     # ask. Count + top only; the pile beyond stays a count.
     from app.services.ask_quality import plan_asks as _plan_asks
+    from app.services.ask_suppression import live_decided_reasons
 
-    _plan = _plan_asks(_scoped_pending_rows, now=now)
+    # EE: same live decided-state suppression as the Inbox, so
+    # brief and pile counts cannot disagree.
+    _plan = _plan_asks(
+        _scoped_pending_rows, now=now,
+        decided_reasons=await live_decided_reasons(
+            session, owner, _scoped_pending_rows, now=now))
     # Top must be a card the count actually contains: best-ranked
     # nameable representative of a planned front card. Suppressed
     # (answered-by-data), waiting (decayed) and grouped members are
