@@ -576,10 +576,15 @@ async def ensure_due_reminder(
         and not data.get("explicit_reminder_requested")
         and not data.get("reminder_at")
     )
+    from app.services.shared_device import commitment_link_quarantined
+
+    quarantined = await commitment_link_quarantined(
+        session, commitment.owner_user_id, data, commitment.mapping_key)
     if (
         scheduled is None or terminal or commitment.status == "suggested"
-        # BX: held/quarantined attribution never pushes.
-        or data.get("attribution_pending") or data.get("quarantined")
+        # BX: held/quarantined attribution never pushes (flags or a
+        # quarantined linked capture, integration-14).
+        or quarantined
         or stakes_no_push
         or data.get("requires_review")
         # A deadline already past at capture is flagged for review, not

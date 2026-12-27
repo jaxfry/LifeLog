@@ -73,9 +73,10 @@ async def compile_subject_brief(
         .limit(100))).scalars())
     open_commitments = []
     for row in commitments:
-        from app.services.shared_device import commitment_quarantined
+        from app.services.shared_device import commitment_link_quarantined
 
-        if commitment_quarantined(row.data):
+        if await commitment_link_quarantined(
+                session, owner, row.data, row.mapping_key):
             continue
         if grant.window_start and row.created_at < grant.window_start:
             continue

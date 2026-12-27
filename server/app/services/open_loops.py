@@ -1069,6 +1069,13 @@ async def brief_open_loops(
     proposal_pending = 0
     charged_new = False
     for loop in eligible:
+        # BX x BW: a quarantined loop is not briefed or counted here
+        # (tracked or proposed); the attribution queue owns it. The
+        # digest charge below refuses it too (defense in depth).
+        from app.services.shared_device import commitment_quarantined
+
+        if commitment_quarantined(loop.data):
+            continue
         proposal = loop.state == "proposed"
         if proposal:
             proposal_pending += 1

@@ -218,6 +218,7 @@ async def propose_attribution_endpoint(
     from app.models.captures import Capture
     from app.services.shared_device import (
         propose_attribution,
+        sync_capture_surfaces,
         track_owner_obligation,
     )
 
@@ -232,6 +233,9 @@ async def propose_attribution_endpoint(
     signals = {**body.signals, "owner_label": user.username}
     proposal = propose_attribution(capture, signals)
     session.add(capture)
+    # Integration-14: quarantine retracts already-surfaced linked
+    # commitments/cards, not just the capture row.
+    await sync_capture_surfaces(session, capture)
     commitment = await track_owner_obligation(session, capture, user.username)
     await session.commit()
     return {"proposal": proposal,

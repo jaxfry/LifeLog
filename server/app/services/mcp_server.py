@@ -712,7 +712,7 @@ async def compile_context_brief(
     commitment_rows = list((await session.execute(select(
         Commitment.id, Commitment.title, Commitment.description,
         Commitment.status, Commitment.due_at, Commitment.not_before,
-        Commitment.data,
+        Commitment.data, Commitment.mapping_key,
     ).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
@@ -727,10 +727,12 @@ async def compile_context_brief(
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
     for item in commitment_rows:
-        # BX: quarantined/held attribution is tracked, never briefed.
-        from app.services.shared_device import commitment_quarantined
+        # BX: quarantined/held attribution is tracked, never briefed
+        # (flags or a quarantined linked capture, integration-14).
+        from app.services.shared_device import commitment_link_quarantined
 
-        if commitment_quarantined(item.data):
+        if await commitment_link_quarantined(
+                session, owner, item.data, item.mapping_key):
             continue
         if (matches_suppression(item.title, patterns)
                 or matches_suppression(item.description, patterns)
@@ -1314,6 +1316,11 @@ async def compile_context_brief(
                 session, obligation_items, now=now, today=today,
             )
             if not matches_suppression(entry["title"], patterns)
+            # BX x BW: quarantined attribution is never named in the
+            # brief (subject_brief/pending_escalations already filter
+            # subject_open; the whole-life brief must too).
+            and entry.get("subject_open", True)
+            and not entry.get("attribution_quarantined")
         ]
     unaccepted_due_count = len(unaccepted_due)
     counts["unaccepted_due"] = unaccepted_due_count

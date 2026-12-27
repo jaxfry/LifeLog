@@ -838,6 +838,15 @@ def stakes_tier_for_item(item) -> str | None:
     return str(tier) if tier else None
 
 
+# Titles that name nothing: a generic placeholder is not a named S1
+# escalation however the other gates read (integration-14).
+_GENERIC_S1_TITLES = frozenset({
+    "deadline", "obligation", "reminder", "untitled", "commitment",
+    "task", "todo", "to do", "due", "action required", "important",
+    "confirm this task", "possible deadline",
+})
+
+
 def is_named_s1_escalation(item, due_at: datetime | None,
                            moment: datetime) -> bool:
     """The only cap exemption: a named, tier-A, due-soon obligation."""
@@ -846,16 +855,85 @@ def is_named_s1_escalation(item, due_at: datetime | None,
     if stakes_tier_for_item(item) != "A":
         return False
     payload = getattr(item, "payload", None) or {}
+    # Quarantined attribution is never S1 (BX x BW): an un-attributed
+    # obligation rides the attribution queue, not an exempt card.
+    if payload.get("attribution_pending") or payload.get("quarantined") \
+            or payload.get("attribution_quarantined"):
+        return False
     # Consequential as proposed; the escalation sweep's priority flip
     # must not launder a low-stakes item into S1 (same wall as AT).
     if not getattr(item, "consequential", False):
         return False
     if payload.get("escalation_consequential"):
         return False
+    # Confidence >= 0.70 must be proven, not merely unrefuted: a
+    # missing confidence is not a named S1 (integration-14).
     confidence = getattr(item, "confidence", None)
-    if confidence is not None and float(confidence) < S1_MIN_CONFIDENCE:
+    if confidence is None or float(confidence) < S1_MIN_CONFIDENCE:
         return False
-    return bool(str(getattr(item, "title", "") or "").strip())
+    title = str(getattr(item, "title", "") or "").strip()
+    return bool(title) and title.casefold().strip(" :.-") \
+        not in _GENERIC_S1_TITLES
+
+
+async def review_item_quarantined(session: AsyncSession, item) -> bool:
+    """BX quarantine for a review card, however it was minted.
+
+    Payload flags, a quarantined source capture (unknown/other actor
+    or unknown subject with no open partition), or a held commitment
+    behind a commitment_acceptance card. The attribution queue owns
+    these; no digest card, S1 exemption, brief or push may name them.
+    """
+    payload = getattr(item, "payload", None) or {}
+    from app.models.captures import Capture
+    from app.models.files import Commitment
+    from app.services.shared_device import commitment_quarantined
+
+    # Linked rows are the truth when present: a payload flag stamped
+    # at quarantine time must not outlive an owner correction that
+    # cleaned the capture/commitment. Payload flags decide only for
+    # cards with no resolvable linkage.
+    linked = False
+    capture_ids = [getattr(item, "capture_id", None),
+                   payload.get("capture_id"),
+                   payload.get("source_capture_id")]
+    for raw in capture_ids:
+        if not raw:
+            continue
+        try:
+            capture_id = raw if isinstance(raw, uuid.UUID) \
+                else uuid.UUID(str(raw))
+        except (ValueError, TypeError):
+            continue
+        capture = (await session.execute(select(Capture).where(
+            Capture.id == capture_id).execution_options(
+            populate_existing=True))).scalars().first()
+        if capture is not None and capture.user_id == item.user_id:
+            linked = True
+            if capture.subject_id is None and (
+                    capture.actor_kind != "owner"
+                    or (capture.subject_kind or "self") == "unknown"):
+                return True
+    commitment_raw = payload.get("commitment_id") or (
+        str(item.source_id)
+        if getattr(item, "source_type", None) == "commitment" else None)
+    if commitment_raw:
+        try:
+            commitment = (await session.execute(select(Commitment).where(
+                Commitment.id == uuid.UUID(str(commitment_raw))
+            ).execution_options(populate_existing=True))).scalars().first()
+        except (ValueError, TypeError):
+            commitment = None
+        if commitment is not None \
+                and commitment.owner_user_id == item.user_id:
+            linked = True
+            if commitment_quarantined(commitment.data):
+                return True
+    if linked:
+        return False
+    return bool(payload.get("attribution_pending")
+                or payload.get("quarantined")
+                or payload.get("attribution_quarantined"))
 
 
 def ask_load_summary(entries: list[AskLedgerEntry]) -> dict:
@@ -973,6 +1051,18 @@ async def charge_commitment_digest_ask(
     here; the named-S1 exemption lives in ``charge_review_item_ask``.
     """
     moment = now or _now()
+    # BX x BW: a quarantined open loop never joins/opens a digest
+    # card, even if an earlier charge is still outstanding.
+    if subject_type == "open_loop":
+        from app.models.open_loops import OpenLoop
+        from app.services.shared_device import commitment_quarantined
+
+        loop = (await session.execute(select(OpenLoop).where(
+            OpenLoop.id == subject_id).execution_options(
+            populate_existing=True))).scalars().first()
+        if loop is not None and loop.owner_user_id == owner_user_id \
+                and commitment_quarantined(loop.data):
+            return None, "attribution_quarantined", None
     existing = await outstanding_ask(
         session, owner_user_id, subject_type=subject_type,
         subject_id=subject_id,
@@ -1020,10 +1110,27 @@ async def charge_review_item_ask(
     digest window); only a named S1 escalation is cap-exempt, and it
     still charges. Non-ask kinds return ``(None, None)``.
     """
-    ask_class = review_ask_class(item)
-    if ask_class is None or getattr(item, "status", "pending") != "pending":
+    if getattr(item, "status", "pending") != "pending":
         return None, None
     moment = now or _now()
+    # BX x BW: quarantine beats every ask path -- an outstanding
+    # digest charge, the named-S1 exemption, and non-ask hint kinds
+    # alike. The card stays pending/invisible (ask_deferred) until
+    # attribution correction; correction to the owner reuses any
+    # earlier charge below, so nothing is double-charged.
+    if await review_item_quarantined(session, item):
+        item.payload = {
+            **(item.payload or {}),
+            "attribution_quarantined": True,
+            "ask_deferred": {"reason": "attribution_quarantined",
+                             "at": moment.isoformat()},
+        }
+        session.add(item)
+        await session.flush()
+        return None, "attribution_quarantined"
+    ask_class = review_ask_class(item)
+    if ask_class is None:
+        return None, None
     existing = await outstanding_ask(
         session, item.user_id, subject_type="review_item",
         subject_id=item.id, surface="inbox",
@@ -1105,8 +1212,10 @@ async def charge_review_item_ask(
 
 def _clear_ask_deferred(item) -> None:
     payload = getattr(item, "payload", None) or {}
-    if "ask_deferred" in payload:
-        item.payload = {k: v for k, v in payload.items() if k != "ask_deferred"}
+    if "ask_deferred" in payload or "attribution_quarantined" in payload:
+        item.payload = {
+            k: v for k, v in payload.items()
+            if k not in {"ask_deferred", "attribution_quarantined"}}
 
 
 def ask_is_deferred(item) -> bool:

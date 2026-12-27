@@ -112,6 +112,178 @@ def propose_attribution(capture: Capture, signals: dict) -> dict:
     return proposal
 
 
+# --- integration-14: quarantine retracts what already surfaced -------
+# BX quarantined the capture and held a *new* obligation, but rows
+# minted before quarantine (a planned commitment, its scheduled push,
+# a digest-charged review card) kept naming the obligation in brief/
+# push/digest. Sweep/correction now hold those rows too, and an owner
+# correction restores them. An explicit owner confirmation of the
+# commitment itself outranks an inferred sweep; an explicit batch
+# correction outranks both.
+
+def _commitment_explicit(data: dict | None) -> bool:
+    data = data or {}
+    return bool(data.get("user_confirmed") or data.get("confirmed_via")
+                or data.get("explicit_reminder_requested"))
+
+
+async def _cancel_pending_notifications(
+        session: AsyncSession, commitment: Commitment) -> int:
+    from app.models.files import Notification
+
+    cancelled = 0
+    rows = list((await session.execute(select(Notification).where(
+        Notification.commitment_id == commitment.id,
+        Notification.status == "pending"))).scalars())
+    for row in rows:
+        row.status = "cancelled"
+        session.add(row)
+        cancelled += 1
+    return cancelled
+
+
+async def hold_commitment(session: AsyncSession, commitment: Commitment,
+                          *, force: bool = False) -> bool:
+    """Hold a commitment out of brief/push/digest; cancel its pushes."""
+    if commitment.status in {"completed", "cancelled"}:
+        return False
+    if not force and _commitment_explicit(commitment.data):
+        return False
+    commitment.data = {
+        **(commitment.data or {}),
+        "attribution_pending": True, "quarantined": True,
+        "held_reason": "shared-device attribution unconfirmed",
+    }
+    if commitment.status in {"planned", "in_progress"}:
+        commitment.status = "suggested"
+    commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    session.add(commitment)
+    await _cancel_pending_notifications(session, commitment)
+    return True
+
+
+def _commitment_links_capture(commitment: Commitment,
+                              capture: Capture) -> bool:
+    if commitment.mapping_key == f"shared-device:{capture.id}":
+        return True
+    data = commitment.data or {}
+    if str(data.get("source_capture_id") or "") == str(capture.id):
+        return True
+    return str(capture.id) in {
+        str(raw) for raw in (data.get("capture_ids") or [])}
+
+
+async def commitment_link_quarantined(
+        session: AsyncSession, owner_user_id, data: dict | None,
+        mapping_key: str | None = None) -> bool:
+    """Flags OR a quarantined linked capture (integration-14).
+
+    A commitment minted after its capture was quarantined may carry
+    no held flags; brief/push must still not name it.
+    """
+    if commitment_quarantined(data):
+        return True
+    data = data or {}
+    raw_ids = {str(raw) for raw in (data.get("capture_ids") or [])}
+    if data.get("source_capture_id"):
+        raw_ids.add(str(data["source_capture_id"]))
+    if mapping_key and mapping_key.startswith("shared-device:"):
+        raw_ids.add(mapping_key.split(":", 1)[1])
+    for raw in raw_ids:
+        try:
+            capture_id = uuid.UUID(raw)
+        except (ValueError, TypeError):
+            continue
+        # populate_existing: the caller's session may hold a stale
+        # pre-correction copy of the capture in its identity map.
+        capture = (await session.execute(select(Capture).where(
+            Capture.id == capture_id).execution_options(
+            populate_existing=True))).scalars().first()
+        if capture is not None and capture.user_id == owner_user_id \
+                and capture.subject_id is None and (
+                    capture.actor_kind != "owner"
+                    or (capture.subject_kind or "self") == "unknown"):
+            return True
+    return False
+
+
+async def linked_commitments(session: AsyncSession, capture: Capture,
+                             ) -> list[Commitment]:
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == capture.user_id,
+        Commitment.status.in_(  # type: ignore[attr-defined]
+            ["suggested", "planned", "in_progress"])))).scalars())
+    return [row for row in rows if _commitment_links_capture(row, capture)]
+
+
+async def hold_review_items(session: AsyncSession, capture: Capture) -> int:
+    """Pending cards from a quarantined capture leave the digest."""
+    from app.models.context import ReviewItem
+
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == capture.user_id,
+        ReviewItem.capture_id == capture.id,
+        ReviewItem.status == "pending"))).scalars())
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for row in rows:
+        row.payload = {
+            **(row.payload or {}),
+            "attribution_quarantined": True,
+            "ask_deferred": {"reason": "attribution_quarantined",
+                             "at": now.isoformat()},
+        }
+        session.add(row)
+    return len(rows)
+
+
+async def sync_capture_surfaces(session: AsyncSession, capture: Capture,
+                                *, force_hold: bool = False) -> dict:
+    """Hold/restore linked commitments + cards to match the capture.
+
+    Quarantined capture: linked commitments held (pushes cancelled),
+    pending cards out of the digest. Clean owner/self capture: held
+    flags cleared and suggested rows restored to planned.
+    """
+    commitments_held = cards_held = restored = 0
+    quarantined = capture.subject_id is None and (
+        capture.actor_kind != "owner"
+        or (capture.subject_kind or "self") == "unknown")
+    await session.flush()
+    for commitment in await linked_commitments(session, capture):
+        if quarantined:
+            if await hold_commitment(
+                    session, commitment, force=force_hold):
+                commitments_held += 1
+        elif commitment_quarantined(commitment.data):
+            if commitment.status == "suggested":
+                commitment.status = "planned"
+            commitment.data = {**(commitment.data or {}),
+                               "attribution_pending": False,
+                               "quarantined": False, "held_reason": None}
+            commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.add(commitment)
+            restored += 1
+    if quarantined:
+        cards_held = await hold_review_items(session, capture)
+    else:
+        from app.models.context import ReviewItem
+
+        cards = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == capture.user_id,
+            ReviewItem.capture_id == capture.id,
+            ReviewItem.status == "pending"))).scalars())
+        for card in cards:
+            payload = dict(card.payload or {})
+            payload.pop("attribution_quarantined", None)
+            deferred = payload.get("ask_deferred") or {}
+            if deferred.get("reason") == "attribution_quarantined":
+                payload.pop("ask_deferred", None)
+            card.payload = payload
+            session.add(card)
+    return {"commitments_held": commitments_held,
+            "review_items_held": cards_held, "restored": restored}
+
+
 async def track_owner_obligation(session: AsyncSession, capture: Capture,
                                  owner_label: str | None) -> Commitment | None:
     """Track an owner obligation even while its capture is quarantined."""
@@ -127,6 +299,12 @@ async def track_owner_obligation(session: AsyncSession, capture: Capture,
         Commitment.owner_user_id == capture.user_id,
         Commitment.mapping_key == key))).scalars().first()
     if existing:
+        # Integration-14: a row minted while the capture still read
+        # as the owner's must be held when quarantine lands, not
+        # returned still planned/briefed/pushed.
+        if capture_quarantined(capture):
+            await hold_commitment(session, existing)
+            await session.flush()
         return existing
     due = None
     match = _DATE_RE.search(text)
@@ -163,6 +341,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     missing = [str(i) for i in capture_ids if i not in found]
     now = datetime.now(UTC).replace(tzinfo=None)
     promoted = kept_held = 0
+    seen_commitments: set[uuid.UUID] = set()
     for capture in captures:
         capture.actor_kind = actor_kind
         capture.actor_label = actor_label if actor_kind == "other" else None
@@ -182,19 +361,52 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         capture.attribution_confidence = 1.0
         capture.updated_at = now
         session.add(capture)
-        held_rows = list((await session.execute(select(Commitment).where(
-            Commitment.owner_user_id == user_id,
-            Commitment.mapping_key == f"shared-device:{capture.id}"))).scalars())
-        for commitment in held_rows:
+        # Integration-14: every commitment linked to the capture
+        # (shared-device held row, source_capture_id, capture_ids)
+        # follows the correction, not just the held row -- otherwise
+        # a sweep-held commitment stays quarantined after the owner
+        # says it is theirs, or stays briefed after they say it is
+        # someone else's. Pending review cards follow too.
+        await session.flush()
+        for commitment in await linked_commitments(session, capture):
+            if commitment.id in seen_commitments:
+                continue
+            seen_commitments.add(commitment.id)
             if actor_kind == "owner" and capture.subject_kind == "self":
-                commitment.status = "planned"
-                commitment.data = {**(commitment.data or {}),
+                # A commitment also linked to a still-quarantined
+                # capture outside this batch stays held.
+                data = commitment.data or {}
+                other_ids = {
+                    str(raw) for raw in (data.get("capture_ids") or [])}
+                if data.get("source_capture_id"):
+                    other_ids.add(str(data["source_capture_id"]))
+                other_ids -= {str(i) for i in found}
+                still_held = False
+                for raw in other_ids:
+                    try:
+                        other = await session.get(Capture, uuid.UUID(raw))
+                    except (ValueError, TypeError):
+                        continue
+                    if other is not None and other.user_id == user_id \
+                            and capture_quarantined(other):
+                        still_held = True
+                if still_held:
+                    kept_held += 1
+                    continue
+                was_held = commitment_quarantined(data)
+                if commitment.status == "suggested":
+                    commitment.status = "planned"
+                commitment.data = {**data,
                                    "attribution_pending": False,
                                    "quarantined": False, "held_reason": None}
-                promoted += 1
+                if was_held:
+                    promoted += 1
             else:
                 # Still tracked, still not the owner's to be briefed on.
                 # Tracked, quarantined forever from owner brief/push.
+                # The explicit correction outranks any earlier
+                # confirmation, and scheduled pushes are cancelled.
+                await hold_commitment(session, commitment, force=True)
                 commitment.data = {**(commitment.data or {}),
                                    "attribution_pending": actor_kind == "unknown",
                                    "quarantined": True,
@@ -204,6 +416,26 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 kept_held += 1
             commitment.updated_at = now
             session.add(commitment)
+        from app.models.context import ReviewItem
+
+        cards = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == user_id,
+            ReviewItem.capture_id == capture.id,
+            ReviewItem.status == "pending"))).scalars())
+        for card in cards:
+            payload = dict(card.payload or {})
+            if actor_kind == "owner" and capture.subject_kind == "self":
+                payload.pop("attribution_quarantined", None)
+                deferred = payload.get("ask_deferred") or {}
+                if deferred.get("reason") == "attribution_quarantined":
+                    payload.pop("ask_deferred", None)
+            else:
+                payload["attribution_quarantined"] = True
+                payload["ask_deferred"] = {
+                    "reason": "attribution_quarantined",
+                    "at": now.isoformat()}
+            card.payload = payload
+            session.add(card)
     await session.commit()
     return {"corrected": len(captures), "missing": missing,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
@@ -412,7 +644,7 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         Capture.user_id == user_id).order_by(
         Capture.captured_at.desc()).limit(500))).scalars())  # type: ignore[attr-defined]
     shared = detect_shared_sources(captures, owner_labels=[owner_label])
-    quarantined = held = 0
+    quarantined = held = commitments_held = cards_held = 0
     for capture in captures:
         key = source_key(capture)
         if key not in shared or capture.attribution_source == "explicit":
@@ -430,8 +662,17 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
                             evidence=evidence, reason="shared_source")
         session.add(capture)
         quarantined += 1
+        # Integration-14: retract what already surfaced from this
+        # capture -- linked commitments (brief/push, scheduled
+        # notifications cancelled) and pending review cards (digest
+        # membership) -- not just the capture row itself.
+        synced = await sync_capture_surfaces(session, capture)
+        commitments_held += synced["commitments_held"]
+        cards_held += synced["review_items_held"]
         if await track_owner_obligation(session, capture, owner_label):
             held += 1
     await session.commit()
     return {"shared_sources": shared, "quarantined": quarantined,
-            "obligations_held": held}
+            "obligations_held": held,
+            "commitments_held": commitments_held,
+            "review_items_held": cards_held}

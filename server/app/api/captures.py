@@ -1057,6 +1057,12 @@ async def update_capture_attribution(
     capture.attribution_confidence = 1.0
     capture.updated_at = _now()
     session.add(capture)
+    # Integration-14: an explicit correction holds/restores linked
+    # commitments (pushes cancelled) and pending digest cards to
+    # match, so brief/push/digest never name quarantined work.
+    from app.services.shared_device import sync_capture_surfaces
+
+    await sync_capture_surfaces(session, capture, force_hold=True)
     await session.commit()
     return await _detail(session, capture)
 

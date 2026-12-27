@@ -454,6 +454,7 @@ async def _annotate_partitions(session, items, entries) -> None:
     if capture_ids:
         captures = {row.id: row for row in (await session.execute(
             select(Capture).where(col(Capture.id).in_(capture_ids))
+            .execution_options(populate_existing=True)
         )).scalars()}
     commitment_ids = []
     for i in items:
@@ -468,6 +469,7 @@ async def _annotate_partitions(session, items, entries) -> None:
     if commitment_ids:
         commitments = {row.id: row for row in (await session.execute(
             select(Commitment).where(col(Commitment.id).in_(commitment_ids))
+            .execution_options(populate_existing=True)
         )).scalars()}
     owners = {i.user_id for i in items}
     subjects = {}
@@ -493,13 +495,20 @@ async def _annotate_partitions(session, items, entries) -> None:
             from app.services.shared_device import commitment_quarantined
 
             quarantined = commitment_quarantined(record.data)
-        elif item is not None and item.capture_id in captures:
+        if item is not None and item.capture_id in captures:
             capture = captures[item.capture_id]
-            subject_id = capture.subject_id
-            subject_kind = capture.subject_kind or "self"
-            # BX: unknown/other actor without an open partition is
-            # quarantined from brief/push even if subject reads self.
-            quarantined = capture.actor_kind != "owner" and subject_id is None
+            if record is None:
+                subject_id = capture.subject_id
+                subject_kind = capture.subject_kind or "self"
+            # BX: unknown/other actor (or unknown subject) without an
+            # open partition is quarantined from brief/push even if
+            # subject reads self -- and even when a clean commitment
+            # record also links the card (integration-14: either
+            # linkage quarantining holds the entry).
+            quarantined = quarantined or (
+                capture.subject_id is None and (
+                    capture.actor_kind != "owner"
+                    or (capture.subject_kind or "self") == "unknown"))
         if subject_id is not None:
             subject = subjects.get(subject_id)
             is_open = subject is not None and subject_is_open(subject)
