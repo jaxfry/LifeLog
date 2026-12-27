@@ -10,6 +10,7 @@ from sqlmodel import col, select
 from app.models.context import ReviewDecision, ReviewItem
 from app.models.kernel import Entity, EntityAlias
 from app.services.gate_log import log_gate_outcome, stamp_gate_outcome
+from app.services.subject_identity import subject_match
 from app.services.textnorm import ABBREVIATIONS, DATE_STOPWORDS, slugify
 from app.services.textnorm import tokens as text_tokens
 
@@ -1388,6 +1389,94 @@ async def _retire_closure_claim_twins(
 
         await prune_escalation_digests(
             session, owner, remove_review_item_ids=retired)
+async def _retire_provisional_closure(
+    session: AsyncSession, *, owner: uuid.UUID, candidate: str,
+    verb: str, observed_at: str | None,
+) -> int:
+    """FG cancelled-obligation retirement (aged c32 defect 3).
+
+    A closure announcement for work that never became a tracked
+    commitment used to return None and leave the pending provisional
+    card live: the brief then named it overdue a week after its
+    cancellation and counted it in overflow for 76 days. Explicit
+    closure retires the unaccepted card/rescue for that subject --
+    dismissed with a named stamp in history, never silently
+    deleted. Tracked commitments are untouched here: their closure
+    still waits for the user's verdict on the closure card.
+    Returns cards retired (rescue-only edits not counted).
+    """
+    retired = 0
+    items = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        ReviewItem.status == "pending",
+        col(ReviewItem.kind).in_([
+            "reader_abstention", "source_obligation",
+            "claim_confirmation", "commitment_acceptance",
+        ]),
+    ))).scalars())
+    for item in items:
+        payload = dict(item.payload or {})
+        if payload.get("cancellation") or payload.get("reinstatement"):
+            continue  # the closure decision card itself stays
+        rescues = payload.get("rescue_obligations") or []
+        kept_rescues = [
+            r for r in rescues
+            if not subject_match(r.get("title"), candidate)
+        ]
+        title = str(item.title or "")
+        for prefix in ("Track this obligation? ",
+                       "Review discovered work: ",
+                       "Confirm this task: "):
+            title = title.removeprefix(prefix)
+        title_matches = subject_match(title, candidate)
+        rescue_matches = len(kept_rescues) != len(rescues)
+        if not title_matches and not rescue_matches:
+            continue
+        payload["closure_retired"] = {
+            "verb": verb, "candidate": candidate,
+            "observed_at": observed_at,
+            "reason": "closure_announcement",
+        }
+        if rescues:
+            payload["rescue_obligations"] = kept_rescues
+        item.payload = payload
+        # A multi-rescue abstention card with other live rescues
+        # stays pending for those; only the closed subject retires.
+        if kept_rescues and not title_matches:
+            session.add(item)
+            continue
+        item.status = "dismissed"
+        item.decided_at = _now()
+        item.updated_at = _now()
+        session.add(item)
+        retired += 1
+    # Suggested (unaccepted) commitment rows for the closed subject
+    # retire too: they feed brief overflow counting even when no
+    # card names them. Planned/in-progress rows are tracked work
+    # and wait for the closure-card verdict, untouched here.
+    from app.models.files import Commitment
+
+    for record in (await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner,
+        Commitment.status == "suggested",
+    ))).scalars():
+        if not subject_match(record.title, candidate):
+            continue
+        record.status = "cancelled"
+        record.data = {
+            **(record.data or {}),
+            "closure_retired": {
+                "verb": verb, "candidate": candidate,
+                "observed_at": observed_at,
+                "reason": "closure_announcement",
+            },
+        }
+        record.updated_at = _now()
+        session.add(record)
+        retired += 1
+    if retired or items:
+        await session.flush()
+    return retired
 
 
 async def _surface_closure_card(
@@ -1826,6 +1915,9 @@ async def review_source_obligation_claim(
         if closure is None:
             return None
         verb, candidate = closure
+        await _retire_provisional_closure(
+            session, owner=owner, candidate=candidate, verb=verb,
+            observed_at=claim_data.get("observed_at"))
         match = await find_obligation_match(
             session, owner=owner, title=candidate, area_id=area_id,
             source_capture_id=resolved_capture_id)
@@ -1999,6 +2091,11 @@ async def review_source_obligation_claim(
             match = await find_obligation_match(
                 session, owner=owner, title=action["title"], area_id=area_id,
                 source_capture_id=resolved_capture_id)
+        if closure is not None:
+            await _retire_provisional_closure(
+                session, owner=owner, candidate=closure[1],
+                verb=closure[0],
+                observed_at=(claim.data or {}).get("observed_at"))
         if match is not None and match["match"] in {"confident", "uncertain"}:
             from app.services.commitments import announcement_is_stale
 

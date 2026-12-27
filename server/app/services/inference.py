@@ -87,6 +87,7 @@ from app.services.structure_labelling import (
     resolve_production_labeller,
     run_labelling_batch,
 )
+from app.services.subject_identity import subject_match, subject_tokens
 from app.services.textnorm import canonical_key as _canonical_key
 from app.services.textnorm import slugify as _slugify
 from app.services.textnorm import tokens as _unicode_tokens
@@ -2499,6 +2500,16 @@ def _suppression_for(
         }:
             continue
         payload = constraint.payload or {}
+        # FG cross-detector rejection tombstone (aged c32): a subject
+        # the user rejected under one detector identity ("Basket
+        # weaving society", model card) must not re-propose under
+        # another ("Basket Weaving", project detector) at any
+        # confidence. Re-evidence threshold is labelled in the
+        # payload: none -- resurrection is user revocation only (§9).
+        if constraint.constraint_type == "not_a_structure" and \
+                payload.get("label") and subject_match(
+                    candidate.label, payload["label"]):
+            return constraint
         if payload.get("dont_infer_kind"):
             if payload.get("kind") and payload["kind"] == candidate.kind:
                 return constraint
@@ -3960,6 +3971,60 @@ async def _reconcile_duplicate_structures(
             session.add(structure)
             await _invalidate_unratified_claim(session, structure)
             merged += 1
+    # FG twin merge (aged c32): a detector twin of a user-ratified
+    # subject ("Pottery Class" beside ratified "Weekly pottery class
+    # at Kiln House") is the same subject restated, not a second
+    # structure. The twin merges into the ratified keeper and its
+    # evidence clock transfers, so decay/dormancy apply to the row
+    # the user actually confirmed instead of only its shadow.
+    # Narrow bar: same kind, subject_match, keeper ratified (or
+    # dormant was-ratified), twin unratified. Similarity below this
+    # bar still only marks merge candidates below.
+    for keeper in structures:
+        keeper_pattern = keeper.pattern or {}
+        if keeper.state != "ratified" and not (
+                keeper.state == "dormant"
+                and keeper_pattern.get("was_ratified")):
+            continue
+        for twin in structures:
+            if twin is keeper or twin.kind != keeper.kind:
+                continue
+            if twin.state not in {"candidate", "proposed", "dormant",
+                                  "withdrawn"}:
+                continue
+            if (twin.pattern or {}).get("was_ratified"):
+                continue
+            if not subject_match(twin.label, keeper.label):
+                continue
+            if twin.last_evidence_at and (
+                    keeper.last_evidence_at is None
+                    or twin.last_evidence_at > keeper.last_evidence_at):
+                keeper.last_evidence_at = twin.last_evidence_at
+            keeper.evidence_day_count = max(
+                keeper.evidence_day_count, twin.evidence_day_count)
+            keeper.pattern = {
+                **(keeper.pattern or {}),
+                "twin_merged_from": sorted({
+                    *((keeper.pattern or {}).get("twin_merged_from")
+                      or []),
+                    twin.label,
+                }),
+            }
+            twin.state = "merged"
+            twin.superseded_by = keeper.id
+            twin.pattern = {
+                **(twin.pattern or {}),
+                "merged_into": str(keeper.id),
+                "duplicate_merged": True,
+                "merge_reason": "ratified_subject_twin",
+            }
+            twin.updated_at = _now()
+            session.add(keeper)
+            session.add(twin)
+            await _invalidate_unratified_claim(session, twin)
+            merged += 1
+    if merged:
+        await session.flush()
     # Near-duplicates minted in different nightly runs share no exact
     # identity key: project anchor containment with a generic suffix
     # ("Community Garden" / "... Association"), circle member
@@ -4399,6 +4464,21 @@ async def run_inference(
                 structure = identity_index.get(key)
                 if structure is not None:
                     break
+        if structure is None:
+            # FG: a detector candidate restating a ratified subject
+            # touches the ratified row (refreshing its evidence
+            # clock) instead of minting an unratified twin that
+            # decays in its place (aged c32 defect 1).
+            for row in existing_rows:
+                if row.kind != candidate.kind:
+                    continue
+                if row.state != "ratified" and not (
+                        row.state == "dormant"
+                        and (row.pattern or {}).get("was_ratified")):
+                    continue
+                if subject_match(candidate.label, row.label):
+                    structure = row
+                    break
         if structure is not None and structure.state == "merged":
             keeper = (
                 existing_by_id.get(structure.superseded_by)
@@ -4560,7 +4640,12 @@ async def run_inference(
                     # wiped by this pattern rebuild every run, so the
                     # adjudication pair lost its mark; below-threshold
                     # dwell must likewise survive across runs.
-                    "merge_candidate", "below_threshold_runs"):
+                    "merge_candidate", "below_threshold_runs",
+                    # FG: model-card provenance + twin/ended stamps
+                    # survive a detector touch of the ratified row.
+                    "ratified_via", "source_refs", "model_snapshot",
+                    "confidence_word", "ended_announced_at",
+                    "twin_merged_from", "last_evidence_derived_from"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         # DZ: an LLM-adjudicated label survives re-inference (it was
@@ -4874,9 +4959,108 @@ async def run_inference(
             structure.updated_at = _now()
             session.add(structure)
     await session.flush()
+    # FG backfill (aged c32 defect 1): legacy/model-layer ratified
+    # rows with a NULL evidence clock are immortal -- the dormant
+    # sweep below keys on last_evidence_at and never fires, and the
+    # brief freshness gate passes them forever. Derive the clock
+    # honestly, labelled: latest evidence row, else the ratification
+    # stamp, else row creation. Never "now": backfilling with today
+    # would grant another silent 45 days.
+    null_clock = [
+        s for s in existing_rows
+        if s.state in {"ratified", "dormant"}
+        and s.last_evidence_at is None
+        and (s.state == "ratified"
+             or (s.pattern or {}).get("was_ratified"))
+    ]
+    if null_clock:
+        evidence_max: dict[uuid.UUID, datetime] = {}
+        for row in (await session.execute(
+            select(StructureEvidence).where(
+                col(StructureEvidence.structure_id).in_(
+                    [s.id for s in null_clock]))
+        )).scalars():
+            prior = evidence_max.get(row.structure_id)
+            if prior is None or row.occurred_at > prior:
+                evidence_max[row.structure_id] = row.occurred_at
+        for structure in null_clock:
+            derived = evidence_max.get(structure.id)
+            source = "evidence_rows"
+            if derived is None:
+                derived = _pattern_time(
+                    structure.pattern or {}, "ratified_at")
+                source = "ratified_at"
+            if derived is None:
+                derived = structure.created_at
+                source = "created_at"
+            if derived is None:
+                continue
+            structure.last_evidence_at = derived
+            structure.pattern = {
+                **(structure.pattern or {}),
+                "last_evidence_derived_from": source,
+            }
+            structure.updated_at = _now()
+            session.add(structure)
+        await session.flush()
+    # FG tombstone sweep (aged c32 defect 2): a proposed twin minted
+    # before the rejection (or by a detector the candidate loop no
+    # longer emits) is withdrawn with a named reason and its pending
+    # card retired -- visible in history, never silently deleted,
+    # and never left pending for the user to re-answer.
+    tombstone_labels = [
+        str((c.payload or {}).get("label"))
+        for c in constraints
+        if c.constraint_type == "not_a_structure"
+        and (c.payload or {}).get("label")
+    ]
+    tombstone_withdrawn = 0
+    if tombstone_labels:
+        withdrawn_ids = []
+        for structure in existing_rows:
+            if structure.state not in {"candidate", "proposed"}:
+                continue
+            if not any(subject_match(structure.label, label)
+                       for label in tombstone_labels):
+                continue
+            structure.state = "withdrawn"
+            structure.pattern = {
+                **(structure.pattern or {}),
+                "withdrawn_reason": "rejection_tombstone",
+                "withdrawn_at": _now().isoformat(),
+                "re_evidence_threshold": "none_user_revocation_only",
+            }
+            structure.updated_at = _now()
+            session.add(structure)
+            await _invalidate_unratified_claim(session, structure)
+            withdrawn_ids.append(structure.id)
+            tombstone_withdrawn += 1
+        if withdrawn_ids:
+            for item in (await session.execute(
+                select(ReviewItem).where(
+                    ReviewItem.user_id == owner_user_id,
+                    ReviewItem.kind == "inferred_structure",
+                    ReviewItem.status == "pending",
+                    col(ReviewItem.source_id).in_(withdrawn_ids),
+                )
+            )).scalars():
+                item.status = "dismissed"
+                item.decided_at = _now()
+                item.updated_at = _now()
+                item.payload = {
+                    **(item.payload or {}),
+                    "retired_reason": "rejection_tombstone",
+                }
+                session.add(item)
+            await session.flush()
     # Sweep: a ratified structure whose candidate no longer forms (or with
     # no units at all in this pass) still goes dormant on schedule; the
-    # nightly reference_time is what makes staleness real.
+    # nightly reference_time is what makes staleness real. The
+    # transition is honest/visible: state dormant (not ended, not
+    # deleted), was_ratified kept, and surface_dormant_asks below
+    # asks "Still at X?" -- silence keeps it dormant, it does not
+    # unratify or end it.
+    ratified_dormant_transitioned = 0
     for structure in list(existing.values()):
         if structure.state != "ratified" or not structure.last_evidence_at:
             continue
@@ -4894,6 +5078,7 @@ async def run_inference(
         structure.pattern = pattern
         structure.updated_at = _now()
         session.add(structure)
+        ratified_dormant_transitioned += 1
     await session.flush()
     await _assign_memberships(session, owner_user_id, units, constraints)
     # DZ: heal legacy ratified multi-person rows (any label_source)
@@ -4927,6 +5112,8 @@ async def run_inference(
         "by_kind": dict(by_kind),
         "inbox_pending": pending_cards + dormant_asks,
         "dormant_asks_surfaced": dormant_asks,
+        "ratified_dormant_transitioned": ratified_dormant_transitioned,
+        "rejection_tombstone_withdrawn": tombstone_withdrawn,
         "claim_signals": len(claim_signals),
         "reference_time": reference.isoformat(),
         "detector_version": DETECTOR_VERSION,
@@ -5607,6 +5794,10 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     members = _circle_members(structure)
     _assert_ratifiable_kind(structure, structure.kind)
     structure.state = "ratified"
+    if structure.last_evidence_at is None:
+        # FG: ratification is itself dated evidence the subject
+        # exists; a NULL clock made the row immortal (aged c32).
+        structure.last_evidence_at = _now()
     pattern = dict(structure.pattern or {})
     pattern["was_ratified"] = True
     pattern["ratified_at"] = _now().isoformat()
@@ -5956,6 +6147,11 @@ async def decide_structure(
                     or sensitive_category_for(structure.kind, structure.label)
                 ),
                 "permanent": True,
+                # FG: labelled cross-detector tombstone; no amount
+                # of re-evidence re-proposes, user revocation only.
+                "rejection_tombstone": True,
+                "subject_tokens": sorted(subject_tokens(structure.label)),
+                "re_evidence_threshold": "none_user_revocation_only",
             },
             fingerprint=fingerprint, review_item_id=review_item_id,
         )
