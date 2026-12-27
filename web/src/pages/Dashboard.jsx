@@ -7,7 +7,7 @@ import CaptureComposer from '../components/CaptureComposer';
 import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
 import ReturnPoints from '../components/ReturnPoints';
-import LifeMapProposalCard from '../components/LifeMapProposalCard';
+import RatificationCards from '../components/RatificationCards';
 import InterpretationBanner from '../components/InterpretationBanner';
 import { experienceAPI, personalAPI } from '../services/api';
 import { dueLabel } from '../utils/commitmentDates';
@@ -222,7 +222,7 @@ export default function Dashboard({ workOnly = false }) {
       </div>
     )}
     <CaptureComposer today hero />
-    <LifeMapProposalCard />
+    <RatificationCards mode="today" />
     <div className="grid gap-7 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_340px] xl:gap-10">
       <div className="contents lg:block lg:min-w-0 lg:space-y-8">
         <ReturnPoints query={threads} />

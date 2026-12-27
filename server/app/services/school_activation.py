@@ -32,6 +32,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
@@ -467,9 +468,13 @@ async def infer_timetable_proposals(
             if old and old.get("status") in {"ratified", "rejected"}:
                 merged.append(old)
             else:
+                # CI: "Not now" sticks across re-inference too.
+                if old and old.get("deferred_until"):
+                    proposal["deferred_until"] = old["deferred_until"]
                 merged.append(proposal)
         structure.pattern = {**(structure.pattern or {}),
                              "timetable_proposals": merged}
+        flag_modified(structure, "pattern")
         structure.updated_at = _now()
         session.add(structure)
         await session.flush()
@@ -510,6 +515,7 @@ async def decide_timetable_proposal(
         proposal["pattern_id"] = str(pattern.id)
         proposal["source"] = "inferred_timetable"
     structure.pattern = {**(structure.pattern or {}), "timetable_proposals": proposals}
+    flag_modified(structure, "pattern")
     structure.updated_at = _now()
     session.add(structure)
     await session.flush()

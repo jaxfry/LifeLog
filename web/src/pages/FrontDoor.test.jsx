@@ -12,7 +12,7 @@ import Sources from './Sources';
 import Login from './Login';
 import {
   attentionAPI, configAPI, devicesAPI, experienceAPI,
-  extensionsAPI, healthAPI, historyAPI, lifemapAPI, personalAPI,
+  extensionsAPI, healthAPI, historyAPI, lifemapAPI, personalAPI, ratificationAPI,
   schedulerAPI, sourcesAPI, summariesAPI, timelineAPI,
 } from '../services/api';
 
@@ -42,6 +42,8 @@ vi.mock('../services/api', () => ({
   summariesAPI: { getSummaryByDate: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
+  ratificationAPI: { list: vi.fn(), decide: vi.fn() },
+  anylifeAPI: { surface: vi.fn(), proposeRoster: vi.fn() },
   sourcesAPI: {
     list: vi.fn(), create: vi.fn(), update: vi.fn(), sync: vi.fn(),
     disconnect: vi.fn(), oauthStart: vi.fn(), oauthStatus: vi.fn(),
@@ -95,6 +97,7 @@ beforeEach(() => {
   timelineAPI.getTimeline.mockResolvedValue([]);
   summariesAPI.getSummaryByDate.mockResolvedValue(null);
   lifemapAPI.get.mockResolvedValue({ proposals: [] });
+  ratificationAPI.list.mockResolvedValue({ proposals: [] });
   sourcesAPI.list.mockResolvedValue([]);
   extensionsAPI.getExtensions.mockResolvedValue([
     { id: 'com.lifelog.calendar', is_active: true },

@@ -183,7 +183,12 @@ async def _subjects_and_queue(
         entry["captures"] += 1
         if capture.actor_kind != "owner":
             entry["quarantined_captures"] += 1
-        if _needs_attribution_check(capture) and len(queue) < _QUEUE_LIMIT:
+        # CI: a deferred attribution card snoozes here too; the capture
+        # itself stays quarantined, only the ask waits.
+        _deferred = str((capture.context_hints or {}).get(
+            "attribution_deferred_until") or "")
+        if _needs_attribution_check(capture) and len(queue) < _QUEUE_LIMIT \
+                and _deferred <= _now().isoformat():
             queue.append({
                 "capture_id": str(capture.id),
                 "kind": capture.kind,

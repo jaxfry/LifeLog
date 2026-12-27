@@ -164,11 +164,16 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
     # ask and is not charged twice.
     from app.services.amendments import charge_subject_ask
 
+    # CI: a deferred ("Not now") structure is snoozed, not re-asked on
+    # the next load — decide_structure writes snooze_until, and until
+    # now this filter ignored it, so silence/deferral nagged daily.
+    _now_iso = datetime.now(UTC).replace(tzinfo=None).isoformat()
     eligible_proposals = [
         s for s in visible
         if s.state == "proposed"
         and s.existence_confidence >= PROPOSAL_THRESHOLD
         and not (s.pattern or {}).get("quiet_list_only")
+        and str((s.pattern or {}).get("snooze_until") or "") <= _now_iso
     ][:DAY1_PROPOSAL_BUDGET]
     proposals = []
     proposal_denials: list[str] = []

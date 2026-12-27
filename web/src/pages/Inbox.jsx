@@ -3,6 +3,8 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Inbox as InboxIcon, Loader2 } from 'lucide-react';
 import { inboxAPI } from '../services/api';
+import RatificationCards from '../components/RatificationCards';
+import { useRatificationProposals } from '../components/useRatificationProposals';
 import { dueLabel } from '../utils/commitmentDates';
 import { confidenceWords } from '../utils/confidenceWords';
 import { formatDate } from '../utils/dateUtils';
@@ -210,6 +212,8 @@ export default function Inbox() {
   const [manualEntries, setManualEntries] = useState({});
   const selected = params.get('review');
   const query = useQuery({ queryKey: ['inbox', 'pending'], queryFn: () => inboxAPI.list('pending'), refetchInterval: 15000 });
+  const ratification = useRatificationProposals();
+  const proposalCount = ratification.data?.proposals?.length || 0;
   const items = [...(query.data || [])].sort((a, b) => Number(b.id === selected) - Number(a.id === selected));
   const confidentCount = items.filter(item => item.obligation?.confident).length;
   const invalidate = () => Promise.all(['inbox', 'captures', 'capture-understanding', 'current-work', 'commitment', 'threads',
@@ -243,6 +247,7 @@ export default function Inbox() {
     <header><p className="eyebrow">Only when it matters</p><h1 className="page-title mt-2">Inbox</h1>
       <p className="page-description">Only things where getting it wrong would change what LifeLog does — a missed reminder, a moved deadline, something it couldn't read. Everything else stays tentative without you, and nothing here is counting down.</p>
     </header>
+    <RatificationCards mode="inbox" />
     {decide.isError && <p role="alert" className="text-rose-700">{decide.error.response?.data?.detail || 'Couldn’t save your decision. Try again.'}</p>}
     {decide.isSuccess && <p role="status" className="text-teal-800">Decision saved.</p>}
     {bulkAccept.isError && <p role="alert" className="text-rose-700">Couldn’t bulk-accept. Try again.</p>}
@@ -254,9 +259,9 @@ export default function Inbox() {
       onClick={() => bulkAccept.mutate()}>Track the clear ones</button>}
     {query.isLoading ? <Loader2 aria-label="Loading decisions" className="animate-spin" /> : query.isError ?
       <p role="alert" className="memory-card">Couldn’t check for decisions. <button className="underline" onClick={() => query.refetch()}>Try again</button></p>
-      : !items.length ? <div className="memory-card text-center text-stone-600">
+      : !items.length ? (proposalCount ? null : <div className="memory-card text-center text-stone-600">
         <InboxIcon className="mx-auto mb-3" /><p>Nothing here needs you.</p><Link className="text-teal-800 inline-block mt-4" to="/">Back to today →</Link>
-      </div> : items.map(item => <article key={item.id} className={`memory-card break-words ${item.id === selected ? 'ring-2 ring-teal-700' : ''}`}>
+      </div>) : items.map(item => <article key={item.id} className={`memory-card break-words ${item.id === selected ? 'ring-2 ring-teal-700' : ''}`}>
         <h2 className="section-title">{item.title}</h2>
         {item.summary && <p className="text-stone-600 mt-2 whitespace-pre-wrap">{item.summary}</p>}
         <DecisionContext item={item} />

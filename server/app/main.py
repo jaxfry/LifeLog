@@ -36,6 +36,7 @@ from app.api import (
     onboarding,
     open_loops,
     proposals,
+    ratification,
     search,
     sources,
     subjects,
@@ -485,6 +486,7 @@ app.include_router(open_loops.router, prefix="/api/v1", tags=["open-loops"])
 app.include_router(anylife.router, prefix="/api/v1", tags=["anylife"])
 app.include_router(mcp.router, prefix="/api/v1", tags=["mcp"])
 app.include_router(proposals.router, prefix="/api/v1", tags=["proposals"])
+app.include_router(ratification.router, prefix="/api/v1", tags=["ratification"])
 app.include_router(voice.router, prefix="/api/v1", tags=["voice"])
 app.include_router(onboarding.router, prefix="/api/v1", tags=["onboarding"])
 app.include_router(devices.router, prefix="/api/v1", tags=["devices"])
