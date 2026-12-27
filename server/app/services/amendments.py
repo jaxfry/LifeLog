@@ -1820,38 +1820,15 @@ async def charge_review_item_ask(
 
 
 def ask_rank_key(item, *, now: datetime | None = None) -> tuple:
-    """Inbox/brief ranking for uncapped asks (DG).
+    """Inbox/brief ranking for uncapped asks (DG, DP value x unlock).
 
     Attribution first (it unblocks held deadlines), then named S1,
-    then priority, consequential, value/confidence, oldest first.
-    Ranking decides order and the brief's top item; it never hides
-    a card -- presentation shows top-N plus an honest waiting count.
+    then value x unlock x urgency, oldest first. Ranking decides
+    order and the brief's top item; it never hides a card.
     """
-    moment = now or _now()
-    payload = getattr(item, "payload", None) or {}
-    ledger = payload.get("ask_ledger") or {}
-    meta = payload.get("s1_metadata") or {}
-    named_s1 = bool(ledger.get("s1_named")) or bool(
-        meta.get("eligible_named_s1")
-        and (due := review_item_due_at(item)) is not None
-        and due <= moment + DUE_ESCALATION_WINDOW)
-    priority_rank = {"high": 0, "normal": 1, "low": 2}.get(
-        str(getattr(item, "priority", "normal") or "normal"), 1)
-    confidence = getattr(item, "confidence", None)
-    if not isinstance(confidence, (int, float)):
-        confidence = meta.get("confidence")
-    value = float(confidence) if isinstance(
-        confidence, (int, float)) else 0.0
-    created = getattr(item, "created_at", None) or moment
-    return (
-        0 if getattr(item, "kind", None) == "attribution_correction" else 1,
-        0 if named_s1 else 1,
-        priority_rank,
-        0 if getattr(item, "consequential", False) else 1,
-        -value,
-        created,
-        str(getattr(item, "id", "")),
-    )
+    from app.services.ask_quality import rank_key
+
+    return rank_key(item, now=now or _now())
 
 
 def _clear_ask_deferred(item) -> None:
