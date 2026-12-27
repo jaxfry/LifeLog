@@ -220,6 +220,75 @@ def _breaches(spent: float, estimated: float, cap: float) -> bool:
     return spent >= cap or spent + estimated > cap
 
 
+async def _spent_slices(
+    session: AsyncSession, owner: uuid.UUID, *, day_start: datetime,
+    month_start: datetime, purpose: Purpose,
+) -> dict[str, float]:
+    """All cap slices check_caps needs, in two queries (DX perf).
+
+    Exactly the values the old sequence of _spent() calls returned
+    (day total / day purpose / day background / month total / month
+    background, usage effective cost + live reservations), computed
+    with conditional sums over one scan each instead of up to five
+    _spent() calls (ten queries) per model call. Note the preserved
+    asymmetry: legacy usage rows with no surface count as background,
+    reservations only when explicitly background.
+    """
+    eff = _effective()
+    is_day = AIUsage.created_at >= day_start
+    is_purpose = AIUsage.purpose == purpose.value
+    is_background = or_(
+        AIUsage.surface == "background", AIUsage.surface.is_(None))
+
+    def _slice(*conds):
+        expr = eff
+        for cond in conds:
+            expr = case((cond, expr), else_=0.0)
+        return func.coalesce(func.sum(expr), 0.0)
+
+    usage = (await session.execute(select(
+        _slice(is_day),
+        _slice(is_day, is_purpose),
+        _slice(is_day, is_background),
+        _slice(),
+        _slice(is_background),
+    ).where(
+        AIUsage.owner_user_id == owner,
+        AIUsage.created_at >= month_start,
+    ))).one()
+
+    micro = AIBudgetReservation.estimated_micro_usd
+    r_is_day = AIBudgetReservation.created_at >= day_start
+    r_is_purpose = AIBudgetReservation.purpose == purpose.value
+    r_is_background = AIBudgetReservation.surface == "background"
+
+    def _rslice(*conds):
+        expr = micro
+        for cond in conds:
+            expr = case((cond, expr), else_=0)
+        return func.coalesce(func.sum(expr), 0)
+
+    reserved = (await session.execute(select(
+        _rslice(r_is_day),
+        _rslice(r_is_day, r_is_purpose),
+        _rslice(r_is_day, r_is_background),
+        _rslice(),
+        _rslice(r_is_background),
+    ).where(
+        AIBudgetReservation.owner_user_id == owner,
+        AIBudgetReservation.status == "reserved",
+        AIBudgetReservation.expires_at > _now(),
+        AIBudgetReservation.created_at >= month_start,
+    ))).one()
+
+    keys = ("day", "day_purpose", "day_background", "month",
+            "month_background")
+    return {
+        key: float(usage[i] or 0.0) + float(reserved[i] or 0) / 1_000_000
+        for i, key in enumerate(keys)
+    }
+
+
 async def check_caps(
     session: AsyncSession, owner: uuid.UUID, *, purpose: Purpose,
     surface: Surface, estimated_usd: float = 0.0,
@@ -238,34 +307,41 @@ async def check_caps(
     if cap_run is not None and est > cap_run:
         raise DailyBudgetReached(f"run:{purpose.value}")
 
-    if settings.AI_DAILY_BUDGET_USD is not None and _breaches(
-            await _spent(session, owner, day_start), est, settings.AI_DAILY_BUDGET_USD):
+    cap_purpose = purpose_daily_cap(purpose)
+    ceiling_cad = settings.AI_MONTHLY_OPTIONAL_CEILING_CAD
+    need_day = settings.AI_DAILY_BUDGET_USD is not None
+    need_purpose = cap_purpose is not None
+    need_background = (
+        surface is Surface.BACKGROUND
+        and settings.AI_BACKGROUND_DAILY_CAP_USD is not None)
+    need_month = ceiling_cad is not None
+    if not (need_day or need_purpose or need_background or need_month):
+        return
+    spent = await _spent_slices(
+        session, owner, day_start=day_start, month_start=month_start,
+        purpose=purpose)
+
+    if need_day and _breaches(spent["day"], est, settings.AI_DAILY_BUDGET_USD):
         # Message kept stable: callers/tests match on it.
         raise DailyBudgetReached(
             "daily", "Daily AI budget reached; preserved data remains available")
 
-    cap_purpose = purpose_daily_cap(purpose)
-    if cap_purpose is not None and _breaches(
-            await _spent(session, owner, day_start, purpose=purpose), est, cap_purpose):
+    if need_purpose and _breaches(spent["day_purpose"], est, cap_purpose):
         raise DailyBudgetReached(f"purpose_daily:{purpose.value}")
 
-    if surface is Surface.BACKGROUND and settings.AI_BACKGROUND_DAILY_CAP_USD is not None:
-        spent_bg = await _spent(session, owner, day_start, surface=Surface.BACKGROUND)
-        if _breaches(spent_bg, est, settings.AI_BACKGROUND_DAILY_CAP_USD):
-            raise DailyBudgetReached("background_daily")
+    if need_background and _breaches(
+            spent["day_background"], est,
+            settings.AI_BACKGROUND_DAILY_CAP_USD):
+        raise DailyBudgetReached("background_daily")
 
-    ceiling_cad = settings.AI_MONTHLY_OPTIONAL_CEILING_CAD
-    if ceiling_cad is not None:
+    if need_month:
         ceiling_usd = ceiling_cad / settings.AI_USD_TO_CAD
         if surface is Surface.BACKGROUND:
             # Interactive reserve: background stops before the last slice.
             allowed = ceiling_usd * (1.0 - settings.AI_INTERACTIVE_RESERVE_FRACTION)
-            spent_bg_month = await _spent(session, owner, month_start,
-                                          surface=Surface.BACKGROUND)
-            if _breaches(spent_bg_month, est, allowed):
+            if _breaches(spent["month_background"], est, allowed):
                 raise DailyBudgetReached("monthly_ceiling_background_reserve")
-        spent_month = await _spent(session, owner, month_start)
-        if _breaches(spent_month, est, ceiling_usd):
+        if _breaches(spent["month"], est, ceiling_usd):
             raise DailyBudgetReached("monthly_ceiling")
 
 

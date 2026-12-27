@@ -229,8 +229,16 @@ def _chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
     return [chunk for chunk, _offset in _chunk_text_with_offsets(text, max_chars)]
 
 
+_SCHEMA_PROMPT: str | None = None
+
+
 def _schema_prompt() -> str:
-    return json.dumps(NoteReadingResult.model_json_schema(), sort_keys=True)
+    # DX perf: schema is a pure function of the model class; cache it.
+    global _SCHEMA_PROMPT
+    if _SCHEMA_PROMPT is None:
+        _SCHEMA_PROMPT = json.dumps(
+            NoteReadingResult.model_json_schema(), sort_keys=True)
+    return _SCHEMA_PROMPT
 
 
 def _system_prompt() -> str:

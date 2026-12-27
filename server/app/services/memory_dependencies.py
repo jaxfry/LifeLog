@@ -50,26 +50,48 @@ async def depend(
 ) -> None:
     if owner is None or (source_type, source_id) == (target_type, target_id):
         return
-    existing = await session.scalar(
-        select(MemoryDependency.id).where(
-            MemoryDependency.owner_user_id == owner,
-            MemoryDependency.source_type == source_type,
-            MemoryDependency.source_id == source_id,
-            MemoryDependency.target_type == target_type,
-            MemoryDependency.target_id == target_id,
-        )
-    )
-    if existing is None:
-        session.add(
-            MemoryDependency(
-                owner_user_id=owner,
-                source_type=source_type,
-                source_id=source_id,
-                target_type=target_type,
-                target_id=target_id,
+    # DX perf: one INSERT ... ON CONFLICT DO NOTHING instead of
+    # SELECT-then-INSERT+flush (the SELECT was the single most frequent
+    # statement in a harness cell: 4437/7d). The unique constraint
+    # uq_memory_dependency makes this exact; the row is visible to later
+    # queries in the same transaction just as after the old flush.
+    dialect = session.bind.dialect.name if session.bind is not None else ""
+    values = {
+        "id": uuid.uuid4(),
+        "owner_user_id": owner,
+        "source_type": source_type,
+        "source_id": source_id,
+        "target_type": target_type,
+        "target_id": target_id,
+    }
+    if dialect == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as _insert
+    elif dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as _insert
+    else:
+        _insert = None
+    if _insert is None:
+        existing = await session.scalar(
+            select(MemoryDependency.id).where(
+                MemoryDependency.owner_user_id == owner,
+                MemoryDependency.source_type == source_type,
+                MemoryDependency.source_id == source_id,
+                MemoryDependency.target_type == target_type,
+                MemoryDependency.target_id == target_id,
             )
         )
-        await session.flush()
+        if existing is None:
+            session.add(MemoryDependency(**values))
+            await session.flush()
+        return
+    await session.execute(
+        _insert(MemoryDependency).values(**values).on_conflict_do_nothing(
+            index_elements=[
+                "owner_user_id", "source_type", "source_id",
+                "target_type", "target_id",
+            ]
+        )
+    )
 
 
 async def reset_inputs(session: AsyncSession, owner: uuid.UUID | None, kind: str, identifier: uuid.UUID) -> None:
