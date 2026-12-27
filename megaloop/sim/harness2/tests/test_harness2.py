@@ -219,6 +219,137 @@ def test_er_actor_attribution_from_card_evidence():
         {"kind": "inferred_structure", "title": "Track X?"}, 6) \
         in ("accept", "reject")
 
+def test_es_semantic_decision_mapping():
+    """ES: actor accept ratifies structure cards again (c31
+    regression: ER fallback sent accept AND reject to
+    dont_infer_kind); reject -> dont_infer_kind only on reject;
+    attribution behaviour unchanged incl. hostile/rubberstamp
+    claim; unknown shapes raise, never blind choices[0]/[-1]."""
+    import random as _r
+    import pytest
+    from harness2.actor import Actor, UnmappedDecision, map_decision
+
+    ratify_card = {"kind": "inferred_structure",
+                   "title": "You have a project: LifeLog",
+                   "payload": {"kind": "project"},
+                   "choices": [{"id": c} for c in (
+                       "ratify", "wrong_kind", "rename", "not_real",
+                       "defer", "dont_infer_kind")]}
+    choose_card = {"kind": "inferred_structure",
+                   "title": "You have a routine: Gym",
+                   "payload": {"kind": "routine"},
+                   "choices": [{"id": c} for c in (
+                       "choose:routine", "choose:place",
+                       "cluster_only", "rename", "not_real",
+                       "defer", "dont_infer_kind")]}
+    circle_card = {"kind": "inferred_structure",
+                   "payload": {"kind": "person_circle"},
+                   "choices": [{"id": c} for c in (
+                       "choose:person_circle", "rename", "not_real",
+                       "defer", "dont_infer_kind")]}
+
+    def mapped(actor, card, day=6):
+        ids = [c["id"] for c in card["choices"]]
+        return map_decision(actor.decide(dict(card), day), ids, card)
+
+    # Typical/diligent accept path is live: over seeds, accepts
+    # land on ratify / choose:<proposed kind>, rejects only on
+    # dont_infer_kind, and ratification actually happens.
+    for style in ("typical", "diligent"):
+        for card, affirmative in ((ratify_card, "ratify"),
+                                  (choose_card, "choose:routine"),
+                                  (circle_card,
+                                   "choose:person_circle")):
+            outcomes = [mapped(Actor(style, _r.Random(s)), card)
+                        for s in range(40)]
+            assert set(outcomes) <= {affirmative, "dont_infer_kind"}
+            assert affirmative in outcomes, (style, card["payload"])
+    # Deterministic semantics, incl. payload kind beating order.
+    ids = [c["id"] for c in choose_card["choices"]]
+    assert map_decision("accept", ids, choose_card) == "choose:routine"
+    assert map_decision("accept", list(reversed(ids)),
+                        choose_card) == "choose:routine"
+    assert map_decision("reject", ids, choose_card) == \
+        "dont_infer_kind"
+    assert map_decision("defer", ids, choose_card) == "defer"
+    assert map_decision("later", ids, choose_card) == "defer"
+    # Hostile/rubberstamp accept everything: structure ratifies.
+    for style in ("hostile", "rubberstamp"):
+        assert mapped(Actor(style, _r.Random(1)),
+                      ratify_card) == "ratify"
+
+    # Attribution unchanged: ER ids pass through exactly, named
+    # other -> not_mine, hostile/rubberstamp still claim, and a
+    # generic accept can NEVER claim a pile (door stays shut).
+    robin = {"kind": "attribution_correction",
+             "title": "Held - addressed to Robin Ashford: are "
+                      "these yours? (3 items)",
+             "payload": {"named_person": "Robin Ashford"},
+             "choices": [{"id": c} for c in (
+                 "attribution_not_mine", "attribution_later",
+                 "attribution_mine")]}
+    for style in ("typical", "diligent"):
+        assert mapped(Actor(style, _r.Random(1),
+                            own_names=["sim-persona"]),
+                      robin) == "attribution_not_mine"
+    for style in ("hostile", "rubberstamp"):
+        assert mapped(Actor(style, _r.Random(1)),
+                      robin) == "attribution_mine"
+    attr_ids = [c["id"] for c in robin["choices"]]
+    with pytest.raises(UnmappedDecision):
+        map_decision("accept", attr_ids, robin)
+    assert map_decision("reject", attr_ids, robin) == \
+        "attribution_not_mine"
+    assert map_decision("defer", attr_ids, robin) == \
+        "attribution_later"
+
+    # Other product vocabularies map by meaning, not position:
+    # shuffled orders give identical results.
+    cases = [
+        (["accept", "reject"], "accept", "accept"),
+        (["accept", "dismiss"], "reject", "dismiss"),
+        (["keep_both", "merge", "defer"], "accept", "merge"),
+        (["keep_both", "merge", "defer"], "reject", "keep_both"),
+        (["accept_new", "keep_existing", "keep_both"],
+         "accept", "accept_new"),
+        (["accept_new", "keep_existing", "keep_both"],
+         "reject", "keep_existing"),
+        (["still_there", "end", "defer"], "accept", "still_there"),
+        (["still_there", "end", "defer"], "reject", "end"),
+        (["keep", "drop"], "accept", "keep"),
+        (["keep", "drop"], "reject", "drop"),
+        (["acknowledge", "dismiss"], "accept", "acknowledge"),
+        (["retry", "manual_entry", "dismiss"], "accept", "retry"),
+        (["retry", "manual_entry", "dismiss"], "reject", "dismiss"),
+        (["accept", "reject", "not_quite"], "reject", "reject"),
+    ]
+    for choices, decision, expected in cases:
+        assert map_decision(decision, choices) == expected
+        assert map_decision(decision,
+                            list(reversed(choices))) == expected
+
+    # Legacy shapes: no choices keeps the generic decision;
+    # exact ids pass through even if not semantic vocabulary.
+    assert map_decision("accept", []) == "accept"
+    assert map_decision("reject", []) == "reject"
+    assert map_decision("manual_entry",
+                        ["manual_entry", "dismiss"]) == "manual_entry"
+
+    # Unknown shapes are loud, never a silent claim/ratify/kill:
+    # candidate-UUID cards name no affirmative, unknown decision
+    # strings, and None.
+    uuid_card = ["3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                 "7c9e6679-7425-40de-944b-e07fc1f90ae7"]
+    with pytest.raises(UnmappedDecision):
+        map_decision("accept", uuid_card)
+    with pytest.raises(UnmappedDecision):
+        map_decision("reject", uuid_card)
+    assert map_decision("reject", uuid_card + ["reject"]) == "reject"
+    with pytest.raises(UnmappedDecision):
+        map_decision("maybe", ["accept", "reject"])
+    with pytest.raises(UnmappedDecision):
+        map_decision(None, ["accept", "reject"])
+
 
 def test_c6_fluent_bad_profile():
     import random as _r

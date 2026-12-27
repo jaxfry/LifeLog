@@ -36,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from harness2 import arms as arms_mod, churn as churn_mod, clock, faults as faults_mod, model_on, renderers, score as score_mod, standins, world
-from harness2.actor import Actor, STYLES as ACTOR_STYLES
+from harness2.actor import Actor, STYLES as ACTOR_STYLES, UnmappedDecision, map_decision
 from harness2.personas import PERSONAS
 
 HERE = Path(__file__).resolve().parent
@@ -639,17 +639,19 @@ async def do_triage(run: Run, day: int) -> None:
         decision = run.actor.decide(item, day)
         run.admin_by_day[str(day)] += run.actor.admin_seconds - before
         choices = [c.get("id") for c in item.get("choices") or [] if isinstance(c, dict)]
-        if choices and decision not in choices:
-            # ER: never fall through to choices[0] -- pre-ER that
-            # was attribution_mine, so ANY actor decision claimed
-            # the pile. A decision the card does not offer maps
-            # to its reject/held equivalent, else the last
-            # (least-committal ordering is product's to set).
-            decision = "accept" if decision == "accept" and "accept" in choices else \
-                next((c for c in ("reject", "dismiss", "keep_existing",
-                                  "attribution_not_mine",
-                                  "attribution_later") if c in choices),
-                     choices[-1])
+        try:
+            # ES: semantic mapping per card vocabulary (actor.py).
+            # No blind choices[0]/choices[-1]: pre-ER [0] claimed
+            # attribution piles, ER's [-1] turned actor accept on
+            # ratify/choose:* structure cards into dont_infer_kind
+            # (c31 ratification 22/13 -> 2/2).
+            decision = map_decision(decision, choices, item)
+        except UnmappedDecision:
+            # Explicit defer: card stays pending, counted loudly
+            # in evidence -- never a silent claim/ratify/kill.
+            run.ingest_stats[
+                f"triage_unmapped_{item.get('kind')}"] += 1
+            continue
         await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
                       json={"decision": decision, "value": {}})
 

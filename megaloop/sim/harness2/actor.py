@@ -31,6 +31,23 @@ actor who no longer reads evidence degrades to the coin -- those
 remain the leak detectors. The named person is read only from
 card-visible fields (payload/title/summary), never ground truth;
 `own_names` is the human's knowledge of their own name.
+
+ES actor-model fix (labelled, not scorer gaming): `map_decision`
+translates the actor's semantic accept/reject/defer into the
+choice id the card actually offers, per card vocabulary. ER's
+runner fallback mapped any non-choice decision to a
+reject-equivalent else choices[-1], so on structure cards
+(ratify/choose:<kind>/.../dont_infer_kind, no literal "accept")
+actor accept AND reject both landed on dont_infer_kind and
+ratification collapsed 22/13 -> 2/2 (smoke c31). Pre-ER
+choices[0] was equally blind (it claimed attribution piles).
+Now: accept -> the card's affirmative choice, reject -> its
+negative choice, defer -> its later choice; attribution ids
+pass through exactly as ER decided them and a generic accept
+can never map to attribution_mine (shared claim door stays
+shut); an unknown decision/card shape raises UnmappedDecision
+so the runner defers explicitly instead of silently
+claiming/ratifying/killing. Scorer/gates untouched.
 """
 from __future__ import annotations
 
@@ -38,6 +55,71 @@ import random
 import re
 
 COST_S = {"tap": 3, "read_evidence": 20, "correct": 45, "triage_card": 8, "brief_skim": 45}
+
+
+class UnmappedDecision(ValueError):
+    """Actor decision has no semantic equivalent among the card's
+    choices. The runner must defer explicitly (leave the card
+    pending, count it loudly), never guess a choice."""
+
+
+# Semantic vocabularies, in preference order, from the choice ids
+# product cards actually emit (inference/shared_device/inbox/...).
+# Deliberately absent: attribution_mine (only an ER attribution
+# decision may claim a pile), wrong_kind/rename/cluster_only as
+# negatives (they are alternatives, not rejection), manual_entry
+# (typing is not acceptance), candidate UUIDs (accept names no
+# candidate -- that shape is unmapped, not choices[0]).
+_AFFIRMATIVE = ("accept", "ratify", "confirm", "yes", "right",
+                "acknowledge", "still_there", "merge", "accept_new",
+                "keep", "retry", "cluster_only")
+_NEGATIVE = ("reject", "dont_infer_kind", "attribution_not_mine",
+             "not_mine", "keep_existing", "keep_both", "drop",
+             "end", "not_real", "no", "dismiss")
+_LATER = ("defer", "attribution_later", "later", "not_now",
+          "not_sure", "dismiss")
+_SEMANTIC = {"accept": _AFFIRMATIVE, "reject": _NEGATIVE,
+             "defer": _LATER, "later": _LATER}
+
+
+def map_decision(decision: str | None, choices: list[str],
+                 item: dict | None = None) -> str:
+    """Map an actor decision to a choice id the card offers (ES).
+
+    Exact ids pass through (attribution_mine/not_mine/later from
+    ER, accept/reject on plain cards, any id the actor named
+    directly). Generic accept/reject/defer map by meaning per
+    the vocabularies above; on choose:<kind> structure cards
+    accept picks choose:<payload kind> -- the proposed kind the
+    card is about -- falling back to the first choose:* only
+    when the payload names no kind (product orders proposed
+    before runner-up; that ordering is the card's own claim).
+    Legacy cards with no choices keep the generic decision.
+    Anything else raises UnmappedDecision."""
+    offered = [c for c in choices if c]
+    if decision in offered:
+        return decision
+    if not offered:
+        if decision in _SEMANTIC:
+            return decision
+        raise UnmappedDecision(f"no choices, decision={decision!r}")
+    vocab = _SEMANTIC.get(decision or "")
+    if vocab is None:
+        raise UnmappedDecision(
+            f"unknown decision {decision!r} for choices {offered}")
+    if decision == "accept":
+        kind = ((item or {}).get("payload") or {}).get("kind")
+        if kind and f"choose:{kind}" in offered:
+            return f"choose:{kind}"
+        if "ratify" not in offered and "accept" not in offered:
+            for choice in offered:
+                if choice.startswith("choose:"):
+                    return choice
+    for choice in vocab:
+        if choice in offered:
+            return choice
+    raise UnmappedDecision(
+        f"decision {decision!r} has no equivalent in {offered}")
 
 STYLES = {
     "diligent": {"triage_prob": 0.95, "accept_prob": 0.9, "reads_evidence": True,
