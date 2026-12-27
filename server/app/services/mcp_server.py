@@ -1576,6 +1576,21 @@ async def compile_context_brief(
             + unaccepted_due_count - len(unaccepted_shown)
         )
 
+    # DC (smoke c19): still-held due items were unnamed, so brief due
+    # recall failed even after push recovered. Count-only hedge:
+    # count + due window, never a held title/label, credited in
+    # overflow.unaccepted_due. Whole-life only -- a scoped grant must
+    # not learn held work exists outside its areas, even as a number.
+    held_due = None
+    if whole_life:
+        from app.services.shared_device import held_due_signal
+
+        held_due = await held_due_signal(
+            session, owner, today=today, suppression_patterns=patterns)
+        if held_due:
+            overflow["unaccepted_due"] = (
+                overflow.get("unaccepted_due", 0) + held_due["count"])
+
     # 7b. Reminder reliability: a reminder the phone never synced did not
     # fire, however confident the server schedule looks. Surface missed ones
     # prominently and say whether upcoming ones are actually on the phone.
@@ -1729,6 +1744,7 @@ async def compile_context_brief(
             max_chars=max_chars,
             language=language,
             scope=scope_label,
+            held_due=held_due,
         )
 
     # 8. Deterministic, zero-LLM headline & highlights for ambient clients
@@ -1822,6 +1838,8 @@ async def compile_context_brief(
     line = overflow_line(overflow, language)
     if line:
         highlights.append(line)
+    if held_due:
+        highlights.append(held_due["message"])
     if needs_review_total:
         highlights.append(msg(
             language, "needs_review_line", n=needs_review_total))
@@ -1984,6 +2002,7 @@ async def compile_context_brief(
         "unaccepted_due": unaccepted_shown,
         "unaccepted_due_count": unaccepted_due_count,
         "provisional_obligation_count": unaccepted_due_count,
+        **({"held_due": held_due} if held_due else {}),
         "unreadable_captures": unreadable_captures,
         "needs_review_count": needs_review_total,
         "counts": counts,
@@ -2046,6 +2065,7 @@ async def compile_context_brief(
                 unaccepted_due_count=unaccepted_due_count,
                 language=language,
                 scope=scope_label,
+                held_due=held_due,
             )
             if (
                 len(compact.get("open_commitments", []))
@@ -2084,6 +2104,7 @@ async def compile_context_brief(
         unaccepted_due_count=unaccepted_due_count,
         language=language,
         scope=scope_label,
+        held_due=held_due,
     )
 
 async def _call_tool(

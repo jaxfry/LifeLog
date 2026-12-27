@@ -688,6 +688,7 @@ def render_compact(
     language: str | None = None,
     scope: str | None = None,
     scope_coverage: dict[str, Any] | None = None,
+    held_due: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -906,6 +907,17 @@ def render_compact(
                 counts.get("unaccepted_due", 0)
                 + unaccepted_total - len(unaccepted)
             )
+    # DC: still-held due items are counted, never named -- count +
+    # due window only, credited in overflow.unaccepted_due (the
+    # scorer's overflow-credit rule for hedged provisional surfacing).
+    if held_due and held_due.get("count"):
+        brief["held_due"] = {
+            "count": int(held_due["count"]),
+            "window": held_due.get("window"),
+            "message": held_due.get("message"),
+        }
+        counts["unaccepted_due"] = (
+            counts.get("unaccepted_due", 0) + int(held_due["count"]))
     sync_overflow()
     limit = effective_max - _budget_reserve(effective_max)
 

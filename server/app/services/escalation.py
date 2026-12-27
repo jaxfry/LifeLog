@@ -1415,8 +1415,23 @@ async def sweep_inbox_escalations(
     await ensure_suggested_commitment_cards(
         session, owner_user_id, now=moment)
     entries = await pending_escalations(session, owner_user_id, now=moment)
+    # DC: count-only held-due hedge rides the same digest -- same
+    # proactive caps, quiet/night clamp, and attention-off wall as
+    # named provisional entries; never a held title/label. It can
+    # stand alone (no named entries) under those same caps.
+    from app.services.brief_quality import load_suppression_patterns
+    from app.services.personal_day import owner_anchor, resolve_personal_day
+    from app.services.shared_device import held_due_signal
+
+    _anchor, _anchor_tz = await owner_anchor(session, owner_user_id)
+    held_due = await held_due_signal(
+        session, owner_user_id,
+        today=resolve_personal_day(moment, _anchor_tz, _anchor).label,
+        suppression_patterns=await load_suppression_patterns(
+            session, owner_user_id))
     result: dict[str, Any] = {
         "escalated": entries, "notification_id": None, "suppressed_reason": None,
+        "held_due": held_due,
     }
     # Backstop: reconcile any pending digest to the still-escalating set.
     await prune_escalation_digests(
@@ -1428,7 +1443,7 @@ async def sweep_inbox_escalations(
     # the 48h digest window yet. Idempotent; budget-shared below.
     result["leads"] = await schedule_provisional_leads(
         session, owner_user_id, now=moment)
-    if not entries:
+    if not entries and not held_due:
         return result
 
     # Priority rises in the Inbox itself, whatever the notification policy.
@@ -1564,6 +1579,9 @@ async def sweep_inbox_escalations(
     )
     if len(entries) > 5:
         body += f"; +{len(entries) - 5} more possible deadlines"
+    if held_due:
+        body = f"{body}; {held_due['message']}" if body \
+            else held_due["message"]
     # CA: stamp tier metadata so the digest push carries its
     # whole-cap accounting identity (best member tier).
     from app.services.amendments import stamp_review_item_s1_metadata
@@ -1580,9 +1598,11 @@ async def sweep_inbox_escalations(
             entry["s1_metadata"] = await stamp_review_item_s1_metadata(
                 session, _item, now=moment)
     payload = escalation_payload(entries, now=moment)
+    if held_due:
+        payload["held_due"] = held_due
     # AR+AT: title names the top deadline, its due date, and the hedge
     # (AT's _digest_title supersets AR's inline title).
-    title = _digest_title(entries)
+    title = _digest_title(entries) if entries else held_due["message"]
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
