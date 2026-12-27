@@ -58,11 +58,15 @@ def record(name: str, ok: bool, detail: str = "") -> bool:
     return ok
 
 
+STEP_UP_HEADER = "X-LifeLog-Step-Up-Password"
+
+
 def http(method: str, url: str, *, token: str | None = None,
          json_body: dict | None = None, form: dict | None = None,
+         headers: dict | None = None,
          timeout: float = 15) -> tuple[int, bytes]:
     data = None
-    headers = {}
+    headers = dict(headers or {})
     if json_body is not None:
         data = json.dumps(json_body).encode()
         headers["Content-Type"] = "application/json"
@@ -125,7 +129,11 @@ def probe_core(base: str, username: str, password: str, *,
     record("GET /inbox?status=pending", code == 200 and isinstance(json.loads(body), list),
            f"HTTP {code}")
 
-    code, body = http("POST", f"{base}/clients/grants", token=token, json_body={
+    # Whole-life grants and full export require step-up password
+    # confirmation (stolen session token alone must not mint either).
+    step_up = {STEP_UP_HEADER: password}
+    code, body = http("POST", f"{base}/clients/grants", token=token,
+                      headers=step_up, json_body={
         "name": "proving-check", "capabilities": ["read"], "scope_all_areas": True})
     grant = json.loads(body) if code == 201 else {}
     grant_id = (grant.get("grant") or {}).get("id", "")
@@ -145,7 +153,43 @@ def probe_core(base: str, username: str, password: str, *,
     code, _ = http("GET", f"{base}/clients/brief?mode=compact", token=grant_token)
     record("revoked grant is refused immediately", code == 401, f"HTTP {code}")
 
-    code, body = http("GET", f"{base}/account/export", token=token)
+    # Recall abstention: no record exists for this in a fresh account,
+    # so the voice surface must abstain plainly, never invent.
+    code, body = http("POST", f"{base}/voice/ask", token=token, json_body={
+        "question": "When is my dentist appointment with Dr. Zqxwv?"})
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        answer = {}
+    spoken = str(answer.get("spoken_text") or answer.get("answer") or answer)
+    record("POST /voice/ask abstains on no-record question",
+           code == 200 and "don't have a record" in spoken.casefold(),
+           f"HTTP {code} {spoken[:80]!r}")
+
+    # Ratification surface reachable (empty is fine on a fresh account;
+    # silence/defer deciding nothing is covered by lane tests).
+    code, body = http("GET", f"{base}/inference/structures", token=token)
+    record("GET /inference/structures (ratify cards surface)",
+           code == 200, f"HTTP {code}")
+
+    # Push/reminder ledger reachable (phone sync itself is device-only).
+    code, body = http("GET", f"{base}/notifications/ledger", token=token)
+    record("GET /notifications/ledger", code == 200, f"HTTP {code}")
+
+    # Forget: create a synthetic commitment, forget it, confirm gone.
+    code, body = http("POST", f"{base}/commitments", token=token, json_body={
+        "title": "proving-check forget-me zqxwv"})
+    cid = (json.loads(body) or {}).get("id") if code == 201 else None
+    forgot = False
+    if cid:
+        dcode, _ = http("DELETE", f"{base}/commitments/{cid}", token=token)
+        gcode, _ = http("GET", f"{base}/commitments/{cid}", token=token)
+        forgot = dcode == 200 and gcode == 404
+    record("forget commitment (create -> DELETE -> 404)", forgot,
+           f"create HTTP {code}")
+
+    code, body = http("GET", f"{base}/account/export", token=token,
+                      headers=step_up)
     record("GET /account/export (portable ZIP)",
            code == 200 and body[:2] == b"PK", f"HTTP {code} {len(body)} bytes")
 
