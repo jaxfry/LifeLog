@@ -98,16 +98,13 @@ async def list_open_loops(
         query = query.where(col(OpenLoop.state).in_(svc.OPEN_STATES))
     loops = list(await session.scalars(query.order_by(col(OpenLoop.opened_at))))
     # The ratification queue is an ask surface: proposed loops charge the
-    # one AskLedger before visibility (due-soon proposals are logged but
-    # never budget-denied); tracked loops are statements, always shown.
+    # one AskLedger before visibility (BW: budgeted/coalesced into the
+    # commitment digest, due-soon included); tracked loops are
+    # statements, always shown.
     from datetime import UTC as _UTC
     from datetime import datetime as _datetime
 
-    from app.services.amendments import (
-        DUE_ESCALATION_WINDOW,
-        charge_subject_ask,
-        record_existing_ask,
-    )
+    from app.services.amendments import charge_commitment_digest_ask
 
     now = _datetime.now(_UTC).replace(tzinfo=None)
     visible = []
@@ -115,18 +112,9 @@ async def list_open_loops(
         if loop.state != "proposed":
             visible.append(loop)
             continue
-        if loop.due_at is not None and loop.due_at <= now + DUE_ESCALATION_WINDOW:
-            await record_existing_ask(
-                session, user.id, ask_class="commitment",
-                subject_type="open_loop", subject_id=loop.id,
-                surface="inbox", surfaced_at=now,
-                value_score=float(loop.confidence or 0.0),
-            )
-            visible.append(loop)
-            continue
-        _entry, reason = await charge_subject_ask(
-            session, user.id, ask_class="commitment",
-            subject_type="open_loop", subject_id=loop.id, surface="inbox",
+        _entry, reason, _batch = await charge_commitment_digest_ask(
+            session, user.id, subject_type="open_loop",
+            subject_id=loop.id, surface="inbox",
             value_score=float(loop.confidence or 0.0), now=now,
         )
         if reason is None:

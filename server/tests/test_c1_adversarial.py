@@ -55,7 +55,21 @@ def _reported(quote: str, title: str, due: str) -> dict:
 async def _pending_obligations(client: AsyncClient) -> list[dict]:
     response = await client.get("/api/v1/inbox", params={"limit": 500})
     assert response.status_code == 200, response.text
-    return [row for row in response.json() if row["kind"] == "source_obligation"]
+    rows = response.json()
+    # BW: commitment asks present as one digest card; expand digest
+    # cards to their members for obligation-level assertions.
+    expanded = []
+    for row in rows:
+        digest = (row.get("payload") or {}).get("digest_card")
+        if digest:
+            members = await client.get(
+                "/api/v1/inbox",
+                params={"digest_batch_id": digest["batch_id"], "limit": 500})
+            assert members.status_code == 200, members.text
+            expanded.extend(members.json())
+        else:
+            expanded.append(row)
+    return [row for row in expanded if row["kind"] == "source_obligation"]
 
 
 @pytest.mark.asyncio

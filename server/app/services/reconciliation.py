@@ -677,7 +677,7 @@ async def _charge_claim_ask(session: AsyncSession, item: ReviewItem, claim: Memo
     """Ledger-charge a commitment/conflict ask at creation (megaloop O).
 
     A commitment claim's deadline rides in its value; stamp it on the
-    payload so the due-escalation carve-out can see it.
+    payload so the BW S1-escalation gate / AT ladder can see it.
     """
     value = claim.value or {}
     due = value.get("due_at") or value.get("due_date")

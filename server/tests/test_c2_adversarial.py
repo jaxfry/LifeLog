@@ -57,7 +57,19 @@ async def _note(client: AsyncClient, text: str, **extra) -> str:
 async def _pending(client: AsyncClient, needle: str = "") -> list[dict]:
     response = await client.get("/api/v1/inbox", params={"limit": 500})
     assert response.status_code == 200, response.text
-    return [row for row in response.json()
+    # BW: expand digest cards to members for obligation assertions.
+    expanded = []
+    for row in response.json():
+        digest = (row.get("payload") or {}).get("digest_card")
+        if digest:
+            members = await client.get(
+                "/api/v1/inbox",
+                params={"digest_batch_id": digest["batch_id"], "limit": 500})
+            assert members.status_code == 200, members.text
+            expanded.extend(members.json())
+        else:
+            expanded.append(row)
+    return [row for row in expanded
             if row["kind"] == "source_obligation"
             and needle.casefold() in json.dumps(row).casefold()]
 

@@ -71,10 +71,11 @@ async def upsert_review_item(
     item.updated_at = _now()
     session.add(item)
     await session.flush()
-    # AMENDMENTS-1 §1 (megaloop O): commitment/conflict/merge asks charge
-    # the one AskLedger before they are visible. Over budget (and not a
-    # due-escalation carve-out) the item stays pending but ask_deferred,
-    # and the Inbox list keeps it invisible until budget frees.
+    # AMENDMENTS-1 §1 (megaloop O, BW): commitment/conflict/merge asks
+    # charge the one AskLedger before they are visible; commitment asks
+    # coalesce into the budgeted digest card. Over budget the item stays
+    # pending but ask_deferred, invisible until a digest can open (the
+    # AT ladder still names due items provisionally).
     from app.services.amendments import charge_review_item_ask
 
     await charge_review_item_ask(session, item)
@@ -1895,7 +1896,7 @@ async def bulk_accept_confident(
     else:
         ordered_ids = [item.id for item in sorted(found.values(), key=lambda row: row.created_at)]
     # Ask-budget gate: bulk accept must never accept a card the budget
-    # kept invisible. Due-soon obligations charge exempt and proceed.
+    # kept invisible. Digest members proceed; deferred items skip.
     from app.services.amendments import charge_review_item_ask
 
     for item in found.values():
