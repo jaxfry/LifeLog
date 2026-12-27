@@ -251,15 +251,11 @@ async def _run_nightly_inference() -> None:
 async def _run_model_nightly() -> None:
     """Nightly model lanes (BO adjudication + BU stakes/brief/asks).
 
-    Runs after deterministic inference so the seed is fresh. Each lane
-    obeys its own default-off MODEL_*_ENABLED flag inside
-    run_model_nightly_lanes; model-down queues durably (stale banner)
-    and T0 surfaces are untouched.
+    Runs after deterministic inference so the seed is fresh. DI:
+    lanes run per owner who ratified (env overrides apply) inside
+    run_model_nightly_lanes, which no-ops when nobody is enabled;
+    model-down queues durably (stale banner), T0 surfaces untouched.
     """
-    from app.services.model_wiring import any_nightly_enabled
-
-    if not any_nightly_enabled():
-        return
     async with async_session_factory() as session:
         from app.services.model_wiring import run_model_nightly_lanes
 
@@ -273,11 +269,9 @@ async def _run_model_nightly() -> None:
 async def _run_capture_extraction() -> None:
     """BU: recent self note captures -> BN obligation extraction.
 
-    Default off (MODEL_EXTRACTION_ENABLED); egress-ledgered per call
-    inside the sweep, uncertain dates card, nothing auto-plans.
+    DI: on for ratified owners; egress-ledgered per call inside the
+    sweep, uncertain dates card, nothing auto-plans.
     """
-    if not settings.MODEL_EXTRACTION_ENABLED:
-        return
     async with async_session_factory() as session:
         from app.services.model_wiring import run_extraction_sweep
 

@@ -785,7 +785,10 @@ export const openLoopsAPI = {
   approveDraft: async (id) => (await api.post(`/open-loops/${id}/draft/approve`)).data,
 };
 
-// CC model enablement/status: read-only; enabling is server env + restart.
+// CC+DI model lanes: status plus owner ratification / per-lane switch.
+// Env flags are operator overrides only; the owner decision lives here.
 export const modelAPI = {
   status: async () => (await api.get('/model/status')).data,
+  ratify: async (ratified) => (await api.post('/model/ratification', { ratified })).data,
+  switchLane: async (lane, enabled) => (await api.post(`/model/lanes/${lane}/switch`, { enabled })).data,
 };

@@ -122,24 +122,25 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str | None = None
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
-    # Nightly LLM adjudication (BO wiring of BF): off-peak, after the
-    # deterministic inference pass seeds L2 candidates. Default off
-    # until a model is configured and egress terms are verified;
-    # enabled with no key = stub abstains, never invented structure.
-    MODEL_NIGHTLY_ENABLED: bool = False
+    # Model lanes (DI defaults-on): tri-state, env is an override,
+    # not the only switch. None (unset, default) = auto: the lane is
+    # ON for an owner who ratified the model-lane bundle in product
+    # (Settings -> Model, egress packet + caps shown there), unless
+    # they switched that lane off. True = operator force-on (legacy).
+    # False = operator hard-off kill switch beating ratification.
+    # Enabled with no key = stub abstains visibly (on_no_key), never
+    # invented output and never silent egress; deterministic fallback
+    # carries. Packet walls, ledger-before-call and nested cost caps
+    # bind every lane regardless of how it was enabled
+    # (services/model_lanes.py).
+    MODEL_NIGHTLY_ENABLED: bool | None = None
     MODEL_NIGHTLY_CRON_HOUR: int = 3
     MODEL_NIGHTLY_CRON_MINUTE: int = 45
-    # BU scheduler/poller wiring: every model-egress lane is opt-in
-    # separately, default off (fail-closed). Enabling a lane with no
-    # configured key = stub abstains / queue audit, never invented
-    # output and never silent egress. The nightly cron above runs
-    # whichever of adjudication/stakes/brief-phrasing/ask-pipeline are
-    # enabled; capture extraction sweeps on its own interval.
-    MODEL_EXTRACTION_ENABLED: bool = False
+    MODEL_EXTRACTION_ENABLED: bool | None = None
     MODEL_EXTRACTION_INTERVAL_MINUTES: int = Field(default=15, ge=1, le=1440)
-    MODEL_STAKES_ENABLED: bool = False
-    MODEL_BRIEF_PHRASING_ENABLED: bool = False
-    MODEL_ASK_PIPELINE_ENABLED: bool = False
+    MODEL_STAKES_ENABLED: bool | None = None
+    MODEL_BRIEF_PHRASING_ENABLED: bool | None = None
+    MODEL_ASK_PIPELINE_ENABLED: bool | None = None
     ASSISTANT_MAX_REQUESTS: int = 12
     ASSISTANT_MAX_TOOL_CALLS: int = 8
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048

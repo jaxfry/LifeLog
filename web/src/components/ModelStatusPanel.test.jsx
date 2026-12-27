@@ -1,5 +1,5 @@
-import { render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import ModelStatusPanel from './ModelStatusPanel';
 
 const base = {
@@ -32,6 +32,24 @@ describe('ModelStatusPanel', () => {
     expect(screen.getByText(/not configured/)).toBeTruthy();
     expect(screen.getByText(/not yet proven/)).toBeTruthy();
     expect(screen.getByText(/api\.deepseek\.com/)).toBeTruthy();
+  });
+
+  it('ratification and per-lane switch are in-product controls', () => {
+    const onRatify = vi.fn();
+    const onSwitchLane = vi.fn();
+    const ratified = {
+      ...base,
+      ratification: { ratified: true, ratified_at: '2027-01-04T12:00:00' },
+      cost_caps: { background_daily_usd: 0.25, monthly_ceiling_cad: 10, interactive_reserve_fraction: 0.2 },
+      lanes: [{ ...base.lanes[0], source: 'ratified', env_override: null, switchable: true }],
+    };
+    render(<ModelStatusPanel status={ratified} onRatify={onRatify} onSwitchLane={onSwitchLane} />);
+    expect(screen.getByText(/Cost caps bind every lane/)).toBeTruthy();
+    expect(screen.getAllByText(/ratification\./)[0]).toBeTruthy();
+    fireEvent.click(screen.getByText('Switch this lane off'));
+    expect(onSwitchLane).toHaveBeenCalledWith('brief_phrasing', false);
+    fireEvent.click(screen.getByText(/Turn model lanes off/));
+    expect(onRatify).toHaveBeenCalledWith(false);
   });
 
   it('error state keeps deterministic reassurance', () => {

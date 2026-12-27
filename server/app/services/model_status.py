@@ -1,11 +1,10 @@
-"""CC: one coherent, honest answer to "what model stuff is on?".
+"""CC+DI: one coherent, honest answer to "what model stuff is on?",
+and the ratification surface that turns it on.
 
-BU left five default-off ``MODEL_*_ENABLED`` flags, a bool-only
-``model_enablement()`` dict buried in interpretation payloads, and a
-banner that only speaks when a lane is already paused. An operator who
-flips a flag (or forgets the key) had no surface that says which lanes
-are on, which are on-but-keyless (abstaining, not working), what would
-leave the machine, when anything last actually ran, or what to do next.
+DI: lanes default ON once the owner ratifies the bundle here (egress
+packet + caps shown before the decision) and a key is configured;
+per-lane switches turn individual lanes off; env flags are operator
+overrides. Ratified with no key abstains visibly, never fake success.
 
 This module is that surface's backend. It is read-only and makes no
 model call: status must never egress, cost, or fake a success. Key
@@ -14,12 +13,13 @@ Egress history comes from the content-free ``model_egress`` audit rows
 every lane already writes before calling out.
 
 Lane states (never collapsed into a vague "enabled"):
-- ``off``: flag unset; deterministic path only, zero egress.
-- ``on_no_key``: flag set, no key; lane abstains/queues, zero egress.
+- ``off``: not ratified, switched off, or env hard-off; deterministic
+  path only, zero egress.
+- ``on_no_key``: enabled, no key; lane abstains, zero egress.
   This is NOT working and must not read as success.
-- ``on_paused``: flag+key, but queued work is waiting on the model.
-- ``on_stale``: flag+key, queued and no success inside the stale window.
-- ``on_ready``: flag+key, nothing queued. "Ready" means configured to
+- ``on_paused``: enabled+key, but queued work is waiting on the model.
+- ``on_stale``: enabled+key, queued, no success in the stale window.
+- ``on_ready``: enabled+key, nothing queued. "Ready" means configured to
   run on schedule, not that a live call has ever succeeded -- that is
   ``last_success_at``/``ever_succeeded``, stated separately.
 """
@@ -116,11 +116,11 @@ async def model_status(
     what actually left, by purpose, inside the window.
     """
     moment = now or _now()
+    from app.services.model_lanes import resolve_lanes
     from app.services.model_layer import interpretation_status
-    from app.services.model_wiring import model_enablement
 
-    enablement = model_enablement()
-    key_configured = bool(enablement.get("model_configured"))
+    resolved = await resolve_lanes(session, owner_id)
+    key_configured = bool(resolved["key_configured"])
     interp = await interpretation_status(session, owner_id, now=moment)
     by_purpose = interp.get("by_purpose") or {}
 
@@ -143,7 +143,8 @@ async def model_status(
 
     lanes: list[dict[str, Any]] = []
     for lane_id, spec in _LANES.items():
-        enabled = bool(enablement.get(lane_id))
+        lane_info = resolved["lanes"][lane_id]
+        enabled = bool(lane_info["enabled"])
         lane_state = by_purpose.get(spec["purpose"]) or {}
         pending = int(lane_state.get("pending") or 0)
         stale = bool(lane_state.get("stale"))
@@ -164,6 +165,10 @@ async def model_status(
             "label": spec["label"],
             "flag": spec["flag"],
             "enabled": enabled,
+            "source": lane_info["source"],
+            "env_override": lane_info["env_override"],
+            "switch": lane_info["switch"],
+            "switchable": lane_info["switchable"],
             "state": state,
             "schedule": _schedule(lane_id),
             "egress": spec["egress"],
@@ -187,10 +192,21 @@ async def model_status(
                     "machine for these lanes. Other model paths (note "
                     "reading, search embeddings, the assistant) are "
                     "separate -- the egress record below covers them.")
-        next_step = ("To try one lane: set DEEPSEEK_API_KEY and that "
-                     "lane's flag (below) in the server environment, "
-                     "then restart the server. Flags are read at "
-                     "startup; changing them here is not possible.")
+        if not resolved["ratified"]:
+            next_step = ("Turn model lanes on here: ratifying enables "
+                         "all five lanes on schedule (each can be "
+                         "switched off individually below). What would "
+                         "leave, and the cost caps that bind, are shown "
+                         "on this page before you decide."
+                         + ("" if key_configured else
+                            " A DEEPSEEK_API_KEY in the server "
+                            "environment is also needed; until then "
+                            "ratified lanes abstain and send nothing."))
+        else:
+            next_step = ("Every lane is switched off or held off by a "
+                         "server-environment override (shown per lane "
+                         "below). Switch a lane back on here unless an "
+                         "override holds it.")
     elif not key_configured:
         names = ", ".join(lane["label"] for lane in enabled_lanes)
         overall = "enabled_no_key"
@@ -228,12 +244,21 @@ async def model_status(
                      "after the next scheduled run; ready is not the "
                      "same as proven.")
 
+    from app.services.cost_controls import caps_snapshot
+
     base_url = str(getattr(settings, "DEEPSEEK_BASE_URL", "") or "")
     host = urlparse(base_url).hostname
     return {
         "overall": overall,
         "headline": headline,
         "next_step": next_step,
+        "ratification": {
+            "ratified": resolved["ratified"],
+            "ratified_at": resolved["ratified_at"],
+        },
+        # Caps shown at ratification time and binding every lane run
+        # (checked before egress; see model_lanes.lane_budget_gate).
+        "cost_caps": caps_snapshot(),
         "provider": {
             "name": "deepseek",
             "model": getattr(settings, "DEEPSEEK_MODEL", None),
@@ -256,8 +281,10 @@ async def model_status(
                       "egress; no content, no key.",
         },
         "guarantees": [
-            "Every lane is opt-in and off by default; enabling one "
-            "lane never enables another.",
+            "Lanes turn on only when you ratify here (or an operator "
+            "forces one on in the server environment); each lane can "
+            "be switched off individually, and revoking ratification "
+            "turns the bundle off.",
             "Sealed/revoked partitions, other subjects, suppressed "
             "topics and sensitive categories never egress to the "
             "remote model.",

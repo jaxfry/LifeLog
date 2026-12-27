@@ -24,7 +24,7 @@ source:
 
 Selected asks land as pending ReviewItems charged to the one ask
 ledger; over-budget asks are deferred-invisible, never dropped.
-Default off (``MODEL_ASK_PIPELINE_ENABLED``); an injected checker
+DI: on for ratified owners (per-lane switch); an injected checker
 (tests/fake) enables one run. The production checker is BR's
 ``make_llm_answered_checker`` and fails closed inside the pipeline.
 """
@@ -36,7 +36,6 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from app.core.config import settings
 from app.core.logger import get_logger
 from app.models.context import ReviewItem
 from app.models.files import Commitment, Notification
@@ -231,9 +230,11 @@ async def run_ask_generation_for_owner(
         now: datetime | None = None) -> dict[str, Any]:
     """Generate -> BR pipeline -> ledger-charged pending asks."""
     moment = now or _now()
-    if checker is None and not getattr(
-            settings, "MODEL_ASK_PIPELINE_ENABLED", False):
-        return {"status": "disabled", "selected": 0}
+    if checker is None:
+        from app.services.model_lanes import lane_enabled
+
+        if not await lane_enabled(session, owner_id, "ask_pipeline"):
+            return {"status": "disabled", "selected": 0}
     from app.services.amendments import check_and_record_ask
     from app.services.ask_pipeline import make_llm_answered_checker
     from app.services.brief_quality import load_suppression_patterns
@@ -333,7 +334,9 @@ async def run_ask_generation_for_owner(
     # the same run cleared that queue instantly, so the ask lane
     # could never show paused/stale. Selected asks still land; the
     # lane completes only when the checker actually answered.
-    if not unavailable:
+    # DI: zero candidates means the checker never ran; a complete row
+    # would mark the lane ever_succeeded without any model call.
+    if not unavailable and candidates:
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
             action="model_run_complete", target_type="ask_pipeline",
@@ -353,16 +356,23 @@ async def run_ask_generation_for_owner(
 async def run_ask_generation_all_owners(
         session: AsyncSession, *, checker: Any | None = None,
         now: datetime | None = None) -> dict[str, Any]:
-    if checker is None and not getattr(
-            settings, "MODEL_ASK_PIPELINE_ENABLED", False):
-        return {"enabled": False, "owners": 0, "failed": 0, "results": {}}
     moment = now or _now()
+    if checker is None:
+        from app.services.model_lanes import any_lane_enabled
+
+        if not await any_lane_enabled(session, "ask_pipeline"):
+            return {"enabled": False, "owners": 0, "failed": 0,
+                    "results": {}}
     owner_ids = set(list((await session.execute(
         select(InferredStructure.owner_user_id).distinct())).scalars()))
     owner_ids |= {row for row in list((await session.execute(
         select(Commitment.owner_user_id).where(
             col(Commitment.owner_user_id).is_not(None)).distinct()
     )).scalars()) if row is not None}
+    if checker is None:
+        from app.services.model_lanes import ratified_owner_ids
+
+        owner_ids |= set(await ratified_owner_ids(session))
     results: dict[str, Any] = {}
     failed = 0
     for owner_id in sorted(owner_ids, key=str):

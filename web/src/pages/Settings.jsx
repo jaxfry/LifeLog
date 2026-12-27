@@ -120,6 +120,14 @@ const Settings = () => {
     queryFn: modelAPI.status,
     enabled: activeTab === 'model',
   });
+  const modelRatify = useMutation({
+    mutationFn: modelAPI.ratify,
+    onSuccess: (result) => queryClient.setQueryData(['model-status'], result),
+  });
+  const modelSwitch = useMutation({
+    mutationFn: ({ lane, enabled }) => modelAPI.switchLane(lane, enabled),
+    onSuccess: (result) => queryClient.setQueryData(['model-status'], result),
+  });
   // CN egress record: fetched independently so a failure in either
   // panel never hides the other.
   const egress = useQuery({
@@ -465,6 +473,9 @@ const Settings = () => {
                 status={modelStatus.data}
                 isLoading={modelStatus.isLoading}
                 error={modelStatus.error}
+                onRatify={(ratified) => modelRatify.mutate(ratified)}
+                onSwitchLane={(lane, enabled) => modelSwitch.mutate({ lane, enabled })}
+                busy={modelRatify.isPending || modelSwitch.isPending}
               />
               <EgressPanel
                 egress={egress.data}
