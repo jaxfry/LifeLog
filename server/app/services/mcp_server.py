@@ -149,6 +149,38 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "summary": {"type": "object"},
                 "open_commitments": {"type": "array"},
                 "recent_captures": {"type": "array"},
+                # I29 (EJ x EE): the brief's inbox plan is part of
+                # the stable contract -- count/waiting/suppressed
+                # headline plus EE plan accounting (suppressed by
+                # reason, answered-checked, accounted rows). Plan
+                # detail yields under a tight trim budget (EG);
+                # the suppressed count never does.
+                "inbox_review": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "waiting": {"type": "integer"},
+                        "suppressed": {"type": "integer"},
+                        "plan": {
+                            "type": "object",
+                            "properties": {
+                                "pending_rows": {"type": "integer"},
+                                "front_cards": {"type": "integer"},
+                                "waiting_cards": {"type": "integer"},
+                                "suppressed_rows": {"type": "integer"},
+                                "suppressed_by_reason": {
+                                    "type": "object"},
+                                "answered_checked_rows": {
+                                    "type": "integer"},
+                                "accounted_rows": {"type": "integer"},
+                            },
+                            "additionalProperties": True,
+                        },
+                        "top": {"type": ["object", "null"]},
+                        "line": {"type": ["string", "null"]},
+                    },
+                    "additionalProperties": True,
+                },
                 "scope_coverage": _SCOPE_COVERAGE_SCHEMA,
             }),
             "stream": "brief",

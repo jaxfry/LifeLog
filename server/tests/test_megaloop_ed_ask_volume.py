@@ -83,7 +83,12 @@ async def test_generation_skips_subject_already_asked(session):
     result = await run_ask_generation_for_owner(
         session, user.id, checker=_checker, now=NOW)
     await session.commit()
-    assert result["skipped_duplicate_subject"] == 1
+    # I29 (EC x ED): the EC quality gate now reads the same subject
+    # identity (legacy det card source_id) and abstains upstream, so
+    # the duplicate is never generated for ED to skip. Same
+    # one-subject outcome, earlier accounting.
+    assert result["abstained"]["structure_already_carded"] == 1
+    assert result["skipped_duplicate_subject"] == 0
     assert result["created"] == 1
     cards = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == user.id,

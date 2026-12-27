@@ -1086,9 +1086,33 @@ async def collect_corrections(session: AsyncSession,
         col(ReviewItem.status).in_(
             ["pending", "accepted", "rejected", "dismissed"]),
     ).order_by(col(ReviewItem.created_at).desc()).limit(80))).scalars())
-    return [{"kind": (r.payload or {}).get("structure_kind"),
-             "label": (r.payload or {}).get("label") or r.title,
-             "verdict": r.status} for r in rows]
+    corrections = [{"kind": (r.payload or {}).get("structure_kind"),
+                    "label": (r.payload or {}).get("label") or r.title,
+                    "verdict": r.status} for r in rows]
+    # I29 (EF x EC/ED): the ask lane is a second assertion surface
+    # for the same subject. A pending ask_pipeline card means the
+    # owner is already being asked (nightly must not mint the twin),
+    # and an accepted/rejected ask is the owner's verdict routed to
+    # the structure -- both are known labels for the backstop.
+    # Dismissed ask cards are excluded: EC stale withdrawal and ED
+    # retire are system dismissals, never user verdicts, and must
+    # not block re-proposal forever.
+    ask_rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.kind == "ask_pipeline",
+        col(ReviewItem.status).in_(["pending", "accepted", "rejected"]),
+    ).order_by(col(ReviewItem.created_at).desc()).limit(80))).scalars())
+    for r in ask_rows:
+        payload = r.payload or {}
+        label = payload.get("label") or payload.get("subject_label")
+        kind = payload.get("structure_kind") or payload.get("subject_kind")
+        if not label and " is a real " in r.title:
+            label, _, rest = r.title.partition(" is a real ")
+            kind = kind or rest.removesuffix(" in your life").strip()
+        if label:
+            corrections.append({"kind": kind, "label": label,
+                                "verdict": r.status})
+    return corrections
 
 
 async def run_nightly(

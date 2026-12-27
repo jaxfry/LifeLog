@@ -86,6 +86,29 @@ async def _fitted_word_rates(
     return fit_confidence_words(rows)
 
 
+async def _carded_structure_ids(
+        session: AsyncSession, owner_id: uuid.UUID) -> set[str]:
+    """Pending inferred_structure card subjects, every identity shape.
+
+    I29 (EC x ED): EC read only payload.structure_id; a legacy det
+    card carries identity in source_id alone (the shape ED's
+    _asks_about and EE live-decided already honour), so the ask lane
+    generated a candidate for an already-asked subject and left ED
+    to skip it downstream. One subject identity, read everywhere.
+    """
+    ids: set[str] = set()
+    for item in list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.status == "pending"))).scalars()):
+        payload_id = (item.payload or {}).get("structure_id")
+        if payload_id:
+            ids.add(str(payload_id))
+        if item.source_type == "inferred_structure" and item.source_id:
+            ids.add(str(item.source_id))
+    return ids
+
+
 async def generate_ask_candidates(
         session: AsyncSession, owner_id: uuid.UUID, *,
         now: datetime | None = None,
@@ -112,14 +135,7 @@ async def generate_ask_candidates(
     # twice about the same label+kind (duplicate candidate rows).
     # This is a quality gate, not a cap: every candidate that passes
     # is generated, ranked uncapped downstream.
-    carded_structure_ids = {
-        str((item.payload or {}).get("structure_id"))
-        for item in list((await session.execute(select(ReviewItem).where(
-            ReviewItem.user_id == owner_id,
-            ReviewItem.kind == "inferred_structure",
-            ReviewItem.status == "pending"))).scalars())
-        if (item.payload or {}).get("structure_id")
-    }
+    carded_structure_ids = await _carded_structure_ids(session, owner_id)
     seen_label_kind: set[tuple[str, str]] = set()
     for row in structures:
         holds = set((row.pattern or {}).get("evidence_holds") or [])
@@ -293,27 +309,42 @@ async def _withdraw_stale_asks(
     structures = list((await session.execute(select(InferredStructure).where(
         InferredStructure.owner_user_id == owner_id))).scalars())
     by_id = {str(r.id): r for r in structures}
-    by_label = {" ".join(str(r.label).casefold().split()): r
-                for r in structures}
-    carded_ids = {
-        str((item.payload or {}).get("structure_id"))
-        for item in list((await session.execute(select(ReviewItem).where(
-            ReviewItem.user_id == owner_id,
-            ReviewItem.kind == "inferred_structure",
-            ReviewItem.status == "pending"))).scalars())
-        if (item.payload or {}).get("structure_id")
-    }
+    by_label_kind = {
+        (" ".join(str(r.label).casefold().split()),
+         str(r.kind).casefold()): r
+        for r in structures}
+    carded_ids = await _carded_structure_ids(session, owner_id)
     withdrawn = 0
     for item in pending:
-        candidate_id = str((item.payload or {}).get("candidate_id") or "")
-        row = None
-        if candidate_id.startswith("structure:"):
-            row = by_id.get(candidate_id.split(":", 1)[1])
-        if row is None and " is a real " in item.title:
-            label = item.title.split(" is a real ", 1)[0]
-            row = by_label.get(" ".join(label.casefold().split()))
-        if row is None:
-            continue
+        payload = item.payload or {}
+        candidate_id = str(payload.get("candidate_id") or "")
+        # I29 (EC x ED): ED subject identity wins over the legacy
+        # candidate/title shapes, and a subject-stamped card whose
+        # subject is decided/gone is ED retire's to settle (named
+        # resolved_by, retired_stale accounting) -- EC withdrawal
+        # owns only legacy decided cards and the duplicate-surface
+        # case (live subject, own card now exists). One stale card,
+        # one owner, one count.
+        subject_id = str(payload.get("subject_id") or "")
+        if payload.get("subject_type") == "inferred_structure" \
+                and subject_id:
+            row = by_id.get(subject_id)
+            if row is None or row.state not in ("candidate", "proposed"):
+                continue
+        else:
+            row = None
+            if candidate_id.startswith("structure:"):
+                row = by_id.get(candidate_id.split(":", 1)[1])
+            if row is None and payload.get("structure_id"):
+                row = by_id.get(str(payload["structure_id"]))
+            if row is None and " is a real " in item.title:
+                label, _, rest = item.title.partition(" is a real ")
+                kind = rest.removesuffix(" in your life").strip()
+                row = by_label_kind.get(
+                    (" ".join(label.casefold().split()),
+                     kind.casefold()))
+            if row is None:
+                continue
         if row.state in ("candidate", "proposed") \
                 and str(row.id) not in carded_ids:
             continue  # still a live, uncarded question

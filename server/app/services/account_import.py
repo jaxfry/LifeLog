@@ -567,7 +567,14 @@ def _sanitize_egress_detail(detail: object) -> dict[str, Any] | None:
         if isinstance(value, (bool, int, float)):
             clean[key] = value
         elif isinstance(value, str):
-            clean[key] = value[:300]
+            # I29 (EG x EH): the EH media withheld reason names all
+            # 12 sensitive categories (394 chars); the generic 300
+            # cap truncated it on restore, so exit/restore did not
+            # round-trip the owner-visible reason. Reason keys get
+            # a bounded 600; everything else stays 300.
+            cap = 600 if key in ("withheld_reason", "egress_reason") \
+                else 300
+            clean[key] = value[:cap]
         elif isinstance(value, list) and all(
                 isinstance(v, str) for v in value):
             clean[key] = [v[:40] for v in value][:12]
