@@ -1602,6 +1602,39 @@ async def account_duplicate_assertion(
 
         await depend(session, card.user_id, "memory_claim", claim_id,
                      "review_item", card.id)
+        # EQ (c30): reconciliation may already have minted a
+        # claim_confirmation for this exact claim before the source
+        # lane ran. Pre-EO the source upsert converted that row in
+        # place (same memory_claim source); EO returns the owner
+        # without upserting, so the leftover card survived beside
+        # it and its accept minted a dateless wrapper-titled twin
+        # commitment. Same assertion, worse door: retire it.
+        # Keyed by this claim only -- closure cards asserting a
+        # different claim about the subject stay their own ask.
+        leftover = (await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == card.user_id,
+            ReviewItem.kind == "claim_confirmation",
+            ReviewItem.source_type == "memory_claim",
+            ReviewItem.source_id == claim_id,
+            ReviewItem.status == "pending",
+            ReviewItem.id != card.id,
+        ))).scalars().first()
+        if leftover is not None:
+            leftover.status = "dismissed"
+            leftover.decided_at = _now()
+            leftover.updated_at = _now()
+            leftover.payload = {
+                **(leftover.payload or {}),
+                "superseded_reason": "superseded_by_source_card",
+                "superseded_by_review_item": str(card.id),
+            }
+            session.add(leftover)
+            await session.flush()
+            from app.services.escalation import prune_escalation_digests
+
+            await prune_escalation_digests(
+                session, card.user_id,
+                remove_review_item_ids={str(leftover.id)})
 
 
 async def _retire_uncertain_twins(

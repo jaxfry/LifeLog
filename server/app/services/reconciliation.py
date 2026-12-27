@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import UTC, date, datetime, time
 
@@ -1026,6 +1027,20 @@ async def _project_accepted_claim(
                 evidence_quote=str(claim.data.get("quote") or ""),
             )
             due_at, due_date, precision = resolution.due_at, resolution.due_date, resolution.precision
+        # EQ (c30): a reminder-shaped claim title ("Reminder: X is
+        # due YYYY-MM-DD") carries the obligation identity inside
+        # wrapper framing. Unwrapped, identity matching sees the
+        # dated clean twin (numbered siblings still differ) and a
+        # fresh mint lands clean + dated; wrapped and dateless it
+        # matched nothing and minted a duplicate commitment.
+        wrapper = re.fullmatch(
+            r"reminder:\s+(.+?)\s+is due\s+(\d{4}-\d{2}-\d{2})\.?",
+            title, re.I)
+        if wrapper:
+            title = wrapper.group(1).strip()
+            if due_at is None and not due_date:
+                due_date = wrapper.group(2)
+                precision = "date"
         if due_at is None and due_date:
             try:
                 due_at = datetime.combine(date.fromisoformat(str(due_date)), time(23, 59))
