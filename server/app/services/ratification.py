@@ -252,12 +252,21 @@ async def _partition_open(session: AsyncSession, capture: Capture) -> bool:
     return subject is not None and subject_is_open(subject)
 
 
-def _attribution_guess(capture: Capture, username: str) -> tuple[str, str | None]:
-    """(guessed actor_kind, guessed label) recomputed server-side."""
+def _attribution_guess(capture: Capture, username: str,
+                       owner_labels=()) -> tuple[str, str | None]:
+    """(guessed actor_kind, guessed label) recomputed server-side.
+
+    I15 CBxCI: a confirmed CB owner alias (real name) is the owner,
+    not "someone else" -- otherwise the card asks the wrong
+    direction and Right would mark the owner's own mail as another
+    person's and forget the alias.
+    """
     proposal = (capture.context_hints or {}).get("attribution_proposal") or {}
     label = proposal.get("guessed_label") or capture.actor_label
+    owner_names = {username.casefold()} | {
+        str(name).casefold() for name in owner_labels if name}
     if proposal.get("actor_kind") == "owner" or (
-            label and label.casefold() == username.casefold()):
+            label and label.casefold() in owner_names):
         return "owner", None
     if label:
         return "other", label
@@ -268,8 +277,12 @@ def _attribution_guess(capture: Capture, username: str) -> tuple[str, str | None
 
 async def _attribution_cards(session: AsyncSession,
                              user: User) -> list[dict]:
-    from app.services.shared_device import needs_attribution_check
+    from app.services.shared_device import (
+        load_owner_labels,
+        needs_attribution_check,
+    )
 
+    owner_labels = await load_owner_labels(session, user)
     captures = list((await session.execute(
         select(Capture).where(Capture.user_id == user.id)
         .order_by(col(Capture.captured_at).desc()).limit(1000)
@@ -287,7 +300,8 @@ async def _attribution_cards(session: AsyncSession,
             continue  # sealed partition: snippet stays behind the wall
         proposal = (capture.context_hints or {}).get(
             "attribution_proposal") or {}
-        guess_kind, guess_label = _attribution_guess(capture, user.username)
+        guess_kind, guess_label = _attribution_guess(
+            capture, user.username, owner_labels)
         snippet = " ".join((capture.text_content or
                             capture.intent or "").split())[:160]
         evidence = [str(e) for e in proposal.get("evidence") or []]
@@ -497,7 +511,10 @@ async def _decide_attribution(session: AsyncSession, user: User,
         await session.flush()
         return {"applied": False, "state": "quarantined",
                 "message": "Not now. It stays out of your brief."}
-    guess_kind, guess_label = _attribution_guess(capture, user.username)
+    from app.services.shared_device import load_owner_labels
+
+    guess_kind, guess_label = _attribution_guess(
+        capture, user.username, await load_owner_labels(session, user))
     if decision == "not_sure":
         actor_kind, actor_label = "unknown", None
         subject_kind = "unknown"

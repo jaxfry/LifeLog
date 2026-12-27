@@ -31,6 +31,9 @@ _SAFE_DETAIL_KEYS = (
     "prompt_hash", "packet_hash", "payload_bytes", "evidence_items",
     "candidates", "merge_pairs", "excluded", "scope_subject_id",
     "reason", "retry_after",
+    # I15 CCxCE: count-only keys CC brief-phrasing records; dropping
+    # them hid sensitive-title skips from the ledger surface.
+    "admitted", "skipped_sensitive", "lines", "rejected",
 )
 
 _COVERAGE = {
@@ -48,7 +51,10 @@ _COVERAGE = {
         "connector pollers talk to their own providers with the "
         "owner's source credentials (that traffic is the source "
         "itself, not LifeLog egress); provider-side retention of "
-        "anything already sent is governed by the provider"
+        "anything already sent is governed by the provider; "
+        "APNs alert pushes (CH, off unless configured) carry the "
+        "notification title/body to Apple and are ledgered in the "
+        "reminder delivery ledger, not this model-egress ledger"
     ),
 }
 
@@ -98,6 +104,12 @@ async def egress_summary(
                     excluded_totals[str(key)] += int(value)
                 except (TypeError, ValueError):
                     continue
+        # I15 CCxCE: CC sensitive-title phrasing skips are
+        # excluded-before-egress too, under their own name.
+        if isinstance(detail.get("skipped_sensitive"), int) \
+                and detail["skipped_sensitive"]:
+            excluded_totals["sensitive_title"] += \
+                int(detail["skipped_sensitive"])
 
     usage_rows = list((await session.execute(
         select(AIUsage).where(AIUsage.owner_user_id == owner_user_id)

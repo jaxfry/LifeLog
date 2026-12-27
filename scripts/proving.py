@@ -188,10 +188,15 @@ def probe_core(base: str, username: str, password: str, *,
     record("forget commitment (create -> DELETE -> 404)", forgot,
            f"create HTTP {code}")
 
+    # CE: export is encrypted by default; proving exercises that
+    # path (passphrase header -> .llenc container), never plaintext.
     code, body = http("GET", f"{base}/account/export", token=token,
-                      headers=step_up)
-    record("GET /account/export (portable ZIP)",
-           code == 200 and body[:2] == b"PK", f"HTTP {code} {len(body)} bytes")
+                      headers={**step_up,
+                               "X-LifeLog-Export-Passphrase":
+                                   "proving-export-passphrase"})
+    record("GET /account/export (encrypted .llenc by default)",
+           code == 200 and body.startswith(b"LLENC1\n"),
+           f"HTTP {code} {len(body)} bytes")
 
 
 def find_python() -> str | None:

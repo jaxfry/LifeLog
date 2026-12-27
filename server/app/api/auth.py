@@ -166,6 +166,12 @@ async def revoke_all_access(
     for device in devices:
         device.is_active = False
         device.is_primary_alert_device = False
+        # I15 CExCH: panic button also drops the APNs token/opt-in,
+        # so a later reactivation cannot silently resume pushes to
+        # a phone the owner just cut off.
+        device.alerts_opt_in = False
+        device.push_token = None
+        device.push_updated_at = _utcnow()
         session.add(device)
     if user is not None:
         await _revoke_all_sessions(session, user)

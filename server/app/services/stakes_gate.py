@@ -1297,7 +1297,13 @@ async def plan_owner_pushes(
             due=date.fromisoformat(entry["due_date"]),
             tier=metadata.get("tier"), push=metadata.get("push"),
             provisional=True, kind="provisional",
-            consequential=True, confidence=entry.get("confidence"),
+            consequential=True,
+            # I15 BYxCA: entry confidence is BY interpretation
+            # confidence (hedged-naming gate). Displacement cancels
+            # another push -- stronger than naming, like the ask
+            # exemption BY deliberately left on conclusion
+            # confidence -- so proven-S1 reads the CA stamp.
+            confidence=metadata.get("confidence"),
             lead_days_before=LEAD_DAYS_BEFORE, fire_time=time(9, 0),
         ))
     digest_id = None
@@ -1321,7 +1327,9 @@ async def plan_owner_pushes(
             tier=best_meta.get("tier"), push=best_meta.get("push"),
             kind="digest", fire_date=today,
             consequential=bool(best.get("consequential")),
-            confidence=best.get("confidence"),
+            # I15 BYxCA: stamp (conclusion) confidence, not the
+            # entry's interpretation confidence -- see provisional.
+            confidence=best_meta.get("confidence"),
             member_ids=tuple(
                 e["review_item_id"] for e in digest_entries),
         ))
