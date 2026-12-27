@@ -83,6 +83,7 @@ from app.services.inference_signals import (
 )
 from app.services.structure_labelling import (
     Labeller,
+    label_enumerated_people,
     resolve_production_labeller,
     run_labelling_batch,
 )
@@ -2977,6 +2978,12 @@ _GENERIC_RUNNER_UP = {
 
 def _runner_up(structure: InferredStructure) -> tuple[str, str, float | None]:
     """(runner_up_kind_or_text, label, confidence) for the card (§6.1)."""
+    if _is_multi_person(structure):
+        # DZ: a multi-person grouping has no single-identity runner-up
+        # to offer (an LLM "person" verdict on a circle is exactly
+        # the c27 wrong-merge shape).
+        return ("recurring_context",
+                _GENERIC_RUNNER_UP["person_circle"], None)
     pattern = structure.pattern or {}
     distribution = pattern.get("kind_distribution") or {}
     runner_kind = pattern.get("runner_up_kind")
@@ -3005,10 +3012,12 @@ def _label_gate_ok(structure: InferredStructure) -> bool:
 
 def _proposal_title(structure: InferredStructure) -> str:
     descriptive = _descriptive(structure.pattern or {})
-    if structure.kind == "person_circle":
-        # DO: co-membership is grouping, never an identity merge;
-        # the card must say so before the user ratifies anything.
-        return (f"{descriptive} — a circle of people: {structure.label}. "
+    if structure.kind == "person_circle" or _is_multi_person(structure):
+        # DO/DZ: co-membership is grouping, never an identity merge;
+        # the card must say so before the user ratifies anything,
+        # whatever label_source stripped the Circle: framing.
+        return (f"{descriptive} — a circle of people: "
+                f"{_circle_display_label(structure)}. "
                 "They stay separate people; this only groups them.")
     if is_consequential_kind(structure.kind) and not _label_gate_ok(structure):
         # Existence confidence must not bleed into label phrasing (§2):
@@ -3095,7 +3104,22 @@ def proposal_card(structure: InferredStructure) -> dict:
             "refs": [str(structure.id)],
         })
     kind_text = _KIND_TEXT.get(structure.kind, structure.kind.replace("_", " "))
-    if consequential:
+    multi_person = _is_multi_person(structure)
+    if multi_person:
+        # DZ: the only ratifying choice is the grouping itself.
+        # cluster_only / choose:<non-circle> converted the circle to
+        # one concept/household identity carrying every member.
+        choices = [
+            {"id": "choose:person_circle",
+             "label": f"a circle of people: "
+                      f"{_circle_display_label(structure)}"},
+            {"id": "rename", "label": "Rename"},
+            {"id": "not_real", "label": "Not a thing"},
+            {"id": "defer", "label": "Not now"},
+            {"id": "dont_infer_kind",
+             "label": "Don't infer this kind of thing"},
+        ]
+    elif consequential:
         # Choice among alternatives, never Yes/No (§6.3). The top label is
         # one choice among equals; reject/defer/don't-infer always visible.
         choices = [
@@ -3158,13 +3182,12 @@ def proposal_card(structure: InferredStructure) -> dict:
             "briefs, reminders and grants may reference it, and hours "
             "are counted this way; you can correct or end it later"
             + ("; members stay separate people, nobody is merged"
-               if structure.kind == "person_circle" else "")
+               if multi_person else "")
         ),
-        # DO wrong-merge wall: structure ratification is never an
+        # DO/DZ wrong-merge wall: structure ratification is never an
         # identity merge decision.
         "identity_merge": False,
-        "members": [str(m) for m in (pattern.get("people") or [])]
-        if structure.kind == "person_circle" else [],
+        "members": _circle_members(structure) if multi_person else [],
         "choices": choices,
         "kind_distribution": pattern.get("kind_distribution"),
         "sensitive_category": pattern.get("sensitive_category")
@@ -4351,6 +4374,14 @@ async def run_inference(
                     "dormant_confirmed_at", "dormant_since", "auto_ratified"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
+        # DZ: an LLM-adjudicated label survives re-inference (it was
+        # reset to the mechanical label while label_source stayed
+        # "llm", defeating the DV labelling cache and flipping the
+        # circle framing on/off between runs).
+        if structure.label_source == "llm":
+            for key in ("model_labelling", "label_quality"):
+                if key in prior_pattern:
+                    pattern[key] = prior_pattern[key]
         structure.pattern = pattern
         structure.existence_confidence = existence
         structure.confidence_components = components
@@ -4360,9 +4391,12 @@ async def run_inference(
         structure.detector_version = DETECTOR_VERSION
         if structure.label_source != "user" and structure.state not in {
             "ratified", "ended",
-        }:
+        } and not (structure.label_source == "llm"
+                   and not rename_overrides.get(structure.id)):
             structure.label = rename_overrides.get(structure.id) or candidate.label
             structure.label_confidence = candidate.label_confidence
+            if structure.label_source == "llm":
+                structure.label_source = "mechanical"
         if kind_overrides.get(structure.id):
             structure.kind = kind_overrides[structure.id]
         elif structure.state not in {"ratified", "ended", "rejected"}:
@@ -4658,6 +4692,9 @@ async def run_inference(
         session.add(structure)
     await session.flush()
     await _assign_memberships(session, owner_user_id, units, constraints)
+    # DZ: heal legacy ratified multi-person rows (any label_source)
+    # into distinct-member groupings; idempotent, no re-ratify.
+    repaired_circles = await repair_ratified_circles(session, owner_user_id)
     pending_cards = await surface_proposals(
         session, owner_user_id, labeller=labeller)
     dormant_asks = await surface_dormant_asks(
@@ -4680,6 +4717,7 @@ async def run_inference(
         "suppressed_by_correction": suppressed,
         "suppressed_sensitive": suppressed_sensitive,
         "merged_duplicates": merged_duplicates,
+        "repaired_circles": repaired_circles,
         "structures": len(all_structures),
         "by_state": dict(by_state),
         "by_kind": dict(by_kind),
@@ -4966,6 +5004,59 @@ def _distinct_member_identities(structure: InferredStructure) -> list[str]:
     return members
 
 
+# DZ: kinds whose label enumerating several people is a grouping,
+# never a single identity. An org/project label naming people
+# ("Maya Dev, Priya N" as a client) is not a person identity and is
+# out of scope; a circle detector row is in scope whatever kind a
+# later conversion left on it.
+_MULTI_PERSON_LABEL_KINDS = frozenset({
+    "person", "person_circle", "recurring_context", "household",
+})
+
+
+def _circle_members(structure: InferredStructure) -> list[str]:
+    """Distinct member identities, from pattern or the label itself.
+
+    DO read only pattern.people, so a label-only enumeration (LLM
+    label, pattern lost in a conversion, model-layer card) carried
+    no members and ratified as one person. The label is evidence
+    too, regardless of label_source.
+    """
+    members = _distinct_member_identities(structure)
+    if len(members) > 1:
+        return members
+    if structure.kind in _MULTI_PERSON_LABEL_KINDS \
+            or structure.detector == "person_circle":
+        enumerated = label_enumerated_people(structure.label)
+        if len(enumerated) > 1:
+            return [f"name:{person}" for person in enumerated]
+    return members
+
+
+def _is_multi_person(structure: InferredStructure) -> bool:
+    return len(_circle_members(structure)) > 1
+
+
+def _circle_display_label(structure: InferredStructure) -> str:
+    """Grouping-framed label: a bare name list never stands alone."""
+    label = " ".join(str(structure.label or "").split())
+    if len(label_enumerated_people(label)) > 1 and not label.casefold(
+    ).startswith(("circle:", "group:")):
+        return f"Circle: {label}"
+    return label
+
+
+def _assert_ratifiable_kind(
+        structure: InferredStructure, target_kind: str) -> None:
+    """DZ wall, checked before any mutation in decide paths."""
+    if target_kind != "person_circle" and _is_multi_person(structure):
+        raise ValueError(
+            "multi-person structure can only ratify as a "
+            "person_circle grouping with distinct members; "
+            "ratifying it as a single identity would silently merge "
+            "them -- an explicit merge decision is required")
+
+
 async def _link_circle_members(
         session: AsyncSession, structure: InferredStructure,
         members: list[str]) -> None:
@@ -5010,22 +5101,135 @@ async def _link_circle_members(
     await session.flush()
 
 
+async def _repair_circle_projection(
+        session: AsyncSession, structure: InferredStructure,
+        members: list[str]) -> Entity:
+    """Ensure the structure projects as a distinct-member grouping.
+
+    DZ legacy repair: pre-DO/DZ ratified circles may project as a
+    concept/household/person entity named with the bare member list
+    (DO only repaired concept + data.kind == person_circle on
+    re-ratify). A projection entity (inferred_ratified, or named
+    exactly as the structure) converts in place; a real person/other
+    entity is detached untouched and a fresh grouping minted --
+    repair never merges or supersedes a member.
+    """
+    structure.label = _circle_display_label(structure)
+    pattern = dict(structure.pattern or {})
+    if len(members) > 1:
+        pattern["people"] = members
+        structure.pattern = pattern
+    entity = None
+    if structure.entity_id:
+        entity = await session.get(Entity, structure.entity_id)
+    if entity is not None and entity.entity_type != "person_circle":
+        data = entity.data or {}
+        is_projection = (
+            data.get("source") == "inferred_ratified"
+            or str(data.get("structure_id") or "") == str(structure.id)
+            or entity.name == structure.label
+            or entity.canonical_key in {
+                _canonical_key(structure.label),
+                _canonical_key(_circle_display_label(structure))})
+        if not is_projection:
+            entity = None  # detach; the real entity stays untouched
+            structure.entity_id = None
+    if entity is None:
+        entity = Entity(
+            owner_user_id=structure.owner_user_id,
+            entity_type="person_circle",
+            name=structure.label,
+            canonical_key=_canonical_key(structure.label) or None,
+            data={"source": "inferred_ratified",
+                  "structure_id": str(structure.id),
+                  "kind": "person_circle"},
+            confidence=structure.existence_confidence,
+        )
+        session.add(entity)
+        await session.flush()
+        structure.entity_id = entity.id
+    entity.entity_type = "person_circle"
+    entity.name = structure.label
+    entity.canonical_key = _canonical_key(structure.label) or None
+    entity.is_superseded = False
+    entity.data = {**(entity.data or {}),
+                   "source": (entity.data or {}).get(
+                       "source", "inferred_ratified"),
+                   "structure_id": str(structure.id),
+                   "kind": "person_circle",
+                   "members": members, "members_distinct": True,
+                   "identity_merge": False}
+    session.add(entity)
+    session.add(structure)
+    await session.flush()
+    await _link_circle_members(session, structure, members)
+    return entity
+
+
+async def repair_ratified_circles(
+        session: AsyncSession, owner_user_id: uuid.UUID) -> int:
+    """Repair existing ratified multi-person rows in place (DZ).
+
+    Rows ratified before the wall (any label_source) as a person /
+    recurring_context / household / concept identity, or as a circle
+    whose entity lost the grouping framing, become person_circle
+    groupings with distinct members. Idempotent; returns the number
+    of rows changed. Wired into run_inference and account import so
+    legacy/imported DBs heal without a re-ratify.
+    """
+    rows = list((await session.execute(select(InferredStructure).where(
+        InferredStructure.owner_user_id == owner_user_id,
+        col(InferredStructure.state).in_(
+            ["ratified", "dormant", "ended"]),
+    ))).scalars())
+    repaired = 0
+    for structure in rows:
+        if not _is_multi_person(structure):
+            continue
+        members = _circle_members(structure)
+        entity = await session.get(Entity, structure.entity_id) \
+            if structure.entity_id else None
+        already = (
+            structure.kind == "person_circle"
+            and entity is not None
+            and entity.entity_type == "person_circle"
+            and entity.name == _circle_display_label(structure)
+            and (entity.data or {}).get("members") == members
+            and (entity.data or {}).get("members_distinct") is True
+            and (entity.data or {}).get("identity_merge") is False)
+        if already:
+            continue
+        structure.kind = "person_circle"
+        await _repair_circle_projection(session, structure, members)
+        if structure.claim_id:
+            claim = await session.get(MemoryClaim, structure.claim_id)
+            if claim is not None:
+                claim.predicate = "member_of"
+                claim.object_entity_id = structure.entity_id
+                claim.value = {**(claim.value or {}),
+                               "label": structure.label,
+                               "kind": "person_circle"}
+                session.add(claim)
+        structure.updated_at = _now()
+        session.add(structure)
+        repaired += 1
+    if repaired:
+        await session.flush()
+    return repaired
+
+
 async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     """Project a ratified structure into Entity/Relation/LifeArea/ContextLink.
 
-    DO wrong-merge wall: ratifying a structure is never an identity
-    merge. A person structure carrying two distinct people cannot
-    ratify at all (that needs an explicit merge decision); a
-    person_circle ratifies as a grouping whose members stay distinct
+    DO/DZ wrong-merge wall: ratifying a structure is never an
+    identity merge. A multi-person structure (pattern members or a
+    label enumerating several people, any label_source) can only
+    ratify as a person_circle grouping whose members stay distinct
     people -- linked member_of when an exact person entity already
     exists, never merged, superseded, or minted from a handle.
     """
-    members = _distinct_member_identities(structure)
-    if structure.kind == "person" and len(members) > 1:
-        raise ValueError(
-            "person structure carries multiple distinct people; "
-            "ratifying it would silently merge them -- an explicit "
-            "merge decision is required")
+    members = _circle_members(structure)
+    _assert_ratifiable_kind(structure, structure.kind)
     structure.state = "ratified"
     pattern = dict(structure.pattern or {})
     pattern["was_ratified"] = True
@@ -5035,17 +5239,18 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     pattern["defer_count"] = 0
     pattern.pop("snooze_until", None)
     structure.pattern = pattern
-    if structure.entity_id is None:
+    if structure.kind == "person_circle":
+        # Grouping projection (incl. legacy repair + member links);
+        # members stay distinct whatever label_source named it.
+        await _repair_circle_projection(session, structure, members)
+    elif structure.entity_id is None:
         entity = Entity(
             owner_user_id=structure.owner_user_id,
             entity_type=KIND_ENTITY_TYPES.get(structure.kind, "concept"),
             name=structure.label,
             canonical_key=_canonical_key(structure.label) or None,
             data={"source": "inferred_ratified", "structure_id": str(structure.id),
-                  "kind": structure.kind,
-                  **({"members": members, "members_distinct": True,
-                      "identity_merge": False}
-                     if structure.kind == "person_circle" else {})},
+                  "kind": structure.kind},
             confidence=structure.existence_confidence,
         )
         session.add(entity)
@@ -5056,18 +5261,7 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
         if entity is not None:
             if structure.label_source == "user":
                 entity.name = structure.label
-            if structure.kind == "person_circle":
-                # Repair pre-DO circles projected as one concept
-                # entity carrying every member's identity.
-                if entity.entity_type == "concept" and \
-                        (entity.data or {}).get("kind") == "person_circle":
-                    entity.entity_type = "person_circle"
-                entity.data = {**(entity.data or {}), "members": members,
-                               "members_distinct": True,
-                               "identity_merge": False}
             session.add(entity)
-    if structure.kind == "person_circle" and structure.entity_id:
-        await _link_circle_members(session, structure, members)
     if structure.life_area_id is None and structure.kind == "education":
         # Ratifying "this is my school" activates School itself (AU):
         # the slug-school area, not a lookalike area nothing checks.
@@ -5216,6 +5410,15 @@ async def _apply_wrong_kind(
     ).strip()
     if not new_kind:
         raise ValueError("wrong_kind requires value.kind")
+    # DZ: guard before the constraint/kind mutation, so a refused
+    # conversion leaves the proposed circle exactly as it was.
+    _assert_ratifiable_kind(structure, new_kind)
+    if new_kind != "person_circle" and len(label_enumerated_people(
+            str(value.get("label") or ""))) > 1:
+        raise ValueError(
+            "multi-person label can only ratify as a person_circle "
+            "grouping with distinct members; an explicit merge "
+            "decision is required")
     await _write_constraint(
         session, owner_user_id=structure.owner_user_id,
         constraint_type="not_this_kind", structure=structure,
@@ -5271,7 +5474,13 @@ async def decide_structure(
 
     if normalized == "choose":
         chosen = str(value.get("kind") or "").strip()
-        if chosen == structure.kind:
+        _assert_ratifiable_kind(structure, chosen)
+        if chosen == "person_circle" and structure.kind != "person_circle":
+            # Legacy converted circle chosen as what it is: repair
+            # the kind, then ratify as a distinct-member grouping.
+            structure.kind = "person_circle"
+            await _ratify(session, structure)
+        elif chosen == structure.kind:
             await _ratify(session, structure)
         elif chosen == "recurring_context":
             pattern["kind_open"] = True
@@ -5288,6 +5497,8 @@ async def decide_structure(
                 review_item_id=review_item_id,
             )
     elif normalized == "cluster_only":
+        # DZ: cluster_only was the circle->concept bypass.
+        _assert_ratifiable_kind(structure, "recurring_context")
         pattern["kind_open"] = True
         structure.pattern = pattern
         structure.kind = "recurring_context"
@@ -5408,6 +5619,14 @@ async def decide_structure(
         label = str(value.get("label") or "").strip()
         if not label:
             raise ValueError("rename requires value.label")
+        # DZ: renaming one person to a multi-person list is a merge
+        # by label, whatever label_source it then carries.
+        if structure.kind != "person_circle" and len(
+                label_enumerated_people(label)) > 1:
+            raise ValueError(
+                "multi-person label can only ratify as a "
+                "person_circle grouping with distinct members; an "
+                "explicit merge decision is required")
         old_label = structure.label
         await _write_constraint(
             session, owner_user_id=owner_user_id, constraint_type="rename",
@@ -5454,11 +5673,16 @@ async def decide_structure(
         # card the user accepted (review_item_id) or the explicit
         # flag -- never structure ratification/similarity alone.
         identity_kinds = {"person", "person_circle"}
+        # DZ: for a multi-person side, any review_item_id is not
+        # enough -- the explicit identity-merge flag (merge-card
+        # accept sets it) is the decision on record.
+        multi_side = _is_multi_person(structure) \
+            or _is_multi_person(survivor)
         if (structure.kind in identity_kinds
-                or survivor.kind in identity_kinds) \
+                or survivor.kind in identity_kinds or multi_side) \
                 and structure.kind != survivor.kind \
                 and not value.get("explicit_identity_merge") \
-                and review_item_id is None:
+                and (review_item_id is None or multi_side):
             raise ValueError(
                 "merging a person/circle into a different kind needs "
                 "an explicit identity merge decision")
@@ -5581,20 +5805,24 @@ async def decide_structure(
         structure.state = "split"
         structure.superseded_by = halves[0].id if halves else None
     elif normalized == "split_members":
-        # DO undo for a circle: retire the grouping projection,
+        # DO/DZ undo for a circle: retire the grouping projection,
         # members stay exactly as distinct as they were. The
         # structure returns to proposed so it can be re-ratified,
-        # renamed, or rejected on its own card.
-        if structure.kind != "person_circle":
+        # renamed, or rejected on its own card. Legacy rows ratified
+        # under a converted kind split too, and come back as the
+        # person_circle they always were.
+        if structure.kind != "person_circle" \
+                and not _is_multi_person(structure):
             raise ValueError("split_members requires a person_circle")
         await _write_constraint(
             session, owner_user_id=owner_user_id,
             constraint_type="split", structure=structure,
             payload={"split_members": True,
-                     "members": _distinct_member_identities(structure),
+                     "members": _circle_members(structure),
                      "seed_features": seed_features},
             fingerprint=fingerprint, review_item_id=review_item_id,
         )
+        structure.kind = "person_circle"
         if structure.entity_id:
             for relation in (await session.execute(select(Relation).where(
                     Relation.object_id == structure.entity_id,
@@ -5672,6 +5900,15 @@ async def decide_structure(
         pattern["defer_count"] = 0
         pattern.pop("snooze_until", None)
         structure.pattern = pattern
+        if _is_multi_person(structure):
+            # DZ: still_there ratified without any projection
+            # repair; a legacy converted circle heals first.
+            structure.kind = "person_circle"
+            await _repair_circle_projection(
+                session, structure, _circle_members(structure))
+            pattern = dict(structure.pattern or {})
+            pattern["dormant_confirmed_at"] = confirmed_at.isoformat()
+            structure.pattern = pattern
         structure.state = "ratified"
         structure.valid_until = None
         if structure.claim_id:
