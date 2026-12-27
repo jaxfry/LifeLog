@@ -32,6 +32,7 @@ summary re-whitelists detail keys on the way out.
 import hashlib
 import uuid
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
@@ -58,6 +59,9 @@ _SAFE_DETAIL_KEYS = (
     # DL: screening verdict (categories are owner-visible labels,
     # never content) + fallback name on withheld rows.
     "sensitive_screening", "sensitive_categories", "fallback",
+    # EB: aggregated withheld accounting (count + owner-visible reason,
+    # never content).
+    "aggregated_count", "excluded_items", "withheld_reason",
 )
 
 _COVERAGE = {
@@ -249,25 +253,71 @@ async def record_model_withheld(
     operation: str | None = None,
     target_type: str | None = None,
     target_id: uuid.UUID | None = None,
+    excluded_items: int | None = None,
+    aggregate_window_hours: float | None = None,
 ) -> bool:
     """Ledger a withheld remote attempt. Content-free by type.
 
     No egress happened; the row exists so the ledger promise matches
     reality -- blocked sensitive egress is visible, not silent.
+
+    EB: with ``aggregate_window_hours`` the same owner/purpose/
+    category-set withhold inside the window increments the existing
+    row's ``aggregated_count`` instead of minting a row per scope
+    (c27 p2: 109 synthesis rows for one standing consent state).
+    The count stays exact and owner-visible; only row volume is
+    bounded. Returns False when aggregated into an existing row.
     """
+    categories = [str(c)[:40] for c in sensitive_categories][:12]
     detail: dict[str, Any] = {
         "purpose": purpose,
         "provider": provider or "unknown",
         "model": model or "unknown",
         "remote": bool(remote),
         "sensitive_screening": "consent_checked",
-        "sensitive_categories": [
-            str(c)[:40] for c in sensitive_categories][:12],
+        "sensitive_categories": categories,
+        # Owner-visible reason, closed vocabulary only: which
+        # categories are off, never what the text said.
+        "withheld_reason": (
+            "sensitive category consent is off for: "
+            + ", ".join(categories or ["unknown"])
+            + "; nothing was sent to the remote model"),
     }
     if fallback is not None:
         detail["fallback"] = str(fallback)[:60]
     if operation is not None:
         detail["operation"] = operation
+    if excluded_items is not None:
+        detail["excluded_items"] = int(excluded_items)
+    if aggregate_window_hours and session is not None \
+            and owner_user_id is not None:
+        since = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            hours=float(aggregate_window_hours))
+        rows = list((await session.execute(
+            select(AgentAuditEvent).where(
+                AgentAuditEvent.owner_user_id == owner_user_id,
+                AgentAuditEvent.action == "model_withheld",
+                col(AgentAuditEvent.created_at) >= since,
+            ).order_by(col(AgentAuditEvent.created_at).desc())
+        )).scalars())
+        for row in rows:
+            prior = row.detail or {}
+            if str(prior.get("purpose") or "") != purpose:
+                continue
+            if sorted(prior.get("sensitive_categories") or []) \
+                    != sorted(categories):
+                continue
+            row.detail = {
+                **prior,
+                "aggregated_count": int(
+                    prior.get("aggregated_count") or 1) + 1,
+                "excluded_items": int(prior.get("excluded_items") or 0)
+                + int(excluded_items or 0),
+            }
+            session.add(row)
+            await session.flush()
+            return False
+        detail["aggregated_count"] = 1
     return await _write_ledger_row(
         session, owner_user_id, action="model_withheld",
         purpose=purpose, detail=detail,
@@ -295,6 +345,7 @@ async def record_model_egress(
     batch_size: int | None = None,
     target_type: str | None = None,
     target_id: uuid.UUID | None = None,
+    excluded: dict[str, int] | None = None,
 ) -> bool:
     """Write the pre-egress packet-ledger row. Content-free by type.
 
@@ -343,6 +394,11 @@ async def record_model_egress(
         # DY: per-capture rows for one batched call share the packet
         # hash; batch_size names how many captures that call carried.
         detail["batch_size"] = int(batch_size)
+    if excluded:
+        # EB per-item partition accounting: counts by reason/category
+        # for items withheld from an otherwise-egressing packet.
+        detail["excluded"] = {
+            str(k)[:60]: int(v) for k, v in excluded.items() if int(v)}
     # Side-session commit when possible so the row survives a caller
     # rollback; SQLite single-writer falls back to the caller's
     # transaction (ordering -- row before egress -- still holds).
@@ -420,6 +476,27 @@ async def egress_summary(
         usage_by_operation[str(usage.operation or "unknown")] += 1
         usage_tokens += int(usage.input_tokens or 0)
 
+    withheld_rows = [r for r in rows if r.action == "model_withheld"]
+    withheld_by_purpose: Counter = Counter()
+    withheld_categories: Counter = Counter()
+    withheld_calls = 0
+    withheld_excluded_items = 0
+    for row in withheld_rows:
+        detail = row.detail or {}
+        count = int(detail.get("aggregated_count") or 1)
+        withheld_calls += count
+        withheld_by_purpose[
+            str(detail.get("purpose") or "unknown")] += count
+        for category in detail.get("sensitive_categories") or []:
+            withheld_categories[str(category)] += count
+        withheld_excluded_items += int(detail.get("excluded_items") or 0)
+    # Items partitioned out of egressing packets count as withheld
+    # too, under their category (EB synthesis partition).
+    for key, value in excluded_totals.items():
+        if key.startswith("sensitive:"):
+            withheld_categories[key.removeprefix("sensitive:")] += value
+            withheld_excluded_items += value
+
     return {
         "ledger_calls": len(egress),
         "remote_calls": remote_calls,
@@ -431,8 +508,20 @@ async def egress_summary(
         "by_purpose": dict(by_purpose),
         "by_provider_model": dict(by_provider),
         "excluded_before_egress": dict(excluded_totals),
-        "withheld_calls": sum(
-            1 for r in rows if r.action == "model_withheld"),
+        "withheld_calls": withheld_calls,
+        "withheld_rows": len(withheld_rows),
+        "withheld_by_purpose": dict(withheld_by_purpose),
+        "withheld_categories": dict(withheld_categories),
+        "withheld_excluded_items": withheld_excluded_items,
+        "withheld_reason": (
+            "Remote model calls were withheld because sensitive "
+            "category consent is off for: "
+            + ", ".join(sorted(withheld_categories))
+            + ". Nothing in those categories was sent; turning a "
+            "category on in sensitive-consent settings lets it "
+            "egress, leaving it off keeps the local/deterministic "
+            "fallback."
+            if withheld_categories else None),
         "queued_calls": sum(1 for r in rows if r.action == "model_queue"),
         "last_egress_at": (
             egress[0].created_at.isoformat() if egress else None),

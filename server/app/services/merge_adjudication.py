@@ -145,6 +145,18 @@ def _structure_pair_reason(
         if mark:
             return str(mark.get("reason") or "contained"), \
                 float(mark.get("similarity") or 0.5)
+        # EB: cross-detector exact same label across life-area kinds
+        # (employment + project "Sunshine Daycare") is a merge
+        # proposal pair even without a reconcile mark -- ratified
+        # rows are never marked, so this is the only path that can
+        # surface the duplicate-area pair for a user decision.
+        from app.services.inference import LIFE_AREA_KINDS
+
+        if a.kind in LIFE_AREA_KINDS and b.kind in LIFE_AREA_KINDS \
+                and _normalized_label(a.label) \
+                and _normalized_label(a.label) \
+                == _normalized_label(b.label):
+            return "same_label_cross_detector", 0.8
         return None
     if a.detector == "person":
         tokens_a, tokens_b = _tokens(a.label), _tokens(b.label)

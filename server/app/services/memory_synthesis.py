@@ -108,9 +108,44 @@ async def validate_synthesis(ctx: RunContext[dict], result: Synthesis) -> Synthe
     return result
 
 
+def _partition_observations(
+        observations: list[dict],
+        consent: dict[str, bool] | None,
+) -> tuple[list[dict], dict[str, int], tuple[str, ...]]:
+    """EB: per-observation consent partition (DL narrowing, completed).
+
+    The old screen judged the whole evidence blob at once, so one
+    union-bargaining / medication / partner observation withheld
+    synthesis for the entire scope -- c27 p2: 109 withheld rows, 2
+    served calls, while p1 served 10. The consent wall is unchanged
+    (a blocked observation never egresses, in any packet), but it
+    now binds per item like the evidence packet already does for
+    extraction/nightly: blocked items are excluded and counted by
+    category, the rest synthesize. Returns (included,
+    excluded_counts_by_category, blocked_categories).
+    """
+    from app.services.egress_ledger import sensitive_egress_decision
+
+    included: list[dict] = []
+    excluded: dict[str, int] = {}
+    blocked_categories: list[str] = []
+    for item in observations:
+        _detected, blocked = sensitive_egress_decision(
+            [json.dumps(item, default=str)], consent)
+        if blocked:
+            for category in blocked:
+                excluded[category] = excluded.get(category, 0) + 1
+                if category not in blocked_categories:
+                    blocked_categories.append(category)
+        else:
+            included.append(item)
+    return included, excluded, tuple(blocked_categories)
+
+
 async def _synthesize_via_fireworks(
     session: AsyncSession, *, owner: uuid.UUID, run_id: uuid.UUID,
     observations: list[dict],
+    excluded: dict[str, int] | None = None,
 ) -> list[dict]:
     """Pinned-helper synthesis: consent -> caps -> ledger -> call.
 
@@ -139,7 +174,9 @@ async def _synthesize_via_fireworks(
             provider="fireworks", model=client.model, remote=True,
             sensitive_categories=blocked,
             fallback="deterministic_summary_deferred",
-            operation="longitudinal_synthesis")
+            operation="longitudinal_synthesis",
+            excluded_items=len(observations),
+            aggregate_window_hours=24.0)
         raise SensitiveEgressBlocked(blocked)
 
     repair = ""
@@ -168,7 +205,9 @@ async def _synthesize_via_fireworks(
             role=ModelRole.SUMMARIZATION.value,
             operation="longitudinal_synthesis",
             sensitive_screening="consent_checked",
-            sensitive_categories=detected)
+            sensitive_categories=detected,
+            excluded={f"sensitive:{c}": n
+                      for c, n in (excluded or {}).items()})
         packet = EvidencePacket(scope_subject_id=None, items=[],
                                 candidates=[], corrections=[],
                                 excluded={})
@@ -256,12 +295,47 @@ async def synthesize_memory(
             "summarization deployment configured; nothing egressed")
     if (await monthly_usage(session, owner))["optional_ceiling_reached"]:
         raise RuntimeError("Optional intelligence budget reached")
+    # EB partition before either transport: blocked observations are
+    # excluded + counted, never egressed; only an all-blocked scope
+    # withholds whole (aggregated ledger row, 24h backoff upstream).
+    from app.services.amendments import sensitive_consent
     from app.services.cost_controls import Purpose
+    from app.services.egress_ledger import (
+        SensitiveEgressBlocked,
+        record_model_withheld,
+    )
+
+    included, excluded, blocked_categories = _partition_observations(
+        observations, await sensitive_consent(session, owner))
+    if observations and not included:
+        await record_model_withheld(
+            session, owner, purpose="longitudinal_synthesis",
+            provider="fireworks" if fireworks_configured() else "general",
+            model=None, remote=True,
+            sensitive_categories=blocked_categories,
+            fallback="deterministic_summary_deferred",
+            operation="longitudinal_synthesis",
+            excluded_items=len(observations),
+            aggregate_window_hours=24.0)
+        raise SensitiveEgressBlocked(blocked_categories)
+    observations = included
 
     if fireworks_configured():
         return await _synthesize_via_fireworks(
             session, owner=owner, run_id=run_id,
-            observations=observations)
+            observations=observations, excluded=excluded)
+    if excluded:
+        # General transport's egress row is written by AccountedModel
+        # and cannot carry the partition counts; one aggregated
+        # withheld row accounts for the excluded items instead.
+        await record_model_withheld(
+            session, owner, purpose="longitudinal_synthesis",
+            provider="general", model=None, remote=True,
+            sensitive_categories=blocked_categories,
+            fallback="partial_synthesis_excluding_sensitive",
+            operation="longitudinal_synthesis",
+            excluded_items=sum(excluded.values()),
+            aggregate_window_hours=24.0)
     from app.services.intelligence import _configured_model
     from app.services.model_router import ModelConfigurationError
 

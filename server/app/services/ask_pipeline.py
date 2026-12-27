@@ -434,7 +434,9 @@ async def _check_via_fireworks(
             provider="fireworks", model=client.model, remote=True,
             sensitive_categories=blocked,
             fallback="no_model_asks",
-            operation="ask_answered_check")
+            operation="ask_answered_check",
+            excluded_items=len(candidates),
+            aggregate_window_hours=24.0)
         raise SensitiveEgressBlocked(blocked)
     if session is not None and owner_user_id is not None:
         from app.services.model_lanes import lane_budget_gate
