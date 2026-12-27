@@ -16,6 +16,10 @@ large media vaults never OOM the API worker):
 - subjects.json (subject partitions + consent records; capture/commitment
   subject_id rides their payloads so restore never un-partitions a proxy
   record into the self partition)
+- consent_state.json (DS: DI model-lane ratification/switch decisions in
+  order, DL per-category sensitive consent, DH learned owner aliases,
+  erased-capture tombstones -- consent must survive restore exactly,
+  neither lost nor reversed)
 - review_items.json (pending Inbox decisions; unaccepted obligations
   must survive restore or be reported skipped, never silently dropped)
 - context_links.json + memory_policies.json (Life-Area links and privacy
@@ -45,9 +49,10 @@ from app.models.ask_ledger import AskLedgerEntry
 from app.models.assistant_context import Conversation, ConversationTurn, UserContext
 from app.models.auth import User
 from app.models.brief import SuppressedTopic
-from app.models.captures import Capture, CaptureArtifact
+from app.models.captures import Capture, CaptureArtifact, CaptureTombstone
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
+from app.models.config import SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.inference import (
@@ -57,7 +62,7 @@ from app.models.inference import (
     UserConstraint,
 )
 from app.models.open_loops import OpenLoop
-from app.models.ownership import ForgetTombstone
+from app.models.ownership import AgentAuditEvent, ForgetTombstone
 from app.models.planning import WorkBreakdownItem
 from app.models.subjects import Subject
 from app.services.assistant_context import render_life_markdown
@@ -169,6 +174,7 @@ def _write_export_zip_sync(
     tombstones_payload: list[dict],
     ask_ledger_payload: list[dict],
     subjects_payload: list[dict],
+    consent_payload: dict,
     truncated: dict[str, bool],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
@@ -248,6 +254,7 @@ def _write_export_zip_sync(
         write_json(archive, "forget_tombstones.json", tombstones_payload)
         write_json(archive, "ask_ledger.json", ask_ledger_payload)
         write_json(archive, "subjects.json", subjects_payload)
+        write_json(archive, "consent_state.json", consent_payload)
 
         manifest = {
             "format": "lifelog-account-export-v1",
@@ -274,6 +281,14 @@ def _write_export_zip_sync(
                 "forget_tombstones": len(tombstones_payload),
                 "ask_ledger_entries": len(ask_ledger_payload),
                 "subjects": len(subjects_payload),
+                "consent_decisions": len(
+                    consent_payload["model_lanes"]["decisions"]),
+                "sensitive_consent_on": sum(
+                    1 for v in consent_payload["sensitive_consent"]
+                    .values() if v),
+                "owner_aliases": len(consent_payload["owner_aliases"]),
+                "capture_tombstones": len(
+                    consent_payload["capture_tombstones"]),
             },
             # Restore contract: POST /account/import rebuilds the record into a
             # fresh account with remapped ids. Grants/secrets are never in the
@@ -640,11 +655,18 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for policy in policy_rows
     ]
 
+    # Pending decisions, plus decided attribution piles (DS/DH): a
+    # dismissed/decided pile's do-not-reask state has no other carrier,
+    # so dropping it would re-ask a question the owner already answered.
     review_rows = list(
         (
             await session.execute(
                 select(ReviewItem)
-                .where(ReviewItem.user_id == user.id, ReviewItem.status == "pending")
+                .where(
+                    ReviewItem.user_id == user.id,
+                    (ReviewItem.status == "pending")
+                    | (ReviewItem.kind == "attribution_correction"),
+                )
                 .order_by(ReviewItem.created_at)
             )
         ).scalars()
@@ -665,6 +687,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "confidence": row.confidence,
             "priority": row.priority,
             "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            "status": row.status,
             "created_at": row.created_at.isoformat(),
         }
         for row in review_rows
@@ -969,6 +992,77 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for row in subject_rows
     ]
 
+    # DS consent state: the decisions that authorize (or refuse) egress
+    # and attribution. DI decisions replay in seq order on restore so
+    # revoke-then-re-ratify and per-lane switches land exactly; DL
+    # consent is the full per-category map (explicit offs included, so
+    # a revoked category cannot resurrect); DH aliases are the learned
+    # owner names; capture tombstones keep erased offline captures
+    # erased. All content-free apart from the aliases themselves.
+    from app.services.amendments import sensitive_consent
+    from app.services.model_lanes import (
+        RATIFICATION_ACTION,
+        SWITCH_ACTION,
+        resolve_lanes,
+    )
+
+    decision_rows = list((await session.execute(
+        select(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == user.id,
+            col(AgentAuditEvent.action).in_(
+                [RATIFICATION_ACTION, SWITCH_ACTION]),
+        ))).scalars())
+    decision_rows.sort(key=lambda r: (
+        int((r.detail or {}).get("seq") or 0), r.created_at))
+    decisions_payload = []
+    for row in decision_rows:
+        detail = row.detail or {}
+        entry: dict = {
+            "action": row.action,
+            "seq": int(detail.get("seq") or 0),
+            "created_at": row.created_at.isoformat(),
+        }
+        if row.action == RATIFICATION_ACTION:
+            entry["ratified"] = bool(detail.get("ratified"))
+        else:
+            entry["lane"] = detail.get("lane")
+            entry["enabled"] = bool(detail.get("enabled"))
+        decisions_payload.append(entry)
+    lanes_now = await resolve_lanes(session, user.id)
+    alias_row = await session.get(SystemConfig, f"owner_labels:{user.id}")
+    owner_aliases: list[str] = []
+    if alias_row is not None:
+        try:
+            parsed_aliases = json.loads(alias_row.value)
+        except (ValueError, TypeError):
+            parsed_aliases = []
+        if isinstance(parsed_aliases, list):
+            owner_aliases = [a for a in parsed_aliases
+                             if isinstance(a, str) and a.strip()]
+    capture_tombstone_rows = list((await session.execute(
+        select(CaptureTombstone)
+        .where(CaptureTombstone.user_id == user.id)
+        .order_by(col(CaptureTombstone.created_at))
+    )).scalars())
+    consent_payload = {
+        "model_lanes": {
+            "ratified": lanes_now["ratified"],
+            "switches": {
+                lane: state["switch"]
+                for lane, state in lanes_now["lanes"].items()
+                if state["switch"] is not None
+            },
+            "decisions": decisions_payload,
+        },
+        "sensitive_consent": await sensitive_consent(session, user.id),
+        "owner_aliases": owner_aliases,
+        "capture_tombstones": [
+            {"key_hash": row.key_hash,
+             "created_at": row.created_at.isoformat()}
+            for row in capture_tombstone_rows
+        ],
+    }
+
     fd, tmp_name = tempfile.mkstemp(prefix="lifelog-export-", suffix=".zip")
     os.close(fd)
     zip_path = Path(tmp_name)
@@ -1001,6 +1095,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             tombstones_payload=tombstones_payload,
             ask_ledger_payload=ask_ledger_payload,
             subjects_payload=subjects_payload,
+            consent_payload=consent_payload,
             truncated={"claims": claims_truncated},
         )
     except Exception:
