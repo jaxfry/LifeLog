@@ -566,6 +566,7 @@ async def ensure_due_reminder(
     # immediate catch-up instead of silence.
     confirmed = bool(
         data.get("user_confirmed") or data.get("confirmed_via")
+        or data.get("attribution_confirmed")
         or data.get("explicit_reminder_requested") or not data.get("auto_activated")
     )
     # Cached stakes push/no-push (BQ): the nightly model may silence a
@@ -1179,6 +1180,35 @@ def commitment_held(record: Commitment) -> bool:
     return bool(data.get("attribution_pending") or data.get("quarantined"))
 
 
+async def promote_accepted_commitment(
+    session: AsyncSession, record: Commitment, *, via: str | None = None,
+) -> bool:
+    """User acceptance = ratification: suggested -> planned + reminder (DA).
+
+    Every accept path that lands on an existing suggested twin must
+    go through here, or the accepted work stays in the provisional
+    state brief/push treat as unconfirmed. Held/quarantined rows
+    never promote here (BX): acceptance of an obligation card is
+    not an attribution decision, so a held twin stays held until
+    the owner decides attribution itself. Returns whether the row
+    was promoted/confirmed.
+    """
+    if record.status in {"completed", "cancelled"} \
+            or commitment_held(record):
+        return False
+    if record.status == "suggested":
+        record.status = "planned"
+    data = {**(record.data or {}), "user_confirmed": True}
+    if via:
+        data["confirmed_via"] = via
+    record.data = data
+    session.add(record)
+    await session.flush()
+    await apply_deadline_default(session, record)
+    await ensure_due_reminder(session, record)
+    return True
+
+
 def same_subject_partition(
     left_id: uuid.UUID | str | None, left_kind: str | None,
     right_id: uuid.UUID | str | None, right_kind: str | None,
@@ -1471,15 +1501,12 @@ async def confirm_source_obligation(
         if existing and existing.owner_user_id == owner:
             if correction:
                 return await correct_existing(existing)
-            # Accepting is user confirmation: an auto-activated commitment
-            # with no reminder must gain its due reminder here, not stay
-            # silently unreminded because the date did not change.
-            existing.data = {**(existing.data or {}), "user_confirmed": True,
-                             "confirmed_via": f"claim:{claim.id}"}
-            session.add(existing)
-            await session.flush()
-            await apply_deadline_default(session, existing)
-            await ensure_due_reminder(session, existing)
+            # Accepting is user confirmation: a suggested twin must
+            # promote to planned and gain its due reminder here, not
+            # stay provisional/unreminded because the date did not
+            # change (DA). A held twin never promotes (BX).
+            await promote_accepted_commitment(
+                session, existing, via=f"claim:{claim.id}")
             return existing
     try:
         _claim_capture = uuid.UUID(str((claim.data or {}).get("capture_id")))
@@ -1570,7 +1597,8 @@ async def confirm_source_obligation(
         await regenerate_current_plan(session, owner)
     elif correction:
         await correct_existing(record)
-    elif confident_match is not None and proposal.due_expression and (
+    elif confident_match is not None and not commitment_held(record) \
+            and proposal.due_expression and (
         record.due_at != due_at or (record.data or {}).get("due_date") != due_date
     ):
         # Moved deadline, confirmed by the user accepting this item: move
@@ -1620,21 +1648,21 @@ async def confirm_source_obligation(
         from app.services.planning import regenerate_current_plan
 
         await regenerate_current_plan(session, owner)
-    elif not created:
-        # Confident restatement, date unchanged. Accepting confirms the
-        # work: if it was auto-activated without a reminder (own-note
-        # path), ensure the due reminder now instead of leaving the
-        # accepted obligation silently unreminded.
+    elif not created and await promote_accepted_commitment(
+            session, record, via=f"claim:{claim.id}"):
+        # Confident restatement, date unchanged. Accepting confirms
+        # the work and promotes a suggested twin to planned with its
+        # due reminder (DA); a held twin is never promoted or
+        # stamped user-confirmed by a restatement (BX/CZ1).
         record.data = {
-            **(record.data or {}), "user_confirmed": True,
-            "capture_ids": sorted(set((record.data or {}).get("capture_ids", []))
-                                   | ({str(claim.data["capture_id"])}
-                                      if claim.data.get("capture_id") else set())),
+            **(record.data or {}),
+            "capture_ids": sorted(
+                set((record.data or {}).get("capture_ids", []))
+                | ({str(claim.data["capture_id"])}
+                   if claim.data.get("capture_id") else set())),
         }
         session.add(record)
         await session.flush()
-        await apply_deadline_default(session, record)
-        await ensure_due_reminder(session, record)
     # CA: creation stamp -- consequential as proposed on the source
     # card, confidence as grounded on the claim, tier only if the
     # hash-valid BQ cache already judged this title+due.

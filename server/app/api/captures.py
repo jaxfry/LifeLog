@@ -509,6 +509,15 @@ async def _new_capture(
                 await sweep_shared_sources(
                     session, user.id, owner_labels=owner_labels,
                     commit=False, advance_backfill=False)
+            # DA: the held pile needs its one askable attribution
+            # decision in the Inbox, or brief/push starve (smoke
+            # c17). Coalesced per pile, ask-charged; the sweep
+            # above already ensured cards when it ran.
+            from app.services.shared_device import (
+                ensure_attribution_review_cards,
+            )
+
+            await ensure_attribution_review_cards(session, user.id)
     from app.services.memory_dependencies import invalidate_day
     from app.services.summarizer import _capture_logical_date
 

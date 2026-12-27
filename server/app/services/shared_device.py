@@ -247,6 +247,26 @@ async def _cancel_pending_notifications(
         row.status = "cancelled"
         session.add(row)
         cancelled += 1
+    # DA: provisional leads/digests name the obligation by title
+    # with no commitment_id; a hold must retract those too or the
+    # quarantined title still pushes (corroboration sibling lead).
+    from app.services.escalation import prune_escalation_digests
+
+    remove_ids: set[str] = set()
+    notices = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == commitment.owner_user_id,
+        Notification.status == "pending",
+        Notification.kind.in_(  # type: ignore[attr-defined]
+            ["provisional_lead", "inbox_escalation"])))).scalars())
+    for notice in notices:
+        for entry in (notice.payload or {}).get("items") or []:
+            if entry.get("title") == commitment.title \
+                    and entry.get("review_item_id"):
+                remove_ids.add(str(entry["review_item_id"]))
+    if remove_ids:
+        await prune_escalation_digests(
+            session, commitment.owner_user_id,
+            remove_review_item_ids=remove_ids)
     return cancelled
 
 
@@ -367,10 +387,16 @@ async def sync_capture_surfaces(session: AsyncSession, capture: Capture,
                 commitment.status = "planned"
             commitment.data = {**(commitment.data or {}),
                                "attribution_pending": False,
-                               "quarantined": False, "held_reason": None}
+                               "quarantined": False, "held_reason": None,
+                               "attribution_confirmed": True}
             commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
             session.add(commitment)
             restored += 1
+            # DA: re-arm the reminder the hold cancelled.
+            from app.services.commitments import ensure_due_reminder
+
+            await session.flush()
+            await ensure_due_reminder(session, commitment)
     if quarantined:
         cards_held = await hold_review_items(session, capture)
     else:
@@ -529,6 +555,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     now = datetime.now(UTC).replace(tzinfo=None)
     promoted = kept_held = 0
     seen_commitments: set[uuid.UUID] = set()
+    released: list[Commitment] = []
     for capture in captures:
         capture.actor_kind = actor_kind
         capture.actor_label = actor_label if actor_kind == "other" else None
@@ -585,9 +612,11 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                     commitment.status = "planned"
                 commitment.data = {**data,
                                    "attribution_pending": False,
-                                   "quarantined": False, "held_reason": None}
+                                   "quarantined": False, "held_reason": None,
+                                   "attribution_confirmed": True}
                 if was_held:
                     promoted += 1
+                    released.append(commitment)
             else:
                 # Still tracked, still not the owner's to be briefed on.
                 # Tracked, quarantined forever from owner brief/push.
@@ -632,11 +661,125 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         await retag_derived_for_source(
             session, owner_user_id=user_id,
             source_type="capture", source_id=capture.id)
+    # DA: release must re-arm the reminder the hold cancelled --
+    # promotion to planned without a push was half the smoke gap.
+    if released:
+        from app.services.commitments import ensure_due_reminder
+
+        await session.flush()
+        for commitment in released:
+            await ensure_due_reminder(session, commitment)
     await session.commit()
     return {"corrected": len(captures), "missing": missing,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
             "obligations_kept_tracked": kept_held,
             "owner_labels_learned": learned}
+
+
+async def ensure_attribution_review_cards(session: AsyncSession,
+                                          user_id: uuid.UUID) -> list:
+    """One coalesced Inbox ask per quarantined pile (DA).
+
+    Smoke c17: held obligations starved brief/push forever because
+    the only release door was the ratification surface -- no Inbox
+    card ever asked the batched attribution question, so the pile
+    and the owner's real-name alias never resolved. This mints (or
+    refreshes) exactly one ask-charged ``attribution_correction``
+    card per pile, grouped by guessed label so accepting the
+    cue-less/shared pile can never release a separately-named
+    person's pile. Held obligation titles are never named on the
+    card; only the guessed addressee and the count. A dismissed or
+    decided pile is not re-asked until new captures join it.
+    Caller commits.
+    """
+    from app.models.context import ReviewItem
+
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id,
+        Capture.actor_kind == "unknown"))).scalars())
+    piles: dict[str, tuple[str | None, list[Capture]]] = {}
+    for capture in captures:
+        if capture.subject_id is not None \
+                or capture.attribution_source == "explicit":
+            continue
+        proposal = (capture.context_hints or {}).get(
+            "attribution_proposal") or {}
+        if not proposal:
+            continue
+        label = str(proposal.get("guessed_label") or "").strip() or None
+        key = label.casefold() if label else "__shared__"
+        piles.setdefault(key, (label, []))[1].append(capture)
+    if not piles:
+        return []
+    existing = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == "attribution_correction"))).scalars())
+    from app.services.amendments import charge_review_item_ask
+
+    cards = []
+    # Largest pile first: the daily structure cap may defer later
+    # piles, and the biggest held pile is the one starving brief/push.
+    for key, (label, pile) in sorted(
+            piles.items(), key=lambda kv: (-len(kv[1][1]), kv[0])):
+        pile_ids = sorted(str(c.id) for c in pile)
+        pending = next(
+            (c for c in existing if c.status == "pending"
+             and (c.payload or {}).get("group_key") == key), None)
+        if pending is None and any(
+                c.status in {"dismissed", "rejected", "accepted"}
+                and (c.payload or {}).get("group_key") == key
+                and set(pile_ids) <= {
+                    str(raw) for raw in
+                    (c.payload or {}).get("capture_ids") or []}
+                for c in existing):
+            continue  # decided/dismissed pile: do not re-ask
+        count = len(pile)
+        title = (
+            f"Are these yours? {count} held item"
+            f"{'s' if count != 1 else ''} addressed to {label}"
+            if label else
+            f"Are these yours? {count} held item"
+            f"{'s' if count != 1 else ''} from a shared source")
+        summary = (
+            "These are held out of your brief and reminders until "
+            "you say whose they are. \"These are mine\" releases "
+            "them and tracks their deadlines; \"Not mine\" keeps "
+            "them held as someone else's; deciding later leaves "
+            "them held.")
+        payload = {
+            "group_key": key, "guessed_label": label,
+            "capture_ids": pile_ids,
+            "reasons": sorted({
+                str(((c.context_hints or {}).get(
+                    "attribution_proposal") or {}).get("reason") or "")
+                for c in pile} - {""}),
+        }
+        if pending is not None:
+            pending.title = title
+            pending.summary = summary
+            pending.priority = "high"
+            pending.payload = {**(pending.payload or {}), **payload}
+            pending.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.add(pending)
+            card = pending
+        else:
+            card = ReviewItem(
+                user_id=user_id, kind="attribution_correction",
+                source_type="attribution_pile", source_id=uuid.uuid4(),
+                title=title, summary=summary, payload=payload,
+                consequential=True, confidence=WEAK_CAP, priority="high",
+                choices=[
+                    {"id": "accept", "label": "These are mine"},
+                    {"id": "reject", "label": "Not mine"},
+                    {"id": "dismiss", "label": "Decide later"},
+                ])
+            session.add(card)
+            existing.append(card)
+        await session.flush()
+        await charge_review_item_ask(session, card)
+        cards.append(card)
+    await session.flush()
+    return cards
 
 
 # --- BX: default-self hole -------------------------------------------------
@@ -1232,11 +1375,18 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         # Same transaction as the mutations above: a rollback or a
         # crash before commit rescans this page instead of skipping it.
         await _store_sweep_state(session, user_id, state_row, state)
+    # DA: quarantine without an askable decision starves brief/push
+    # (smoke c17). Surface one coalesced attribution card per held
+    # pile in the same transaction; ask-charged, never re-asked for
+    # a decided/dismissed pile.
+    attribution_cards = await ensure_attribution_review_cards(
+        session, user_id)
     if commit:
         await session.commit()
     else:
         await session.flush()
     return {"shared_sources": shared, "quarantined": quarantined,
+            "attribution_cards": len(attribution_cards),
             "backfilled": backfilled, "released": released,
             "obligations_held": held,
             "commitments_held": commitments_held,

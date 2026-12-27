@@ -913,6 +913,10 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
     "commitment_update": "commitment",
     "commitment_acceptance": "commitment",
     "shape_proposal": "commitment",
+    # DA: the one batched attribution ask per held pile charges the
+    # structure budget like other identity asks; coalesced per pile
+    # in shared_device.ensure_attribution_review_cards.
+    "attribution_correction": "structure",
     "entity_merge": "merge_split",
     "entity_resolution": "merge_split",
     # BO adjudication cards (charged at creation with model/prompt
@@ -1184,6 +1188,12 @@ async def review_item_quarantined(session: AsyncSession, item) -> bool:
     these; no digest card, S1 exemption, brief or push may name them.
     """
     payload = getattr(item, "payload", None) or {}
+    if getattr(item, "kind", None) == "attribution_correction":
+        # DA: this card IS the attribution decision; quarantining it
+        # would re-create the smoke-c17 starvation it exists to fix.
+        # It names no held obligation title, only the guessed
+        # addressee and count.
+        return False
     from app.models.captures import Capture
     from app.models.files import Commitment
     from app.services.shared_device import commitment_quarantined

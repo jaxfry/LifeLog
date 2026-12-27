@@ -241,6 +241,10 @@ async def propose_attribution_endpoint(
     # commitments/cards, not just the capture row.
     await sync_capture_surfaces(session, capture)
     commitment = await track_owner_obligation(session, capture, user.username)
+    # DA: surface the one coalesced attribution ask for the pile.
+    from app.services.shared_device import ensure_attribution_review_cards
+
+    await ensure_attribution_review_cards(session, user.id)
     await session.commit()
     return {"proposal": proposal,
             "obligation_tracked": commitment is not None,

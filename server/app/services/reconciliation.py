@@ -952,11 +952,26 @@ async def _project_accepted_claim(
     session: AsyncSession,
     claim: MemoryClaim,
 ) -> None:
-    if claim.canonical_target_type is not None and claim.canonical_target_id is not None:
-        return
     from app.models.files import Commitment
     from app.services.claims import link_claim_projection
-    from app.services.commitments import ensure_due_reminder
+    from app.services.commitments import (
+        ensure_due_reminder,
+        promote_accepted_commitment,
+    )
+
+    if claim.canonical_target_type is not None and claim.canonical_target_id is not None:
+        # DA: accepting the claim ratifies its canonical commitment;
+        # a suggested twin promotes to planned + reminder instead of
+        # staying provisional. Held rows never promote here (BX).
+        if claim.canonical_target_type == "commitment" \
+                and claim.kind == "commitment":
+            existing = await session.get(
+                Commitment, claim.canonical_target_id)
+            if existing is not None \
+                    and existing.owner_user_id == claim.owner_user_id:
+                await promote_accepted_commitment(
+                    session, existing, via=f"claim:{claim.id}")
+        return
     from app.services.kernel import create_relation
     from app.services.measurements import create_measurement
 
@@ -1064,23 +1079,28 @@ async def _project_accepted_claim(
             None,
         )
         if match is not None:
-            if due_at is not None and match.due_at is None \
-                    and not commitment_held(match):
-                match.due_at = due_at
-                match.data = {
-                    **(match.data or {}),
-                    "due_date": due_date,
-                    "date_precision": precision,
-                    **(resolution.as_data() if resolution else {}),
-                    "date_needs_review": bool(resolution and resolution.needs_review),
-                    "original_due_phrase": time_expression,
-                    "user_confirmed": True,
-                }
+            if not commitment_held(match):
+                # DA: acceptance promotes the suggested twin to
+                # planned + reminder; previously only a missing
+                # due_at was filled and status stayed suggested, so
+                # brief/push kept treating accepted work as
+                # unconfirmed. Held twins never promote (BX).
+                if due_at is not None and match.due_at is None:
+                    match.due_at = due_at
+                    match.data = {
+                        **(match.data or {}),
+                        "due_date": due_date,
+                        "date_precision": precision,
+                        **(resolution.as_data() if resolution else {}),
+                        "date_needs_review": bool(
+                            resolution and resolution.needs_review),
+                        "original_due_phrase": time_expression,
+                    }
                 match.updated_at = _now()
                 session.add(match)
-                await ensure_due_reminder(
-                    session, match, payload={"memory_claim_id": str(claim.id)}
-                )
+                await session.flush()
+                await promote_accepted_commitment(
+                    session, match, via=f"claim:{claim.id}")
             await link_claim_projection(
                 session,
                 claim,
