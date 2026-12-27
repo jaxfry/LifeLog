@@ -386,6 +386,11 @@ async def _admitted_brief_entries(
     patterns = await load_suppression_patterns(session, owner_id)
     entries = []
     for row in rows:
+        # CC fail-closed: phrasing is a self-partition lane. Another
+        # subject's commitment title must never egress in the prompt
+        # or be cached as a brief line for the self brief.
+        if getattr(row, "subject_id", None) is not None:
+            continue
         due = commitment_local_due_date(row)
         stakes = stakes_of(row.data, row.title, due)
         entries.append({
@@ -429,7 +434,26 @@ async def run_brief_phrasing_for_owner(
         return {"status": "complete", "lines": 0, "source": "template"}
     stakes_client = client or default_stakes_client()
     is_stub = isinstance(stakes_client, StubStakesClient)
-    if not is_stub:
+    patterns = await load_suppression_patterns(session, owner_id)
+    # CC: sensitive-title entries never egress to a remote model for
+    # phrasing (stakes already gates this; phrasing did not). They get
+    # the deterministic template locally, counted, not dropped, and
+    # cached as template -- never labelled model phrasing.
+    remote_entries = admitted
+    sensitive_entries: list[dict[str, Any]] = []
+    if getattr(stakes_client, "remote", False) and not is_stub:
+        from app.services.amendments import sensitive_category_for
+        from app.services.stakes_gate import _template_line
+
+        remote_entries = []
+        for entry in admitted:
+            if sensitive_category_for("commitment", entry["title"]):
+                sensitive_entries.append({
+                    "id": entry["id"], "text": _template_line(entry),
+                    "source": "template"})
+            else:
+                remote_entries.append(entry)
+    if not is_stub and remote_entries:
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
             action="model_egress", target_type="brief_phrasing",
@@ -438,12 +462,21 @@ async def run_brief_phrasing_for_owner(
                     "model": stakes_client.model,
                     "remote": stakes_client.remote,
                     "prompt_version": PHRASE_PROMPT_VERSION,
-                    "admitted": len(admitted),
+                    "admitted": len(remote_entries),
+                    "skipped_sensitive": len(sensitive_entries),
                     "admitted_ids_hash": _hash(
-                        ",".join(sorted(e["id"] for e in admitted)))})
-    patterns = await load_suppression_patterns(session, owner_id)
-    result = await phrase_admitted_brief(
-        admitted, stakes_client, suppression_patterns=patterns)
+                        ",".join(sorted(e["id"] for e in remote_entries)))})
+    if remote_entries:
+        result = await phrase_admitted_brief(
+            remote_entries, stakes_client,
+            suppression_patterns=patterns)
+    else:
+        result = {"lines": [], "source": "template",
+                  "model_status": "not_called", "rejected": []}
+    if sensitive_entries:
+        result = {**result,
+                  "lines": [*result["lines"], *sensitive_entries],
+                  "skipped_sensitive": len(sensitive_entries)}
     by_id = {e["id"]: e for e in admitted}
     written = 0
     for line in result["lines"]:
@@ -452,7 +485,8 @@ async def run_brief_phrasing_for_owner(
             continue
         entry = by_id[line["id"]]
         row.data = {**(row.data or {}), "brief_line": {
-            "text": line["text"], "source": result["source"],
+            "text": line["text"],
+            "source": line.get("source") or result["source"],
             "prompt_version": PHRASE_PROMPT_VERSION,
             "generated_at": moment.isoformat(),
             "for_date": moment.date().isoformat(),
@@ -471,6 +505,11 @@ async def run_brief_phrasing_for_owner(
         return {"status": "no_model_configured", "lines": written,
                 "source": result["source"],
                 "rejected": result["rejected"]}
+    if result.get("model_status") == "not_called":
+        return {"status": "complete", "lines": written,
+                "source": result["source"],
+                "rejected": result["rejected"],
+                "skipped_sensitive": len(sensitive_entries)}
     if result.get("model_status") != "responded":
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
@@ -482,7 +521,8 @@ async def run_brief_phrasing_for_owner(
                     "retry_after": (moment + timedelta(hours=1)).isoformat()})
         return {"status": "queued", "lines": written,
                 "source": result["source"],
-                "rejected": result["rejected"]}
+                "rejected": result["rejected"],
+                "skipped_sensitive": len(sensitive_entries)}
     await record_audit(
         session, owner_user_id=owner_id, actor_type="system",
         action="model_run_complete", target_type="brief_phrasing",
@@ -491,7 +531,8 @@ async def run_brief_phrasing_for_owner(
                 "rejected": len(result["rejected"]),
                 "prompt_version": PHRASE_PROMPT_VERSION})
     return {"status": "complete", "lines": written,
-            "source": result["source"], "rejected": result["rejected"]}
+            "source": result["source"], "rejected": result["rejected"],
+            "skipped_sensitive": len(sensitive_entries)}
 
 
 async def run_nightly_stakes_brief_for_owner(

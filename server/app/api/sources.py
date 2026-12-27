@@ -198,6 +198,7 @@ async def create_source_connection(
     if "collector" not in manifest.capabilities:
         raise HTTPException(status_code=400, detail="Extension does not provide a collector source adapter")
     _validate_public_config(body.config)
+    _guard_raw_boundary_config(body.extension_id, body.config)
     connection = SourceConnection(
         user_id=user.id,
         extension_id=body.extension_id,
@@ -273,6 +274,7 @@ async def update_source_connection(
         )
     if body.config is not None:
         _validate_public_config(body.config)
+        _guard_raw_boundary_config(connection.extension_id, body.config)
     for key, value in body.model_dump(exclude_unset=True).items():
         setattr(connection, key, value)
     connection.updated_at = datetime.now(UTC).replace(tzinfo=None)
@@ -282,6 +284,186 @@ async def update_source_connection(
     await session.refresh(connection)
     _apply_schedule(request, connection)
     return await _response(session, connection)
+
+
+# ------------------------------------------------- CC raw-boundary opt-in
+# BU wired BP ingest_raw behind config.raw_boundary + config.boundary_ctx
+# with no surface: opting in meant hand-editing config JSON and guessing
+# which ctx facts the adapter needs. These endpoints are the surface.
+# Enabling is explicit, per-connection, and validated; unsupported
+# sources fail loudly (never silent legacy fall-through for raw records).
+
+
+class BoundaryCtx(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    self_ids: dict[str, str] = Field(default_factory=dict)
+    self_display_name: str | None = Field(default=None, max_length=200)
+    source_timezone: str | None = Field(default=None, max_length=64)
+    banking_date_format: str | None = Field(default=None, max_length=32)
+    currency: str | None = Field(default=None, max_length=3)
+
+
+class RawBoundaryUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    boundary_ctx: BoundaryCtx | None = None
+
+
+def _boundary_requirements(source: str | None) -> list[str]:
+    if source == "banking":
+        return ["source_timezone", "banking_date_format"]
+    if source == "transit":
+        return ["source_timezone"]
+    return []
+
+
+def _validate_boundary_ctx(source: str, ctx: BoundaryCtx) -> dict:
+    if len(ctx.self_ids) > 8 or any(
+            len(k) > 64 or len(v) > 200 for k, v in ctx.self_ids.items()):
+        raise HTTPException(status_code=400,
+                            detail="boundary_ctx.self_ids is too large")
+    if ctx.source_timezone:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(ctx.source_timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown source_timezone {ctx.source_timezone!r}")
+    if ctx.banking_date_format and ctx.banking_date_format not in {
+            "%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y/%m/%d"}:
+        raise HTTPException(
+            status_code=400,
+            detail="banking_date_format must be one of %Y-%m-%d, "
+                   "%m/%d/%Y, %d/%m/%Y, %d.%m.%Y, %Y/%m/%d")
+    if ctx.currency and not ctx.currency.isalpha():
+        raise HTTPException(status_code=400,
+                            detail="currency must be a 3-letter code")
+    missing = [field for field in _boundary_requirements(source)
+               if not getattr(ctx, field)]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{source} raw records need {', '.join(missing)} "
+                   "stated, not guessed; set them to enable")
+    return ctx.model_dump(exclude_none=True)
+
+
+def _coerce_boundary_ctx(raw: object) -> BoundaryCtx:
+    """Stored/hand-edited ctx fails as 400, never a 500."""
+    from pydantic import ValidationError
+
+    if raw is None:
+        return BoundaryCtx()
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400,
+                            detail="boundary_ctx must be an object")
+    try:
+        return BoundaryCtx(**raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"invalid boundary_ctx: {exc.errors()[0]['msg']}") from exc
+
+
+def _guard_raw_boundary_config(extension_id: str, config: dict) -> None:
+    """Generic config writes obey the same opt-in rules as the surface."""
+    if not (config or {}).get("raw_boundary"):
+        return
+    from app.services.connector_boundary_wiring import SOURCE_BY_EXTENSION
+
+    source = SOURCE_BY_EXTENSION.get(extension_id)
+    if source is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"no raw-shape adapter for {extension_id!r}; "
+                   "raw_boundary cannot be enabled for this source")
+    _validate_boundary_ctx(source, _coerce_boundary_ctx(
+        config.get("boundary_ctx")))
+
+
+async def _raw_boundary_payload(session, connection) -> dict:
+    from app.services.connector_boundary_wiring import (
+        SOURCE_BY_EXTENSION,
+        boundary_state_summary,
+    )
+
+    source = SOURCE_BY_EXTENSION.get(connection.extension_id)
+    config = connection.config or {}
+    enabled = bool(config.get("raw_boundary"))
+    payload = {
+        "connection_id": str(connection.id),
+        "extension_id": connection.extension_id,
+        "supported": source is not None,
+        "source": source,
+        "enabled": enabled and source is not None,
+        "misconfigured": enabled and source is None,
+        "boundary_ctx": config.get("boundary_ctx") or {},
+        "required_ctx": _boundary_requirements(source),
+        "state": None,
+        "note": (
+            "Raw provider records are adapted locally by deterministic "
+            "code; malformed/drifted records quarantine with counts "
+            "below, never silently corrupt or kill the batch. No "
+            "per-record model parsing."
+            if source is not None else
+            "No raw-shape adapter exists for this source; raw "
+            "boundary cannot be enabled."),
+    }
+    if source is not None:
+        payload["state"] = await boundary_state_summary(
+            session, connection.id)
+    return payload
+
+
+@router.get("/sources/{connection_id}/raw-boundary")
+async def get_raw_boundary(
+    connection_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    connection = await _owned_connection(session, connection_id, user)
+    return await _raw_boundary_payload(session, connection)
+
+
+@router.put("/sources/{connection_id}/raw-boundary")
+async def put_raw_boundary(
+    connection_id: uuid.UUID,
+    body: RawBoundaryUpdate,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.connector_boundary_wiring import SOURCE_BY_EXTENSION
+
+    connection = await _owned_connection(session, connection_id, user)
+    source = SOURCE_BY_EXTENSION.get(connection.extension_id)
+    config = dict(connection.config or {})
+    if body.enabled:
+        if source is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"no raw-shape adapter for "
+                       f"{connection.extension_id!r}; raw boundary "
+                       "cannot be enabled for this source")
+        ctx = body.boundary_ctx or _coerce_boundary_ctx(
+            config.get("boundary_ctx"))
+        config["boundary_ctx"] = _validate_boundary_ctx(source, ctx)
+        config["raw_boundary"] = True
+    else:
+        config["raw_boundary"] = False
+        if body.boundary_ctx is not None and source is not None:
+            config["boundary_ctx"] = _validate_boundary_ctx(
+                source, body.boundary_ctx)
+    _validate_public_config(config)
+    connection.config = config
+    connection.updated_at = datetime.now(UTC).replace(tzinfo=None)
+    session.add(connection)
+    await session.commit()
+    await session.refresh(connection)
+    return await _raw_boundary_payload(session, connection)
 
 
 @router.put("/sources/{connection_id}/secrets/{key}", status_code=status.HTTP_204_NO_CONTENT)

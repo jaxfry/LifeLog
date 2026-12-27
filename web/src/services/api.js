@@ -317,6 +317,8 @@ export const sourcesAPI = {
     })).data;
   },
   oauthStatus: async (id) => (await api.get(`/sources/${id}/oauth/status`)).data,
+  rawBoundary: async (id) => (await api.get(`/sources/${id}/raw-boundary`)).data,
+  setRawBoundary: async (id, body) => (await api.put(`/sources/${id}/raw-boundary`, body)).data,
   oauthRevoke: async (id) => (await api.post(`/sources/${id}/oauth/revoke`)).data,
   // Bring-your-own OAuth client only (self-hosted Gmail/Spotify):
   // the id is public config, the secret goes to the secrets endpoint.
@@ -689,4 +691,9 @@ export const openLoopsAPI = {
   draft: async (id) => (await api.post(`/open-loops/${id}/draft`)).data,
   // Approve never sends; it returns the text for the owner to send.
   approveDraft: async (id) => (await api.post(`/open-loops/${id}/draft/approve`)).data,
+};
+
+// CC model enablement/status: read-only; enabling is server env + restart.
+export const modelAPI = {
+  status: async () => (await api.get('/model/status')).data,
 };

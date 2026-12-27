@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI, accountAPI } from '../services/api';
+import { devicesAPI, configAPI, healthAPI, schedulerAPI, attentionAPI, personalAPI, accountAPI, modelAPI } from '../services/api';
 import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, Activity, Clock, Bell, Plug, Download } from 'lucide-react';
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
+import ModelStatusPanel from '../components/ModelStatusPanel';
 import { developerEnabled } from '../utils/developer';
 import { formatDate } from '../utils/dateUtils';
 
@@ -107,6 +108,12 @@ const Settings = () => {
   });
   const actionMutation = useMutation({ mutationFn: personalAPI.saveActionPolicy,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['note-action-policy'] }) });
+  const modelStatus = useQuery({
+    queryKey: ['model-status'],
+    queryFn: modelAPI.status,
+    enabled: activeTab === 'model',
+  });
+
   const attentionMutation = useMutation({
     mutationFn: attentionAPI.savePolicy,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['attention-policy'] }),
@@ -160,6 +167,7 @@ const Settings = () => {
     { id: 'clients', name: 'Connected Apps', icon: Plug },
     { id: 'ownership', name: 'Your Data', icon: Download },
     { id: 'attention', name: 'Attention', icon: Bell },
+    { id: 'model', name: 'Model', icon: Activity },
     { id: 'devices', name: 'Devices', icon: Monitor },
     ...(developer ? [{ id: 'system', name: 'System', icon: SettingsIcon }] : []),
   ];
@@ -402,6 +410,14 @@ const Settings = () => {
                 </div>
               )}
             </div>
+          )}
+
+          {activeTab === 'model' && (
+            <ModelStatusPanel
+              status={modelStatus.data}
+              isLoading={modelStatus.isLoading}
+              error={modelStatus.error}
+            />
           )}
 
           {/* Connected Apps Tab */}
