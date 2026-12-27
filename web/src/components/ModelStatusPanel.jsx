@@ -18,7 +18,7 @@ function when(value) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-export default function ModelStatusPanel({ status, isLoading, error }) {
+export default function ModelStatusPanel({ status, isLoading, error, onRatify, onSwitchLane, busy }) {
   if (isLoading) return <p className="text-sm text-stone-500">Loading model status…</p>;
   if (error || !status) {
     return (
@@ -27,13 +27,35 @@ export default function ModelStatusPanel({ status, isLoading, error }) {
       </p>
     );
   }
-  const { provider, lanes = [], egress, guarantees = [] } = status;
+  const { provider, lanes = [], egress, guarantees = [], ratification, cost_caps: caps } = status;
   return (
     <div className="space-y-6 max-w-3xl">
       <div>
         <h2 className="text-xl font-semibold text-stone-900 mb-2">Model interpretation</h2>
         <p className="text-stone-700">{status.headline}</p>
         <p className="text-sm text-stone-600 mt-2">{status.next_step}</p>
+        {onRatify && ratification ? (
+          <div className="mt-4 flex items-center gap-3">
+            <button type="button" className="btn-primary" disabled={busy}
+              onClick={() => onRatify(!ratification.ratified)}>
+              {ratification.ratified ? 'Turn model lanes off (revoke)' : 'Turn model lanes on'}
+            </button>
+            <span className="text-sm text-stone-600">
+              {ratification.ratified
+                ? `Ratified${ratification.ratified_at ? ` ${when(ratification.ratified_at)}` : ''} — lanes run on schedule${provider.key_configured ? '' : ' once a key is configured (abstaining until then)'}.`
+                : 'Not ratified yet — deterministic LifeLog only, nothing leaves for these lanes.'}
+            </span>
+          </div>
+        ) : null}
+        {caps ? (
+          <p className="text-sm text-stone-600 mt-2">
+            Cost caps bind every lane run before anything leaves:
+            background ${caps.background_daily_usd}/day
+            {caps.monthly_ceiling_cad ? `, CAD ${caps.monthly_ceiling_cad}/month ceiling` : ''}
+            {caps.interactive_reserve_fraction != null
+              ? `, ${Math.round(caps.interactive_reserve_fraction * 100)}% reserved for interactive use` : ''}.
+          </p>
+        ) : null}
       </div>
 
       <div className="rounded-2xl border border-stone-200 bg-stone-50/70 p-5 space-y-1 text-sm text-stone-700">
@@ -62,9 +84,21 @@ export default function ModelStatusPanel({ status, isLoading, error }) {
               </span>
             </p>
             <p className="text-sm text-stone-600">
-              {lane.schedule}. Enable with <code>{lane.flag}=true</code> in the
-              server environment, then restart.
+              {lane.schedule}.
+              {lane.env_override != null
+                ? <> Held {lane.env_override ? 'on' : 'off'} by server-environment override <code>{lane.flag}</code>.</>
+                : lane.source === 'switched_off'
+                  ? ' Switched off by you.'
+                  : lane.enabled
+                    ? ' On by your ratification.'
+                    : ' Off until you ratify above.'}
             </p>
+            {onSwitchLane && lane.switchable && ratification?.ratified ? (
+              <button type="button" className="btn-secondary text-sm" disabled={busy}
+                onClick={() => onSwitchLane(lane.id, !lane.enabled)}>
+                {lane.enabled ? 'Switch this lane off' : 'Switch this lane on'}
+              </button>
+            ) : null}
             <p className="text-sm text-stone-600">What leaves: {lane.egress}</p>
             <p className="text-sm text-stone-600">If off/down: {lane.fallback}</p>
             <p className="text-sm text-stone-500">

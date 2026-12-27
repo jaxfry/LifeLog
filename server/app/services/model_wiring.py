@@ -1,5 +1,8 @@
 """BU scheduler wiring: capture extraction + nightly stakes/brief.
 
+DI: lanes default ON per owner once the owner ratifies the bundle in
+product (services/model_lanes.py); env flags are tri-state overrides.
+
 Integration-12 left BN extraction, BQ stakes/phrasing and BR ask
 pipeline unwired (defaults fail-closed). This module is the caller:
 
@@ -16,8 +19,8 @@ pipeline unwired (defaults fail-closed). This module is the caller:
 - ask generation lives in ``ask_generation``; the nightly entry here
   sequences every enabled lane with per-owner/per-lane isolation.
 
-Every lane is opt-in (``MODEL_*_ENABLED``, default off). An injected
-client (tests, fake model) bypasses the flag but never the walls:
+An injected client (tests, fake model) bypasses enablement but never
+the walls:
 unknown/other subject, private/excluded capture, or a packet the BF
 builder withholds means zero model calls.
 """
@@ -73,29 +76,25 @@ def _hash(text: str) -> str:
 
 
 def model_enablement() -> dict[str, Any]:
-    """Operator-facing enablement state; never carries key material."""
-    return {
-        "nightly_adjudication": bool(
-            getattr(settings, "MODEL_NIGHTLY_ENABLED", False)),
-        "capture_extraction": bool(
-            getattr(settings, "MODEL_EXTRACTION_ENABLED", False)),
-        "nightly_stakes": bool(
-            getattr(settings, "MODEL_STAKES_ENABLED", False)),
-        "brief_phrasing": bool(
-            getattr(settings, "MODEL_BRIEF_PHRASING_ENABLED", False)),
-        "ask_pipeline": bool(
-            getattr(settings, "MODEL_ASK_PIPELINE_ENABLED", False)),
-        "model_configured": bool(getattr(settings, "DEEPSEEK_API_KEY", None)),
-        "cron_hour": getattr(settings, "MODEL_NIGHTLY_CRON_HOUR", 3),
-        "cron_minute": getattr(settings, "MODEL_NIGHTLY_CRON_MINUTE", 45),
-    }
+    """Operator env-override view; never carries key material.
 
+    DI: lane keys are True only under env force-on. The per-owner
+    truth (ratified bundle, per-lane switches) is
+    ``model_lanes.resolve_lanes``; this sync view exists for payloads
+    with no owner in hand and must not be read as "lanes are off".
+    """
+    from app.services.model_lanes import LANE_FLAGS, env_override
 
-def any_nightly_enabled() -> bool:
-    state = model_enablement()
-    return any(state[key] for key in (
-        "nightly_adjudication", "nightly_stakes", "brief_phrasing",
-        "ask_pipeline"))
+    state: dict[str, Any] = {
+        lane: env_override(lane) is True for lane in LANE_FLAGS}
+    state["env_overrides"] = {
+        lane: env_override(lane) for lane in LANE_FLAGS}
+    state["mode"] = "owner_ratification"
+    state["model_configured"] = bool(
+        getattr(settings, "DEEPSEEK_API_KEY", None))
+    state["cron_hour"] = getattr(settings, "MODEL_NIGHTLY_CRON_HOUR", 3)
+    state["cron_minute"] = getattr(settings, "MODEL_NIGHTLY_CRON_MINUTE", 45)
+    return state
 
 
 def default_extraction_client() -> ModelClient:
@@ -158,10 +157,12 @@ async def run_capture_extraction(
     ``already_extracted`` make zero model calls.
     """
     moment = now or _now()
-    if client is None and not getattr(
-            settings, "MODEL_EXTRACTION_ENABLED", False):
-        return {"status": "disabled", "proposals": 0}
     owner_id = capture.user_id
+    if client is None and owner_id is not None:
+        from app.services.model_lanes import lane_enabled
+
+        if not await lane_enabled(session, owner_id, "capture_extraction"):
+            return {"status": "disabled", "proposals": 0}
     text = (capture.text_content or "").strip()
     if owner_id is None or not text:
         return {"status": "withheld", "reason": "no_owner_or_text",
@@ -188,6 +189,13 @@ async def run_capture_extraction(
         # without marking the capture extracted, so it stays eligible
         # once a key lands (a stub "complete" would bury it forever).
         return {"status": "no_model_configured", "proposals": 0}
+    from app.services.model_lanes import lane_budget_gate
+
+    capped = await lane_budget_gate(
+        session, owner_id, "capture_extraction",
+        provider=model_client.provider)
+    if capped is not None:
+        return {**capped, "proposals": 0}
     partition_state = "open"
     if capture.subject_id is not None:
         from app.services.nightly_adjudication import _partition_states
@@ -333,6 +341,13 @@ async def run_capture_extraction(
                 "output_tokens": result.get("output_tokens"),
                 "dispositions": counts, "suggested_created": created,
                 "uncertain_cards": len(cards)})
+    from app.services.model_lanes import record_lane_usage
+
+    await record_lane_usage(
+        session, owner_id, "capture_extraction",
+        provider=model_client.provider, model=model_client.model,
+        input_tokens=int(result.get("input_tokens") or 0),
+        output_tokens=int(result.get("output_tokens") or 0))
     return {"status": "complete", "proposals": len(gated),
             "dispositions": counts, "suggested_created": created,
             "uncertain_cards": len(cards)}
@@ -342,10 +357,17 @@ async def run_extraction_sweep(
         session: AsyncSession, *, client: ModelClient | None = None,
         now: datetime | None = None,
         limit: int = EXTRACTION_SWEEP_LIMIT) -> dict[str, Any]:
-    """Scheduler entry: recent self note captures -> BN extraction."""
-    if client is None and not getattr(
-            settings, "MODEL_EXTRACTION_ENABLED", False):
-        return {"enabled": False, "captures": 0, "failed": 0, "results": {}}
+    """Scheduler entry: recent self note captures -> BN extraction.
+
+    Per-owner enablement (DI): captures of owners who have not
+    ratified (or switched extraction off) are skipped, not egressed.
+    """
+    if client is None:
+        from app.services.model_lanes import any_lane_enabled
+
+        if not await any_lane_enabled(session, "capture_extraction"):
+            return {"enabled": False, "captures": 0, "failed": 0,
+                    "results": {}}
     moment = now or _now()
     captures = list((await session.execute(
         select(Capture).where(
@@ -365,6 +387,8 @@ async def run_extraction_sweep(
         try:
             result = await run_capture_extraction(
                 session, capture, client=client, now=moment)
+            if result.get("status") == "disabled":
+                continue
             results[str(capture.id)] = result
             await session.commit()
         except Exception:
@@ -372,7 +396,7 @@ async def run_extraction_sweep(
                 "Capture extraction failed for capture %s", capture.id)
             await session.rollback()
             failed += 1
-    return {"enabled": True, "captures": len(captures),
+    return {"enabled": True, "captures": len(results),
             "failed": failed, "results": results}
 
 
@@ -442,9 +466,11 @@ async def run_brief_phrasing_for_owner(
         now: datetime | None = None) -> dict[str, Any]:
     """Nightly pre-gen of brief lines within the admitted set only."""
     moment = now or _now()
-    if client is None and not getattr(
-            settings, "MODEL_BRIEF_PHRASING_ENABLED", False):
-        return {"status": "disabled", "lines": 0}
+    if client is None:
+        from app.services.model_lanes import lane_enabled
+
+        if not await lane_enabled(session, owner_id, "brief_phrasing"):
+            return {"status": "disabled", "lines": 0}
     from app.services.brief_quality import load_suppression_patterns
 
     admitted = await _admitted_brief_entries(
@@ -473,6 +499,16 @@ async def run_brief_phrasing_for_owner(
             else:
                 remote_entries.append(entry)
     if not is_stub and remote_entries:
+        from app.services.model_lanes import lane_budget_gate
+
+        capped = await lane_budget_gate(
+            session, owner_id, "brief_phrasing",
+            provider=stakes_client.provider)
+        if capped is not None:
+            # Deterministic template lines serve instead; no cached
+            # model line is written and no egress is ledgered.
+            return {**capped, "lines": 0, "source": "template",
+                    "rejected": []}
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
             action="model_egress", target_type="brief_phrasing",
@@ -542,6 +578,11 @@ async def run_brief_phrasing_for_owner(
                 "source": result["source"],
                 "rejected": result["rejected"],
                 "skipped_sensitive": len(sensitive_entries)}
+    from app.services.model_lanes import record_lane_usage
+
+    await record_lane_usage(
+        session, owner_id, "brief_phrasing",
+        provider=stakes_client.provider, model=stakes_client.model)
     await record_audit(
         session, owner_user_id=owner_id, actor_type="system",
         action="model_run_complete", target_type="brief_phrasing",
@@ -561,8 +602,10 @@ async def run_nightly_stakes_brief_for_owner(
         now: datetime | None = None) -> dict[str, Any]:
     moment = now or _now()
     out: dict[str, Any] = {}
-    if stakes_client is not None or getattr(
-            settings, "MODEL_STAKES_ENABLED", False):
+    from app.services.model_lanes import lane_enabled
+
+    if stakes_client is not None or await lane_enabled(
+            session, owner_id, "nightly_stakes"):
         client = stakes_client or default_stakes_client()
         if isinstance(client, StubStakesClient):
             # No model configured: unknown tier is the floor; do not
@@ -571,10 +614,25 @@ async def run_nightly_stakes_brief_for_owner(
                              "classified": 0}
             stats = None
         else:
-            stats = await run_nightly_stakes(
-                session, owner_id, client, now=moment)
+            from app.services.model_lanes import lane_budget_gate
+
+            capped = await lane_budget_gate(
+                session, owner_id, "nightly_stakes",
+                provider=client.provider)
+            if capped is not None:
+                out["stakes"] = {**capped, "classified": 0}
+                stats = None
+            else:
+                stats = await run_nightly_stakes(
+                    session, owner_id, client, now=moment)
         if stats is not None:
             if stats.get("status") == "complete":
+                from app.services.model_lanes import record_lane_usage
+
+                await record_lane_usage(
+                    session, owner_id, "nightly_stakes",
+                    provider=client.provider, model=client.model,
+                    calls=int(stats.get("model_calls") or 1))
                 await record_audit(
                     session, owner_user_id=owner_id, actor_type="system",
                     action="model_run_complete", target_type="stakes_gate",
@@ -584,12 +642,12 @@ async def run_nightly_stakes_brief_for_owner(
             out["stakes"] = {
                 k: v for k, v in stats.items() if k != "classified"}
             out["stakes"]["classified"] = len(stats.get("classified") or {})
-    # Integration-13: brief phrasing opts in separately -- it must run
-    # when MODEL_BRIEF_PHRASING_ENABLED is set even if stakes is off
-    # (BU nested it inside the stakes branch, so brief-only enablement
-    # silently did nothing).
-    if phrase_client is not None or getattr(
-            settings, "MODEL_BRIEF_PHRASING_ENABLED", False):
+    # Integration-13: brief phrasing is its own lane -- it must run
+    # when brief phrasing is on even if stakes is off (BU nested it
+    # inside the stakes branch, so brief-only enablement silently
+    # did nothing). DI: "on" is per-owner resolved, switch included.
+    if phrase_client is not None or await lane_enabled(
+            session, owner_id, "brief_phrasing"):
         out["brief_phrasing"] = await run_brief_phrasing_for_owner(
             session, owner_id, client=phrase_client, now=moment)
     return out
@@ -614,12 +672,15 @@ async def run_model_nightly_lanes(
     """One nightly pass over every enabled lane, failures isolated.
 
     Injected clients/checker enable their lane for this run (tests);
-    otherwise each lane obeys its own default-off flag.
+    otherwise each lane runs for owners who ratified and did not
+    switch it off (DI), subject to env overrides.
     """
     moment = now or _now()
     lanes: dict[str, Any] = {"enabled": model_enablement()}
-    if adjudication_client is not None or getattr(
-            settings, "MODEL_NIGHTLY_ENABLED", False):
+    from app.services.model_lanes import any_lane_enabled
+
+    if adjudication_client is not None or await any_lane_enabled(
+            session, "nightly_adjudication"):
         from app.services.nightly_adjudication import (
             run_model_nightly_all_owners,
         )
@@ -627,11 +688,18 @@ async def run_model_nightly_lanes(
         lanes["adjudication"] = await run_model_nightly_all_owners(
             session, client=adjudication_client, now=moment)
     if (stakes_client is not None or phrase_client is not None
-            or getattr(settings, "MODEL_STAKES_ENABLED", False)
-            or getattr(settings, "MODEL_BRIEF_PHRASING_ENABLED", False)):
+            or await any_lane_enabled(session, "nightly_stakes")
+            or await any_lane_enabled(session, "brief_phrasing")):
         results: dict[str, Any] = {}
         failed = 0
-        for owner_id in await _owners_with_commitments(session):
+        owner_ids = await _owners_with_commitments(session)
+        if stakes_client is None and phrase_client is None:
+            from app.services.model_lanes import ratified_owner_ids
+
+            for oid in await ratified_owner_ids(session):
+                if oid not in owner_ids:
+                    owner_ids.append(oid)
+        for owner_id in owner_ids:
             try:
                 results[str(owner_id)] = (
                     await run_nightly_stakes_brief_for_owner(
@@ -645,8 +713,8 @@ async def run_model_nightly_lanes(
                 failed += 1
         lanes["stakes_brief"] = {
             "owners": len(results), "failed": failed, "results": results}
-    if ask_checker is not None or getattr(
-            settings, "MODEL_ASK_PIPELINE_ENABLED", False):
+    if ask_checker is not None or await any_lane_enabled(
+            session, "ask_pipeline"):
         from app.services.ask_generation import run_ask_generation_all_owners
 
         lanes["ask_pipeline"] = await run_ask_generation_all_owners(

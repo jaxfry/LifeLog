@@ -207,6 +207,14 @@ async def run_model_nightly_for_owner(
         # stays for direct callers/tests.
         return {"status": "no_model_configured", "cards": 0,
                 "pairs": 0, "evidence_items": 0, "excluded": {}}
+    from app.services.model_lanes import lane_budget_gate
+
+    capped = await lane_budget_gate(
+        session, owner_id, "nightly_adjudication",
+        provider=model_client.provider)
+    if capped is not None:
+        return {**capped, "cards": 0, "pairs": 0,
+                "evidence_items": 0, "excluded": {}}
     items = await collect_evidence_items(session, owner_id, now=moment)
     seeds = await l2_seed_candidates(session, owner_id)
     corrections = await collect_corrections(session, owner_id)
@@ -222,6 +230,13 @@ async def run_model_nightly_for_owner(
         return {**result, "pairs": len(pairs),
                 "evidence_items": len(packet.items),
                 "excluded": packet.excluded}
+    from app.services.model_lanes import record_lane_usage
+
+    await record_lane_usage(
+        session, owner_id, "nightly_adjudication",
+        provider=model_client.provider, model=model_client.model,
+        input_tokens=int(result.get("input_tokens") or 0),
+        output_tokens=int(result.get("output_tokens") or 0))
     applied = await apply_merge_verdicts(
         session, owner_id, pairs, result.pop("merge_verdicts", []),
         model_snapshot=result.get("model_snapshot") or {}, now=moment)
@@ -233,15 +248,28 @@ async def run_model_nightly_for_owner(
 async def run_model_nightly_all_owners(
         session: AsyncSession, *, client: ModelClient | None = None,
         now: datetime | None = None) -> dict:
-    """Scheduler entry: every owner with events, failures isolated."""
-    if client is None and not getattr(
-            settings, "MODEL_NIGHTLY_ENABLED", False):
-        return {"enabled": False, "owners": 0, "failed": 0, "results": {}}
+    """Scheduler entry: every enabled owner with events, isolated.
+
+    DI: enabled = ratified bundle (lane not switched off) or env
+    force-on; env hard-off wins over ratification.
+    """
     moment = now or _now()
     owner_ids = list((await session.execute(
         select(Event.owner_user_id)
         .where(col(Event.owner_user_id).is_not(None)).distinct()
     )).scalars())
+    if client is None:
+        from app.services.model_lanes import lane_enabled, ratified_owner_ids
+
+        for oid in await ratified_owner_ids(session):
+            if oid not in owner_ids:
+                owner_ids.append(oid)
+        owner_ids = [oid for oid in owner_ids
+                     if await lane_enabled(
+                         session, oid, "nightly_adjudication")]
+        if not owner_ids:
+            return {"enabled": False, "owners": 0, "failed": 0,
+                    "results": {}}
     results: dict[str, dict] = {}
     failed = 0
     for owner_id in owner_ids:

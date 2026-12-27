@@ -943,11 +943,17 @@ async def interpretation_status(
         banner = (f"Interpretation paused ({paused}), "
                   f"{pending_total} pending"
                   + ("; structure may be stale" if stale_any else ""))
-    from app.services.model_wiring import model_enablement
+    from app.services.model_lanes import resolve_lanes
 
+    resolved = await resolve_lanes(session, owner_id)
     return {"pending": pending_total, "stale": stale_any,
             "banner": banner, "by_purpose": by_purpose,
-            "enablement": model_enablement(),
+            # DI per-owner truth, not the env-override view.
+            "enablement": {
+                lane: info["enabled"]
+                for lane, info in resolved["lanes"].items()} | {
+                "ratified": resolved["ratified"],
+                "model_configured": resolved["key_configured"]},
             "last_success_at": (last_success.created_at.isoformat()
                                 if last_success else None)}
 
