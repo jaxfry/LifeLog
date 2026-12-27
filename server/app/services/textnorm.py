@@ -94,3 +94,68 @@ ABBREVIATIONS = {
     **ABBREVIATION_EXPANSIONS,
     **{full: short for short, full in ABBREVIATION_EXPANSIONS.items()},
 }
+
+
+# Recurrence claims (FK): a cadence word in an obligation title is a
+# claim about the world ("quarterly report"), not decoration. Majority
+# title grounding must not smuggle it in on an otherwise evidenced
+# title -- each recurrence token needs its own evidence in the source
+# span. Synonyms are the period noun / adverb pairings a span may use
+# instead ("every quarter" evidences "quarterly"); "recurring" is
+# evidenced by any cadence evidence in the span.
+RECURRENCE_EVIDENCE: dict[str, frozenset[str]] = {
+    "hourly": frozenset({"hourly", "hour", "hours"}),
+    "daily": frozenset({"daily", "day", "days"}),
+    "weekly": frozenset({"weekly", "week", "weeks"}),
+    "biweekly": frozenset({"biweekly", "fortnight", "fortnightly"}),
+    "fortnightly": frozenset({"fortnightly", "fortnight", "biweekly"}),
+    "monthly": frozenset({"monthly", "month", "months"}),
+    "quarterly": frozenset({"quarterly", "quarter", "quarters"}),
+    "annually": frozenset({"annually", "annual", "yearly", "year", "years"}),
+    "annual": frozenset({"annual", "annually", "yearly", "year", "years"}),
+    "yearly": frozenset({"yearly", "annual", "annually", "year", "years"}),
+    "every": frozenset({"every", "each", "recurring"}),
+}
+_RECURRENCE_GENERIC = frozenset({"recurring", "recurrence", "recurrent"})
+
+
+def unevidenced_recurrence_tokens(
+        title: str | None, *evidence: str | None) -> list[str]:
+    """Recurrence tokens in ``title`` with no evidence in the span."""
+    span_list: list[str] = []
+    for text in evidence:
+        span_list.extend(tokens(text))
+    span = set(span_list)
+    # A bare period noun is not recurrence ("due this month" does not
+    # evidence "monthly"); every/each + period noun is.
+    repeated_periods = {
+        span_list[i + 1] for i, tok in enumerate(span_list[:-1])
+        if tok in {"every", "each"}}
+    if "recurring" in span or "recurrence" in span:
+        repeated_periods.update(span)
+    out: list[str] = []
+    for token in tokens(title):
+        if token in _RECURRENCE_GENERIC:
+            evidenced = bool(span & (
+                _RECURRENCE_GENERIC | {"every", "each"}
+                | set().union(*RECURRENCE_EVIDENCE.values())))
+        elif token in RECURRENCE_EVIDENCE:
+            cadence_synonyms = RECURRENCE_EVIDENCE[token] & (
+                set(RECURRENCE_EVIDENCE) | _RECURRENCE_GENERIC)
+            evidenced = bool(span & cadence_synonyms) or bool(
+                repeated_periods & RECURRENCE_EVIDENCE[token])
+        else:
+            continue
+        if not evidenced and token not in out:
+            out.append(token)
+    return out
+
+
+def strip_title_tokens(title: str, drop: list[str]) -> str:
+    """Remove ``drop`` tokens from a title, preserving the rest verbatim."""
+    if not drop:
+        return title
+    drop_set = set(drop)
+    kept = [word for word in title.split()
+            if not (set(tokens(word)) & drop_set)]
+    return " ".join(kept).strip(" -–—:") or title
