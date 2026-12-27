@@ -975,7 +975,19 @@ async def test_f1_rerun_idempotent_no_dup_proposals(session, mock_user):
             for s in await _structures(session, mock_user.id)} == first, "F1"
     assert {c.source_id for c in await _cards(session, mock_user.id)} \
         == first_cards, "F1 duplicate cards"
-    assert len(first_cards) <= 3, "F1/RT-01 inbox cap"
+    # DG/EA supersede the RT-01 hard cap: asks are uncapped, the
+    # pile is presented front<=10 + waiting, and every pending row
+    # is accounted (never silently dropped or duplicated).
+    from app.services.ask_quality import plan_asks
+
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == mock_user.id,
+        ReviewItem.status == "pending"))).scalars())
+    plan = plan_asks(pending, now=datetime.now(UTC).replace(tzinfo=None))
+    accounting = plan.accounting()
+    assert accounting["accounted_rows"] == accounting["pending_rows"], \
+        "F1/EA accounted != pending"
+    assert len(plan.cards) <= 10, "F1/EA front cap"
 
 
 @pytest.mark.asyncio

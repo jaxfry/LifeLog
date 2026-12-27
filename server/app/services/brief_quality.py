@@ -569,6 +569,17 @@ def trim_brief(
                 brief.get("needs_review", []):
             entry.pop("brief_line", None)
             entry.pop("brief_line_source", None)
+    # EG: EA plan accounting detail yields before content -- the
+    # count/waiting/suppressed headline stays, the per-reason plan
+    # dict is evidence detail a tight budget cannot carry ahead of
+    # recent captures (it pushed scoped briefs' only family capture
+    # out at max_chars=3000).
+    if _size(brief) > limit and isinstance(
+            brief.get("inbox_review"), dict) \
+            and brief["inbox_review"].get("plan") is not None:
+        brief["inbox_review"] = {
+            k: v for k, v in brief["inbox_review"].items() if k != "plan"}
+        brief["truncated"] = True
     for section in _TRIM_ORDER:
         if section == "highlights":
             # Count lines (overflow, "+N more …", needs-review) are honesty

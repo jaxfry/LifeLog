@@ -218,13 +218,20 @@ async def queue_mature_scopes(session: AsyncSession, *, limit: int = 20) -> int:
             by_key[key] = [candidate]
             groups.append(by_key[key])
     count = 0
-    for group in groups:
+    # EG: a scope that cannot merge into its group's primary (span /
+    # source cap) must still queue in this drain as its own primary
+    # -- DY left it pending until a later drain, starving future-
+    # dated calendar evidence and out-of-order answers.
+    worklist = list(groups)
+    while worklist:
+        group = worklist.pop(0)
         primary = group[0]
         await lock_memory(session, primary.owner_user_id)
         await session.refresh(primary)
         if primary.status != "pending":
             continue
         merged = 0
+        leftovers: list[DirtyScope] = []
         for other in group[1:]:
             await session.refresh(other)
             if other.status != "pending":
@@ -234,10 +241,12 @@ async def queue_mature_scopes(session: AsyncSession, *, limit: int = 20) -> int:
             fresh = [ref for ref in other.source_refs
                      if (ref["type"], ref["id"]) not in seen]
             if len(refs) + len(fresh) > MAX_BATCH_SOURCES:
+                leftovers.append(other)
                 continue
             starts = [value for value in (primary.occurred_from, other.occurred_from) if value]
             ends = [value for value in (primary.occurred_until, other.occurred_until) if value]
             if starts and ends and max(ends) - min(starts) > MAX_BATCH_SPAN:
+                leftovers.append(other)
                 continue
             primary.source_refs = [*refs, *fresh]
             primary.occurred_from = min(starts) if starts else None
@@ -266,6 +275,8 @@ async def queue_mature_scopes(session: AsyncSession, *, limit: int = 20) -> int:
         await session.flush()
         await queue_processing_job(session, job)
         count += 1
+        if leftovers:
+            worklist.append(leftovers)
     return count
 
 
@@ -1276,8 +1287,36 @@ async def _complete_without_model(
                      "scope_id": str(scope.id), "run_id": str(prior_run_id)}
             actions = capture.classification.get("actions") or {}
             if actions.get("status") in {None, "waiting_for_understanding"}:
+                # EG: identical-content repeat still owes the prior
+                # run's action linkage (commitment/review ids) --
+                # dedupe means the same card, not an empty receipt.
                 actions = {"status": "completed", "commitment_ids": [],
-                           "review_required": False}
+                           "review_required": False, "review_ids": []}
+                prior_run = await session.get(DerivationRun, prior_run_id)
+                reading_ids = [
+                    uuid.UUID(str(rid)) for rid in
+                    ((prior_run.output_refs or {}).get("reading_ids") or [])
+                    if prior_run is not None]
+                if reading_ids:
+                    prior_captures = (await session.execute(
+                        select(Capture).join(
+                            MemoryReading,
+                            MemoryReading.capture_id == Capture.id,
+                        ).where(MemoryReading.id.in_(reading_ids),
+                                Capture.id != capture.id))).scalars().all()
+                    for prior_capture in prior_captures:
+                        prior_actions = (
+                            prior_capture.classification.get("actions")
+                            or {})
+                        if prior_actions.get("status") != "completed":
+                            continue
+                        for key in ("commitment_ids", "review_ids"):
+                            actions[key] = sorted(set(actions[key]) | {
+                                str(v) for v in
+                                prior_actions.get(key) or []})
+                        actions["review_required"] = bool(
+                            actions["review_required"]
+                            or prior_actions.get("review_required"))
             capture.classification = {**capture.classification,
                                       "reading": state, "actions": actions}
             session.add(capture)
@@ -1392,6 +1431,36 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session.add(job)
         await queue_processing_job(session, job, reason_key=f"budget:{job.available_at.isoformat()}")
         return
+    # EG: whole-document capacity pre-check on the bundle text alone,
+    # before any model is requested. The prompt only adds to this
+    # text, so a bundle that cannot fit cannot fit as a prompt; the
+    # full-prompt check below stays the backstop. (DY moved model
+    # construction ahead of the capacity check, breaking the
+    # no-model-requested-for-oversized contract.)
+    if whole_document and bundle:
+        pages = {(item["document_id"], item["page_number"] or 1)
+                 for item in bundle}
+        try:
+            document_budget(
+                "\n".join(item["text"] for item in bundle)
+                + INTERPRETATION_INSTRUCTIONS
+                + _interpretation_schema_json(),
+                pages=len(pages), tool_schema_allowance=4096)
+        except DocumentCapacityError as exc:
+            job.status, job.error_type, job.error_message = \
+                "failed", type(exc).__name__, str(exc)
+            job.lease_token, job.lease_expires_at = None, None
+            job.output_refs = {"coverage": "incomplete",
+                               "pending_sources": scope.source_refs,
+                               "reason": "document_capacity",
+                               "pages": len(pages)}
+            session.add(job)
+            from app.services.capture_failures import (
+                report_interpretation_failure,
+            )
+
+            await report_interpretation_failure(session, scope, exc)
+            return
     # DY sensitive split: screen each bundle item before the prompt is
     # built. A blocked item is withheld per capture (ledgered, never
     # egress) instead of poisoning the whole batch at the

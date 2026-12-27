@@ -202,11 +202,18 @@ async def test_s1_exempt_named_only(session, mock_user):
                         "Renew licence payment", confidence=None),
                     confidence=None)
     assert not is_named_s1_escalation(no_conf, due, NOW)
+    # DK: the 0.70 cliff is gone -- 0.69 names; below the coin-flip
+    # reading floor (0.50) still fails closed.
     low_conf = _card(mock_user.id, title="Renew licence payment",
                      payload_extra=stamped(
                          "Renew licence payment", confidence=0.69),
                      confidence=0.69)
-    assert not is_named_s1_escalation(low_conf, due, NOW)
+    assert is_named_s1_escalation(low_conf, due, NOW)
+    below_floor = _card(mock_user.id, title="Renew licence payment",
+                        payload_extra=stamped(
+                            "Renew licence payment", confidence=0.49),
+                        confidence=0.49)
+    assert not is_named_s1_escalation(below_floor, due, NOW)
     # A generic placeholder names nothing.
     generic = _card(mock_user.id, title="Deadline",
                     payload_extra=stamped("Deadline"))

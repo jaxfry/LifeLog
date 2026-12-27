@@ -803,6 +803,7 @@ async def merge_entities(
     *,
     decided_by_user_id: uuid.UUID | None = None,
     review_item_id: uuid.UUID | None = None,
+    explicit_user_decision: bool = False,
 ) -> EntityMerge:
     """
     Merge merged_id into survivor_id as a single transaction.
@@ -836,7 +837,11 @@ async def merge_entities(
         raise ValueError("entities must have the same entity_type")
     if survivor.owner_user_id != merged.owner_user_id:
         raise ValueError("entities must have the same owner")
-    if decided_by_user_id is not None \
+    # EG: an explicit decision taken at an already-authorized
+    # surface (superuser kernel API) names the decider for audit
+    # without requiring decider == owner; the inbox path still
+    # requires the owner to be the decider.
+    if decided_by_user_id is not None and not explicit_user_decision \
             and survivor.owner_user_id is not None \
             and survivor.owner_user_id != decided_by_user_id:
         raise ValueError("user does not own both entities")
@@ -852,7 +857,8 @@ async def merge_entities(
                 and survivor.identity_namespace == merged.identity_namespace
                 and survivor.external_identity
                 and survivor.external_identity == merged.external_identity))
-        if not exact and decided_by_user_id is None:
+        if not exact and decided_by_user_id is None \
+                and not explicit_user_decision:
             raise ValueError(
                 "person/circle merge requires an explicit user merge "
                 "decision or exact identity")

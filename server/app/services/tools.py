@@ -351,14 +351,19 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 
 
 _TOOL_CATALOG: str | None = None
+_TOOL_CATALOG_KEY: frozenset | None = None
 
 
 def tool_catalog() -> str:
     """Compact JSON catalog of tool names, descriptions, and argument schemas."""
-    # DX perf: catalog is static per process; regenerating every tool
-    # schema per call was pure repeat cost.
-    global _TOOL_CATALOG
-    if _TOOL_CATALOG is not None:
+    # DX perf: catalog is static per handler set; regenerating every
+    # tool schema per call was pure repeat cost. EG: key the cache
+    # by the handler set -- composition (school on/off) mutates
+    # _HANDLERS, and a process-static cache leaked disabled-domain
+    # tools into the catalog.
+    global _TOOL_CATALOG, _TOOL_CATALOG_KEY
+    key = frozenset(_HANDLERS)
+    if _TOOL_CATALOG is not None and key == _TOOL_CATALOG_KEY:
         return _TOOL_CATALOG
     catalog = {}
     for name, args_model in TOOL_ARGS.items():
@@ -370,6 +375,7 @@ def tool_catalog() -> str:
             "parameters": {"properties": schema.get("properties", {}), "required": schema.get("required", [])},
         }
     _TOOL_CATALOG = json.dumps(catalog)
+    _TOOL_CATALOG_KEY = key
     return _TOOL_CATALOG
 
 

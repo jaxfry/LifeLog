@@ -148,9 +148,17 @@ def test_provisional_safety_excludes_identity_sensitive_conflict_lowconf() -> No
     ]
     previews = {item.id: {**preview, "title": None} for item in items}
     entries = escalation_entries(items, previews, now=NOW, today=today)
-    assert [e["title"] for e in entries] == ["Lab report"]
+    # DK/DL contract: identity/conflict/cancellation still excluded;
+    # coin-flip-floor confidence (0.5) names hedged, and a sensitive
+    # title names to the owner hedged + annotated owner-only (the
+    # push/grant walls, not this owner surface, keep it count-only).
+    assert [e["title"] for e in entries] == [
+        "Lab report", "Maybe essay", "Therapy appointment"]
     assert entries[0]["provisional"] is True
     assert entries[0]["hedge"].startswith("Possible deadline (not confirmed):")
+    therapy = entries[2]
+    assert therapy["owner_only"] is True
+    assert therapy["broadcast_safe"] is False
 
 
 async def _seed_source_obligation(session, user, *, title, due):

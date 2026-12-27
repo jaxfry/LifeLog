@@ -102,7 +102,11 @@ class AccountedModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
     ) -> ModelResponse:
         started = time.monotonic()
+        # latency_ms starts at 0: the DL screen / ledger write below
+        # can raise before the provider try/finally, and callers'
+        # accounting must never KeyError-mask that refusal (EG).
         attempt: dict[str, Any] = {"response": None, "error_type": None,
+                                   "latency_ms": 0,
                                    "max_tokens": (model_settings or {}).get("max_tokens"),
                                    "started_at": datetime.now(UTC).replace(tzinfo=None)}
         self.attempts.append(attempt)
@@ -137,8 +141,13 @@ class AccountedModel(WrapperModel):
                     out.extend(_texts(item))
             return out
 
+        remote = _is_remote(None, self.accounting_provider)
         consent = None
-        if self.egress_session is not None \
+        # Consent only gates remote egress; a local/test provider
+        # must not pay (or break on) the consent lookup (EG: the
+        # lookup ran unconditionally and broke mock-session unit
+        # seams for local models).
+        if remote and self.egress_session is not None \
                 and self.egress_owner_user_id is not None:
             from app.services.amendments import sensitive_consent
 
@@ -146,7 +155,6 @@ class AccountedModel(WrapperModel):
                 self.egress_session, self.egress_owner_user_id)
         detected, blocked = sensitive_egress_decision(
             [t for m in messages for t in _texts(m)], consent)
-        remote = _is_remote(None, self.accounting_provider)
         if remote and blocked:
             await record_model_withheld(
                 self.egress_session, self.egress_owner_user_id,

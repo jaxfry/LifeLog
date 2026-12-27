@@ -61,7 +61,7 @@ from app.models.inference import (
 from app.models.ingest import Event
 from app.models.kernel import Entity
 from app.models.open_loops import OpenLoop
-from app.models.ownership import ForgetTombstone
+from app.models.ownership import AgentAuditEvent, ForgetTombstone
 from app.models.planning import WorkBreakdownItem
 from app.models.subjects import Subject
 from app.services.audit import record_audit
@@ -550,6 +550,38 @@ async def _apply_consent_state(
     }
 
 
+def _sanitize_egress_detail(detail: object) -> dict[str, Any] | None:
+    """EG: re-whitelist + value-cap an archived egress detail dict.
+
+    The archive is owner-supplied input; a crafted row must not be
+    able to plant free-form content into the restored ledger surface.
+    Only the egress writer's safe keys survive, strings are capped,
+    and any other value shape rejects the row (None).
+    """
+    from app.services.egress_ledger import safe_egress_detail
+
+    if not isinstance(detail, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for key, value in safe_egress_detail(detail).items():
+        if isinstance(value, (bool, int, float)):
+            clean[key] = value
+        elif isinstance(value, str):
+            clean[key] = value[:300]
+        elif isinstance(value, list) and all(
+                isinstance(v, str) for v in value):
+            clean[key] = [v[:40] for v in value][:12]
+        elif isinstance(value, dict) and all(
+                isinstance(v, int) and not isinstance(v, bool)
+                for v in value.values()):
+            clean[key] = {str(k)[:60]: v for k, v in value.items()}
+        elif value is None:
+            clean[key] = None
+        else:
+            return None
+    return clean
+
+
 async def import_account_export(
     session: AsyncSession, user: User, content: bytes
 ) -> dict[str, Any]:
@@ -573,6 +605,7 @@ async def import_account_export(
     inferred_payload = _json(payloads, "inferred_structures.json", {})
     tombstones_payload = _json(payloads, "forget_tombstones.json", [])
     ask_ledger_payload = _json(payloads, "ask_ledger.json", [])
+    egress_ledger_payload = _json(payloads, "egress_ledger.json", [])
     subjects_payload = _json(payloads, "subjects.json", [])
     for label, value, kind in (
         ("life_areas.json", areas_payload, list),
@@ -588,6 +621,7 @@ async def import_account_export(
         ("inferred_structures.json", inferred_payload, dict),
         ("forget_tombstones.json", tombstones_payload, list),
         ("ask_ledger.json", ask_ledger_payload, list),
+        ("egress_ledger.json", egress_ledger_payload, list),
         ("subjects.json", subjects_payload, list),
     ):
         if not isinstance(value, kind):
@@ -1271,6 +1305,38 @@ async def import_account_export(
         restored_ask_ledger += 1
     await session.flush()
 
+    # EG egress ledger: replay the content-free audit rows so the
+    # restored account's egress history equals the exported one --
+    # exit must not erase the record of what left the machine.
+    # Legacy archives without the file restore zero rows (reported
+    # in the summary), never a fabricated history. Target ids remap
+    # through id_map or drop: an unmapped id names a row in the
+    # destroyed account and must not dangle into the new one.
+    from app.services.egress_ledger import EGRESS_LEDGER_ACTIONS
+
+    restored_egress_ledger = 0
+    for row in egress_ledger_payload:
+        detail = _sanitize_egress_detail(
+            row.get("detail") if isinstance(row, dict) else None)
+        created = _dt(row.get("created_at")) if isinstance(row, dict) else None
+        if not isinstance(row, dict) \
+                or row.get("action") not in EGRESS_LEDGER_ACTIONS \
+                or detail is None or created is None:
+            skipped.append("egress ledger entry not restored: malformed row")
+            continue
+        target_raw = row.get("target_id")
+        session.add(AgentAuditEvent(
+            owner_user_id=user.id, actor_type="system",
+            action=row["action"],
+            target_type=(str(row["target_type"])[:80]
+                         if row.get("target_type") else None),
+            target_id=(id_map.get(str(target_raw))
+                       if target_raw else None),
+            detail=detail, created_at=created,
+        ))
+        restored_egress_ledger += 1
+    await session.flush()
+
     restored_about = 0
     for row in about_payload:
         source_capture = capture_ids.get(str(row.get("source_capture_id")))
@@ -1439,6 +1505,7 @@ async def import_account_export(
         "user_constraints": restored_constraints,
         "forget_tombstones": restored_tombstones,
         "ask_ledger_entries": restored_ask_ledger,
+        "egress_ledger_entries": restored_egress_ledger,
         "subjects": len(subject_ids),
         **consent_summary,
         "reminders_recreated": reminders,
