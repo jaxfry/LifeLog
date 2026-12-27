@@ -844,7 +844,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             "action": row.action,
             "target_type": row.target_type,
             "target_id": row.target_id,
-            "detail": safe_egress_detail(row.detail),
+            "detail": safe_egress_detail(row.detail, action=row.action),
             "created_at": row.created_at.isoformat(),
         }
         for row in egress_rows

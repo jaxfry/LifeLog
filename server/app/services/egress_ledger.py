@@ -530,13 +530,23 @@ async def record_model_egress(
         target_type=target_type, target_id=target_id)
 
 
-def safe_egress_detail(detail: dict | None) -> dict[str, Any]:
+def safe_egress_detail(
+        detail: dict | None, *, action: str = "model_egress",
+) -> dict[str, Any]:
     """Whitelist a ledger detail dict to owner-safe keys (EG export)."""
     detail = detail or {}
     out = {k: detail[k] for k in _SAFE_DETAIL_KEYS if k in detail}
-    # EN: pre-EN rows carry no kind; surface the derived one so the
-    # owner/export view distinguishes stand-in/local from remote.
-    out["egress_kind"] = egress_kind_of(detail)
+    if action == "model_egress":
+        # EN: pre-EN rows carry no kind; surface the derived one so
+        # the owner/export view distinguishes stand-in/local from
+        # remote. INTEGRATION-30 (EN x EG): withheld/queue rows
+        # never egressed -- stamping them egress_kind="remote" on
+        # export broke exact exit/restore round-trip and reads as
+        # egress that happened. Kind belongs to model_egress only;
+        # a planted kind on a withheld row is dropped.
+        out["egress_kind"] = egress_kind_of(detail)
+    else:
+        out.pop("egress_kind", None)
     return out
 
 
@@ -705,7 +715,7 @@ async def egress_summary(
                 "action": row.action,
                 "target_type": row.target_type,
                 "created_at": row.created_at.isoformat(),
-                "detail": _safe_detail(row.detail),
+                "detail": _safe_detail(row.detail, action=row.action),
             }
             for row in rows[:limit]
         ],

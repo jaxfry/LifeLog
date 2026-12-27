@@ -1604,6 +1604,80 @@ async def account_duplicate_assertion(
                      "review_item", card.id)
 
 
+async def _retire_uncertain_twins(
+    session: AsyncSession, card: ReviewItem, *, title: str,
+    due: str | None, capture_id: uuid.UUID | None = None,
+) -> int:
+    """INTEGRATION-30 (EK x EO): an EK uncertain-extraction card
+    minted first must not stay pending beside the resolved
+    source/acceptance ask for the same subject -- one subject,
+    one ask, and the resolved card is the better door (track
+    accept vs manual-entry check). The uncertain assertion is
+    accounted on the owning card and the stale card dismissed
+    as superseded (no owner verdict, so a stale re-post is the
+    ED idempotent no-op). Dated uncertain cards retire only
+    when the owning due is one of their candidates; dateless
+    ones only on exact-title identity. Subject partitions
+    never retire across."""
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == card.user_id,
+        ReviewItem.kind == "obligation_extraction_uncertain",
+        ReviewItem.status == "pending",
+        ReviewItem.id != card.id,
+    ))).scalars())
+    if not rows:
+        return 0
+    from app.models.captures import Capture
+
+    async def partition(cap_id: uuid.UUID | None) -> tuple | None:
+        if cap_id is None:
+            return None
+        capture = await session.get(Capture, cap_id)
+        if capture is None or capture.user_id != card.user_id:
+            return None
+        if capture.subject_id is None and \
+                (capture.subject_kind or "self") == "self":
+            return None
+        return (str(capture.subject_id), capture.subject_kind)
+
+    card_partition = await partition(capture_id or card.capture_id)
+    retired = 0
+    for row in rows:
+        payload = row.payload or {}
+        row_title = str(payload.get("title") or "")
+        if not row_title:
+            continue
+        candidates = [str(c)[:10] for c in
+                      (payload.get("date_candidates") or []) if c]
+        if candidates:
+            same = bool(due) and due in candidates and \
+                same_obligation_subject(row_title, due, title, due)
+        else:
+            same = same_obligation_subject(row_title, None, title, None)
+        if not same:
+            continue
+        row_partition = await partition(row.capture_id)
+        if row_partition != card_partition and (
+                card_partition is not None or row_partition is not None):
+            continue
+        await account_duplicate_assertion(
+            session, card, capture_id=row.capture_id,
+            via="obligation_extraction_uncertain_superseded")
+        row.status = "dismissed"
+        row.decided_at = _now()
+        row.updated_at = _now()
+        row.payload = {
+            **payload,
+            "superseded_reason": "superseded_by_source_card",
+            "superseded_by_review_item": str(card.id),
+        }
+        session.add(row)
+        retired += 1
+    if retired:
+        await session.flush()
+    return retired
+
+
 async def review_source_obligation_claim(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     capture_id: uuid.UUID | None = None, area_id: uuid.UUID | None = None,
@@ -1914,6 +1988,10 @@ async def review_source_obligation_claim(
         await account_duplicate_assertion(
             session, card_owner, claim_id=claim.id,
             capture_id=resolved_capture_id, via="source_obligation")
+        await _retire_uncertain_twins(
+            session, card_owner, title=action["title"],
+            due=local_due_date(resolution),
+            capture_id=resolved_capture_id)
         if card_owner.status == "pending" \
                 and resolution.status == "resolved" \
                 and local_due_date(resolution):
@@ -1942,6 +2020,10 @@ async def review_source_obligation_claim(
     from app.services.memory_dependencies import depend
 
     await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+    await _retire_uncertain_twins(
+        session, item, title=action["title"],
+        due=local_due_date(resolution),
+        capture_id=resolved_capture_id)
     if resolution.status == "resolved" and local_due_date(resolution):
         # A later photo covering the same work with a real date retires
         # the dateless split-board card from an earlier capture; without
@@ -2358,6 +2440,8 @@ async def ensure_suggested_commitment_cards(
             ])
         session.add(card)
         await session.flush()
+        await _retire_uncertain_twins(
+            session, card, title=title, due=due_date)
         await charge_review_item_ask(session, card, now=now)
         ensured.append(card)
         representatives.append((title, due_date))

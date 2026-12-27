@@ -550,7 +550,9 @@ async def _apply_consent_state(
     }
 
 
-def _sanitize_egress_detail(detail: object) -> dict[str, Any] | None:
+def _sanitize_egress_detail(
+        detail: object, *, action: str = "model_egress",
+) -> dict[str, Any] | None:
     """EG: re-whitelist + value-cap an archived egress detail dict.
 
     The archive is owner-supplied input; a crafted row must not be
@@ -563,7 +565,7 @@ def _sanitize_egress_detail(detail: object) -> dict[str, Any] | None:
     if not isinstance(detail, dict):
         return None
     clean: dict[str, Any] = {}
-    for key, value in safe_egress_detail(detail).items():
+    for key, value in safe_egress_detail(detail, action=action).items():
         if isinstance(value, (bool, int, float)):
             clean[key] = value
         elif isinstance(value, str):
@@ -1324,7 +1326,9 @@ async def import_account_export(
     restored_egress_ledger = 0
     for row in egress_ledger_payload:
         detail = _sanitize_egress_detail(
-            row.get("detail") if isinstance(row, dict) else None)
+            row.get("detail") if isinstance(row, dict) else None,
+            action=str(row.get("action") or "")
+            if isinstance(row, dict) else "")
         created = _dt(row.get("created_at")) if isinstance(row, dict) else None
         if not isinstance(row, dict) \
                 or row.get("action") not in EGRESS_LEDGER_ACTIONS \
