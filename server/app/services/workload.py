@@ -232,6 +232,12 @@ async def current_workload(
         )
     }
     rows = [record for record in rows if record.id in visible_ids]
+    # ET: held/quarantined/not-mine rows are not the owner's
+    # current work and never name here.
+    from app.services.shared_device import held_commitment_ids
+
+    _held_ids = await held_commitment_ids(session, owner_user_id, rows)
+    rows = [record for record in rows if record.id not in _held_ids]
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
 
     patterns = await load_suppression_patterns(session, owner_user_id)

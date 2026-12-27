@@ -134,10 +134,36 @@ async def generate_daily_summary(
                     state=_claim_lemons_state(claim)),
                 Moment(surface="daystory", day=story_day),
                 suppression_patterns=patterns).admit]
+        # ET: held/quarantined/not-mine captures and claims never
+        # enter the DayStory/summary prompt or extractive fallback --
+        # a summary naming Robin's held obligation is a surface leak
+        # even when brief/recall are clean.
+        from app.services.shared_device import capture_quarantined
+
         day_captures = [capture for capture in day_captures
                         if not (capture.privacy or {}).get("suppress_from_brief")
+                        and not (capture.subject_id is None
+                                 and capture_quarantined(capture))
                         and not matches_suppression(capture.text_content, patterns)
                         and not matches_suppression(capture.intent, patterns)]
+        from app.services.shared_device import (
+            decided_other_labels,
+            pending_attribution_labels,
+            text_names_label,
+        )
+
+        _held_labels = (
+            await pending_attribution_labels(db_session, owner_user_id)
+            + await decided_other_labels(db_session, owner_user_id))
+        day_claims = [
+            claim for claim in day_claims
+            if not (claim.subject_id is None
+                    and (claim.subject_kind or "self") == "other")
+            and not (claim.data or {}).get("quarantined")
+            and not (claim.data or {}).get("attribution_pending")
+            and not any(text_names_label(
+                str((claim.data or {}).get("statement") or ""), label)
+                for label in _held_labels)]
         entries_text = _format_entries(entries)
     captures_text = _format_captures(day_captures)
     claims_text = json.dumps([{

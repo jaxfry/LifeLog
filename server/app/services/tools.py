@@ -606,6 +606,16 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id,
         include_selected_areas=include_selected,
     )
     patterns = await load_suppression_patterns(session, user_id)
+    # ET (c31): held/quarantined/not-mine rows never enter a
+    # due-date answer -- this tool had no quarantine wall at all,
+    # so recall named Robin's held obligation after not-mine.
+    # Excluded rows are indistinguishable from absent ones (no
+    # count, no title); held accounting lives on the brief's
+    # count-only held_due signal and the attribution card.
+    from app.services.shared_device import held_commitment_ids
+
+    held_ids = await held_commitment_ids(session, user_id, rows)
+    rows = [row for row in rows if row.id not in held_ids]
 
     def local_due(item: Commitment) -> date | None:
         data = item.data or {}
@@ -716,9 +726,16 @@ async def _inspect_commitment_progress(
             .where(Commitment.owner_user_id == user_id)
             .where(Commitment.title.ilike(f"%{args.commitment_title}%"))
             .order_by(col(Commitment.created_at).desc())
-            .limit(1)
+            .limit(20)
         )
-    ).scalars().first()
+    ).scalars().all()
+    # ET: a held row matching the title query is indistinguishable
+    # from absent; an own twin behind it still answers.
+    from app.services.shared_device import held_commitment_ids
+
+    held_ids = await held_commitment_ids(session, user_id, commitment)
+    commitment = next(
+        (row for row in commitment if row.id not in held_ids), None)
     if commitment is None:
         return {"error": f"no commitment matching {args.commitment_title!r}"}
     progress = (
