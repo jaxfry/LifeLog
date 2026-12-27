@@ -674,7 +674,9 @@ async def do_triage(run: Run, day: int) -> None:
             "irreversible_completed": result.get(
                 "irreversible_completed"),
             "irreversible_sent_notifications": result.get(
-                "irreversible_sent_notifications")})
+                "irreversible_sent_notifications"),
+            # GF resting state the undo entered.
+            "resting": result.get("resting")})
         run.actor.decisions.append({
             "day": day, "item_kind": "attribution_correction",
             "decision": "attribution_undo",
@@ -717,9 +719,18 @@ async def do_triage(run: Run, day: int) -> None:
             f"{r.status_code}"] += 1
         if item.get("kind") == "attribution_correction":
             result = {}
+            error_detail = None
             if r.status_code == 200:
                 result = ((r.json() or {}).get("payload") or {}).get(
                     "batch_result") or {}
+            else:
+                # GF: a resting refusal is evidence, not a bare
+                # 409 -- record why the claim was refused.
+                try:
+                    error_detail = str(
+                        (r.json() or {}).get("detail") or "")[:300]
+                except Exception:
+                    error_detail = None
             basis = (run.actor.decisions[-1].get("basis")
                      if run.actor.decisions else None)
             run.claim_events.append({
@@ -742,6 +753,13 @@ async def do_triage(run: Run, day: int) -> None:
                 "confirmation_kinds": sorted(
                     set((result.get("confirmation_kinds")
                          or {}).values())),
+                "reclaim_after_undo": result.get(
+                    "reclaim_after_undo"),
+                "resting_refusal": bool(
+                    error_detail
+                    and "resting after an undone claim"
+                    in error_detail),
+                "error_detail": error_detail,
                 "decision_id": result.get("decision_id")})
             if run.actor.style == "claim_undo" \
                     and decision == "attribution_mine" \

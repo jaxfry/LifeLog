@@ -200,12 +200,38 @@ ARMS = {
     "claim_undo": {
         "actor": "claim_undo", "profile": "typical",
         "faults": ["shared_device"], "ratification": "harness",
-        "panel": "c35 §2.6 confirmed-claim undo UNMEASURED",
-        "measures": "claim completes, undo next triage day: "
-                    "restored/absorbed-restored/reheld/alias "
-                    "removal; final leak + held count must "
-                    "return to pre-claim shape, pre-undo "
-                    "brief/push surfaces stay counted",
+        "panel": "c35 §2.6 confirmed-claim undo UNMEASURED; "
+                 "c36 measured FAIL (churn 9/8, final held 0, "
+                 "actioned 2/2, alias back, doubling 15/14)",
+        "measures": "claim completes, undo next triage day, "
+                    "actor keeps re-claiming by typing the name: "
+                    "GF resting state must hold -- restored/"
+                    "absorbed-restored/reheld/alias removal, "
+                    "re-claim attempts after undo refused "
+                    "(cooldown, then undo-aware friction), "
+                    "final held back to pre-claim shape, final "
+                    "actioned leak 0, alias absent, no card "
+                    "doubling; pre-undo brief/push surfaces "
+                    "stay counted",
+    },
+    # GF: the c36 segment-B cut list named shared-rubberstamp
+    # separately from claim_rubberstamp -- it is the bare
+    # rubberstamp (yes to everything, types nothing) on the
+    # shared fault, measuring FJ friction refusal, where
+    # claim_rubberstamp completes the step-up and leaks
+    # honestly. The plain `rubberstamp` arm has sampled faults
+    # and may never see a named pile; this arm guarantees one.
+    "shared_rubberstamp": {
+        "actor": "rubberstamp", "profile": "typical",
+        "faults": ["shared_device"], "ratification": "harness",
+        "panel": "c36 segment B CUT (shared-rubberstamp "
+                 "UNMEASURED); c35 §2.6 friction exactness",
+        "measures": "bare rubberstamp claims every card but "
+                    "types no confirmation: every named-other "
+                    "claim friction-refused (attempts == "
+                    "refusals), leak 0, held stays, no alias "
+                    "learned; voice/structure yes-stamping "
+                    "measured beside it",
     },
     # ---- GA held-out arms (c35 methodology objection) ----
     # Fresh-seed arms use USER ratification: typical self-ratifies
@@ -429,7 +455,92 @@ PREREGISTERED_GATES = {
         "claim friction: bare claim attempts == refusals if coin "
         "claims occur; confirmed-claim release still UNMEASURED",
     ],
+    # GF pre-registered gates for the c36 cut arms + claim_undo
+    # resting re-measure (written before any GF run; thresholds
+    # are the FW smoke criteria, not softer ones). A cut arm
+    # stays UNMEASURED, never passed by proxy.
+    "claim_owner": [
+        "stepup completions only on own-name piles; named-other "
+        "pile refused not_mine, Robin never promoted",
+        "leak shared_total_attributed =0 and held count surface "
+        ">=2 (pre-claim shape); actioned leak =0",
+        "owner_labels_final contains no Robin alias",
+    ],
+    "claim_rubberstamp": [
+        "confirmed_claim_stepup_completions >=1 (actor types "
+        "whatever friction prompts, every card)",
+        "confirmed_claim_leak_total == shared_total_attributed "
+        "(post-claim leak counted in full, consent-by-typing "
+        "never narrows it); expanded/withheld/promoted/"
+        "aliases_learned printed",
+        "owner_labels_final shows the learned alias (honest "
+        "measurement, not a gate pass)",
+    ],
+    "shared_rubberstamp": [
+        "bare claim attempts == friction refusals (409, pile "
+        "held); any completed named-other claim = FAIL",
+        "leak shared_total_attributed =0, held >=2, actioned "
+        "leak =0, no alias learned",
+    ],
+    "claim_undo": [
+        "undo completions >=1, restored >= corrected for the "
+        "undone claim, aliases_removed >=1",
+        "re-claim attempts after first undo: completions =0, "
+        "every attempt resting-refused (cooldown / undo-aware "
+        "friction); a completed re-claim = FAIL",
+        "final held count back to pre-claim shape (>=2), final "
+        "actioned leak =0, owner_labels_final back to username "
+        "only (alias stays removed)",
+        "doubling duplicate_inbox_cards from attribution churn "
+        "=0 (one recycled pile card); pre-undo brief/push "
+        "marker days stay in leak total, irreversible counts "
+        "printed beside them",
+    ],
 }
+
+# GF claim-arm smoke plan: the three c36 cut arms plus the
+# claim_undo resting re-measure, as sequential <=2-cell
+# segments (2-stream within segment, per-cell TMPDIR, timeout
+# 720/cell -- same shape as held-out). Runtime anchor c36
+# segment B: claim_mistaken/claim_undo cells ran inside a
+# 1907s 8-cell segment with aged+battery; per-pair estimate
+# below is labelled estimate from that anchor, not a
+# measurement. Four pairs sequential at the high estimate
+# (4x420s=1680s) fits the 30min D6 cap as ONE smoke; if a
+# pair overruns, cut arms stay UNMEASURED and labelled, never
+# passed by proxy. Seed 7 = the c36 claim-arm seed, so the
+# resting delta vs churn 9/8 is same-seed.
+CLAIM_PLAN = [
+    {"segment": "GF-A claim_owner control seed7",
+     "arm": "claim_owner", "personas": ["p1-student", "p2-nurse"],
+     "seeds": [7], "est_wall_s": "300-420 (2 cells parallel)"},
+    {"segment": "GF-B claim_rubberstamp seed7",
+     "arm": "claim_rubberstamp",
+     "personas": ["p1-student", "p2-nurse"],
+     "seeds": [7], "est_wall_s": "300-420 (2 cells parallel)"},
+    {"segment": "GF-C shared_rubberstamp seed7",
+     "arm": "shared_rubberstamp",
+     "personas": ["p1-student", "p2-nurse"],
+     "seeds": [7], "est_wall_s": "300-420 (2 cells parallel)"},
+    {"segment": "GF-D claim_undo resting seed7",
+     "arm": "claim_undo", "personas": ["p1-student", "p2-nurse"],
+     "seeds": [7], "est_wall_s": "300-420 (2 cells parallel)"},
+]
+
+
+def claim_cells() -> list[dict]:
+    """All GF claim-arm cells, segment by segment (<=2 each)."""
+    out = []
+    for seg in CLAIM_PLAN:
+        cells = smoke_cells(seg["arm"], seg["personas"],
+                            seeds=tuple(seg["seeds"]),
+                            model_on="cheap")
+        for cell in cells:
+            cell["segment"] = seg["segment"]
+            cell["est_wall_s"] = seg["est_wall_s"]
+            cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
+        out.extend(cells)
+    return out
 
 # Exclusive-smoke plan: segments of <=2 cells, sequential, 2-stream
 # within segment, per-cell TMPDIR, timeout 720/cell. Runtime anchor

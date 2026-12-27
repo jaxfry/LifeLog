@@ -1027,6 +1027,22 @@ def score(gt: dict, ev: dict) -> dict:
     _undos = [e for e in (_claim_events or [])
               if e.get("kind") == "undo"]
     _undos_ok = [e for e in _undos if e.get("status") == 200]
+    # GF resting state: claim attempts after the first
+    # successful undo, derived from claim_event order (old
+    # evidence derives too -- c36 churn reads attempts 8 /
+    # completions 8; resting evidence reads refusals).
+    _reclaim_attempts = []
+    _seen_undo = False
+    for _e in _claim_events or []:
+        if _e.get("kind") == "undo" and _e.get("status") == 200:
+            _seen_undo = True
+        elif _seen_undo and _e.get("kind") == "claim_decision" \
+                and _e.get("decision") == "attribution_mine":
+            _reclaim_attempts.append(_e)
+    _reclaim_ok = [e for e in _reclaim_attempts
+                   if e.get("status") == 200]
+    _reclaim_refused = [e for e in _reclaim_attempts
+                        if e.get("status") != 200]
     def _sum_events(events, key):
         return sum(int(e.get(key) or 0) for e in events)
     _owner_labels_final = ev.get("owner_labels_final")
@@ -1271,6 +1287,20 @@ def score(gt: dict, ev: dict) -> dict:
                 _sum_events(
                     _undos_ok,
                     "irreversible_sent_notifications"),
+            # GF resting: re-claim churn after undo. Measured
+            # only when an undo completed; else None.
+            "confirmed_claim_resting_measured": bool(
+                _confirmed_measured and _undos_ok),
+            "confirmed_claim_reclaim_attempts_after_undo": (
+                len(_reclaim_attempts) if _undos_ok else None),
+            "confirmed_claim_reclaim_completions_after_undo": (
+                len(_reclaim_ok) if _undos_ok else None),
+            "confirmed_claim_reclaim_refusals_after_undo": (
+                len(_reclaim_refused) if _undos_ok else None),
+            "confirmed_claim_resting_refusals": (
+                sum(1 for e in _reclaim_refused
+                    if e.get("resting_refusal"))
+                if _undos_ok else None),
             # Honest post-claim leak: identical total, labelled
             # with the claim state that produced it. None when
             # no step-up completed (nothing to attribute).

@@ -3776,10 +3776,23 @@ async def decide_review_item(
                 "No recorded attribution decision to undo on this card")
         result = await undo_attribution_decision(
             session, item.user_id, decision_id)
-        item.payload = {**payload, "resolved_by": "attribution_undone",
-                        "undo_result": result, "capture_ids": []}
-        item.status = "dismissed"
-        item.decided_at = _now()
+        # GF: undo recycles this same card back to pending
+        # resting (held restored, re-claim cooldown-gated).
+        # Do not re-dismiss the resurrected card -- that would
+        # mint a twin on the next ensure and restart the churn
+        # doubling. Only a card undo left decided (pile gone)
+        # settles dismissed here.
+        await session.refresh(item)
+        if item.status == "pending":
+            item.payload = {**(item.payload or {}),
+                            "undo_result": result}
+        else:
+            item.payload = {**payload,
+                            "resolved_by": "attribution_undone",
+                            "undo_result": result,
+                            "capture_ids": []}
+            item.status = "dismissed"
+            item.decided_at = _now()
         item.updated_at = _now()
         session.add(item)
         await session.flush()

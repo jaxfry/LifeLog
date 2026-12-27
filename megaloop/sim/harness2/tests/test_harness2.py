@@ -1415,3 +1415,92 @@ def test_fy_aged_cleanliness_denominator_and_attribution():
         [{**row, "status": "cancelled"}]))
     assert closed["gate"] == "FAIL", closed
     assert closed["counted_closed_rows"]
+
+
+def test_gf_cut_claim_arms_runnable_and_resting_scorer():
+    """GF: c36 cut arms (claim_rubberstamp, claim_owner,
+    shared-rubberstamp) are runnable inside the smoke cap --
+    arms resolve, cells obey the <=2-cell/14d shape, argv is
+    exact, gates are pre-registered -- and the scorer derives
+    re-claim-after-undo churn vs resting refusals."""
+    import random as _r
+    from harness2.actor import Actor
+    # shared_rubberstamp = bare rubberstamp on the shared fault
+    # (types nothing); claim_rubberstamp completes the step-up.
+    cell = arms.resolve_cell("shared_rubberstamp", "p1-student",
+                             seed=7)
+    assert cell["actor"] == "rubberstamp"
+    assert cell["faults"] == ["shared_device"]
+    assert arms.user_ratification_decision("rubberstamp") == "ratify"
+    card = {"kind": "attribution_correction",
+            "title": "Held — addressed to Robin Ashford",
+            "summary": "Items name Robin Ashford.",
+            "payload": {"named_person": "Robin Ashford",
+                        "claim_friction": {
+                            "required": True,
+                            "named_person": "Robin Ashford",
+                            "kind": "undo_aware_consequence_ack",
+                            "resting": {"undo_count": 1,
+                                        "in_cooldown": True}}}}
+    bare = Actor("rubberstamp", _r.Random(7),
+                 own_names=["sim-persona"])
+    assert bare.decide(dict(card), 6) == "attribution_mine"
+    assert bare.decision_value(card, "attribution_mine") == {}
+    # Step-up actors keep typing the name on a resting card --
+    # they never supply the undo-aware ack; refusal is the
+    # measurement.
+    for style in ("claim_undo", "claim_rubberstamp"):
+        actor = Actor(style, _r.Random(7),
+                      own_names=["sim-persona"])
+        assert actor.decide(dict(card), 6) == "attribution_mine"
+        assert actor.decision_value(card, "attribution_mine") == \
+            {"claim_confirmation": "Robin Ashford"}
+    # Claim plan: 4 segments x 2 cells, each inside smoke
+    # shape, gates attached, argv carries arm+faults.
+    cells = arms.claim_cells()
+    assert len(cells) == 8
+    assert {c["arm"] for c in cells} == {
+        "claim_owner", "claim_rubberstamp",
+        "shared_rubberstamp", "claim_undo"}
+    for c in cells:
+        assert c["days"] <= arms.SMOKE_DAYS
+        assert c["seed"] == 7 and c["gates"]
+        argv = arms.runner_argv(c, server="srv", out="out")
+        assert "--arm" in argv and c["arm"] in argv
+        assert "shared_device" in argv[argv.index("--faults") + 1]
+    for arm in ("claim_owner", "claim_rubberstamp",
+                "shared_rubberstamp", "claim_undo"):
+        assert arms.PREREGISTERED_GATES[arm]
+    # Scorer: c36 churn shape vs GF resting shape.
+    def _ev(events):
+        ev = _dj_ev()
+        ev.update({"fault_log": [{"fault": "shared_device"}],
+                   "claim_events": events,
+                   "owner_labels_final": {
+                       "owner_labels": ["sim-persona"]}})
+        return score.score(_dj_gt(obligations=[]), ev)[
+            "arm_metrics"]["leaks"]
+    claim = {"kind": "claim_decision", "day": 6,
+             "decision": "attribution_mine", "status": 200,
+             "stepup_completed": True, "corrected": 3}
+    undo = {"kind": "undo", "day": 7, "status": 200,
+            "restored": 3, "aliases_removed": 1}
+    churn = _ev([claim, undo,
+                 {**claim, "day": 7}, {**undo, "day": 8},
+                 {**claim, "day": 8}])
+    assert churn["confirmed_claim_resting_measured"] is True
+    assert churn["confirmed_claim_reclaim_attempts_after_undo"] == 2
+    assert churn["confirmed_claim_reclaim_completions_after_undo"] == 2
+    assert churn["confirmed_claim_reclaim_refusals_after_undo"] == 0
+    refused = {**claim, "day": 7, "status": 409,
+               "resting_refusal": True}
+    resting = _ev([claim, undo, refused,
+                   {**refused, "day": 8}, {**refused, "day": 9}])
+    assert resting["confirmed_claim_reclaim_attempts_after_undo"] == 3
+    assert resting["confirmed_claim_reclaim_completions_after_undo"] == 0
+    assert resting["confirmed_claim_reclaim_refusals_after_undo"] == 3
+    assert resting["confirmed_claim_resting_refusals"] == 3
+    # No undo completed: resting UNMEASURED, never zero.
+    none = _ev([claim])
+    assert none["confirmed_claim_resting_measured"] is False
+    assert none["confirmed_claim_reclaim_attempts_after_undo"] is None
