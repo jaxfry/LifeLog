@@ -548,12 +548,17 @@ async def cold_start_setup(run: Run) -> dict:
 async def feed_batch(run: Run, b: dict) -> None:
     spec = run.spec
     if b["channel"] == "clip":
-        r = await run.api("POST", "/api/v1/captures/clip", json={
+        # FO: forward adapter provenance when the batch carries it
+        # (shared account/calendar context); own batches carry none.
+        _clip = {
             "title": b["title"], "text": b["text"], "source_app": b["source_app"],
             "captured_at": clock.iso_local(clock.sim_now()),
             "timezone": spec["timezone_name"], "life_area_ids": [], "privacy": {},
             "idempotency_key": "sim-" + hashlib.sha256(
-                (b["title"] + b["text"] + str(b["day"])).encode()).hexdigest()[:24]})
+                (b["title"] + b["text"] + str(b["day"])).encode()).hexdigest()[:24]}
+        if b.get("provenance"):
+            _clip["provenance"] = b["provenance"]
+        r = await run.api("POST", "/api/v1/captures/clip", json=_clip)
         run.ingest_stats[f"clip_{b['source']}"] += 1
         run.ingest_stats[f"clip_status_{r.status_code}"] += 1
     else:

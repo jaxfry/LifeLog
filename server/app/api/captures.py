@@ -84,6 +84,8 @@ class NoteCaptureCreate(BaseModel):
     # Subject partition: capture lands in this subject's wall
     # (consent must be recorded); omitted = owner-self.
     subject_id: uuid.UUID | None = None
+    # FO structured source provenance (see ClipCaptureCreate).
+    provenance: dict | None = None
 
 
 class CaptureDraftCreate(BaseModel):
@@ -203,6 +205,11 @@ RESERVED_CONTEXT_HINTS = frozenset({
     # DT: server-owned attribution tag; a client must not forge it
     # (suppress/cap inference) or strip a server-stamped one.
     "attribution_weak",
+    # FO: server-stamped source provenance (account/calendar/
+    # device/session + shared-context flags). Clients supply it
+    # only through the structured provenance field, never as a
+    # raw hint another client could strip or forge.
+    "source_provenance",
 })
 
 
@@ -340,6 +347,10 @@ async def _new_capture(
     attribution_confidence: float | None = None,
     subject_id: uuid.UUID | None = None,
     server_hints: dict | None = None,
+    # FO: structured source provenance from the adapter/client
+    # (account/calendar/device/session identity + shared-context
+    # flags); normalized and server-stamped, never a raw hint.
+    provenance: dict | None = None,
 ) -> tuple[Capture, bool]:
     if device_id is not None and source_connection_id is not None:
         # A device key must not claim a connected source's identity/policy
@@ -349,7 +360,8 @@ async def _new_capture(
             status_code=403,
             detail="Device keys cannot submit captures as a connected source.",
         )
-    await _validate_connection(session, source_connection_id, user)
+    _connection = await _validate_connection(
+        session, source_connection_id, user)
     for observer in capture_hooks.observers:
         await observer.validate(session, user, context_hints)
     if idempotency_key:
@@ -390,6 +402,40 @@ async def _new_capture(
              if k not in RESERVED_CONTEXT_HINTS}
     hints.update(server_hints or {})
     hints["captured_via"] = "device" if device_id is not None else "owner"
+    # FO source-provenance capture: explicit structured provenance
+    # wins; otherwise a source connection whose config marks it
+    # shared (household mailbox / family calendar / shared media
+    # account) stamps that context, so cue-less items from it are
+    # attribution-uncertain instead of silently the owner's. The
+    # device id is provenance too (shared-device context).
+    from app.services.shared_device import normalize_source_provenance
+
+    _provenance = normalize_source_provenance(provenance)
+    if _provenance is None and _connection is not None:
+        _config = _connection.config or {}
+        _provenance = normalize_source_provenance({
+            "account_id": _config.get("account_id")
+            or str(_connection.id),
+            "account_label": _config.get("account_label")
+            or _connection.name,
+            **{k: _config.get(k) for k in (
+                "shared_context", "shared_account",
+                "shared_account_suspect", "shared_calendar",
+                "family_calendar", "shared_device",
+                "calendar_id", "device_id", "session_id")},
+        })
+        # A connection with no shared marking is not shared
+        # provenance; keep only the identity when it is.
+        if _provenance is not None and not any(
+                _provenance.get(k) is True for k in (
+                    "shared_context", "shared_account",
+                    "shared_account_suspect", "shared_calendar",
+                    "family_calendar", "shared_device")):
+            _provenance = None
+    if _provenance is not None:
+        if device_id is not None:
+            _provenance.setdefault("device_id", str(device_id))
+        hints["source_provenance"] = _provenance
     received_at = _now()
     skew_flag, skew_seconds = _clock_skew(_normalize_dt(captured_at), received_at)
     if skew_flag and skew_seconds is not None and skew_seconds > 0:
@@ -413,11 +459,23 @@ async def _new_capture(
     # quarantines. About-cues ("Call Maya"), cue-less items from a
     # shared-looking or unestablished source are the owner's --
     # connecting the source was the attribution -- tagged
-    # attribution_weak (inference ceiling), never held.
+    # attribution_weak (inference ceiling), never held. FO narrows
+    # DH where provenance actually says the context is shared
+    # (c34 cue-less absorption 14/13, never asked): a cue-less
+    # external item through a shared account/calendar/device
+    # context with no owner-name evidence is attribution-uncertain
+    # -- held by default behind one generic ask, unless the owner
+    # already claimed/trusted that context. No shared provenance
+    # keeps DH exactly, so own typical/named-shared items (which
+    # carry none) are untaxed.
     from app.services.shared_device import (
+        CUELESS_SHARED_CONTEXT,
+        capture_source_provenance,
         detect_shared_sources,
         load_owner_labels,
+        provenance_shared_context,
         quarantine_proposal,
+        shared_context_trusted,
         source_key,
         sweep_shared_sources,
         tag_attribution_weak,
@@ -472,6 +530,21 @@ async def _new_capture(
                 capture, guessed_label=cues["other"][0][0],
                 evidence=[e for _, e in cues["other"]],
                 reason="textual_cue")
+        elif external and not cues["owner_named"] \
+                and provenance_shared_context(
+                    capture_source_provenance(capture)) \
+                and not await shared_context_trusted(
+                    session, user.id,
+                    capture_source_provenance(capture)):
+            # FO held-by-default: generic ask minted below via
+            # ensure_attribution_review_cards; obligation held-
+            # tracked, never briefed/pushed as the owner's.
+            proposal = quarantine_proposal(
+                capture, guessed_label=None,
+                evidence=["arrived through a shared "
+                          "account/device context with no name "
+                          "attached"],
+                reason=CUELESS_SHARED_CONTEXT)
         elif external and not cues["owner_named"]:
             shared = False
             if source_key(capture):
@@ -600,6 +673,7 @@ async def create_note_capture(
         subject_label=body.subject_label,
         attribution_confidence=body.attribution_confidence,
         subject_id=body.subject_id,
+        provenance=body.provenance,
     )
     from app.services.context import capture_processable
 
@@ -967,6 +1041,11 @@ class ClipCaptureCreate(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     url: str | None = Field(default=None, max_length=2000)
     source_app: str | None = Field(default=None, max_length=120)
+    # FO: which account/calendar/device/session this clip arrived
+    # through and whether that context is shared. Adapters that
+    # know (household mailbox, family calendar, shared media
+    # account) must send it; absence keeps DH cue-less-is-owner's.
+    provenance: dict | None = None
     captured_at: datetime | None = None
     timezone: str = Field(default="UTC", max_length=100)
     life_area_ids: list[uuid.UUID] = Field(default_factory=list, max_length=20)
@@ -1010,6 +1089,7 @@ async def create_clip_capture(
         device_id=actor.device.id if actor.device else None,
         life_area_ids=body.life_area_ids,
         text_content=body.text,
+        provenance=body.provenance,
     )
     from app.services.context import capture_processable
 
@@ -1088,9 +1168,13 @@ async def update_capture_attribution(
     # named other goes through the one gated door (batch_correct:
     # proportional confirmation, scoped alias, same-name expansion,
     # decision ledger, undo) instead of learning the alias here.
+    # FO: a cue-less shared-context capture claims through the
+    # same door (consequence ack + scoped context trust).
     _effective_actor = updates.get("actor_kind") or capture.actor_kind
     _effective_subject = updates.get("subject_kind") or capture.subject_kind
-    if guessed_label and "subject_id" not in updates \
+    if (guessed_label
+            or _proposal.get("reason") == "cueless_shared_context") \
+            and "subject_id" not in updates \
             and _effective_actor == "owner" \
             and (_effective_subject or "self") == "self":
         from app.services.shared_device import batch_correct

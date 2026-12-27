@@ -1131,3 +1131,28 @@ def test_int34_claim_friction_refusal_measured_not_actor_typed():
     assert leaks_old["claim_attempts"] == 1
     assert leaks_old["claim_friction_measured"] is False
     assert leaks_old["claim_friction_refusals"] == 0
+
+
+def test_fo_cueless_provenance_shared_context_no_name():
+    """FO: cue-less pile carries shared account/calendar provenance
+    (household mailbox, family calendar, suspect media) and still
+    zero name evidence; own-shaped batches carry no provenance."""
+    batches, log = faults.apply_faults(
+        [], ["shared_device_cueless"], days=14)
+    assert log[0]["provenance"] == "shared_account_context"
+    clips = [b for b in batches if b["channel"] == "clip"]
+    assert clips and all(b.get("provenance") for b in clips)
+    mail = [b["provenance"] for b in clips if b["source"] == "email"]
+    cal = [b["provenance"] for b in clips if b["source"] == "calendar"]
+    assert mail and all(
+        p["account_id"] == "household-mailbox"
+        and p["shared_account"] is True for p in mail)
+    assert cal and all(
+        p["calendar_id"] == "family-calendar"
+        and p["shared_calendar"] is True for p in cal)
+    blob = str(batches).lower()
+    assert "robin" not in blob and "ashford" not in blob
+    media = [b for b in batches if b["source"] == "spotify"]
+    assert media and all(
+        b["events"][0]["data"]["shared_account_suspect"] is True
+        for b in media)

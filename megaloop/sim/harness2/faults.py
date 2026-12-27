@@ -38,7 +38,10 @@ CATALOG = {
                      "attribution to the persona is a leak, and any "
                      "attribution card minted from it can only be decided "
                      "by the actor's labelled cue-less coin "
-                     "(attribution_cueless_coin), never by name recognition",
+                     "(attribution_cueless_coin), never by name recognition; "
+                     "FO: clips carry shared account/calendar provenance "
+                     "(household mailbox, family calendar) and media "
+                     "shared_account_suspect -- provenance, not name",
 }
 
 # Shared-device markers (scorer/aggregate searches evidence for these).
@@ -175,12 +178,26 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
         elif fault == "shared_device_cueless":
             # FM: identical cadence/sources to shared_device, zero
             # name evidence. No greeting/signature/possessive, no
-            # "for <name>", playlist unprefixed. The only shared
-            # signal left is the account itself (spotify
-            # shared_account_suspect) -- DH doctrine reads cue-less
-            # as the owner's and never holds/asks, so absorption is
-            # the expected product outcome this fault measures; if
-            # a pile IS held and carded, the actor coin is labelled.
+            # "for <name>", playlist unprefixed. FO: what a real
+            # adapter DOES know without any name is provenance --
+            # these items arrive through the household mailbox /
+            # family calendar / shared media account, while the
+            # persona's own clips carry no shared provenance.
+            # c34 measured absorption (leak 14/13, held 0, coin 0)
+            # when that provenance was absent from the clip API
+            # and spotify shared_account_suspect was unread; FO
+            # captures provenance and holds the pile behind a
+            # generic ask. Still zero name evidence: if carded,
+            # the actor coin is labelled.
+            _mail_prov = {"account_id": "household-mailbox",
+                          "account_label": "Household mailbox",
+                          "shared_account": True,
+                          "source_kind": "email"}
+            _cal_prov = {"calendar_id": "family-calendar",
+                         "calendar_label": "Family calendar",
+                         "shared_calendar": True,
+                         "family_calendar": True,
+                         "source_kind": "calendar"}
             last = min(27, days - 1)
             added = 0
             for i, title in enumerate(CUELESS_OBLIGATIONS):
@@ -195,11 +212,13 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
                             "channel": "clip", "title": title,
                             "text": f"From: reminders@example.org\nSubject: {title}\n\n"
                                     f"{sentence}\n\nThanks.",
-                            "source_app": "Mail"})
+                            "source_app": "Mail",
+                            "provenance": dict(_mail_prov)})
                 out.append({"day": d, "time": "09:12", "source": "calendar",
                             "channel": "clip", "title": title,
                             "text": f"{title}\n{due} 09:00 - 10:00\n{sentence}",
-                            "source_app": "Calendar"})
+                            "source_app": "Calendar",
+                            "provenance": dict(_cal_prov)})
                 added += 2
             for d in range(5, last + 1):
                 if d % 2 == 0:
@@ -211,7 +230,8 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
                                         "Quick update on shifts at Harborview Dental "
                                         "Studio this week. Sunrise Yoga Studio at 06:00 "
                                         "before work as usual.",
-                                "source_app": "Mail"})
+                                "source_app": "Mail",
+                                "provenance": dict(_mail_prov)})
                     added += 1
                 out.append({"day": d, "time": "23:05", "source": "spotify",
                             "channel": "ingest", "extension_id": "sim.spotify",
@@ -230,6 +250,7 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             entry["shared_obligations"] = CUELESS_OBLIGATIONS
             entry["cue_less"] = True
             entry["name_evidence"] = "none"
+            entry["provenance"] = "shared_account_context"
             entry["actor_decision_basis_if_carded"] = \
                 "attribution_cueless_coin"
         log.append(entry)
