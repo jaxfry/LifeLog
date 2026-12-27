@@ -94,10 +94,18 @@ def _event_text(event: Event, source_kind: str) -> str:
         # Raw GPS never egresses (LLM-AUDIT row 8): place label only.
         place = data.get("place_name") or data.get("location") \
             or data.get("place") or ""
-        return f"at {place}" if place else ""
+        place_type = data.get("place_type") or ""
+        label = f"at {place}" if place else ""
+        return f"{label} ({place_type})" if label and place_type else label
     parts = []
+    # EF: structured label fields are how non-email lives name their
+    # structures (arm-B L3 carried payee/server/playlist/place_type;
+    # BO dropped them, so banking/chat/music evidence arrived as
+    # near-empty text). Same whitelist inference_signals uses.
     for key in ("title", "subject", "name", "text", "body", "summary",
-                "description", "app", "place_name", "location"):
+                "description", "app", "place_name", "location", "venue",
+                "payee", "merchant", "channel", "server", "playlist",
+                "team", "group_name", "place_type"):
         value = data.get(key)
         if value and str(value).strip():
             parts.append(str(value).strip())
@@ -145,7 +153,8 @@ async def collect_evidence_items(
             partition_state=partitions.get(
                 str(event.subject_id), "open") if event.subject_id
             else "open",
-            occurred_at=event.start_time.date().isoformat(),
+            # EF: weekday/time are routine evidence (arm-B L3 had both).
+            occurred_at=event.start_time.isoformat(timespec="minutes"),
         ))
 
     captures = list((await session.execute(
@@ -169,7 +178,7 @@ async def collect_evidence_items(
             partition_state=partitions.get(
                 str(capture.subject_id), "open") if capture.subject_id
             else "open",
-            occurred_at=capture.captured_at.date().isoformat(),
+            occurred_at=capture.captured_at.isoformat(timespec="minutes"),
         ))
     items.sort(key=lambda i: (i.occurred_at or "", i.source_ref))
     return items[-MAX_EVIDENCE_ITEMS:]
@@ -200,6 +209,9 @@ async def l2_seed_candidates(
         "evidence_refs": evidence_refs.get(r.id, [])[:8],
         "count": r.evidence_day_count,
         "source_kinds": list(r.source_kinds or []),
+        "state": r.state,
+        "last_seen": (r.last_evidence_at.date().isoformat()
+                      if r.last_evidence_at else None),
     } for r in rows])
 
 

@@ -155,7 +155,9 @@ def test_prompt_seeds_l2_with_distrust_and_pairs():
     assert "l2_seed_unverified" in prompt
     assert "merge_candidate_pairs" in prompt
     assert "last event wins" in prompt
-    assert "abstain instead of proposing" in prompt
+    assert "completeness over" in prompt  # EF v3 arm-B shape
+    assert "at most 5 questions" in prompt
+    assert "certain = evidence is unambiguous" in prompt
 
 
 def test_merge_verdict_validation_gates():
@@ -374,7 +376,7 @@ async def test_nightly_end_to_end_fake_model(session):
     ledger = list((await session.execute(select(AskLedgerEntry))).scalars())
     assert ledger and all(
         (e.snapshot or {}).get("model") == "fake-1"
-        and (e.snapshot or {}).get("prompt_version") == "bo-nightly-v2"
+        and (e.snapshot or {}).get("prompt_version") == "ef-nightly-v3"
         for e in ledger)
 
     # User resolves the conflict as keep-both: state resolves, split sticks.
