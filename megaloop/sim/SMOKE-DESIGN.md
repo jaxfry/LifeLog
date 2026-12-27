@@ -349,7 +349,7 @@ slots; never all arms in one proof.
 | `shared` | typical | `shared_device` | harness (labelled) | attribution leaks (scorer `arm_metrics.leaks`; inbox attribution cards = quarantine, not leaks) |
 | `hostile` | hostile | sampled | harness (labelled) | ratified-and-wrong: `ratified_unmatched`, wrong merges, doubling |
 | `rubberstamp` | rubberstamp | sampled | harness (labelled) | daily yes to cards+voice; ask load, doubling |
-| `cold_ignorer` | ignorer | sampled | **user** | cold-start decision presented/decided/lanes on-off + deterministic-only protection; unratified model calls = leak |
+| `cold_ignorer` | ignorer | sampled | **user** | cold-start decision presented/decided/lanes on-off + no-remote-egress protection (local stand-in reader/assistant only); unratified remote egress = S1 leak |
 
 `--ratification user`: harness records GET `/model/status`
 (decision surface, lane states, next_step) and the actor's own

@@ -27,6 +27,16 @@ async def record_audit(
     detail: dict | None = None,
 ) -> AgentAuditEvent:
     """Append one audit row. ``detail`` must stay content-free (counts/hashes)."""
+    detail = dict(detail or {})
+    if action == "model_egress":
+        # EN: every egress row names its kind at write time, whoever
+        # the writer is -- remote vs local vs sim/test stand-in vs
+        # legacy unknown. Derived from provider/remote, never from
+        # a caller-supplied kind that could understate egress.
+        from app.services.egress_ledger import egress_kind_for
+
+        detail["egress_kind"] = egress_kind_for(
+            detail.get("provider"), detail.get("remote"))
     event = AgentAuditEvent(
         owner_user_id=owner_user_id,
         actor_type=actor_type,
@@ -36,7 +46,7 @@ async def record_audit(
         target_id=str(target_id) if target_id is not None else None,
         evidence_type=evidence_type,
         evidence_id=str(evidence_id) if evidence_id is not None else None,
-        detail=detail or {},
+        detail=detail,
     )
     session.add(event)
     await session.flush()

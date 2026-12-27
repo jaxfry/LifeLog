@@ -508,8 +508,9 @@ async def cold_start_setup(run: Run) -> dict:
         if decision == "never_ratified":
             run.model_on_info["label"] += (
                 " / USER-NEVER-RATIFIED (cold-start decision "
-                "presented, actor never decided; lanes off, "
-                "deterministic protection only)")
+                "presented, actor never decided; lanes off, no "
+                "remote egress authorised; local stand-in "
+                "reader/assistant only)")
         run.model_on_info.update({
             "ratified": ratified,
             "ratification_provenance": provenance,
@@ -532,8 +533,9 @@ async def cold_start_setup(run: Run) -> dict:
                 model=provider_block.get("model"))
             if decision == "never_ratified":
                 run.model_on_info["label"] += (
-                    " / USER-NEVER-RATIFIED (no egress authorised; "
-                    "deterministic protection only)")
+                    " / USER-NEVER-RATIFIED (no remote egress "
+                    "authorised; local stand-in reader/assistant "
+                    "only)")
         setup["model_on"] = run.model_on_info
     return setup
 
@@ -883,6 +885,44 @@ async def run_persona(args) -> dict:
                             "purpose") or "unknown")
                         counts[purpose] = counts.get(purpose, 0) + 1
                 model_evidence[action + "_by_purpose"] = counts
+            # EN: a model_egress row is not proof anything left the
+            # machine -- the stand-in reader/assistant (provider
+            # "test", remote=False) ledgers the same action as a
+            # Fireworks call. Split by kind so the scorer's
+            # unratified S1 counts only real remote egress (plus
+            # legacy unknown rows, fail closed), never local
+            # stand-in interpretation. c29 cold_ignorer: 65 rows,
+            # all standin, Fireworks calls/cost 0.
+            from app.services.egress_ledger import egress_kind_of
+
+            by_kind: dict = {}
+            for kind in ("remote", "local", "standin", "unknown"):
+                kind_counts: dict = {}
+                for row in rows:
+                    if row.action != "model_egress":
+                        continue
+                    if egress_kind_of(row.detail) != kind:
+                        continue
+                    purpose = str((row.detail or {}).get(
+                        "purpose") or "unknown")
+                    kind_counts[purpose] = \
+                        kind_counts.get(purpose, 0) + 1
+                by_kind[kind] = kind_counts
+                model_evidence[f"model_egress_{kind}_by_purpose"] = \
+                    kind_counts
+            model_evidence["model_egress_by_kind"] = {
+                kind: sum(c.values()) for kind, c in by_kind.items()}
+            ratif = (setup.get("ratification") or {})
+            if ratif.get("decision") == "never_ratified":
+                leaked = (sum(by_kind["remote"].values())
+                          + sum(by_kind["unknown"].values()))
+                if leaked:
+                    run.fail(
+                        "unratified_remote_egress",
+                        f"{leaked} remote/unknown model_egress rows "
+                        f"in a never-ratified cell: "
+                        f"remote={by_kind['remote']} "
+                        f"unknown={by_kind['unknown']}")
             structures = list((await s.execute(_select(_IS))).scalars())
             model_evidence["structures_label_source_llm"] = sum(
                 1 for st in structures if st.label_source == "llm")

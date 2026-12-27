@@ -51,7 +51,8 @@ from app.models.ownership import AgentAuditEvent
 # Detail keys safe to surface. Anything else a lane recorded stays in
 # the DB row and out of this response.
 _SAFE_DETAIL_KEYS = (
-    "purpose", "provider", "model", "remote", "prompt_version",
+    "purpose", "provider", "model", "remote", "egress_kind",
+    "prompt_version",
     "prompt_hash", "packet_hash", "payload_bytes", "evidence_items",
     "candidates", "merge_pairs", "excluded", "scope_subject_id",
     "reason", "retry_after",
@@ -139,6 +140,44 @@ def is_remote_endpoint(
     return not (
         host in _LOCAL_HOSTS or host.endswith(".local")
         or host.startswith("127."))
+
+
+# EN: a ``model_egress`` row is not proof anything left the machine.
+# Local models and sim/test stand-ins ledger the same action (packet
+# audit), so every row now names its kind and summaries/scorers count
+# only ``remote`` (plus legacy ``unknown``) as egress. Stand-in
+# providers are synthetic doubles for a remote client in tests/sim;
+# they make no network call and must never read as a consent leak --
+# nor may a row with no remote flag read as local (fail closed).
+_STANDIN_PROVIDERS = frozenset({"fake", "stub", "test"})
+
+
+def egress_kind_for(provider: str | None, remote: bool | None) -> str:
+    """``remote`` | ``standin`` | ``local`` | ``unknown`` for a row.
+
+    ``remote=True`` wins over a stand-in name (a mislabelled row must
+    overstate, never understate). ``remote=None`` (legacy rows with
+    no flag, e.g. the ask-pipeline purpose row) is ``unknown`` --
+    counted with remote by consent scorers, never silently local.
+    """
+    if remote:
+        return "remote"
+    if (provider or "").casefold() in _STANDIN_PROVIDERS:
+        return "standin"
+    if remote is False:
+        return "local"
+    return "unknown"
+
+
+def egress_kind_of(detail: dict | None) -> str:
+    """Kind of a stored row, derived from provider/remote.
+
+    The stamped ``egress_kind`` is readability only; derivation is
+    authoritative so a crafted/restored row cannot stamp itself
+    ``local`` over a remote or unknown provider (EG import).
+    """
+    detail = detail or {}
+    return egress_kind_for(detail.get("provider"), detail.get("remote"))
 
 
 class SensitiveEgressBlocked(RuntimeError):
@@ -440,6 +479,7 @@ async def record_model_egress(
         "provider": provider or "unknown",
         "model": model or "unknown",
         "remote": bool(remote),
+        "egress_kind": egress_kind_for(provider, bool(remote)),
     }
     if payload is not None:
         detail["packet_hash"] = hashlib.sha256(payload).hexdigest()
@@ -493,7 +533,11 @@ async def record_model_egress(
 def safe_egress_detail(detail: dict | None) -> dict[str, Any]:
     """Whitelist a ledger detail dict to owner-safe keys (EG export)."""
     detail = detail or {}
-    return {k: detail[k] for k in _SAFE_DETAIL_KEYS if k in detail}
+    out = {k: detail[k] for k in _SAFE_DETAIL_KEYS if k in detail}
+    # EN: pre-EN rows carry no kind; surface the derived one so the
+    # owner/export view distinguishes stand-in/local from remote.
+    out["egress_kind"] = egress_kind_of(detail)
+    return out
 
 
 _safe_detail = safe_egress_detail
@@ -517,6 +561,13 @@ async def egress_summary(
     egress = [r for r in rows if r.action == "model_egress"]
     by_purpose: Counter = Counter()
     by_provider: Counter = Counter()
+    # EN kind split: remote is the only kind that left the machine;
+    # standin/local rows are packet audit for on-machine calls and
+    # unknown (legacy, no remote flag) fails closed beside remote.
+    by_kind: Counter = Counter()
+    by_purpose_by_kind: dict[str, Counter] = {
+        kind: Counter()
+        for kind in ("remote", "local", "standin", "unknown")}
     remote_calls = 0
     total_bytes = 0
     remote_bytes = 0
@@ -525,7 +576,11 @@ async def egress_summary(
     excluded_totals: Counter = Counter()
     for row in egress:
         detail = row.detail or {}
-        by_purpose[str(detail.get("purpose") or "unknown")] += 1
+        purpose = str(detail.get("purpose") or "unknown")
+        by_purpose[purpose] += 1
+        kind = egress_kind_of(detail)
+        by_kind[kind] += 1
+        by_purpose_by_kind[kind][purpose] += 1
         by_provider[
             f"{detail.get('provider') or 'unknown'}:"
             f"{detail.get('model') or 'unknown'}"
@@ -597,7 +652,17 @@ async def egress_summary(
     return {
         "ledger_calls": len(egress),
         "remote_calls": remote_calls,
+        # local_calls keeps its pre-EN meaning (every non-remote
+        # row); the kind split below separates true local models
+        # from sim/test stand-ins and legacy unknown rows.
         "local_calls": len(egress) - remote_calls,
+        "standin_calls": by_kind["standin"],
+        "unknown_calls": by_kind["unknown"],
+        "by_kind": dict(by_kind),
+        "remote_by_purpose": dict(by_purpose_by_kind["remote"]),
+        "local_by_purpose": dict(by_purpose_by_kind["local"]),
+        "standin_by_purpose": dict(by_purpose_by_kind["standin"]),
+        "unknown_by_purpose": dict(by_purpose_by_kind["unknown"]),
         "payload_bytes": total_bytes,
         "remote_payload_bytes": remote_bytes,
         "last_remote_egress_at": last_remote_at,

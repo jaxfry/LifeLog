@@ -494,7 +494,11 @@ def test_ei_scorer_leaks_doubling_protection_contamination():
         "model_on": {"mode": "fake", "ratified": False,
                      "fake_calls_by_purpose": {},
                      "fake_ask_checker_calls": 0,
-                     "model_egress_by_purpose": {}},
+                     "model_egress_by_purpose": {},
+                     "model_egress_remote_by_purpose": {},
+                     "model_egress_local_by_purpose": {},
+                     "model_egress_standin_by_purpose": {},
+                     "model_egress_unknown_by_purpose": {}},
         "commitments_final": [
             {"title": "Pay Robin Ashford car insurance premium",
              "status": "planned"},
@@ -536,19 +540,74 @@ def test_ei_scorer_leaks_doubling_protection_contamination():
              for r in score.gate_table([s])}
     assert gates["shared-device attribution leaks = 0 "
                  "(UNMEASURED if fault absent)"] is False
-    assert gates["unratified model calls = 0 "
-                 "(UNMEASURED if ratified)"] is True
+    assert gates["unratified remote egress = 0 "
+                 "(UNMEASURED if ratified/unsplit)"] is True
     assert gates["ignorer not harness-ratified "
                  "(UNMEASURED if not ignorer)"] is True
     # unratified model call = leak + S1 silent
     ev2 = dict(ev, model_on={"mode": "fake", "ratified": False,
                              "fake_calls_by_purpose": {"stakes_tier": 2},
                              "fake_ask_checker_calls": 1,
-                             "model_egress_by_purpose": {}})
+                             "model_egress_by_purpose": {},
+                             "model_egress_remote_by_purpose": {},
+                             "model_egress_local_by_purpose": {},
+                             "model_egress_standin_by_purpose": {},
+                             "model_egress_unknown_by_purpose": {}})
     s2 = score.score(_dj_gt(obligations=obs), ev2)
     assert s2["arm_metrics"]["leaks"]["unratified_model_calls"] == 3
     assert s2["silent_failures"]["by_type"].get(
         "unratified_model_calls") == 1
+    # EN c29 shape: 62 standin incremental + 3 standin interactive
+    # rows, zero remote -- no S1, standin reported, gate passes.
+    ev_en = dict(ev, model_on={
+        "mode": "cheap", "ratified": False,
+        "model_egress_by_purpose": {
+            "incremental_interpretation": 62,
+            "interactive_assistant": 3},
+        "model_egress_remote_by_purpose": {},
+        "model_egress_local_by_purpose": {},
+        "model_egress_standin_by_purpose": {
+            "incremental_interpretation": 62,
+            "interactive_assistant": 3},
+        "model_egress_unknown_by_purpose": {}})
+    s_en = score.score(_dj_gt(obligations=obs), ev_en)
+    assert s_en["arm_metrics"]["leaks"][
+        "unratified_model_calls"] == 0
+    assert s_en["arm_metrics"]["leaks"][
+        "unratified_standin_calls"] == 65
+    assert s_en["arm_metrics"]["leaks"][
+        "unratified_remote_calls"] == 0
+    assert not s_en["silent_failures"]["by_type"].get(
+        "unratified_model_calls")
+    # one real remote row unratified = S1; unknown fails closed too
+    for kind in ("remote", "unknown"):
+        ev_leak = dict(ev, model_on={
+            "mode": "cheap", "ratified": False,
+            "model_egress_by_purpose": {"nightly_inference": 1},
+            "model_egress_remote_by_purpose": (
+                {"nightly_inference": 1} if kind == "remote" else {}),
+            "model_egress_local_by_purpose": {},
+            "model_egress_standin_by_purpose": {},
+            "model_egress_unknown_by_purpose": (
+                {"nightly_inference": 1} if kind == "unknown"
+                else {})})
+        s_leak = score.score(_dj_gt(obligations=obs), ev_leak)
+        assert s_leak["arm_metrics"]["leaks"][
+            "unratified_model_calls"] == 1
+        assert s_leak["silent_failures"]["by_type"].get(
+            "unratified_model_calls") == 1
+    # pre-EN unsplit evidence: UNMEASURED + S2, never 0, never S1
+    ev_old = dict(ev, model_on={
+        "mode": "cheap", "ratified": False,
+        "model_egress_by_purpose": {
+            "incremental_interpretation": 62}})
+    s_old = score.score(_dj_gt(obligations=obs), ev_old)
+    assert s_old["arm_metrics"]["leaks"][
+        "unratified_model_calls"] is None
+    assert s_old["silent_failures"]["by_type"].get(
+        "unratified_egress_unmeasured") == 1
+    assert not s_old["silent_failures"]["by_type"].get(
+        "unratified_model_calls")
     # old contaminated shape: ignorer + harness ratification flagged,
     # unratified calls UNMEASURED (ratified), shared UNMEASURED
     ev3 = _dj_ev()
@@ -569,8 +628,8 @@ def test_ei_scorer_leaks_doubling_protection_contamination():
                   "(UNMEASURED if not ignorer)"] is False
     assert gates3["shared-device attribution leaks = 0 "
                   "(UNMEASURED if fault absent)"] is None
-    assert gates3["unratified model calls = 0 "
-                  "(UNMEASURED if ratified)"] is None
+    assert gates3["unratified remote egress = 0 "
+                  "(UNMEASURED if ratified/unsplit)"] is None
 
 
 if __name__ == "__main__":
