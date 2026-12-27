@@ -188,9 +188,15 @@ class Settings(BaseSettings):
     AI_RESERVATION_TTL_SECONDS: int = Field(default=900, ge=30, le=86400)
     # Background interpretation is a base capability, independent of Life Areas.
     INCREMENTAL_INTELLIGENCE_ENABLED: bool = True
-    # Periodic longitudinal LLM synthesis is opt-in so scheduled jobs never spend
-    # model budget unexpectedly.
-    AUTOMATIC_MEMORY_SYNTHESIS_ENABLED: bool = False
+    # Periodic longitudinal LLM synthesis (DQ): tri-state like the DI
+    # model lanes. None (unset, default) = auto: ON for an owner whose
+    # ratification bundle includes memory_synthesis (re-ratification
+    # after DQ, or explicit per-lane switch), unless switched off.
+    # True = operator force-on (legacy opt-in). False = hard-off.
+    # Enabled with no general-provider model configured abstains via
+    # the synthesis path's own budget/model errors; deterministic
+    # summary fallback carries. See services/model_lanes.py.
+    AUTOMATIC_MEMORY_SYNTHESIS_ENABLED: bool | None = None
     INTELLIGENCE_QUIET_SECONDS: int = Field(default=60, ge=0, le=600)
     INTELLIGENCE_MAX_REQUESTS: int = Field(default=6, ge=1, le=12)
     INTELLIGENCE_MAX_TOOL_CALLS: int = Field(default=6, ge=0, le=10)

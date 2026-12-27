@@ -148,9 +148,13 @@ dependency-linked and withdrawn when their source evidence is excluded or erased
 
 Immediate interpretation, targeted consolidation and reflection use the same
 runtime and evidence contract. Consolidation/reflection can be explicitly requested
-through `/api/v1/intelligence/reconsider`. Scheduled periodic LLM synthesis is
-disabled by default (`AUTOMATIC_MEMORY_SYNTHESIS_ENABLED=false`) so scheduled jobs
-never spend model budget unexpectedly unless explicitly opted in.
+through `/api/v1/intelligence/reconsider`. Scheduled periodic LLM synthesis is a model lane (DQ): default-on
+for an owner whose ratification bundle includes `memory_synthesis`
+(per-lane switch and env override apply;
+`AUTOMATIC_MEMORY_SYNTHESIS_ENABLED` is tri-state -- unset=auto,
+true=operator force-on, false=hard-off). Unratified owners' scopes
+stay pending and nothing egresses for them; caps and the sensitive
+screen bind before egress like every lane.
 
 ## Cost hierarchy
 

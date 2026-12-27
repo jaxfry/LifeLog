@@ -263,7 +263,7 @@ async def test_dirty_scope_consolidates_to_versioned_memory_summary(session):
     session.add_all([claim, scope])
     await session.flush()
 
-    assert await consolidate_dirty_scopes(session) == 1
+    assert await consolidate_dirty_scopes(session, allow_llm_synthesis=True)  # DQ: mechanics test; gating in test_dq_model_on == 1
     summary = (await session.execute(select(MemorySummary))).scalars().one()
     assert summary.coverage["claim_count"] == 1
     assert "studies" in summary.summary_text

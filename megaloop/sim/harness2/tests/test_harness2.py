@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from harness2 import faults, renderers, score, standins, world
+from harness2 import faults, model_on, renderers, score, standins, world
 from harness2.personas import PERSONAS
 
 START = date(2027, 1, 4)
@@ -363,6 +363,62 @@ def test_dj_gate_hygiene_windows():
     assert gates30["facet F1 roles/projects/people >= 0.8 (day 30; UNMEASURED(window) if span<30d)"] is False
     assert s30["window"]["f1_gate_status"] == "measured"
     assert s30["lemons"]["gate_status"] == "measured"
+
+
+def test_dq_model_on_labels_are_honest():
+    assert "OFF-BY-DEFAULT" in model_on.mode_label("off")
+    fake = model_on.mode_label("fake")
+    assert "FAKE-CLIENT" in fake and "NOT cheap-model" in fake
+    cheap = model_on.mode_label("cheap", provider="deepseek",
+                                 model="deepseek-flash")
+    assert "CHEAP-REAL" in cheap and "deepseek/deepseek-flash" in cheap
+
+
+def test_dq_fake_client_shapes():
+    import asyncio
+    import json as _json
+    from types import SimpleNamespace
+
+    client = model_on.FakeCheapClient()
+    packet = SimpleNamespace(
+        candidates=[{"kind_hint": "employment", "label_hint": "Acme",
+                     "evidence": ["e0001"]}],
+        merge_pairs=[{"pair_id": "pair-1"}])
+    raw = asyncio.run(client.complete(packet)).raw_text
+    data = _json.loads(raw)
+    assert data["structures"][0]["kind"] == "role"
+    assert data["merge_verdicts"][0]["verdict"] == "abstain"
+    raw = asyncio.run(client.complete(
+        prompt="You are the obligation-extraction layer of LifeLog."
+        )).raw_text
+    assert _json.loads(raw) == {"obligations": []}
+    uid = "12345678-1234-1234-1234-123456789abc"
+    raw = asyncio.run(client.complete(
+        prompt=f"Judge the stakes of each\n{uid}|2027-01-10|Essay"
+        )).raw_text
+    assert _json.loads(raw)["stakes"][uid]["tier"] == "B"
+    assert client.calls == ["nightly_inference",
+                            "obligation_extraction", "stakes_tier"]
+
+
+def test_dq_arm_b_c24_protocol_scorer_ready():
+    assert set(model_on.ARM_B_PERSONAS_C24) == {
+        "p1-student", "p2-nurse", "p3-freelancer", "p4-parent"}
+    prompt = model_on.arm_b_worker_prompt("p3-freelancer")
+    assert "14 days" in prompt and "p3-freelancer" in prompt
+    good = {"persona": "p3-freelancer", "arm": "B", "worker": "w1",
+            "structures": [{"kind": "project", "label": "Harbour",
+                            "status": "current", "confidence": "likely",
+                            "evidence": ["e0001"], "note": "x"}],
+            "answers": [{"qid": "q1", "answer": None, "abstain": True,
+                         "confidence": "guessing", "evidence": []}],
+            "asks": []}
+    assert model_on.validate_arm_b_response(good, "p3-freelancer") == []
+    bad = dict(good, arm="A", structures=[
+        {"kind": "job", "label": "X", "confidence": 0.9,
+         "evidence": "e0001"}])
+    errors = model_on.validate_arm_b_response(bad, "p3-freelancer")
+    assert len(errors) >= 3
 
 
 if __name__ == "__main__":

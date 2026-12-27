@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from harness2 import churn as churn_mod, clock, faults as faults_mod, renderers, score as score_mod, standins, world
+from harness2 import churn as churn_mod, clock, faults as faults_mod, model_on, renderers, score as score_mod, standins, world
 from harness2.actor import Actor, STYLES as ACTOR_STYLES
 from harness2.personas import PERSONAS
 
@@ -65,6 +65,13 @@ class Run:
             args.profile, random.Random(world.sub_seed(args.seed, "ai", args.persona)))
         self.actor = Actor(args.actor, random.Random(
             world.sub_seed(args.seed, "persona", args.persona)))
+        # DQ model-on mode: off (OFF-BY-DEFAULT) | fake | cheap.
+        self.model_on = getattr(args, "model_on", "off") or "off"
+        self.fake_client = (model_on.FakeCheapClient()
+                            if self.model_on == "fake" else None)
+        self.model_on_calls: dict = {}
+        self.model_on_info: dict = {"mode": self.model_on,
+                                    "label": model_on.mode_label(self.model_on)}
 
     def fail(self, what: str, detail: str) -> None:
         self.errors.append({"sim_time": clock.iso_local(clock.sim_now()),
@@ -89,13 +96,19 @@ async def boot(run: Run) -> dict:
     import logging
     logging.disable(logging.WARNING)
     os.chdir(run.tmp)
-    os.environ.update(
+    env = dict(
         DATABASE_URL=f"sqlite+aiosqlite:///{run.tmp}/sim.db",
         SECRET_KEY="sim-secret-not-production", DEBUG="true",
-        ALLOWED_HOSTS="localhost,127.0.0.1",
-        OPENROUTER_API_KEY="", GEMINI_API_KEY="", OPENCODE_ZEN_API_KEY="",
-        HACK_CLUB_AI_API_KEY="", VISION_MODEL="",
+        ALLOWED_HOSTS="localhost,127.0.0.1", VISION_MODEL="",
     )
+    if run.model_on != "cheap":
+        # DQ: off/fake clear every provider key pre-import so a stray
+        # key in the manager shell cannot egress from a synthetic run.
+        # Cheap mode preserves configured keys (never printed/logged);
+        # ledger + nested caps bind exactly as production.
+        for key in model_on.PROVIDER_KEY_ENVS:
+            env[key] = ""
+    os.environ.update(env)
     sys.path.insert(0, str(server))
     import sqlalchemy.dialects.sqlite
     _c = sqlalchemy.dialects.sqlite.base.SQLiteTypeCompiler
@@ -142,6 +155,12 @@ async def boot(run: Run) -> dict:
     # Realistic quiet period: captures coalesce into one interpretation
     # scope instead of one job per capture (0 = quadratic drain cost,
     # profiled cycle 1). Scopes mature before brief/triage drains.
+    if run.model_on == "cheap" and not getattr(
+            settings, "DEEPSEEK_API_KEY", None):
+        raise SystemExit(
+            "--model-on cheap requires DEEPSEEK_API_KEY in the "
+            "environment (value never printed); refusing to run a "
+            "labelled-cheap cell with no cheap model")
     settings.INTELLIGENCE_QUIET_SECONDS = 7200
     try:
         settings.AI_DAILY_BUDGET_USD = None
@@ -244,6 +263,9 @@ def install_standins(run: Run) -> None:
     timeline_mod.call_llm = fake_timeline_llm
 
     def configured_model(role=ModelRole.ASSISTANT):
+        if role == ModelRole.SUMMARIZATION and run.model_on == "fake":
+            return (model_on.make_fake_synthesis_model(), "fake",
+                    "fake-cheap-echo-v1")
         if role == ModelRole.EXTRACTION:
             return (standins.make_reader_model(st), "test", f"standin-{st.profile_name}-reader")
         if role == ModelRole.ASSISTANT:
@@ -252,6 +274,17 @@ def install_standins(run: Run) -> None:
             f"No deployment is configured for the {role} model role (sim seam)")
 
     intelligence_mod._configured_model = configured_model
+    if run.model_on == "fake":
+        # DQ fake transport at the DeepSeek-lane points. Ratification
+        # still gates every lane (cold_start_setup asserts it); the
+        # fake replaces only the provider client, never consent,
+        # walls, ledger, or caps. Labeller resolves through
+        # default_model_client, so it is covered by this patch.
+        import app.services.model_wiring as model_wiring_mod
+        import app.services.nightly_adjudication as nightly_mod
+        nightly_mod.default_model_client = lambda: run.fake_client
+        model_wiring_mod.default_stakes_client = lambda: (
+            model_wiring_mod.PromptModelClient(run.fake_client))
     from unittest.mock import AsyncMock
     retrieval_mod.embedding_with_fallback = AsyncMock(
         side_effect=RuntimeError("offline (sim seam)"))
@@ -350,8 +383,39 @@ async def cold_start_setup(run: Run) -> dict:
     else:
         run.fail("grant_failed", r.text[:300])
     assert areas_day0 == 0, f"cold-start violated: {areas_day0} life areas at Day 0"
-    return {"life_areas_day0": areas_day0, "grant_scope": "all_areas",
-            "setup_named_structure": False}
+    setup = {"life_areas_day0": areas_day0, "grant_scope": "all_areas",
+             "setup_named_structure": False}
+    if run.model_on != "off":
+        # DQ intended config: the owner ratifies the model bundle at
+        # cold start (names no structure; kind-3 decision like quiet
+        # hours). Assert every lane enabled before any evidence --
+        # a model-on cell that silently ran unratified is the c24
+        # disease, so it fails the cell instead of labelling later.
+        r = await run.api("POST", "/api/v1/model/ratification",
+                          json={"ratified": True})
+        assert r.status_code == 200, f"ratification failed: {r.text[:200]}"
+        status = r.json()
+        lanes = {lane["id"]: lane for lane in status.get("lanes", [])}
+        disabled = [lid for lid, lane in lanes.items()
+                    if not lane.get("enabled")]
+        assert not disabled, f"model-on lanes not enabled: {disabled}"
+        run.model_on_info.update({
+            "ratified": True,
+            "lanes": {lid: {"enabled": lane["enabled"],
+                            "source": lane.get("source"),
+                            "state": lane.get("state"),
+                            "model_configured": lane.get("model_configured")}
+                      for lid, lane in lanes.items()},
+            "overall": status.get("overall"),
+            "standin_reader_assistant": True,
+            "schedule": "daily 23:50 tick (production cron/interval "
+                        "compressed; labelled, not hidden)"})
+        if run.model_on == "cheap":
+            run.model_on_info["label"] = model_on.mode_label(
+                "cheap", provider="deepseek",
+                model=(status.get("provider") or {}).get("model"))
+        setup["model_on"] = run.model_on_info
+    return setup
 
 
 async def feed_batch(run: Run, b: dict) -> None:
@@ -482,6 +546,47 @@ async def snapshot(run: Run, day: int) -> None:
         "commitments": len(com.json()) if com.status_code == 200 else -1}
 
 
+async def model_lanes_tick(run: Run, day: int) -> None:
+    """DQ: one compressed daily pass over the production model lanes.
+
+    Production schedule is extraction/consolidation intervals +
+    nightly cron; the ASGI harness has no lifespan scheduler, so --
+    like the existing 23:50 inference/run call -- it invokes the
+    same production entries in-process once per sim day. Fake mode
+    injects only the ask checker (general-provider point); every
+    other lane resolves its client through the patched/default
+    factory and its enablement through ratification. Cheap mode
+    injects nothing.
+    """
+    from app.services.consolidation import consolidate_dirty_scopes
+    from app.services.model_wiring import (
+        run_extraction_sweep,
+        run_model_nightly_lanes,
+    )
+
+    try:
+        async with run.factory() as s:
+            swept = await run_extraction_sweep(s)
+            await s.commit()
+        run.ingest_stats[f"model_extraction_captures"] += int(
+            swept.get("captures") or 0)
+        async with run.factory() as s:
+            lanes = await run_model_nightly_lanes(
+                s, ask_checker=(model_on.make_fake_ask_checker(
+                    run.model_on_calls)
+                    if run.model_on == "fake" else None))
+            await s.commit()
+        for lane in ("adjudication", "stakes_brief", "ask_pipeline"):
+            if lane in lanes:
+                run.ingest_stats[f"model_lane_{lane}_ran"] += 1
+        async with run.factory() as s:
+            done = await consolidate_dirty_scopes(s)
+            await s.commit()
+        run.ingest_stats["model_synthesis_scopes"] += int(done or 0)
+    except Exception as exc:  # model-down queues in prod; here count it
+        run.fail("model_lanes_tick", f"day {day}: {exc!r}")
+
+
 async def run_persona(args) -> dict:
     run = Run(args)
     spec = run.spec
@@ -572,6 +677,8 @@ async def run_persona(args) -> dict:
                 r = await run.client.post("/api/v1/inference/run",
                                           headers=run.auth, json={})
                 run.ingest_stats[f"inference_run_{r.status_code}"] += 1
+                if run.model_on != "off":
+                    await model_lanes_tick(run, day)
         elif kind == "snapshot":
             await snapshot(run, payload)
         elif kind == "grant_renew":
@@ -611,18 +718,50 @@ async def run_persona(args) -> dict:
         "run_meta": {"seed": args.seed, "days": args.days, "actor": args.actor,
                      "profile": args.profile, "faults": fault_names,
                      "churn": bool(getattr(args, "churn", False)),
-                     "age_days": getattr(args, "age_days", 0)},
+                     "age_days": getattr(args, "age_days", 0),
+                     "model_on": run.model_on,
+                     "model_on_label": run.model_on_info.get("label")},
     }
     inbox_all = []
     for status in ("pending", "accepted", "rejected", "dismissed"):
         inbox_all += await get_json(f"/api/v1/inbox?status={status}&limit=500")
     evidence["inbox_all"] = inbox_all
+    # DQ evidence: mode label + ledger counts by purpose, so a report
+    # can never present an off/fake cell as cheap-model evidence.
+    model_evidence = dict(run.model_on_info)
+    if run.fake_client is not None:
+        from collections import Counter as _Counter
+        model_evidence["fake_calls_by_purpose"] = dict(
+            _Counter(run.fake_client.calls))
+        model_evidence["fake_ask_checker_calls"] = int(
+            run.model_on_calls.get("ask_pipeline") or 0)
+    if run.model_on != "off":
+        async with run.factory() as s:
+            from sqlmodel import select as _select
+
+            from app.models.inference import InferredStructure as _IS
+            from app.models.ownership import AgentAuditEvent as _AAE
+            rows = list((await s.execute(_select(_AAE))).scalars())
+            for action in ("model_egress", "model_run_complete",
+                           "model_queue", "model_withheld"):
+                counts: dict = {}
+                for row in rows:
+                    if row.action == action:
+                        purpose = str((row.detail or {}).get(
+                            "purpose") or "unknown")
+                        counts[purpose] = counts.get(purpose, 0) + 1
+                model_evidence[action + "_by_purpose"] = counts
+            structures = list((await s.execute(_select(_IS))).scalars())
+            model_evidence["structures_label_source_llm"] = sum(
+                1 for st in structures if st.label_source == "llm")
+    evidence["model_on"] = model_evidence
 
     # scorer refuses mutated ground truth
     gt_disk = json.loads(gt_path.read_text())
     assert gt_disk["hash"] == frozen_hash, "ground truth mutated after freeze"
     result = score_mod.score(gt, evidence)
     result.update({"seed": args.seed, "profile": args.profile, "actor": args.actor,
+                   "model_on": evidence["model_on"],
                    "wall_seconds": wall_s, "snapshots": run.snapshots,
                    "boot": boot_info, "gt_hash": frozen_hash})
     (out_dir / f"{spec['id']}-score.json").write_text(json.dumps(result, indent=1, default=str))
@@ -716,6 +855,10 @@ def main() -> int:
     ap.add_argument("--server", default=str(DEFAULT_SERVER))
     ap.add_argument("--out", default=None)
     ap.add_argument("--no-faults", action="store_true")
+    ap.add_argument("--model-on", default="off", choices=list(model_on.MODES),
+                    help="DQ ratified-DI config: off=OFF-BY-DEFAULT, "
+                         "fake=ratified+synthetic client (wiring only), "
+                         "cheap=ratified+real configured cheap model")
     ap.add_argument("--no-ingest", action="store_true",
                     help="diagnostic: skip ingest batches (cost attribution)")
     args = ap.parse_args()
@@ -744,6 +887,7 @@ def main() -> int:
         cmd = [sys.executable, "-m", "harness2.runner", "persona",
                "--persona", persona, "--days", str(days), "--seed", str(args.seed),
                "--profile", args.profile, "--actor", args.actor,
+               "--model-on", args.model_on,
                "--server", args.server, "--out", str(out)]
         if args.no_faults:
             cmd.append("--no-faults")
@@ -764,6 +908,7 @@ def main() -> int:
         scores.append(json.loads((out / f"{persona}-score.json").read_text()))
     meta = {"tier": args.tier, "days": days, "seed": args.seed, "profile": args.profile,
             "actor": args.actor, "server": args.server,
+            "model_on": args.model_on,
             "wall_seconds": round(time.perf_counter() - t0, 1)}
     (out / "REPORT.md").write_text(report(scores, meta))
     print(f"REPORT: {out / 'REPORT.md'}")

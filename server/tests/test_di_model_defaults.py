@@ -100,8 +100,13 @@ async def test_ratify_plus_key_turns_all_lanes_on(
     assert all(resolved["lanes"][lane]["source"] == "ratified"
                for lane in LANES)
     status = await model_status(session, user.id, now=_now())
-    assert status["overall"] == "ready"
-    assert all(lane["state"] == "on_ready" for lane in status["lanes"])
+    # DQ: DeepSeek key readies DeepSeek lanes only; ask/synthesis use
+    # the general provider (unconfigured here) and must not read ready.
+    assert status["overall"] == "partial_no_key"
+    states = {lane["id"]: lane["state"] for lane in status["lanes"]}
+    assert states["nightly_adjudication"] == "on_ready"
+    assert states["ask_pipeline"] == "on_no_key"
+    assert states["memory_synthesis"] == "on_no_key"
     assert status["ratification"]["ratified"] is True
     assert status["cost_caps"]["background_daily_usd"] == 0.25
 

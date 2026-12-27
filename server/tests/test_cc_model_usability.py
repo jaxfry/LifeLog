@@ -123,8 +123,9 @@ async def test_model_status_api(async_client, mock_user):
     assert response.status_code == 200
     body = response.json()
     assert body["overall"] in {
-        "all_off", "enabled_no_key", "ready", "paused", "stale"}
-    assert len(body["lanes"]) == 5
+        "all_off", "enabled_no_key", "partial_no_key", "ready",
+        "paused", "stale"}
+    assert len(body["lanes"]) == 6  # DQ: + memory_synthesis
 
 
 # --------------------------------------------------- brief-line serve

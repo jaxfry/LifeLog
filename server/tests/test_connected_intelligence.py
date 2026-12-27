@@ -139,7 +139,7 @@ async def test_longitudinal_synthesis_is_grounded_and_rechecks_privacy(
 
     monkeypatch.setattr("app.services.intelligence._configured_model",
                         lambda *args: (FunctionModel(model), "test", "practical"))
-    completed = await consolidate_dirty_scopes(session)
+    completed = await consolidate_dirty_scopes(session, allow_llm_synthesis=True)  # DQ: mechanics test; gating in test_dq_model_on
     summaries = (await session.execute(select(MemorySummary))).scalars().all()
     assert len((await session.execute(select(AIUsage))).scalars().all()) == 1
     if withdraw_during_run:

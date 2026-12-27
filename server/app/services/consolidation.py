@@ -21,13 +21,24 @@ def _now() -> datetime:
 
 
 async def consolidate_dirty_scopes(
-    session: AsyncSession, *, limit: int = 20, allow_llm_synthesis: bool = True
+    session: AsyncSession, *, limit: int = 20,
+    allow_llm_synthesis: bool | None = None,
 ) -> int:
-    """Consume mature invalidations with bounded, retryable model synthesis."""
+    """Consume mature invalidations with bounded, retryable model synthesis.
+
+    DQ enablement: ``allow_llm_synthesis=None`` (production default)
+    resolves per owner through the model-lane bundle -- ratified
+    owners (bundle includes memory_synthesis, lane not switched off)
+    or env force-on synthesize; everyone else's scopes stay pending
+    and nothing egresses for them. Explicit True/False is the legacy
+    operator/test override for every owner in the sweep.
+    """
     from app.core.config import settings
     from app.core.lifecycle_lock import lock_memory
 
-    if not settings.INCREMENTAL_INTELLIGENCE_ENABLED or not allow_llm_synthesis:
+    if not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
+        return 0
+    if allow_llm_synthesis is False:
         return 0
     now = _now()
     scopes = (
@@ -41,14 +52,31 @@ async def consolidate_dirty_scopes(
                     (DirtyScope.quiet_until.is_(None)) | (DirtyScope.quiet_until <= now),
                 )
                 .order_by(DirtyScope.created_at)
-                .limit(limit)
+                # Per-owner gating may skip disabled owners' scopes;
+                # fetch wider so they cannot starve enabled owners
+                # behind them in created_at order, process <= limit.
+                .limit(limit if allow_llm_synthesis is True
+                       else min(limit * 4, 200))
             )
         )
         .scalars()
         .all()
     )
     completed = 0
+    processed = 0
+    owner_enabled: dict[uuid.UUID, bool] = {}
     for scope in scopes:
+        if processed >= limit:
+            break
+        if allow_llm_synthesis is None:
+            if scope.owner_user_id not in owner_enabled:
+                from app.services.model_lanes import lane_enabled
+
+                owner_enabled[scope.owner_user_id] = await lane_enabled(
+                    session, scope.owner_user_id, "memory_synthesis")
+            if not owner_enabled[scope.owner_user_id]:
+                continue  # stays pending; ratification revives it
+        processed += 1
         await lock_memory(session, scope.owner_user_id)
         await session.refresh(scope)
         if scope.status in {"resolved", "cancelled"} or (
