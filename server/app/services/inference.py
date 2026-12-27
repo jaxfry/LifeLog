@@ -1,17 +1,24 @@
-"""Deterministic life-structure inference (AMENDMENTS-1 binding).
+"""Life-structure inference: deterministic candidate generation,
+ranked quality-gated proposals (DK, DISEASES-gates §2/§8).
 
 Pipeline: Events -> facets/units (inference_signals) -> deterministic
-detectors (place, routine, project, people/circles, org-role) -> candidate
-structures scored by log-odds over capped independent evidence groups,
-then §2/§7 ceilings -> proposals in the ReviewItem Inbox only when the
-§1 ask ledger budget allows and the §6 card is complete -> explicit
-ratification projects into Entity/Relation/LifeArea/ContextLink +
-accepted MemoryClaim -> corrections persist as UserConstraints checked
-before every future run.
+detectors (place, routine, project, people/circles, org-role) ->
+candidate structures scored by log-odds over capped independent
+evidence groups for RANKING -> proposals in the ReviewItem Inbox in
+value order only when the §1 ask ledger budget allows, the §6 card
+is complete, and sensitive consent holds -> explicit ratification
+projects into Entity/Relation/LifeArea/ContextLink + accepted
+MemoryClaim -> corrections persist as UserConstraints checked before
+every future run.
 
-No LLM in detection, scoring, membership, or gating; an injected
-model labeller may refine the label of a value-gate passer only
-(structure_labelling), with deterministic fallback when absent.
+Detectors generate candidates; they do not veto. The old stack --
+0.70/0.80 propose bars, 0.69 ceilings (inbound/label/merge/
+descriptive), label-quality 0.55 eligibility, below-0.35 deletion --
+is removed: weaknesses are named holds on the structure/card, weak
+labels persist tentative and recoverable, and an injected model
+labeller (structure_labelling, where wired) adjudicates labels of
+ranked candidates before the quality gate, with deterministic
+fallback when absent.
 Silence never ratifies, engagement never ratifies, dwelling never
 ratifies: only an explicit user verdict moves a structure to ratified.
 Home/places are never auto-ratified and keep mechanical labels until
@@ -48,12 +55,9 @@ from app.services.amendments import (
     CONSEQUENTIAL_KINDS as _AMENDMENT_CONSEQUENTIAL_KINDS,
 )
 from app.services.amendments import (
-    INBOUND_CEILING,
     LABEL_GATE_MIN,
-    PROPOSE_THRESHOLD,
-    SINGLE_SOURCE_CEILING,
     TENTATIVE_THRESHOLD,
-    apply_evidence_ceilings,
+    evidence_holds,
     check_and_record_ask,
     is_consequential_kind,
     label_gate_passes,
@@ -96,16 +100,17 @@ EXISTENCE_CAP = 0.95
 # app_domain + lexical are the same window texture measured twice;
 # their combined contribution caps at one group's worth.
 TEXTURE_GROUP_CAP = 0.8
-# Label quality below this is not a structure at all (generic token,
-# transit stop as person, single-initial client): never persisted.
-# Between floor and LABEL_GATE_MIN it may exist as tentative only.
+# DK: label quality below this is a quality HOLD, not deletion --
+# the candidate persists tentative with its reason (generic token,
+# transit stop as person, single-initial client) so a wrong floor
+# judgement is recoverable and auditable, and a model labeller /
+# later evidence can lift it. At/above it a candidate may be asked
+# (ranked); LABEL_GATE_MIN only governs assertive card phrasing.
 LABEL_QUALITY_FLOOR = 0.35
-LABEL_QUALITY_CEILING = 0.69
 # Lane AQ: a project anchor carried by one corroborating source kind
-# only (clip titles, one chat server, one calendar) is tentative at
-# most — it persists and promotes when a second source corroborates,
-# but is never proposed/asked on clip-title echo alone (c5: "Bring",
-# "Ella", "Designers Den" ratified). Below LABEL_GATE_MIN by design.
+# only (clip titles, one chat server, one calendar) scores label
+# quality at this cap for ranking/phrasing (c5 clip-title echo); it
+# is no longer a proposal veto.
 SINGLE_SOURCE_LABEL_CAP = 0.5
 # Lane BZ (sim c7 parent project 0.29 -> 0): texture cannot *originate*
 # a project identity, but a texture channel can *corroborate* an anchor
@@ -129,8 +134,9 @@ GENERIC_SUFFIX_WORDS = frozenset({
     "association", "committee", "team", "group", "club", "society",
     "crew", "centre", "center", "unit", "chapter", "branch",
 })
-# AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
-# The old 0.65 band and "candidate usable in brief" rule are deleted.
+# DK: one quality floor for every kind (the forming band). Below it
+# withdrawn history; at/above it candidate/proposed by quality holds,
+# asked in value rank under the ask budget.
 WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
 # DG: no outstanding-depth cap. Proposals surface uncapped, ranked
 # by value; the Inbox presents top-N plus a waiting count.
@@ -238,7 +244,7 @@ def confidence_band(p: float) -> str:
     """Plain-language band; a bare % is fake precision (STUPIDITY #26)."""
     if p >= 0.85:
         return "confident"
-    if p >= PROPOSE_THRESHOLD:
+    if p >= 0.70:  # wording band only, never a gate (DK)
         return "likely"
     return "forming"
 
@@ -254,8 +260,9 @@ def score_confidence(
     """Log-odds over independent evidence groups, each capped.
 
     Per-source-per-day capping happens upstream: strengths are functions of
-    distinct days, never raw event volume. Single-source structures cap at
-    0.84 by construction — cross-source corroboration is what earns more.
+    distinct days, never raw event volume. DK: no single-source ceiling
+    clamp -- single-source is a named evidence hold, and this score is
+    for ranking, so clamping it only destroyed calibration signal.
     """
     components: dict = {"prior": KIND_PRIORS.get(kind, -1.0)}
     logit = components["prior"]
@@ -294,9 +301,6 @@ def score_confidence(
     if p > EXISTENCE_CAP:
         p = EXISTENCE_CAP
         components["existence_cap"] = EXISTENCE_CAP
-    if source_kind_count <= 1 and p > SINGLE_SOURCE_CEILING:
-        p = SINGLE_SOURCE_CEILING
-        components["single_source_ceiling"] = SINGLE_SOURCE_CEILING
     components["logit"] = round(logit, 4)
     components["band"] = confidence_band(p)
     return round(p, 4), components
@@ -529,7 +533,7 @@ def _org_label(domain: str) -> str:
 # Label quality (c2 finding 3): existence of a recurring cluster is not
 # evidence its label names a real facet. Generic tokens, place-shaped
 # "people", and single-initial "clients" are dropped before persistence;
-# weak-but-real labels stay tentative via LABEL_QUALITY_CEILING.
+# weak-but-real labels propose ranked with hedged phrasing (DK).
 # --------------------------------------------------------------------------
 
 _PLACE_LIKE_SUFFIXES = frozenset({
@@ -2262,10 +2266,10 @@ def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
     routines = detect_routines(units)
     people = detect_people(units)
     candidates = places + org_roles + projects + routines + people
-    # Label-quality gate + evidence relevance, then dedupe/merge.
-    # Below-floor labels (generic token, stop-as-person, initial-as-
-    # client) are not persisted at all; weak labels are recorded in
-    # pattern_extra and capped tentative in run_inference.
+    # Label quality + evidence relevance, then dedupe/merge.
+    # DK: below-floor labels are NOT deleted -- they persist
+    # tentative with named reasons (no silent, unrecoverable loss);
+    # run_inference quality-gates asking, ranking decides order.
     gated: list[Candidate] = []
     for candidate in candidates:
         quality, reasons = label_quality(candidate)
@@ -2273,10 +2277,9 @@ def detect_all(units: list[UnitFeatures]) -> list[Candidate]:
             **candidate.pattern_extra,
             "label_quality": quality,
             "label_quality_reasons": reasons,
+            "label_below_floor": quality < LABEL_QUALITY_FLOOR,
             "identity_key": candidate.identity_key,
         }
-        if quality < LABEL_QUALITY_FLOOR:
-            continue
         if candidate.detector == "project":
             # Project label confidence is the distinctiveness score,
             # not a flat 0.6/0.8 that cleared the gate for junk.
@@ -3347,16 +3350,58 @@ def calibration_snapshot(
     }
 
 
+def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
+    """Named quality holds that keep a proposal from being ASKED (DK).
+
+    This is the whole quality gate: a descriptive-only cluster has no
+    semantic name to ratify, and a below-floor label is junk-shaped.
+    Both persist tentative with the reason on the pattern -- never
+    deleted, never existence-clamped -- and a model labeller (where
+    wired) or later evidence can lift the hold. Places/households
+    keep mechanical labels by design; user/model labels are already
+    adjudicated. Existence/label scores otherwise only RANK.
+    """
+    pattern = structure.pattern or {}
+    holds: list[str] = []
+    if pattern.get("descriptive_only"):
+        holds.append("descriptive_only")
+    # Consequential identity from inbound/shared/automated evidence
+    # alone is a named quality hold: persist tentative, never ask
+    # the user to ratify a job/relationship only other people (or
+    # bots) asserted. This is the old 0.69 ceiling as an honest
+    # boolean with a reason, not arithmetic. Non-consequential
+    # kinds rank/ask with the hold as counter-evidence.
+    if is_consequential_kind(structure.kind):
+        provenance_holds = {
+            "no_user_side_evidence", "inbound_only",
+            "shared_attribution_only", "automated_sender_only"}
+        holds.extend(sorted(
+            provenance_holds & set(pattern.get("evidence_holds") or [])))
+    if structure.kind not in {"place", "household"} \
+            and structure.label_source not in {"user", "llm"}:
+        quality = pattern.get("label_quality")
+        if quality is None:
+            quality = label_text_quality(structure.kind, structure.label)
+        if float(quality) < LABEL_QUALITY_FLOOR:
+            holds.append("label_below_floor")
+    if structure.existence_confidence < TENTATIVE_THRESHOLD:
+        holds.append("below_quality_floor")
+    return tuple(holds)
+
+
 async def surface_proposals(
     session: AsyncSession, owner_user_id: uuid.UUID,
     *, labeller: Labeller | None = None,
 ) -> int:
     """Surface Inbox proposal cards, recorded in the ask ledger (DG).
 
-    Uncapped and value-ranked: every quality-gated proposal becomes
-    visible; presentation (top-N + waiting count) handles volume.
-    An incomplete card, a sensitive category without consent, or
-    existence below its §2 threshold never becomes visible.
+    Uncapped and value-ranked (DG): every quality-gated proposal
+    becomes visible; presentation (top-N + waiting count) handles
+    volume. DK: the only gates are a complete card, sensitive
+    consent, quiet/snooze, plus named quality holds
+    (descriptive-only / below-floor label / below forming floor /
+    consequential provenance). No 0.70/0.80 bar, no 0.69 ceiling,
+    no 0.55 label eligibility, no ask-budget visibility denial.
     """
     from app.services.inbox import upsert_review_item
 
@@ -3440,20 +3485,9 @@ async def surface_proposals(
     await session.flush()
     already = {item.source_id for item in live_pending}
 
-    def _label_quality_ok(s: InferredStructure) -> bool:
-        if s.kind in {"place", "household"} or s.label_source == "user":
-            return True
-        quality = (s.pattern or {}).get("label_quality")
-        if quality is None:
-            quality = label_text_quality(s.kind, s.label)
-        return float(quality) >= LABEL_GATE_MIN
-
     waiting = [
         s for s in proposed
         if s.id not in already
-        and _label_quality_ok(s)
-        and not (s.pattern or {}).get("descriptive_only")
-        and s.existence_confidence >= propose_threshold_for(s.kind)
         and not (s.pattern or {}).get("quiet_list_only")
         and not (
             (s.pattern or {}).get("snooze_until")
@@ -3474,14 +3508,33 @@ async def surface_proposals(
     waiting.sort(
         key=lambda s: (-_calibrated_value_score(s, fit), s.created_at))
     surfaced = 0
+    # DG x DK: examination/visibility is uncapped (every waiting
+    # candidate is quality-gated and passers surface), but labeller
+    # *spend* stays bounded per run at DK's old examination ceiling
+    # (4 x the former 3 slots). Candidates past the labeller bound
+    # are still gated/surfaced on their deterministic label; a
+    # weak-label hold there is recoverable on a later run.
+    labeller_calls = 0
     for structure in waiting:
-        # Model labelling for value-gate passers about to surface
-        # only (bounded spend); absent/failing labeller leaves the
-        # deterministic label untouched.
-        if labeller is not None and await run_labelling(
-                structure, labeller):
+        # Model adjudication where wired (DK): the labeller sees
+        # ranked candidates BEFORE the quality gate, so it can lift
+        # a weak-label hold by naming the cluster -- the old order
+        # only let it rename candidates that already passed.
+        # Absent/failing labeller leaves the label untouched.
+        if labeller is not None and labeller_calls < 12:
+            labeller_calls += 1
+            if await run_labelling(structure, labeller):
+                session.add(structure)
+                await session.flush()
+        holds = proposal_quality_holds(structure)
+        if holds:
+            # Held, not deleted: reason persisted for audit/recovery.
+            structure.pattern = {
+                **(structure.pattern or {}),
+                "proposal_holds": list(holds),
+            }
             session.add(structure)
-            await session.flush()
+            continue
         card = proposal_card(structure)
         if validate_proposal_card(
             card, consequential=is_consequential_kind(structure.kind)
@@ -3949,6 +4002,31 @@ async def _reconcile_duplicate_structures(
     return index, merged
 
 
+def _proposed_or_candidate(
+    existence: float, pattern: dict, structure: InferredStructure,
+) -> str:
+    """State by quality holds only (DK): descriptive-only and
+    below-floor-label clusters stay tentative (candidate, persisted,
+    recoverable); everything else at/above the forming floor is
+    proposed and ranked. Weak-but-real labels (floor..0.55) propose
+    with hedged card phrasing instead of dying on a ceiling."""
+    if existence < TENTATIVE_THRESHOLD:
+        return "candidate"
+    if pattern.get("descriptive_only"):
+        return "candidate"
+    if is_consequential_kind(structure.kind) and {
+            "no_user_side_evidence", "inbound_only",
+            "shared_attribution_only", "automated_sender_only",
+    } & set(pattern.get("evidence_holds") or []):
+        return "candidate"
+    quality = pattern.get("label_quality")
+    if quality is not None and float(quality) < LABEL_QUALITY_FLOOR \
+            and structure.kind not in {"place", "household"} \
+            and structure.label_source not in {"user", "llm"}:
+        return "candidate"
+    return "proposed"
+
+
 async def run_inference(
     session: AsyncSession,
     *,
@@ -4183,8 +4261,7 @@ async def run_inference(
         stale_threshold = _stale_threshold_days(pattern)
         staleness = min(
             1.5, max(0, stale_days - stale_threshold) / 60.0)
-        # Derived claims are not an independent source (H ceilings):
-        # they add group strength but cannot lift single-source caps.
+        # Derived claims are not an independent source kind.
         unit_source_kind_count = len(source_kinds - {"claims"})
         existence, components = score_confidence(
             candidate.kind,
@@ -4193,41 +4270,27 @@ async def run_inference(
             contradiction=candidate.contradiction,
             staleness_penalty=staleness,
         )
-        # §2/§7 ceilings applied last: inbound-only, no-user-side,
-        # shared-attribution and automated-only evidence cap at 0.69
-        # (tentative at most) whatever the log-odds sum says.
-        existence, ceiling_components = apply_evidence_ceilings(
-            existence, kind=candidate.kind, provenance=provenance,
-            source_kind_count=unit_source_kind_count,
-        )
-        # Label-quality gate: a descriptive-only cluster (schedule +
-        # mechanical place + apps, no semantic name) may be a real
-        # pattern, but it is not ratifiable — c3 ratified exactly this
-        # garbage while true facets never reached the ask budget. It
-        # stays tentative (candidate) until semantic evidence names it.
-        if candidate.pattern_extra.get("descriptive_only"):
-            if existence > INBOUND_CEILING:
-                existence = INBOUND_CEILING
-            components["descriptive_only_ceiling"] = INBOUND_CEILING
-        components.update(ceiling_components)
-        # Label-quality gate: a real cluster with a weak/junk label is
-        # tentative at most, never a proposal (c2 proposed precision
-        # 0.07-0.36 was mostly confident junk labels). Places are
-        # exempt: mechanical labels are by design (§3.2).
+        # DK: no ceiling arithmetic. Provenance / descriptive /
+        # label / merge weaknesses are NAMED holds recorded on the
+        # pattern + components; existence stays the honest ranking
+        # score. Quality holds (descriptive-only, below-floor label)
+        # keep the structure tentative below; provenance and merge
+        # holds are counter-evidence on the card, not vetoes -- a
+        # possible twin is a reason to ask the merge question, not
+        # to suppress the structure question (audit §10).
         quality = float(candidate.pattern_extra.get("label_quality") or 0.0)
         components["label_quality"] = quality
-        if (
-            quality < LABEL_GATE_MIN
-            and candidate.kind not in {"place", "household"}
-            and existence > LABEL_QUALITY_CEILING
-        ):
-            existence = LABEL_QUALITY_CEILING
-            components["label_quality_ceiling"] = LABEL_QUALITY_CEILING
-        # BO merge-candidate ceiling: a similarity-flagged weaker
-        # twin stays tentative (never proposed/asked as its own
-        # structure) until nightly adjudication says different (or
-        # the user merges/keeps both). An adjudicated-different
-        # verdict on record lifts the ceiling permanently.
+        holds = list(evidence_holds(
+            kind=candidate.kind, provenance=provenance,
+            source_kind_count=unit_source_kind_count))
+        if candidate.pattern_extra.get("descriptive_only"):
+            holds.append("descriptive_only")
+        if quality < LABEL_QUALITY_FLOOR and candidate.kind not in {
+                "place", "household"}:
+            holds.append("label_below_floor")
+        elif quality < LABEL_GATE_MIN and candidate.kind not in {
+                "place", "household"}:
+            holds.append("weak_label")
         prior_adjudication = (
             (structure.pattern or {}).get("merge_adjudication")
             if structure is not None else None)
@@ -4236,9 +4299,10 @@ async def run_inference(
         if candidate.pattern_extra.get("merge_candidate") and not (
             prior_adjudication
             and prior_adjudication.get("verdict") in {"different", "conflict"}
-        ) and existence > LABEL_QUALITY_CEILING:
-            existence = LABEL_QUALITY_CEILING
-            components["merge_candidate_ceiling"] = LABEL_QUALITY_CEILING
+        ):
+            holds.append("merge_candidate")
+        pattern["evidence_holds"] = holds
+        components["evidence_holds"] = holds
         components["band"] = confidence_band(existence)
         pattern["propose_threshold"] = propose_threshold_for(candidate.kind)
         if structure is None:
@@ -4301,7 +4365,7 @@ async def run_inference(
         # dormant revival of a structure the user already ratified
         # (ratification survives dormancy; no re-ask). Engagement,
         # dwelling, surviving briefs, and visit counts never ratify.
-        threshold = propose_threshold_for(structure.kind)
+        threshold = TENTATIVE_THRESHOLD
         if structure.state in {"ratified", "ended", "merged", "split"}:
             confirmed_at = _pattern_time(pattern, "dormant_confirmed_at")
             recently_confirmed = bool(
@@ -4328,9 +4392,8 @@ async def run_inference(
                 pattern.pop("dormant_since", None)
                 structure.pattern = pattern
             else:
-                structure.state = (
-                    "proposed" if existence >= threshold else "candidate"
-                )
+                structure.state = _proposed_or_candidate(
+                    existence, pattern, structure)
             structure.valid_until = None
         elif stale_days > stale_threshold and structure.state in {
             "candidate", "proposed", "withdrawn", "dormant",
@@ -4341,13 +4404,12 @@ async def run_inference(
             pattern["ended_likely"] = True
             structure.pattern = pattern
         elif existence >= threshold:
-            structure.state = "proposed"
-        elif existence < WITHDRAW_THRESHOLD:
-            structure.state = "withdrawn"
+            # Proposed unless a quality hold keeps it tentative;
+            # ranking + ask budget decide asking order (DK).
+            structure.state = _proposed_or_candidate(
+                existence, pattern, structure)
         else:
-            # Tentative (DB name "candidate"): recall-on-ask hedged only,
-            # never brief/voice/push/grant (§2).
-            structure.state = "candidate"
+            structure.state = "withdrawn"
         structure.updated_at = _now()
         session.add(structure)
         await session.flush()
@@ -4398,11 +4460,11 @@ async def run_inference(
             continue
         await _invalidate_unratified_claim(session, structure)
         pattern = structure.pattern or {}
-        # Legacy junk sweep (c2): rows the gated detectors no longer
-        # emit — generic-token projects, stops-as-people, initial
-        # clients — are withdrawn, weak labels demoted to tentative,
-        # and saturated confidence recalibrated to the cap. User-named
-        # and ratified rows are never touched here.
+        # Legacy junk sweep (c2) + DK: rows the gated detectors no
+        # longer emit stay tentative with named reasons (never
+        # withdrawn/deleted for label quality); saturated confidence
+        # recalibrated to the honesty cap. User-named and ratified
+        # rows are never touched here.
         if (
             structure.id not in touched_ids
             and structure.label_source != "user"
@@ -4422,13 +4484,10 @@ async def run_inference(
                     _is_org_echo(anchor_words, org_tokens)
                     for org_tokens in org_label_token_sets
                 ):
-                    # BO: org-echo is similarity, not identity. Mark
-                    # a merge candidate and cap tentative; nightly
-                    # adjudication decides, never a silent withdraw.
-                    structure.state = "candidate"
-                    structure.existence_confidence = min(
-                        structure.existence_confidence,
-                        LABEL_QUALITY_CEILING)
+                    # BO + DK: org-echo is similarity, not identity.
+                    # Mark a merge candidate (named hold); nightly
+                    # adjudication decides. No tentative cap, no
+                    # existence clamp, never a silent withdraw.
                     structure.pattern = {
                         **pattern,
                         "merge_candidate": {
@@ -4445,9 +4504,12 @@ async def run_inference(
                 if len(anchor_words) == 1 and (
                     next(iter(anchor_words)) in PHRASE_JUNK_WORDS
                 ):
-                    structure.state = "withdrawn"
+                    structure.state = "candidate"
+                    structure.existence_confidence = min(
+                        structure.existence_confidence, EXISTENCE_CAP)
                     structure.pattern = {
-                        **pattern, "junk_token_swept": True}
+                        **pattern, "junk_token_swept": True,
+                        "proposal_holds": ["label_below_floor"]}
                     structure.updated_at = _now()
                     session.add(structure)
                     continue
@@ -4456,11 +4518,15 @@ async def run_inference(
                 quality = label_text_quality(structure.kind, structure.label)
             quality = float(quality)
             if quality < LABEL_QUALITY_FLOOR:
-                structure.state = "withdrawn"
+                # DK: tentative + reason, never withdrawn/deleted.
+                structure.state = "candidate"
+                structure.existence_confidence = min(
+                    structure.existence_confidence, EXISTENCE_CAP)
                 structure.pattern = {
                     **pattern,
                     "label_quality": quality,
                     "label_quality_swept": True,
+                    "proposal_holds": ["label_below_floor"],
                 }
                 structure.updated_at = _now()
                 session.add(structure)
@@ -4472,15 +4538,9 @@ async def run_inference(
                     "existence_cap": EXISTENCE_CAP,
                 }
                 session.add(structure)
-            if (
-                quality < LABEL_GATE_MIN
-                and structure.kind not in {"place", "household"}
-                and structure.state == "proposed"
-            ):
-                structure.state = "candidate"
-                structure.existence_confidence = min(
-                    structure.existence_confidence, LABEL_QUALITY_CEILING
-                )
+            # DK: weak-but-real labels stay proposed (ranked, hedged
+            # phrasing); the 0.55 demotion + 0.69 clamp are gone.
+            if quality < LABEL_GATE_MIN:
                 structure.pattern = {**pattern, "label_quality": quality}
                 structure.updated_at = _now()
                 session.add(structure)

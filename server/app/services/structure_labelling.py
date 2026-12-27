@@ -1,14 +1,15 @@
-"""Model-labelling interface for value-gate passers (lane AQ).
+"""Model-labelling interface for ranked proposals (lane AQ, DK).
 
-AMENDMENTS-1 agency map: *model proposes meaning, code scores/gates,
+AMENDMENTS-1 agency map: *model proposes meaning, code enforces,
 user ratifies.* Labelling a cluster (is this a job, a project, a
-routine? what is it called?) is meaning, so a model may propose it —
-but only for structures that already passed the deterministic value
-gate (proposed state, existence over threshold, label quality over
-the gate, not sensitive, not user-named), only as a label refinement
-on the proposal card, and never as existence evidence, a kind
-override, or ratification. A model-proposed different kind lands as
-the card's runner-up choice; the user still picks.
+routine? what is it called?) is meaning, so a model may propose it
+for proposed structures (not sensitive, not user-named) BEFORE the
+quality gate -- DK removed the existence/label-quality thresholds
+that only let it rename candidates that already passed, which was
+exactly backwards. Still only a label refinement on the proposal
+card, never existence evidence, a kind override, or ratification.
+A model-proposed different kind lands as the card's runner-up
+choice; the user still picks.
 
 No live model is wired here: ``run_labelling(structure, None)`` is
 the deterministic fallback (the existing keyword/structural label
@@ -27,11 +28,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from app.models.inference import InferredStructure
-from app.services.amendments import (
-    LABEL_GATE_MIN,
-    propose_threshold_for,
-    sensitive_category_for,
-)
+from app.services.amendments import sensitive_category_for
 
 ALLOWED_KINDS = frozenset({
     "employment", "education", "client", "course", "project",
@@ -73,7 +70,7 @@ Labeller = Callable[
 def labelling_request(
     structure: InferredStructure,
 ) -> LabellingRequest | None:
-    """Request iff the structure passed the deterministic value gate."""
+    """Request iff proposed, non-sensitive, not user-named (DK)."""
     pattern = structure.pattern or {}
     if structure.state != "proposed":
         return None
@@ -82,12 +79,6 @@ def labelling_request(
     if pattern.get("sensitive_category") or sensitive_category_for(
             structure.kind, structure.label):
         return None  # sensitive categories never leave for labelling
-    if structure.existence_confidence < propose_threshold_for(
-            structure.kind):
-        return None
-    quality = pattern.get("label_quality")
-    if quality is not None and float(quality) < LABEL_GATE_MIN:
-        return None
     return LabellingRequest(
         structure_id=str(structure.id),
         kind=structure.kind,
@@ -124,6 +115,10 @@ def apply_labelling_result(
         "label_confidence": round(float(result.label_confidence), 4),
         "rationale": str(result.rationale or "")[:280],
     }
+    # DK: an adjudicated label replaces the deterministic quality
+    # score, so a weak-label hold can actually lift.
+    pattern["label_quality"] = round(float(result.label_confidence), 4)
+    pattern.pop("proposal_holds", None)
     if result.kind != structure.kind:
         pattern["runner_up_kind"] = result.kind
     structure.pattern = pattern

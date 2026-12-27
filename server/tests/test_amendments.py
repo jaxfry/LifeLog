@@ -46,38 +46,37 @@ BASE = datetime(2026, 1, 5, 0, 0)  # Monday
 
 @pytest.mark.unit
 def test_am1_thresholds_and_ceilings():
-    assert propose_threshold_for("routine") == 0.70
-    assert propose_threshold_for("employment") == 0.80
-    assert propose_threshold_for("household") == 0.80
-    assert propose_threshold_for("place") == 0.80
-    # Inbound-only identity evidence caps at tentative, any volume.
+    # DK: one quality floor for every kind; no 0.70/0.80 propose bars.
+    assert propose_threshold_for("routine") == 0.40
+    assert propose_threshold_for("employment") == 0.40
+    assert propose_threshold_for("household") == 0.40
+    assert propose_threshold_for("place") == 0.40
+    # DK: provenance weaknesses are named holds, never ceiling clamps.
     p, comp = apply_evidence_ceilings(
         0.99, kind="employment",
         provenance={"user_side_days": 0, "inbound_only_days": 14},
         source_kind_count=3,
     )
-    assert p == 0.69 and comp["ceiling_reasons"]
-    # Two user-side days is not enough for identity either.
-    p, _ = apply_evidence_ceilings(
+    assert p == 0.99 and "inbound_only" in comp["evidence_holds"]
+    p, comp = apply_evidence_ceilings(
         0.99, kind="education",
         provenance={"user_side_days": 2, "inbound_only_days": 0},
         source_kind_count=3,
     )
-    assert p == 0.69
-    # Corroborated user-side identity keeps its score; single source caps.
-    p, _ = apply_evidence_ceilings(
+    assert p == 0.99 and "no_user_side_evidence" in comp["evidence_holds"]
+    p, comp = apply_evidence_ceilings(
         0.99, kind="employment",
         provenance={"user_side_days": 9, "inbound_only_days": 1},
         source_kind_count=3,
     )
-    assert p == 0.99
-    p, _ = apply_evidence_ceilings(
+    assert p == 0.99 and comp == {}
+    p, comp = apply_evidence_ceilings(
         0.99, kind="routine",
         provenance={"user_side_days": 9, "inbound_only_days": 0},
         source_kind_count=1,
     )
-    assert p == 0.84
-    # Label gate: existence must not bleed into label phrasing.
+    assert p == 0.99 and comp["evidence_holds"] == ["single_source"]
+    # Label gate is phrasing only: existence must not bleed into it.
     assert label_gate_passes(0.60, 0.30)
     assert not label_gate_passes(0.60, 0.50)  # margin too thin
     assert not label_gate_passes(0.50, 0.10)
@@ -458,12 +457,14 @@ async def test_am1_inbound_injection_and_sensitive_off_by_default(
         select(InferredStructure).where(
             InferredStructure.owner_user_id == mock_user.id)
     )).scalars().all())
-    # Nothing above tentative from inbound-only evidence; no card for it.
+    # DK: nothing askable from inbound-only consequential evidence
+    # (named provenance hold, tentative); existence is unclamped.
     for structure in structures:
         provenance = (structure.pattern or {}).get("provenance") or {}
         if provenance.get("user_side_days", 1) == 0:
-            assert structure.existence_confidence <= 0.69, structure
             assert structure.state != "proposed"
+            assert "inbound_only" in (
+                structure.pattern or {}).get("evidence_holds", [])
     assert not [
         s for s in structures
         if s.kind == "employment" and s.state == "proposed"

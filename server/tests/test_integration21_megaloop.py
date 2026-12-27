@@ -270,7 +270,7 @@ async def test_dd_held_exclusions_and_scoped_no_leak(session, mock_user):
     session.add_all([
         counted,
         _held_row(mock_user, "Weak reading obligation", due,
-                  interpretation_confidence=0.5),
+                  interpretation_confidence=0.4),
         _held_row(mock_user, "Cancelled workshop seat", due,
                   cancellation=True),
         _held_row(mock_user, "Unresolved date errand", due,

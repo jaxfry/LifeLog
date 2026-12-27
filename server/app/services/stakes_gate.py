@@ -417,8 +417,9 @@ async def run_nightly_stakes(
     a suggested commitment behind a commitment_acceptance card --
     exactly the shapes BW's exemption must serve -- so suggested
     commitments and S1-shaped pending cards (consequential as
-    proposed, proven confidence >= 0.70, real title, dated, not
-    quarantined/cancelled) classify in the same gated batch, due
+    proposed, proven reading at/above the DK naming floor, real
+    title, dated, not quarantined/cancelled) classify in the same
+    gated batch, due
     soonest first so the batch cap cannot starve a due-soon S1
     behind far-future work. Verdicts stamp ``s1_metadata`` on the
     commitment and/or card payload; classification ratifies
@@ -467,8 +468,16 @@ async def run_nightly_stakes(
             continue
         metadata = await stamp_review_item_s1_metadata(
             session, item, now=moment)
+        # DK: classification eligibility reads the naming floor on
+        # the proven reading (stamp conclusion is a lower bound),
+        # not the replicated 0.70 -- a clean S1 at conclusion 0.65
+        # must be able to earn its tier. Egress/quarantine walls
+        # above are unchanged.
+        from app.services.naming_gate import proven_reading_confidence
+
         if not metadata.get("consequential") \
-                or (metadata.get("confidence") or 0) < 0.70 \
+                or proven_reading_confidence(
+                    stamped_conclusion=metadata.get("confidence")) is None \
                 or not metadata.get("title") \
                 or not metadata.get("due_date") \
                 or metadata.get("tier") is not None:
@@ -1301,8 +1310,10 @@ async def plan_owner_pushes(
         entry for entry in entries
         if entry.get("days_until_due", 99) <= 2]
     for entry in entries:
+        # DK: entries already passed hedged_nameable; lead adds only
+        # consequential + rung timing. Stamp confidence below still
+        # governs displacement, the stronger action.
         if not entry.get("consequential") \
-                or (entry.get("confidence") or 0) < 0.70 \
                 or entry.get("days_until_due", 0) < 3:
             # Inside 48h the digest rung owns the item (AT); a lead
             # firing then would spend the shared budget twice.

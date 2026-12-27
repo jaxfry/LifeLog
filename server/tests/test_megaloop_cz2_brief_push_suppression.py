@@ -295,7 +295,7 @@ async def test_direct_suggested_guards_quarantine_and_low_reading(
          {"due_date": due.isoformat(), "attribution_pending": True,
           "quarantined": True}),
         ("Weakly read invoice",
-         {"due_date": due.isoformat(), "interpretation_confidence": 0.5}),
+         {"due_date": due.isoformat(), "interpretation_confidence": 0.4}),
         ("Unresolved date invoice",
          {"due_date": due.isoformat(), "date_status": "conflict"}),
     ]:

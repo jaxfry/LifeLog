@@ -35,9 +35,11 @@ from app.models.pairing import PairingSession
 from app.models.sources import SourceConnection
 from app.services.inference import serialize_structure
 
-# Onboarding spec 3.4: below 0.40 invisible; >= 0.70 proposal-eligible.
+# Below 0.40 invisible (forming floor). DK: no 0.70 proposal bar --
+# proposed state + value rank decide eligibility; 0.70 remains only
+# a confidence-words band. DG: no day-1 proposal slice/cap.
 VISIBLE_THRESHOLD = 0.40
-PROPOSAL_THRESHOLD = 0.70
+_LOOKS_LIKE_BAND = 0.70
 PAIRING_TTL = timedelta(minutes=5)
 MAX_PAIRING_ATTEMPTS = 5
 
@@ -62,7 +64,7 @@ def confidence_words(p: float) -> str:
     """Confidence in words, never a percentage (STUPIDITY #26)."""
     if p >= 0.85:
         return "pretty sure"
-    if p >= PROPOSAL_THRESHOLD:
+    if p >= _LOOKS_LIKE_BAND:
         return "looks like"
     return "guess"
 
@@ -153,10 +155,11 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
 
     claim_structures = [s for s in visible if s.state != "ended"]
     claims = [_claim_payload(s) for s in claim_structures]
-    # Only state=proposed is an ask: a candidate is below its H propose
-    # threshold (0.70, consequential 0.80) and stays a hedged guess in
-    # claims, never a ratification ask. Quiet-list/snoozed stay unasked.
-    # Each ask shown records in the AskLedger first. An
+    # Only state=proposed is an ask (DK quality-gated + ranked; no
+    # 0.70/0.80 bar): a candidate stays a hedged guess in claims,
+    # never a ratification ask. Quiet-list/snoozed stay unasked.
+    # Each ask shown records in the AskLedger first (DG: uncapped,
+    # no day-1 slice). An
     # already-outstanding Inbox ask for the same structure is the same
     # ask and is not recorded twice.
     from app.services.amendments import charge_subject_ask
@@ -168,7 +171,6 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
     eligible_proposals = [
         s for s in visible
         if s.state == "proposed"
-        and s.existence_confidence >= PROPOSAL_THRESHOLD
         and not (s.pattern or {}).get("quiet_list_only")
         and str((s.pattern or {}).get("snooze_until") or "") <= _now_iso
     ]

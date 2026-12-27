@@ -54,6 +54,7 @@ async def _seed(session, user, *, title, due, confidence=0.95,
         owner_user_id=user.id, kind="commitment", predicate="obligation",
         extractor="test", extraction_version=1, ontology_version="test",
         derivation_key=uuid.uuid4().hex, conclusion_confidence=confidence,
+        interpretation_confidence=confidence,
         data={
             "quote": quote, "grounding_exact": True,
             "observed_at": "2027-01-01T18:00:00", "timezone": ZONE,
@@ -172,8 +173,10 @@ async def test_lead_gates_low_confidence_and_nonconsequential(
     session, mock_user: User,
 ) -> None:
     await _profile(session, mock_user)
+    # DK: a measured weak reading (< coin-flip) holds; 0.65 would
+    # now lead hedged -- the replicated 0.70 cliff is gone.
     await _seed(session, mock_user, title="Maybe submit form",
-                due=date(2027, 1, 10), confidence=0.65)
+                due=date(2027, 1, 10), confidence=0.4)
     await _seed(session, mock_user, title="Water the plants",
                 due=date(2027, 1, 10), consequential=False)
     await _seed(session, mock_user, title="Therapy appointment",

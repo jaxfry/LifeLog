@@ -1,14 +1,16 @@
 """Ask ledger, thresholds, sensitive screen (AMENDMENTS-1, DG revision).
 
 Binding rules implemented here:
-- §1 one AskLedger as honest accounting (shown/decided), never a
+- §1 (DG) one AskLedger as honest accounting (shown/decided), never a
   visibility gate on pull surfaces: Inbox asks are uncapped, ranked
   and batched, quality-gated upstream. The only ask denial left is
   the proactive voice-wake question (<=1/day, interruption-adjacent);
   a user-started voice session is pull and uncapped. Push rationing
   lives in attention/escalation (~1/day strict), not here.
-- §2 propose >=0.70, consequential/identity >=0.80, ceilings applied last
-  (single-source 0.84, inbound/no-user-side/shared/automated-only 0.69).
+- §2 as amended by DK (DISEASES-gates §2/§8): proposals are ranked
+  and quality-gated, not vetoed by 0.70/0.80 bars or 0.69 ceilings.
+  Provenance/label weaknesses are named holds on the card, never
+  arithmetic clamps on existence.
 - §4 sensitive categories off by default; deterministic lexicon/kind
   screen in code, never a prompt instruction.
 - §6 proposal cards refuse to render without counter-evidence (or an
@@ -33,11 +35,16 @@ from app.models.ask_ledger import AskLedgerEntry
 # §2 thresholds and consequential kinds
 # --------------------------------------------------------------------------
 
-PROPOSE_THRESHOLD = 0.70
-CONSEQUENTIAL_THRESHOLD = 0.80
+# DK: the 0.70/0.80 propose bars and the 0.69/0.84 ceilings were
+# vetoes wearing arithmetic (a ceiling 0.01 under the bar is a boolean,
+# and it made existence uncalibratable). What remains numeric here:
+# TENTATIVE_THRESHOLD -- the forming band floor: below it a cluster is
+# withdrawn history, at/above it a candidate/proposal ranked by value
+# and bounded by ask budget + card completeness + sensitive consent.
+# LABEL_GATE_MIN/MARGIN -- phrasing only ("looks like" vs kind-open
+# hedge), never proposal eligibility.
 TENTATIVE_THRESHOLD = 0.40
-SINGLE_SOURCE_CEILING = 0.84
-INBOUND_CEILING = 0.69
+PROPOSAL_QUALITY_FLOOR = TENTATIVE_THRESHOLD
 LABEL_GATE_MIN = 0.55
 LABEL_GATE_MARGIN = 0.15
 MIN_USER_SIDE_DAYS = 3
@@ -58,17 +65,23 @@ def is_consequential_kind(kind: str | None) -> bool:
     return str(kind or "").casefold() in CONSEQUENTIAL_KINDS
 
 
-def propose_threshold_for(kind: str | None) -> float:
-    return (
-        CONSEQUENTIAL_THRESHOLD if is_consequential_kind(kind)
-        else PROPOSE_THRESHOLD
-    )
+def propose_threshold_for(kind: str | None = None) -> float:
+    """The one proposal quality floor, same for every kind (DK).
+
+    Kept under its old name for snapshot/ledger compatibility; it no
+    longer returns 0.70/0.80 by kind. Consequential kinds are ranked
+    and carded with counter-evidence, not barred higher by a number
+    nobody calibrated.
+    """
+    return PROPOSAL_QUALITY_FLOOR
 
 
 def label_gate_passes(
     label_confidence: float, runner_up_confidence: float | None = None,
 ) -> bool:
-    """§2 label gate: identity label needs P_label>=0.55 and margin>=0.15."""
+    """Label *phrasing* gate (DK): P_label>=0.55 and margin>=0.15
+    earns assertive "looks like" wording; below it the card hedges
+    kind-open. It never decides proposal eligibility."""
     if label_confidence < LABEL_GATE_MIN:
         return False
     if runner_up_confidence is not None:
@@ -98,6 +111,34 @@ def provenance_from_units(units: list) -> dict:
     }
 
 
+def evidence_holds(
+    *, kind: str, provenance: dict, source_kind_count: int,
+) -> tuple[str, ...]:
+    """Named provenance holds for a candidate (DK, replaces ceilings).
+
+    Inbound-only / no-user-side / shared / automated evidence used to
+    clamp existence to 0.69 -- a veto disguised as a confidence. Now
+    each weakness is a named hold recorded on the structure and shown
+    as counter-evidence on the card; ranking (value score) and the
+    ask budget decide what is asked first, and the user ratifies.
+    Sensitive consent, suppression, and partition walls are separate
+    enforcement and are not softened by this.
+    """
+    holds: list[str] = []
+    if source_kind_count <= 1:
+        holds.append("single_source")
+    user_side_days = int(provenance.get("user_side_days") or 0)
+    if is_consequential_kind(kind) and user_side_days < MIN_USER_SIDE_DAYS:
+        holds.append("no_user_side_evidence")
+    if user_side_days == 0:
+        holds.append("inbound_only")
+    if provenance.get("shared_only"):
+        holds.append("shared_attribution_only")
+    if provenance.get("automated_only"):
+        holds.append("automated_sender_only")
+    return tuple(holds)
+
+
 def apply_evidence_ceilings(
     p_exist: float,
     *,
@@ -105,29 +146,16 @@ def apply_evidence_ceilings(
     provenance: dict,
     source_kind_count: int,
 ) -> tuple[float, dict]:
-    """§2/§7 ceilings, applied last whatever the log-odds sum says."""
-    components: dict = {}
-    capped = p_exist
-    if source_kind_count <= 1 and capped > SINGLE_SOURCE_CEILING:
-        capped = SINGLE_SOURCE_CEILING
-        components["single_source_ceiling"] = SINGLE_SOURCE_CEILING
-    user_side_days = int(provenance.get("user_side_days") or 0)
-    reasons = []
-    if is_consequential_kind(kind) and user_side_days < MIN_USER_SIDE_DAYS:
-        reasons.append("inbound_ceiling_no_user_side")
-    if user_side_days == 0:
-        reasons.append("inbound_only_ceiling")
-    if provenance.get("shared_only"):
-        reasons.append("shared_attribution_ceiling")
-    if provenance.get("automated_only"):
-        reasons.append("automated_sender_ceiling")
-    if reasons and capped > INBOUND_CEILING:
-        capped = INBOUND_CEILING
-        components["ceiling"] = INBOUND_CEILING
-        components["ceiling_reasons"] = reasons
-    elif reasons:
-        components["ceiling_reasons"] = reasons
-    return round(capped, 4), components
+    """Deprecated shim (DK): existence is returned UNCLAMPED.
+
+    Kept so older callers/snapshots do not break; the components now
+    carry named ``evidence_holds`` instead of ceiling arithmetic.
+    """
+    holds = evidence_holds(
+        kind=kind, provenance=provenance,
+        source_kind_count=source_kind_count)
+    components: dict = {"evidence_holds": list(holds)} if holds else {}
+    return round(p_exist, 4), components
 
 
 # --------------------------------------------------------------------------

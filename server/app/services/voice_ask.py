@@ -164,7 +164,10 @@ async def voice_ask(
                 hit.title and matches_suppression(hit.title, patterns)):
             continue  # suppressed topic: never spoken, never cited
         sentence, coverage = _best_sentence(hit.content, normalized)
-        if not sentence or coverage <= 0.5:
+        # DK: same support predicate as the gate, not a copied >0.5
+        # sentence-coverage threshold.
+        if not sentence or not assess_evidence(
+                normalized, [sentence]).passed:
             continue
         seen_sources.add(key)
         citations.append({

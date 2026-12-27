@@ -105,7 +105,7 @@ async def test_de_standalone_count_excludes_sensitive_weak_scoped(
         _held_row(mock_user, "Submit Physics lab report 1"),
         _held_row(mock_user, "Therapy Tuesdays booking"),
         _held_row(mock_user, "Weak reading obligation",
-                  interpretation_confidence=0.5),
+                  interpretation_confidence=0.4),
     ])
     area = LifeArea(user_id=mock_user.id, slug="work", name="Work")
     session.add(area)

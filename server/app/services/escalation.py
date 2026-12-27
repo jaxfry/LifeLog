@@ -22,7 +22,7 @@ module closes it deterministically:
   ignorer (never ratifies) with S1 items silent — it fired only inside
   48h, only when a sweep ran, and its title named nobody. A
   high-stakes provisional item (consequential as proposed, passing
-  the same >= 0.70 provisional-safety confidence gate as brief/digest)
+  the one hedged-naming predicate as brief/digest -- DK)
   now also gets ONE named, explicitly
   unconfirmed lead alert scheduled for 09:00 owner-local three days
   before due (quiet-hours clamped, never at night), allocated against
@@ -61,14 +61,16 @@ PROVISIONAL_KINDS = frozenset(
      # dated line the reader missed. Plain abstention hints carry no
      # rescue payload and never surface provisionally.
      "reader_abstention"})
-PROVISIONAL_MIN_CONFIDENCE = 0.70
+# DK: hedged naming has ONE predicate (naming_gate.hedged_nameable):
+# grounding + modality/polarity + a coin-flip floor on the *reading*
+# confidence. The replicated 0.70 (three quantities, 34 sites) is gone
+# from naming; conclusion multipliers cannot kill a clean reading.
 # Provisional lead alert (AT): one named hedged push per high-stakes
 # provisional item, scheduled ahead so ratification cancels it before
 # it ever fires. High-stakes is a structured signal (consequential
-# flag set by the proposing service + the consequential confidence
-# threshold), never a keyword guess at money/health/legal.
+# flag set by the proposing service), never a keyword guess at
+# money/health/legal. Caps/quiet/night remain the push enforcement.
 LEAD_KIND = "provisional_lead"
-LEAD_MIN_CONFIDENCE = 0.70
 LEAD_WINDOW_DAYS = 14
 LEAD_DAYS_BEFORE = 3
 # Rung offsets tried in order when the nominal firing day's push
@@ -95,41 +97,40 @@ def _provisional_title(item: ReviewItem, preview: dict) -> str:
 
 
 def _effective_confidence(item: ReviewItem, preview: dict) -> float | None:
-    """Reading confidence for the provisional gate (megaloop BY, c7).
+    """Proven *reading* confidence for hedged naming (DK; BY c7).
 
     ``item.confidence`` / ``preview["confidence"]`` are *conclusion*
     confidence: interpretation x authority (0.83 reported-third-party)
-    x modality. Gating hedged naming at 0.70 on that quantity silently
-    demanded interpretation >= 0.843 for every source obligation, so
-    cleanly-read S1s (interpretation 0.78-0.79, conclusion 0.647-0.656:
-    c7 ignorer nurse daycare/overtime 4, freelancer retainer 3) got no
-    lead, no digest, no brief naming and died unseen. Hedged naming
-    ("possible deadline, not confirmed") is exactly the surface that
-    already prices in third-party authority -- the question it must
-    answer is "did we read the words right", i.e. interpretation
-    confidence, the same correction bulk-accept already made
-    (inbox preview). Threshold unchanged; quantity corrected.
-    Synthesized previews without an interpretation score keep the
-    legacy conclusion-confidence floor. Integration-22: a preview
-    that proved the reading quantity is unknown (DE card shape --
-    no interpretation score, only a weak conclusion stamp / weak
-    attribution-cap column) says so explicitly, so the legacy floor
-    does not re-exclude it on a quantity that is not the reading.
+    x modality. Gating hedged naming on that quantity at 0.70 silently
+    demanded interpretation >= 0.843, so cleanly-read S1s
+    (interpretation 0.78-0.79, conclusion 0.647-0.656) died unseen.
+    DK collapses the replicated 0.70 into naming_gate: a known
+    interpretation governs; a conclusion at/above the coin-flip floor
+    is a lower bound proving the reading; anything weaker (the 0.55
+    attribution-cap column, a weak stamp) proves nothing and the
+    reading is unknown -- hedged naming carries unknown, while a
+    measured weak reading holds. No 0.69-vs-0.70 cliff either way.
     """
-    interpretation = preview.get("interpretation_confidence")
-    if interpretation is not None:
-        return float(interpretation)
-    if preview.get("confidence_unknown"):
+    from app.services.naming_gate import proven_reading_confidence
+
+    if preview.get("confidence_unknown") and \
+            preview.get("interpretation_confidence") is None:
         return None
-    confidences = [float(c) for c in
-                   (preview.get("confidence"), item.confidence) if c is not None]
-    return min(confidences) if confidences else None
+    return proven_reading_confidence(
+        interpretation_confidence=preview.get("interpretation_confidence"),
+        stamped_conclusion=preview.get("confidence"),
+        column_conclusion=item.confidence,
+    )
 
 
 def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
-    """Where safe: hedged surfacing must not launder a guess into fact."""
-    if not title:
-        return False
+    """Where safe: hedged surfacing must not launder a guess into fact.
+
+    Enforcement walls stay here (cancellation/conflict/date/sensitive);
+    the reading judgement is the ONE naming predicate (DK). Audience
+    walls (partition/quarantine/grant) are annotated by callers and
+    are not decided here.
+    """
     payload = item.payload or {}
     # A cancellation / moved deadline / conflict changes tracked work or
     # picks between readings; only an explicit verdict may do that.
@@ -143,26 +144,23 @@ def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
         return False
     if _UNSAFE_FLAGS & set(preview.get("blockers") or []):
         return False
+    # Ambiguous dates name hedged on their provisional date (audit
+    # §11); conflict/unknown have no date to hedge and hold.
     if preview.get("date_status") in {"conflict", "unknown"}:
         return False
-    # BY: interpretation confidence no longer carries the modality
-    # weight, so conditional/negated readings must be excluded
-    # explicitly -- "possible deadline" naming of work the source
-    # itself hedged or negated would launder it into a deadline.
-    if str(preview.get("modality") or "").casefold() in {
-            "possible", "uncertain"}:
-        return False
-    if str(preview.get("polarity") or "").casefold() == "negative":
-        return False
-    confidence = _effective_confidence(item, preview)
-    if confidence is not None and confidence < PROVISIONAL_MIN_CONFIDENCE:
-        return False
     from app.services.amendments import sensitive_category_for
+    from app.services.naming_gate import hedged_nameable
 
     if sensitive_category_for(None, title) is not None:
         return False
-    return True
-
+    return hedged_nameable(
+        title=title,
+        modality=preview.get("modality"),
+        polarity=preview.get("polarity"),
+        interpretation_confidence=_effective_confidence(item, preview),
+        flags=[*(preview.get("flags") or []),
+               *(preview.get("blockers") or [])],
+    )
 
 
 def _utcnow() -> datetime:
@@ -467,14 +465,13 @@ async def provisional_entries_for_items(
             # confidence None / 0.55 attribution cap, consequential
             # + conclusion confidence only in s1_metadata) still
             # never leads in the real sweep flow. Same rules as
-            # _suggested_commitment_entries: a known interpretation
-            # governs (weak holds); a title+due-matched stamp
-            # >= 0.70 proves the gate (conclusion <= interpretation,
-            # so it is a lower bound on the reading); a strong
-            # column conclusion proves it too; anything weaker is
-            # unknown (digest hedged, no lead), never exclusion on
-            # the attribution-cap column. Consequential likewise
-            # reads only a matched stamp.
+            # _suggested_commitment_entries (DK naming_gate): a known
+            # interpretation governs (weak holds); a matched stamp /
+            # column conclusion at/above the floor is a lower bound
+            # proving the reading; anything weaker is unknown and
+            # names hedged, never exclusion on the attribution-cap
+            # column. Consequential likewise reads only a matched
+            # stamp.
             from app.services.amendments import obligation_title
 
             data = record.data or {}
@@ -495,19 +492,14 @@ async def provisional_entries_for_items(
                 or (meta_matches and meta.get("consequential")))
             if meta_matches:
                 preview["s1_metadata"] = meta
-            if interpretation is not None:
-                reading = float(interpretation)
-            elif meta_matches and isinstance(
-                    meta.get("confidence"), (int, float)) \
-                    and float(meta["confidence"]) \
-                    >= PROVISIONAL_MIN_CONFIDENCE:
-                reading = float(meta["confidence"])
-            elif record.confidence is not None \
-                    and float(record.confidence) \
-                    >= PROVISIONAL_MIN_CONFIDENCE:
-                reading = float(record.confidence)
-            else:
-                reading = None
+            from app.services.naming_gate import proven_reading_confidence
+
+            reading = proven_reading_confidence(
+                interpretation_confidence=interpretation,
+                stamped_conclusion=(
+                    meta.get("confidence") if meta_matches else None),
+                column_conclusion=record.confidence,
+            )
             preview["commitment_id"] = str(record.id)
             preview["interpretation_confidence"] = reading
             preview["confidence"] = reading
@@ -747,15 +739,12 @@ async def _suggested_commitment_entries(
     card entries for the same obligation (one naming, whichever
     surface saw it first), and under the same safety walls:
     quarantine, closure-pending, unresolved/conflicting date,
-    conditional/negated reading, sensitive title, and a known
-    reading confidence under the provisional floor all hold it.
-    Unknown confidence (extraction word only) may digest/brief
-    hedged but cannot lead: lead eligibility still requires
-    consequential-as-proposed + confidence >= 0.70, checked by the
-    caller. DE: a title+due-matched s1_metadata conclusion stamp
-    >= 0.70 proves that gate for rows with no interpretation score
-    (c21 shape); a weaker stamp leaves confidence unknown instead
-    of excluding the row. Nothing here ratifies or charges an ask.
+    conditional/negated reading, sensitive title, and a measured
+    weak reading all hold it (DK naming predicate; ambiguous dates
+    name hedged on their provisional date). Unknown reading names
+    hedged; lead eligibility is consequential-as-proposed plus the
+    same predicate, bounded by caps/quiet. Nothing here ratifies
+    or charges an ask.
     """
     from app.models.files import Commitment
     from app.services.amendments import sensitive_category_for
@@ -807,15 +796,10 @@ async def _suggested_commitment_entries(
             continue
         if commitment_quarantined(data) or data.get("cancellation"):
             continue
-        if data.get("date_status") in {"conflict", "unknown", "ambiguous"}:
+        if data.get("date_status") in {"conflict", "unknown"}:
             continue
         if (data.get("date_needs_review") or data.get("requires_review")
                 or data.get("extraction_uncertain")):
-            continue
-        if str(data.get("modality") or "").casefold() in {
-                "possible", "uncertain"}:
-            continue
-        if str(data.get("polarity") or "").casefold() == "negative":
             continue
         if await commitment_link_quarantined(
                 session, owner_user_id, data, row.mapping_key):
@@ -843,17 +827,12 @@ async def _suggested_commitment_entries(
                 data.get("extraction"), dict):
             interpretation = data["extraction"].get(
                 "interpretation_confidence")
-        # DE (c21 ignorer row shape): confirmed-source rows carry no
-        # interpretation score and column confidence None / 0.55
-        # (the weak attribution cap), with consequential + a
-        # conclusion confidence only in s1_metadata. A stamp for
-        # this exact title+due with conclusion >= 0.70 proves the
-        # reading gate (conclusion = interpretation x factors <= 1,
-        # so interpretation >= conclusion) and earns lead
-        # eligibility; a weaker stamp proves nothing either way, so
-        # confidence stays unknown (digest hedged, no lead) rather
-        # than excluding the row on a quantity that is not the
-        # reading. A known weak interpretation still holds the row.
+        # DE c21 shape + DK: no interpretation score, column None /
+        # 0.55 attribution cap, conclusion only in a matched stamp.
+        # proven_reading_confidence: known interpretation governs
+        # (weak holds via the predicate below); a matched stamp /
+        # column at/above the floor proves the reading; weaker is
+        # unknown and names hedged, not excluded.
         meta = data.get("s1_metadata") or {}
         from app.services.amendments import obligation_title
 
@@ -863,19 +842,24 @@ async def _suggested_commitment_entries(
             .casefold() == title.casefold()
             and str(meta.get("due_date") or "")[:10]
             == due_date.isoformat())
-        if interpretation is not None:
-            confidence = float(interpretation)
-            if confidence < PROVISIONAL_MIN_CONFIDENCE:
-                continue
-        elif meta_matches and isinstance(
-                meta.get("confidence"), (int, float)) \
-                and float(meta["confidence"]) >= PROVISIONAL_MIN_CONFIDENCE:
-            confidence = float(meta["confidence"])
-        elif row.confidence is not None \
-                and float(row.confidence) >= PROVISIONAL_MIN_CONFIDENCE:
-            confidence = float(row.confidence)
-        else:
-            confidence = None
+        from app.services.naming_gate import (
+            hedged_nameable,
+            proven_reading_confidence,
+        )
+
+        confidence = proven_reading_confidence(
+            interpretation_confidence=interpretation,
+            stamped_conclusion=(
+                meta.get("confidence") if meta_matches else None),
+            column_conclusion=row.confidence,
+        )
+        if not hedged_nameable(
+                title=title, modality=data.get("modality"),
+                polarity=data.get("polarity"),
+                interpretation_confidence=confidence,
+                flags=[*(data.get("flags") or []),
+                       *(data.get("blockers") or [])]):
+            continue
         subject_id = row.subject_id
         if subject_id is not None:
             subject = subjects.get(subject_id)
@@ -1190,10 +1174,9 @@ async def schedule_provisional_leads(
 ) -> list[dict[str, Any]]:
     """Schedule/cancel named unconfirmed lead alerts (AT ladder rung 1).
 
-    Candidates: provisional-safe (same gates as brief/digest),
-    consequential as proposed, confidence >= LEAD_MIN_CONFIDENCE
-    (the provisional-safety gate; the alert is hedged, not asserted,
-    and budget/dismissal bound false-lead cost), due within
+    Candidates: provisional-safe (the DK naming predicate, same as
+    brief/digest), consequential as proposed (the alert is hedged,
+    not asserted, and budget/dismissal bound false-lead cost), due within
     LEAD_WINDOW_DAYS and not more than a day overdue (decay: older
     items keep only the digest/brief rungs). One lead per item ever:
     a dismissed/delivered lead is never resurrected, a decided item's
@@ -1213,10 +1196,13 @@ async def schedule_provisional_leads(
     moment = now or _utcnow()
     entries = await pending_escalations(
         session, owner_user_id, now=moment, window_days=LEAD_WINDOW_DAYS)
+    # Entries already passed hedged_nameable in pending_escalations;
+    # lead adds only consequential + decay. Unknown/0.69 readings
+    # lead hedged exactly like 0.70 -- caps/quiet bound the cost.
+    # Displacement (below) is stronger and keeps its stamp bar.
     candidates = [
         entry for entry in entries
         if entry.get("consequential")
-        and (entry.get("confidence") or 0) >= LEAD_MIN_CONFIDENCE
         and entry.get("days_until_due", 0) >= -1
     ]
     # CA anti-starvation: stamp each candidate's S1 metadata and

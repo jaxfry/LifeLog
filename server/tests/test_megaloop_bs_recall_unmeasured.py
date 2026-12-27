@@ -61,6 +61,11 @@ PARAPHRASE_PASS = [
     ("What did I promise Maya about the budget?",
      ["Maya: budget review moved to Thursday.",
       "I told Maya I would send the draft before the review."]),
+    # DK: event recall, one term paraphrased away, half-support passes.
+    ("What did I buy for the kitchen?",
+     ["Purchased a cast iron pan for cooking."]),
+    ("Where did I park my car?",
+     ["Left the vehicle in the north garage, level 2."]),
 ]
 
 ABSTAIN_PRESERVED = [
@@ -78,12 +83,11 @@ ABSTAIN_PRESERVED = [
     ("Did I email the landlord?", ["The landlord emailed me about parking."]),
     # Antonym is not a synonym.
     ("What did I buy for the kitchen?", ["Sold the cast iron pan from the kitchen."]),
-    # Residual false-abstains, pinned honestly: the attribute term itself
-    # was paraphrased away (kitchen->cooking, park->left/garage, name
-    # absent). Gate abstains rather than guess; semantic retrieval or a
-    # model second signal is the measured next step, not looser classes.
-    ("What did I buy for the kitchen?", ["Purchased a cast iron pan for cooking."]),
-    ("Where did I park my car?", ["Left the vehicle in the north garage, level 2."]),
+    # Residual false-abstain, pinned honestly: attribute lookup with
+    # the attribute term paraphrased away (name absent) still abstains.
+    # DK moved the event-recall cases (kitchen->cooking,
+    # park->left/garage) to PARAPHRASE_PASS: half-support by shape,
+    # anchors/antonym/direction vetoes intact.
     ("What is my doctor's name?", ["Physician: Dr. Patel, annual checkup done."]),
 ]
 

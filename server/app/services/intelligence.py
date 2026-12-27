@@ -967,8 +967,9 @@ def _evidence_text(item: dict[str, Any]) -> str:
 def _cited_quote_or_abstain(ledger: EvidenceLedger, question: str) -> str:
     """Best evidence sentence as a framed, cited quote — or abstain.
 
-    Same threshold as the pre-model gate, applied to the sentence that
-    would be quoted: a near-miss sentence is not an answer.
+    Same support predicate as the pre-model gate (DK), applied to the
+    sentence that would be quoted: a near-miss sentence is not an
+    answer.
     """
     terms = set(salient_terms(question))
     best: tuple[float, str, str] | None = None
@@ -987,10 +988,12 @@ def _cited_quote_or_abstain(ledger: EvidenceLedger, question: str) -> str:
             sentence = " ".join(chunk.split()).strip(" -*#")
             if len(sentence) < 8 or not terms:
                 continue
+            if not assess_evidence(question, [sentence]).passed:
+                continue
             coverage = sentence_coverage(question, sentence)
             if best is None or coverage > best[0]:
                 best = (coverage, sentence, citation["id"])
-    if best is not None and best[0] > 0.5:
+    if best is not None:
         return f'From your records: "{best[1][:600]}" [{best[2]}].'
     return canonical_abstention(question)
 
