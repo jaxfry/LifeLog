@@ -244,27 +244,41 @@ async def run_ask_generation_for_owner(
     summary = await _evidence_summary(session, owner_id, patterns)
     answered_checker = checker or make_llm_answered_checker(
         session, owner_user_id=owner_id)
-    if checker is None and candidates:
-        # Production checker egresses: ledger before the call,
-        # content-free (counts + candidate-id hash only).
+    if checker is None:
+        # Production checker egresses: ledger before the first actual
+        # call, content-free (counts + candidate-id hash only).
+        # Integration-13: ledgering up front claimed egress even when
+        # suppression/lemons gates dropped every candidate before the
+        # checker ran -- the ledger must only record real egress.
         import hashlib
 
-        await record_audit(
-            session, owner_user_id=owner_id, actor_type="system",
-            action="model_egress", target_type="ask_pipeline",
-            detail={"purpose": "ask_pipeline",
-                    "candidates": len(candidates),
-                    "candidate_ids_hash": hashlib.sha256(
-                        ",".join(sorted(c.id for c in candidates))
-                        .encode()).hexdigest()})
+        production_checker = answered_checker
+        ledgered = False
+
+        async def answered_checker(summary_text, survivors):  # noqa: F811
+            nonlocal ledgered
+            if not ledgered:
+                ledgered = True
+                await record_audit(
+                    session, owner_user_id=owner_id, actor_type="system",
+                    action="model_egress", target_type="ask_pipeline",
+                    detail={"purpose": "ask_pipeline",
+                            "candidates": len(survivors),
+                            "candidate_ids_hash": hashlib.sha256(
+                                ",".join(sorted(
+                                    c.id for c in survivors))
+                                .encode()).hexdigest()})
+            return await production_checker(summary_text, survivors)
+
     result = await run_ask_pipeline(
         candidates, evidence_summary=summary,
         suppression_patterns=patterns,
         answered_checker=answered_checker,
         moment_day=moment.date(), moment_at=moment.time())
-    if checker is None and any(
-            d["reason"] == "answered_check_unavailable"
-            for d in result.dropped):
+    unavailable = any(
+        d["reason"] == "answered_check_unavailable"
+        for d in result.dropped)
+    if unavailable:
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
             action="model_queue", target_type="ask_pipeline",
@@ -314,16 +328,23 @@ async def run_ask_generation_for_owner(
             await session.flush()
             deferred += 1
         created += 1
-    await record_audit(
-        session, owner_user_id=owner_id, actor_type="system",
-        action="model_run_complete", target_type="ask_pipeline",
-        detail={"purpose": "ask_pipeline",
-                "generated": len(candidates),
-                "abstained": abstained,
-                "selected": len(result.selected),
-                "created": created, "deferred": deferred,
-                "metrics": result.metrics})
-    return {"status": "complete", "generated": len(candidates),
+    # Integration-13 per-purpose banner: a run whose answered-checker
+    # was unavailable queued above; recording model_run_complete in
+    # the same run cleared that queue instantly, so the ask lane
+    # could never show paused/stale. Selected asks still land; the
+    # lane completes only when the checker actually answered.
+    if not unavailable:
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_run_complete", target_type="ask_pipeline",
+            detail={"purpose": "ask_pipeline",
+                    "generated": len(candidates),
+                    "abstained": abstained,
+                    "selected": len(result.selected),
+                    "created": created, "deferred": deferred,
+                    "metrics": result.metrics})
+    return {"status": "queued" if unavailable else "complete",
+            "generated": len(candidates),
             "abstained": abstained, "selected": len(result.selected),
             "created": created, "deferred": deferred,
             "dropped": result.dropped, "metrics": result.metrics}

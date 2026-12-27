@@ -199,6 +199,14 @@ async def run_model_nightly_for_owner(
     """One owner's nightly adjudication: packet -> model -> cards."""
     moment = now or _now()
     model_client = client or default_model_client()
+    if model_client.provider == "stub":
+        # Integration-13: enabled with no key abstains without a fake
+        # egress ledger row or a model_run_complete that would clear
+        # a real queue / refresh last_success (same rule BU applied
+        # to extraction and stakes). run_nightly's stub abstention
+        # stays for direct callers/tests.
+        return {"status": "no_model_configured", "cards": 0,
+                "pairs": 0, "evidence_items": 0, "excluded": {}}
     items = await collect_evidence_items(session, owner_id, now=moment)
     seeds = await l2_seed_candidates(session, owner_id)
     corrections = await collect_corrections(session, owner_id)

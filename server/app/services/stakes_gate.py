@@ -662,6 +662,10 @@ async def phrase_admitted_brief(
     lines: dict[str, str] = {}
     rejected: list[str] = []
     source = "template"
+    # Integration-13: distinguish "model responded, lines rejected/
+    # empty" (a completed run) from "model unavailable / unusable
+    # reply" (queue; template fallback must not clear the banner).
+    model_status = "not_called"
     if admitted:
         prompt = (
             "Phrase each admitted brief entry in one short line. Use "
@@ -676,6 +680,8 @@ async def phrase_admitted_brief(
             raw_lines = data.get("lines") if isinstance(data, dict) else None
         except (ModelUnavailable, ValueError, TypeError):
             raw_lines = None
+        model_status = ("responded" if isinstance(raw_lines, list)
+                        else "unavailable")
         if isinstance(raw_lines, list):
             source = "model"
             allowed_numbers: set[str] = set()
@@ -714,6 +720,7 @@ async def phrase_admitted_brief(
             for entry in admitted
         ],
         "source": source if lines else "template",
+        "model_status": model_status,
         "rejected": rejected,
         "prompt_version": PHRASE_PROMPT_VERSION,
     }

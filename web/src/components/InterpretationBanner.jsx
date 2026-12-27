@@ -4,6 +4,15 @@
 // banner says so. Renders nothing when no lane is pending.
 export default function InterpretationBanner({ interpretation }) {
   if (!interpretation?.banner) return null;
+  // last_success_at is naive UTC from SQLite, offset-aware from PG;
+  // only append Z when no zone is stated (else Invalid Date).
+  const lastSuccess = interpretation.last_success_at
+    ? new Date(
+        /(Z|[+-]\d{2}:?\d{2})$/.test(interpretation.last_success_at)
+          ? interpretation.last_success_at
+          : `${interpretation.last_success_at}Z`,
+      )
+    : null;
   const paused = Object.entries(interpretation.by_purpose || {})
     .filter(([, lane]) => lane.pending > 0)
     .map(([name, lane]) => `${name.replaceAll('_', ' ')} (${lane.pending})`);
@@ -18,8 +27,8 @@ export default function InterpretationBanner({ interpretation }) {
         {paused.length > 0 && <>Paused: {paused.join(', ')}. </>}
         Your saved records and reminders still work; new interpretation
         will catch up when the model is back.
-        {interpretation.last_success_at && (
-          <> Last completed {new Date(`${interpretation.last_success_at}Z`).toLocaleString()}.</>
+        {lastSuccess && !Number.isNaN(lastSuccess.getTime()) && (
+          <> Last completed {lastSuccess.toLocaleString()}.</>
         )}
       </p>
     </section>

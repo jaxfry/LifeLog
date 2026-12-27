@@ -62,11 +62,23 @@ def _now() -> datetime:
 
 
 def boundary_source_for(connection: SourceConnection) -> str | None:
-    """BP source name when this connection opted into raw boundary."""
+    """BP source name when this connection opted into raw boundary.
+
+    Integration-13 fail-closed: opting in on an extension with no raw
+    adapter is a config error, never a silent fall-through to the
+    legacy kind-record path (raw provider records must not enter
+    normalize_connector unadapted). The poller surfaces the raise as
+    a visible connection error.
+    """
     config = connection.config or {}
     if not config.get("raw_boundary"):
         return None
-    return SOURCE_BY_EXTENSION.get(connection.extension_id)
+    source = SOURCE_BY_EXTENSION.get(connection.extension_id)
+    if source is None:
+        raise ValueError(
+            f"no raw-shape adapter for {connection.extension_id!r}; "
+            "raw_boundary cannot be enabled for this source")
+    return source
 
 
 def boundary_context(connection: SourceConnection, *, now: datetime):

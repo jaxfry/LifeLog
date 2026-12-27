@@ -72,9 +72,14 @@ curl -s http://127.0.0.1:8000/api/v1/health/processing \
   `photo_reading_available: true` and `llm_configured: true`.
 - **Optional (2 min, skip freely):** set `DEEPSEEK_API_KEY` in
   `.pilot/config.env` (model default `deepseek-flash`) and restart to
-  exercise the nightly-inference/adjudication model path. Without a
-  key those paths stub/abstain by design and steps 1–9 still prove
-  the core loop; with a key, note spend/usage rows afterwards — a
+  exercise the model paths. A key alone enables nothing: every lane
+  is opt-in separately and default off (`MODEL_NIGHTLY_ENABLED`,
+  `MODEL_EXTRACTION_ENABLED`, `MODEL_STAKES_ENABLED`,
+  `MODEL_BRIEF_PHRASING_ENABLED`, `MODEL_ASK_PIPELINE_ENABLED` in
+  `.pilot/config.env`), so set the lane flags you intend to exercise
+  too. Without a key (or with flags off) those paths stub/abstain by
+  design with zero egress and steps 1–9 still prove the core loop;
+  with a key and flags on, note spend/usage rows afterwards — a
   live cheap-model call is otherwise unmeasured. Do not put a key in
   shell history or the run record.
 - **FAIL:** any check line FAIL, or `photo_reading_available: false`
