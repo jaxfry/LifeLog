@@ -1,14 +1,28 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, Pause, Play, Plug, RefreshCw, Unplug } from 'lucide-react';
+import { Laptop, Loader2, Pause, Play, Plug, RefreshCw, Smartphone, Unplug } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { extensionsAPI, lifeAreasAPI, sourcesAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
 
 const emptyForm = {
-  extension_id: '', name: '', base_url: '', token: '', schedule_cron: '',
+  extension_id: '', name: '', base_url: '', feed_url: '', token: '', schedule_cron: '',
   life_area_ids: [], client_id: '', client_secret: '', refresh_token: '',
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
 };
+
+function isClientCollector(item) {
+  const caps = item?.config?.capabilities || [];
+  if (caps.includes('client_collector') || item?.config?.collection_mode === 'client_push') {
+    return true;
+  }
+  return Boolean(item?.config?.client) && item?.config?.collection_mode !== 'server_poll';
+}
+
+function isServerPoller(item) {
+  const caps = item?.config?.capabilities || [];
+  return Boolean(item?.is_active) && caps.includes('collector') && !isClientCollector(item);
+}
 
 export default function Sources() {
   const client = useQueryClient();
@@ -17,7 +31,8 @@ export default function Sources() {
   const { data: sources = [], isLoading } = useQuery({ queryKey: ['sources'], queryFn: sourcesAPI.list });
   const { data: extensions = [] } = useQuery({ queryKey: ['extensions'], queryFn: extensionsAPI.getExtensions });
   const { data: lifeAreas = [] } = useQuery({ queryKey: ['life-areas'], queryFn: lifeAreasAPI.list });
-  const collectors = extensions.filter((item) => item.is_active && (item.config?.capabilities || []).includes('collector'));
+  const serverPollers = extensions.filter(isServerPoller);
+  const deviceCollectors = extensions.filter((item) => item.is_active && isClientCollector(item));
   const refresh = () => client.invalidateQueries({ queryKey: ['sources'] });
   const create = useMutation({
     mutationFn: sourcesAPI.create,
@@ -27,14 +42,19 @@ export default function Sources() {
   const submit = (event) => {
     event.preventDefault();
     const isClassroom = form.extension_id === 'com.lifelog.classroom';
+    const isIcs = form.extension_id === 'com.lifelog.ics';
     const config = isClassroom
       ? { client_id: form.client_id, timezone: form.timezone }
-      : form.base_url ? { base_url: form.base_url } : {};
+      : isIcs
+        ? { timezone: form.timezone }
+        : form.base_url ? { base_url: form.base_url } : {};
     const secrets = isClassroom
       ? form.token
         ? { access_token: form.token }
         : { refresh_token: form.refresh_token, client_secret: form.client_secret }
-      : form.token ? { access_token: form.token } : {};
+      : isIcs
+        ? form.feed_url ? { feed_url: form.feed_url } : {}
+        : form.token ? { access_token: form.token } : {};
     create.mutate({
       extension_id: form.extension_id, name: form.name,
       config,
@@ -54,11 +74,11 @@ export default function Sources() {
       </div>
       <form onSubmit={submit} className="card border border-gray-200 shadow-sm">
         <h2 className="font-semibold text-lg mb-4">Add a source</h2>
-        {collectors.length === 0 ? <p className="text-sm text-amber-700 bg-amber-50 p-3 rounded-lg">Install a collector extension before adding a source.</p> : (
+        {serverPollers.length === 0 ? <p className="text-sm text-amber-700 bg-amber-50 p-3 rounded-lg">Install a server-polled connector extension before adding a source.</p> : (
           <div className="grid md:grid-cols-2 gap-4">
-            <select className="input-field" value={form.extension_id} onChange={(e) => setForm({ ...form, extension_id: e.target.value })} required>
+            <select aria-label="Source type" className="input-field" value={form.extension_id} onChange={(e) => setForm({ ...form, extension_id: e.target.value })} required>
               <option value="">Choose a source type…</option>
-              {collectors.map((item) => <option key={item.id} value={item.id}>{item.config?.name || item.id}</option>)}
+              {serverPollers.map((item) => <option key={item.id} value={item.id}>{item.config?.name || item.id}</option>)}
             </select>
             <input className="input-field" placeholder="Connection name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
             {form.extension_id === 'com.lifelog.classroom' ? <>
@@ -67,6 +87,9 @@ export default function Sources() {
               <input className="input-field" type="password" autoComplete="new-password" placeholder="OAuth refresh token (stored encrypted)" value={form.refresh_token} onChange={(e) => setForm({ ...form, refresh_token: e.target.value })} required={!form.token} />
               <input className="input-field" type="password" autoComplete="new-password" placeholder="OAuth client secret (stored encrypted)" value={form.client_secret} onChange={(e) => setForm({ ...form, client_secret: e.target.value })} required={!form.token} />
               <label className="md:col-span-2 text-sm text-gray-600">For a temporary test you may use a short-lived access token instead.<input className="input-field mt-2 w-full" type="password" autoComplete="new-password" placeholder="Temporary access token" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} /></label>
+            </> : form.extension_id === 'com.lifelog.ics' ? <>
+              <input className="input-field" type="password" autoComplete="new-password" placeholder="Private iCalendar feed URL (.ics or webcal://, stored encrypted)" value={form.feed_url} onChange={(e) => setForm({ ...form, feed_url: e.target.value })} required />
+              <input className="input-field" placeholder="Default timezone, e.g. America/Vancouver" value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} />
             </> : <>
               <input className="input-field" placeholder="Service URL (Canvas requires this)" value={form.base_url} onChange={(e) => setForm({ ...form, base_url: e.target.value })} />
               <input className="input-field" type="password" autoComplete="new-password" placeholder="Access token (stored encrypted)" value={form.token} onChange={(e) => setForm({ ...form, token: e.target.value })} />
@@ -101,6 +124,41 @@ export default function Sources() {
           </article>
         ))}</div>}
       </section>
+
+      {deviceCollectors.length > 0 && (
+        <section>
+          <div className="flex items-baseline justify-between gap-4 mb-3">
+            <div>
+              <h2 className="text-xl font-semibold">Device collectors</h2>
+              <p className="text-sm text-gray-600">These collectors push activity and sensor observations directly from paired devices instead of polling on the server.</p>
+            </div>
+            <Link to="/devices" className="text-sm font-medium text-indigo-600 hover:underline whitespace-nowrap">Manage devices</Link>
+          </div>
+          <div className="grid md:grid-cols-3 gap-4">
+            {deviceCollectors.map((item) => {
+              const isMobile = item.id.includes('ios');
+              const Icon = isMobile ? Smartphone : Laptop;
+              return (
+                <article key={item.id} className="bg-white border border-gray-200 rounded-xl p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Icon size={18} className="text-gray-500 shrink-0" />
+                      <div>
+                        <h3 className="font-semibold">{item.config?.name || item.id}</h3>
+                        <p className="text-xs text-gray-500">{item.id}</p>
+                      </div>
+                    </div>
+                    <span className="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 whitespace-nowrap">Device push</span>
+                  </div>
+                  <p className="text-xs text-gray-600 mt-3">
+                    Sends observations via paired device API keys rather than server-side polling.
+                  </p>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

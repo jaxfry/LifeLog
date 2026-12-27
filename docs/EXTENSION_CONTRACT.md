@@ -52,7 +52,8 @@ must not be smuggled through source-adapter permissions.
 
 An extension manifest declares a subset of:
 
-- `collector`: obtains records from a source.
+- `collector`: obtains records from a remote source via a server-side `poller.py` (`collection_mode: "server_poll"`).
+- `client_collector`: pushes observations from a paired device or desktop agent to `/api/v1/ingest` (`collection_mode: "client_push"`). Client-push collectors cannot be added as server-polled `SourceConnection` records.
 - `normalizer`: converts those records to the versioned Event envelope.
 - `artifact_source`: uploads files or recordings to the base artifact API.
 - `notification_channel`: delivers base-owned notification records through a

@@ -50,20 +50,34 @@ meeting, medical appointment, or personal voice note.
 
 ### 2. Sources
 
-Sources connect LifeLog to systems or places where data originates:
+Sources connect LifeLog to systems or places where data originates.
 
-- Canvas or Google Classroom;
-- Google Calendar;
-- ActivityWatch;
-- a filesystem folder;
-- email, health data, Spotify, or a device sensor.
+**Shipped server-polled connectors** (configured via **Sources -> Add a source**, with credentials stored in encrypted `SourceSecret` records):
+
+- **Canvas LMS** (`com.lifelog.canvas`) — courses, assignments, files, submissions, and grades;
+- **Google Classroom** (`com.lifelog.classroom`) — active/archived courses, coursework, materials, submissions, and results;
+- **Calendar Feeds (ICS)** (`com.lifelog.ics`) — any private iCalendar (`.ics` / `webcal://`) feed, including Google Calendar, Apple Calendar, and Outlook subscriptions.
+
+**Shipped device-push collectors** (push signals directly from a paired device via device API keys):
+
+- **iPhone (iOS)** (`com.lifelog.ios`) — calendar events, reminders, HealthKit samples, pedometer steps, location visits, contacts, and notes;
+- **Mac (macOS)** (`com.lifelog.macos`) — desktop application usage, browser context, and media playback;
+- **ActivityWatch** (`com.lifelog.aw`) — desktop window activity, browsing, and AFK status via the local desktop collector.
+
+**Planned future integrations (rollout order)**:
+
+1. **Email (IMAP / Gmail)** — messages, threads, and attachments with explicit scope and privacy filters;
+2. **Google Calendar (native OAuth API)** — two-way event metadata, attendees, and incremental sync tokens beyond read-only ICS feeds;
+3. **Spotify** — listening history and playback context;
+4. **Filesystem folder watcher** — automatic ingestion of local documents and notes.
 
 A source adapter owns only source-specific work: authentication, acquisition,
 pagination/cursors, proprietary formats, and normalization into LifeLog's
 generic input contracts. The base owns durable ingestion, updates and
 supersession, processing, memory, retrieval, actions, and failure handling.
 
-In the UI, users should experience this as **Sources -> Add Source -> Connect**,
+In the UI, users should experience server-polled connectors as **Sources -> Add a source**,
+and device-push collectors in a separate **Device collectors** section,
 not as installing a miniature application with its own memory model.
 
 Prefer source-oriented integrations such as `com.lifelog.canvas` over one large

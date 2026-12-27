@@ -1,0 +1,94 @@
+{
+  "id": "com.lifelog.ics",
+  "name": "Calendar Feed (ICS)",
+  "version": "1.0.0",
+  "api_version": "2",
+  "capabilities": [
+    "collector",
+    "normalizer"
+  ],
+  "collection_mode": "server_poll",
+  "permissions": [
+    "network"
+  ],
+  "scheduler_cron": "*/30 * * * *",
+  "event_types": [
+    "calendar_event"
+  ],
+  "entity_mappings": [
+    {
+      "event_type": "calendar_event",
+      "entity_ref": "calendar_event",
+      "entity_type": "event",
+      "name_path": "summary",
+      "identity_path": "uid",
+      "metadata_paths": {
+        "calendar": "calendar_name",
+        "location": "location",
+        "status": "status",
+        "start_time": "start_time",
+        "end_time": "end_time"
+      },
+      "confidence": 1.0
+    },
+    {
+      "event_type": "calendar_event",
+      "entity_ref": "calendar_place",
+      "entity_type": "place",
+      "name_path": "location",
+      "confidence": 0.9
+    }
+  ],
+  "relation_mappings": [
+    {
+      "event_type": "calendar_event",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "calendar_event",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "calendar_event",
+      "subject": "entity",
+      "subject_entity_ref": "calendar_event",
+      "predicate": "located_at",
+      "object": "entity",
+      "object_entity_ref": "calendar_place",
+      "confidence": 0.9
+    }
+  ],
+  "commitment_mappings": [
+    {
+      "event_type": "calendar_event",
+      "title_path": "summary",
+      "not_before_path": "start_time",
+      "due_at_path": "end_time",
+      "description_path": "description",
+      "confidence": 0.95
+    }
+  ],
+  "life_areas": [
+    {
+      "slug": "schedule",
+      "name": "Schedule",
+      "description": "Calendar events, deadlines, and time commitments from subscribed iCalendar feeds.",
+      "icon": "calendar",
+      "color": "#f59e0b",
+      "recognition_hints": [
+        "meeting",
+        "appointment",
+        "calendar",
+        "event",
+        "schedule"
+      ],
+      "suggested_questions": [
+        "What is on my calendar today?",
+        "Did any upcoming meetings or deadlines move?"
+      ],
+      "policies": {
+        "consequential_revisions": "review"
+      }
+    }
+  ]
+}

@@ -1,10 +1,13 @@
 {
   "id": "com.lifelog.ios",
-  "version": "1.0.2",
-  "api_version": "1",
+  "name": "iPhone (iOS)",
+  "version": "1.1.0",
+  "api_version": "2",
   "capabilities": [
+    "client_collector",
     "normalizer"
   ],
+  "collection_mode": "client_push",
   "permissions": [],
   "event_types": [
     "note",
@@ -20,5 +23,234 @@
     "power",
     "contact",
     "bluetooth"
+  ],
+  "entity_mappings": [
+    {
+      "event_type": "calendar",
+      "entity_ref": "calendar_event",
+      "entity_type": "event",
+      "name_path": "title",
+      "identity_path": "external_id",
+      "metadata_paths": {
+        "calendar": "calendar",
+        "location": "location",
+        "start_time": "start_time",
+        "end_time": "end_time"
+      },
+      "confidence": 1.0
+    },
+    {
+      "event_type": "calendar",
+      "entity_ref": "calendar_place",
+      "entity_type": "place",
+      "name_path": "location",
+      "confidence": 0.9
+    },
+    {
+      "event_type": "reminder",
+      "entity_ref": "reminder_item",
+      "entity_type": "commitment",
+      "name_path": "title",
+      "identity_path": "external_id",
+      "metadata_paths": {
+        "calendar": "calendar",
+        "completed": "completed",
+        "priority": "priority",
+        "due": "due"
+      },
+      "confidence": 1.0
+    },
+    {
+      "event_type": "health",
+      "entity_ref": "health_metric",
+      "entity_type": "activity",
+      "name_path": "sample_type",
+      "identity_path": "sample_type",
+      "metadata_paths": {
+        "source": "source",
+        "unit": "unit"
+      },
+      "confidence": 1.0
+    },
+    {
+      "event_type": "steps",
+      "entity_ref": "steps_activity",
+      "entity_type": "activity",
+      "name_path": "source",
+      "identity_path": "source",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "visit",
+      "entity_ref": "visit_place",
+      "entity_type": "place",
+      "name_path": "source",
+      "metadata_paths": {
+        "latitude": "latitude",
+        "longitude": "longitude",
+        "horizontal_accuracy_m": "horizontal_accuracy_m"
+      },
+      "confidence": 0.85
+    },
+    {
+      "event_type": "contact",
+      "entity_ref": "contact_person",
+      "entity_type": "person",
+      "name_path": "name",
+      "identity_path": "external_id",
+      "metadata_paths": {
+        "email": "email",
+        "phone": "phone",
+        "organization": "organization"
+      },
+      "confidence": 1.0
+    }
+  ],
+  "relation_mappings": [
+    {
+      "event_type": "calendar",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "calendar_event",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "calendar",
+      "subject": "entity",
+      "subject_entity_ref": "calendar_event",
+      "predicate": "located_at",
+      "object": "entity",
+      "object_entity_ref": "calendar_place",
+      "confidence": 0.9
+    },
+    {
+      "event_type": "reminder",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "reminder_item",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "health",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "health_metric",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "steps",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "steps_activity",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "visit",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "visit_place",
+      "confidence": 0.85
+    },
+    {
+      "event_type": "contact",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "contact_person",
+      "confidence": 1.0
+    }
+  ],
+  "measurement_mappings": [
+    {
+      "event_type": "health",
+      "entity_ref": "health_metric",
+      "metric": "health_sample",
+      "value_path": "value",
+      "value_type": "numeric",
+      "unit_path": "unit",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "health",
+      "entity_ref": "health_metric",
+      "metric": "workout_duration_seconds",
+      "value_path": "duration_seconds",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "steps",
+      "entity_ref": "steps_activity",
+      "metric": "steps",
+      "value_path": "steps",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "steps",
+      "entity_ref": "steps_activity",
+      "metric": "distance_m",
+      "value_path": "distance_m",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "steps",
+      "entity_ref": "steps_activity",
+      "metric": "floors_ascended",
+      "value_path": "floors_ascended",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    }
+  ],
+  "commitment_mappings": [
+    {
+      "event_type": "calendar",
+      "title_path": "title",
+      "not_before_path": "start_time",
+      "due_at_path": "end_time",
+      "description_path": "location",
+      "confidence": 0.9
+    },
+    {
+      "event_type": "reminder",
+      "title_path": "title",
+      "due_at_path": "due",
+      "description_path": "calendar",
+      "confidence": 0.95
+    }
+  ],
+  "life_areas": [
+    {
+      "slug": "health",
+      "name": "Health",
+      "description": "Activity, workouts, steps, sleep, and wellness signals from your phone.",
+      "icon": "heart-pulse",
+      "color": "#10b981",
+      "recognition_hints": [
+        "steps",
+        "workout",
+        "heart rate",
+        "sleep",
+        "health"
+      ],
+      "suggested_questions": [
+        "How active have I been this week?",
+        "How do my steps and sleep compare to my usual routine?"
+      ],
+      "policies": {
+        "default_visibility": "selected_areas"
+      }
+    }
   ]
 }

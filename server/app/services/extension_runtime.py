@@ -95,8 +95,10 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
             if extension is None or not extension.is_active:
                 raise ValueError(f"source adapter {connection.extension_id} is unavailable")
             manifest = ExtensionManifest.model_validate(extension.config)
-            if "collector" not in manifest.capabilities:
-                raise ValueError(f"extension {connection.extension_id} lacks collector capability")
+            if not manifest.is_server_poller():
+                raise ValueError(
+                    f"extension {connection.extension_id} lacks server-polled collector capability"
+                )
             checkpoints = (
                 await session.execute(
                     select(SourceCheckpoint).where(
@@ -253,7 +255,7 @@ async def configure_extension_pollers(scheduler, arq_pool=None) -> int:
         if (
             extension.id in connected_extension_ids
             or manifest.api_version != "1"
-            or "collector" not in manifest.capabilities
+            or not manifest.is_server_poller()
             or not extension.scheduler_cron
         ):
             continue
