@@ -580,6 +580,31 @@ async def provisional_entries_for_items(
     deduped.sort(key=lambda e: (
         rank[e["bucket"]], e["due_date"], e["title"].casefold(),
         e["review_item_id"]))
+    # FG defence in depth (aged c32 defect 3): a subject retired by
+    # an explicit closure announcement is never named or counted
+    # overdue again, even if an old-evidence card is re-minted after
+    # the closure. The retirement stamp is the tombstone; entries
+    # feed both unaccepted_due naming and overflow counting, so
+    # filtering here retires both surfaces at once.
+    owners = {i.user_id for i in candidates}
+    if owners and deduped:
+        from app.services.subject_identity import subject_match
+
+        closed_labels = []
+        for row in (await session.execute(select(ReviewItem).where(
+            col(ReviewItem.user_id).in_(list(owners)),
+            ReviewItem.status == "dismissed",
+            col(ReviewItem.kind).in_(list(PROVISIONAL_KINDS)),
+        ))).scalars():
+            stamp = (row.payload or {}).get("closure_retired") or {}
+            if stamp.get("candidate"):
+                closed_labels.append(str(stamp["candidate"]))
+        if closed_labels:
+            deduped = [
+                entry for entry in deduped
+                if not any(subject_match(entry["title"], label)
+                           for label in closed_labels)
+            ]
     return deduped
 
 

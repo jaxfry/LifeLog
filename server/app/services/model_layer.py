@@ -1215,6 +1215,17 @@ async def run_nightly(
             verdict = known_before.get(
                 (prop.kind, prop.label.casefold())) or known_labels.get(
                 prop.label.casefold())
+            if not verdict:
+                # FG: a rejected subject restated under a variant
+                # label ("Basket Weaving" after "Basket weaving
+                # society") is the same correction, not a new ask.
+                from app.services.subject_identity import subject_match
+
+                verdict = next(
+                    (v for (_k, known_label), v in known_before.items()
+                     if v == "rejected"
+                     and subject_match(prop.label, known_label)),
+                    None)
             if verdict and not prop.user_only:
                 validated.demoted.append(
                     {"kind": prop.kind, "label": prop.label,
@@ -1399,6 +1410,113 @@ _WORD_BAND_FLOAT = {"certain": 0.9, "likely": 0.75,
 _KIND_TO_STRUCTURE = {"people": "person", "role": "recurring_context"}
 
 
+async def _source_evidence_time(session, item) -> datetime | None:
+    """Latest timestamp among a model card's source_refs, if any."""
+    payload = item.payload or {}
+    times: list[datetime] = []
+    for ref in payload.get("source_refs") or []:
+        raw = str(ref).split(":", 1)[-1]
+        try:
+            ref_id = uuid.UUID(raw)
+        except (ValueError, TypeError):
+            continue
+        from app.models.captures import Capture
+        from app.models.ingest import Event
+
+        capture = await session.get(Capture, ref_id)
+        if capture is not None and capture.user_id == item.user_id:
+            if capture.captured_at:
+                times.append(capture.captured_at)
+            continue
+        event = await session.get(Event, ref_id)
+        if event is not None and event.owner_user_id == item.user_id:
+            if event.end_time:
+                times.append(event.end_time)
+    return max(times) if times else None
+
+
+async def _record_rejection_tombstone(session, item) -> None:
+    """FG cross-detector rejection tombstone (aged c32 defect 2).
+
+    Rejecting a model card used to record only the card status, so
+    the deterministic detectors -- which never read card status --
+    re-proposed the same subject under a new identity at conf .79
+    for 45+ days. The correction now persists as a UserConstraint
+    keyed on subject identity, checked by every detector pass and
+    the model backstop. Re-evidence threshold, labelled: none --
+    resurrection is user revocation only (§9). Any already-minted
+    unratified twin is withdrawn (named reason, history kept) and
+    its pending card retired, so the user is never re-asked.
+    """
+    from app.models.inference import InferredStructure, UserConstraint
+    from app.services.subject_identity import subject_match, subject_tokens
+
+    payload = item.payload or {}
+    label = str(payload.get("label") or item.title)
+    kind = _KIND_TO_STRUCTURE.get(
+        str(payload.get("structure_kind") or "other"),
+        str(payload.get("structure_kind") or "other"))
+    existing = list((await session.execute(select(UserConstraint).where(
+        UserConstraint.owner_user_id == item.user_id,
+        UserConstraint.constraint_type == "not_a_structure",
+        col(UserConstraint.active).is_(True),
+    ))).scalars())
+    if not any(subject_match(label, (c.payload or {}).get("label"))
+               for c in existing if (c.payload or {}).get("label")):
+        session.add(UserConstraint(
+            owner_user_id=item.user_id,
+            constraint_type="not_a_structure",
+            payload={
+                "label": label, "kind": kind,
+                "detector": "model_layer",
+                "permanent": True,
+                "rejection_tombstone": True,
+                "subject_tokens": sorted(subject_tokens(label)),
+                "re_evidence_threshold": "none_user_revocation_only",
+            },
+            fingerprint=_hash(f"rejection:{kind}:{label.casefold()}"),
+            source_review_item_id=item.id,
+            active=True,
+        ))
+    twins = [
+        row for row in (await session.execute(
+            select(InferredStructure).where(
+                InferredStructure.owner_user_id == item.user_id,
+                col(InferredStructure.state).in_(
+                    ["candidate", "proposed"]),
+            ))).scalars()
+        if subject_match(row.label, label)
+    ]
+    if twins:
+        from app.services.inference import _invalidate_unratified_claim
+
+        for twin in twins:
+            twin.state = "withdrawn"
+            twin.pattern = {
+                **(twin.pattern or {}),
+                "withdrawn_reason": "rejection_tombstone",
+                "withdrawn_at": _now().isoformat(),
+                "re_evidence_threshold": "none_user_revocation_only",
+            }
+            twin.updated_at = _now()
+            session.add(twin)
+            await _invalidate_unratified_claim(session, twin)
+        twin_ids = [t.id for t in twins]
+        for card in (await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == item.user_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.status == "pending",
+            col(ReviewItem.source_id).in_(twin_ids),
+        ))).scalars():
+            card.status = "dismissed"
+            card.decided_at = _now()
+            card.updated_at = _now()
+            card.payload = {**(card.payload or {}),
+                            "retired_reason": "rejection_tombstone"}
+            session.add(card)
+    await session.flush()
+
+
 async def decide_model_card(
         session: AsyncSession, item: ReviewItem, decision: str) -> dict:
     """Apply the user's verdict on a BF/BO model-layer card (BO wiring).
@@ -1420,6 +1538,9 @@ async def decide_model_card(
     await record_ask_verdict(
         session, item.user_id, subject_type="review_item",
         subject_id=item.id, verdict=verdict)
+    if decision == "reject":
+        await _record_rejection_tombstone(session, item)
+        return {"applied": decision}
     if decision != "accept":
         return {"applied": decision}
     # EM: model-card accept cannot ratify another person's
@@ -1503,6 +1624,20 @@ async def decide_model_card(
     structure.existence_confidence = _WORD_BAND_FLOAT.get(
         str(payload.get("confidence_word") or ""), 0.75)
     structure.label_confidence = structure.existence_confidence
+    # FG (aged c32 defect 1): a model-layer ratified row must carry
+    # an evidence clock or decay can never touch it. Stamp the
+    # latest resolvable source evidence; fall back to the card's
+    # creation (when the evidence was presented), never a fresh
+    # "now" that would restart the silence window at ratification
+    # of old evidence. Existing fresher clocks are kept.
+    evidence_at = await _source_evidence_time(session, item)
+    candidates = [t for t in (structure.last_evidence_at, evidence_at)
+                  if t is not None]
+    structure.last_evidence_at = (
+        max(candidates) if candidates
+        else (item.created_at or _now()))
+    if structure.valid_from is None:
+        structure.valid_from = structure.last_evidence_at
     structure.updated_at = _now()
     session.add(structure)
     await session.flush()
