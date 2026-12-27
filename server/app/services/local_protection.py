@@ -27,12 +27,30 @@ This is the middle tier, and it is deliberately narrow:
   configured owner keeps the model path alone -- no double minting,
   no behaviour change on the ratified path.
 - Walls kept: self captures only (unknown/other subject never
-  mints), non-processable/private captures skipped, sensitive-
-  category lines withheld (counted, never named), cancelled/
+  mints), non-processable/private captures skipped, cancelled/
   superseded/cc-only/other-person lines never rescue (reader
-  guards), terminal twins never resurrect, a pending/accepted
-  obligation card already owning the subject blocks a twin mint
-  (the provisional card path already protects it).
+  guards), terminal twins never resurrect, an accepted card
+  blocks a twin mint, and a rejected/dismissed card vetoes one
+  (fresh evidence may re-ask; it may not override a no).
+- FH (c33 cold shapes): a *pending* provisional card no longer
+  blocks the mint. c33 proved the assumption false -- the card
+  briefs hedged but has no push rung and, for sensitive titles,
+  no grant-brief naming at all, so "card-owned" meant dropped
+  (union notes email+teams) / provisional-not-committed
+  (overtime form). The local tier now mints the hedged
+  ``suggested`` twin beside the pending card (brief/push dedupe
+  card vs twin; card accept promotes the twin, never doubles),
+  and reads pending obligation cards directly, which is how
+  capture-less source types (teams/discord/banking ingest
+  claims) reach local protection without minting from raw
+  unknown-subject events.
+- FH sensitive titles (DL): the egress screen no longer
+  withholds the local row. Nothing leaves the machine, so the
+  row mints owner-only annotated (``owner_only`` /
+  ``broadcast_safe: False``); grant brief counts it due-soon
+  without naming, push counts it without naming, and only the
+  owner's own surfaces name it hedged. Unratified sensitive
+  work is never named to a grant or a lock screen.
 - Ledger honesty: one content-free ``local_protection`` audit row
   per sweep that minted or withheld something, counts only. Zero
   ``model_egress`` rows: nothing left the machine, and the egress
@@ -48,6 +66,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.models.captures import Capture
+from app.models.context import ReviewItem
 from app.models.files import Commitment
 
 LOCAL_SOURCE = "local_protection"
@@ -100,6 +119,13 @@ def _candidates(capture: Capture) -> list[dict[str, Any]]:
 
     def add(title: str, due: date, line: str) -> None:
         title = " ".join(title.split()).strip(" \t:;-\u2013\u2014")
+        # FH: the two readers title the same email line differently
+        # (rescue "X", dated_lines "Reminder: X is"); without this
+        # convergence the variant bypasses card identity/veto and
+        # double-mints. Format cleanup only, never invented words.
+        title = re.sub(r"^(?:reminder|subject|re|fwd?)\s*:\s*", "",
+                       title, flags=re.IGNORECASE).strip()
+        title = re.sub(r"\s+is$", "", title, flags=re.IGNORECASE)
         if len(title) < 3 or len(title.split()) > 14:
             return
         # dated_lines has no other-person guard (rescue does):
@@ -152,90 +178,242 @@ def _candidates(capture: Capture) -> list[dict[str, Any]]:
             if len(by_title[canonical_key(item["title"])]) == 1]
 
 
-async def _mint_for_capture(
-        session: AsyncSession, capture: Capture, *,
-        now: datetime) -> dict[str, int]:
+async def _card_vetoed(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        title: str, due: str) -> bool:
+    """Owner already said no to this subject: never mint past it."""
+    from app.services.inbox import obligation_card_facts, same_obligation_subject
+
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        col(ReviewItem.kind).in_(
+            ["source_obligation", "commitment_acceptance",
+             "reader_abstention"]),
+        col(ReviewItem.status).in_(["rejected", "dismissed"]),
+    ))).scalars())
+    for row in rows:
+        facts = obligation_card_facts(row)
+        if facts and same_obligation_subject(facts[0], facts[1], title, due):
+            return True
+    return False
+
+
+async def _mint_candidate(
+        session: AsyncSession, *, owner_id: uuid.UUID,
+        title: str, due: date, line: str, now: datetime,
+        capture: Capture | None = None,
+        card: ReviewItem | None = None,
+        twins: list[Commitment]) -> str:
+    """One hedged suggested mint, or the wall that stopped it.
+
+    FH: a pending provisional card is linked, not obeyed as a
+    blocker -- the twin is the brief/push rung the card lacks.
+    An accepted card still blocks (tracked work owns surfacing),
+    a rejected/dismissed card vetoes, terminal twins never
+    resurrect, and sensitive titles mint owner-only (DL).
+    """
+    from app.services.amendments import owner_sensitive_annotation
     from app.services.commitments import (
         commitment_capture_ids,
         commitment_local_due_date,
         obligation_identity_match,
     )
-    from app.services.egress_ledger import sensitive_egress_decision
     from app.services.inbox import find_obligation_card_owner
 
-    counts = {"minted": 0, "already_tracked": 0, "card_owned": 0,
-              "sensitive_withheld": 0, "out_of_window": 0}
-    owner_id = capture.user_id
-    assert owner_id is not None
-    twins = list((await session.execute(select(Commitment).where(
+    if not (now.date() - timedelta(days=_MAX_PAST_DAYS) <= due
+            <= now.date() + timedelta(days=_MAX_FUTURE_DAYS)):
+        return "out_of_window"
+    due_text = due.isoformat()
+    subject_id = capture.subject_id if capture is not None else None
+    if any(
+        obligation_identity_match(
+            twin.title, commitment_local_due_date(twin),
+            title, due_text,
+            shared_source=bool(capture) and str(capture.id)
+            in commitment_capture_ids(twin))
+        and not (twin.subject_id is not None
+                 and twin.subject_id != subject_id)
+        for twin in twins
+    ):
+        return "already_tracked"
+    if await _card_vetoed(session, owner_id, title=title, due=due_text):
+        return "card_vetoed"
+    owner_card = card
+    if owner_card is None:
+        owner_card = await find_obligation_card_owner(
+            session, owner=owner_id, title=title, due=due_text,
+            capture_id=capture.id if capture is not None else None)
+    if owner_card is not None and owner_card.status == "accepted":
+        return "card_owned"
+    annotation = owner_sensitive_annotation(title)
+    ref = (f"capture:{capture.id}" if capture is not None
+           else f"card:{owner_card.id}" if owner_card is not None
+           else "local")
+    mapping_key = f"fa-local:{ref}:{title.casefold()}:{due_text}"
+    if any(twin.mapping_key == mapping_key for twin in twins):
+        return "already_tracked"
+    data: dict[str, Any] = {
+        "due_date": due_text, "source": LOCAL_SOURCE,
+        "quote": line[:400], "hedged": True,
+        "extraction": {"method": "deterministic_local",
+                       "egress": "none",
+                       "ratification_required": False},
+        **annotation}
+    if capture is not None:
+        data["capture_id"] = str(capture.id)
+        data["capture_ids"] = [str(capture.id)]
+    if owner_card is not None:
+        # Provisional twin: the card stays the owner's decision;
+        # accepting it promotes this row (confirm_source_obligation
+        # confident-match), rejecting it retires it in the sweep.
+        data["provisional_card_id"] = str(owner_card.id)
+        data["provisional_card_twin"] = True
+    row = Commitment(
+        owner_user_id=owner_id, title=title,
+        # Suggested, never planned: local extraction commits only
+        # the verbatim date reading; the owner still ratifies the
+        # obligation. Silence ratifies nothing.
+        status="suggested",
+        due_at=datetime.combine(due, datetime.min.time()),
+        mapping_key=mapping_key, data=data)
+    session.add(row)
+    twins.append(row)
+    return "sensitive_owner_only" if annotation else "minted"
+
+
+async def _twins(session: AsyncSession,
+                 owner_id: uuid.UUID) -> list[Commitment]:
+    return list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner_id,
         col(Commitment.status).in_(
             ["suggested", "planned", "in_progress",
              "completed", "cancelled"])))).scalars())
+
+
+async def _mint_for_capture(
+        session: AsyncSession, capture: Capture, *,
+        now: datetime) -> dict[str, int]:
+    counts = {"minted": 0, "already_tracked": 0, "card_owned": 0,
+              "card_vetoed": 0, "sensitive_owner_only": 0,
+              "out_of_window": 0}
+    owner_id = capture.user_id
+    assert owner_id is not None
+    twins = await _twins(session, owner_id)
     for item in _candidates(capture):
-        due = date.fromisoformat(item["due_date"])
-        if not (now.date() - timedelta(days=_MAX_PAST_DAYS) <= due
-                <= now.date() + timedelta(days=_MAX_FUTURE_DAYS)):
-            counts["out_of_window"] += 1
-            continue
-        detected, _blocked = sensitive_egress_decision(
-            [item["line"]], None)
-        if detected:
-            # No egress happens here, but naming is the wall that
-            # matters: a sensitive-category line is never turned
-            # into a brief/push title without the owner's consent
-            # machinery. Counted, never silent.
-            counts["sensitive_withheld"] += 1
-            continue
-        if any(
-            obligation_identity_match(
-                twin.title, commitment_local_due_date(twin),
-                item["title"], item["due_date"],
-                shared_source=str(capture.id)
-                in commitment_capture_ids(twin))
-            and not (
-                twin.subject_id is not None
-                and twin.subject_id != capture.subject_id)
-            for twin in twins
-        ):
-            counts["already_tracked"] += 1
-            continue
-        card_owner = await find_obligation_card_owner(
-            session, owner=owner_id, title=item["title"],
-            due=item["due_date"], capture_id=capture.id)
-        if card_owner is not None:
-            # A pending/accepted card already asks this subject and
-            # the provisional escalation path already briefs/pushes
-            # it hedged. Minting a suggested twin would double it.
-            counts["card_owned"] += 1
-            continue
-        mapping_key = (
-            f"fa-local:{capture.id}:{item['title'].casefold()}:"
-            f"{item['due_date']}")
-        if any(twin.mapping_key == mapping_key for twin in twins):
-            counts["already_tracked"] += 1
-            continue
-        row = Commitment(
-            owner_user_id=owner_id, title=item["title"],
-            # Suggested, never planned: local extraction commits
-            # only the verbatim date reading; the owner still
-            # ratifies the obligation. Silence ratifies nothing.
-            status="suggested",
-            due_at=datetime.combine(due, datetime.min.time()),
-            mapping_key=mapping_key,
-            data={"due_date": item["due_date"],
-                  "source": LOCAL_SOURCE,
-                  "capture_id": str(capture.id),
-                  "capture_ids": [str(capture.id)],
-                  "quote": item["line"],
-                  "hedged": True,
-                  "extraction": {"method": "deterministic_local",
-                                 "egress": "none",
-                                 "ratification_required": False}})
-        session.add(row)
-        twins.append(row)
-        counts["minted"] += 1
+        outcome = await _mint_candidate(
+            session, owner_id=owner_id, title=item["title"],
+            due=date.fromisoformat(item["due_date"]),
+            line=item["line"], now=now, capture=capture, twins=twins)
+        if outcome == "sensitive_owner_only":
+            counts["minted"] += 1
+            counts["sensitive_owner_only"] += 1
+        else:
+            counts[outcome] += 1
     if counts["minted"]:
+        await session.flush()
+    return counts
+
+
+async def _mint_for_pending_cards(
+        session: AsyncSession, *, now: datetime,
+        serving: dict[uuid.UUID, bool],
+        limit: int = LOCAL_SWEEP_LIMIT) -> dict[str, int]:
+    """FH provisional/source-type lane.
+
+    Pending obligation cards are already-gated verbatim dated
+    assertions -- including capture-less teams/discord/banking
+    ingest claims the capture reader can never see. Mint the
+    hedged suggested twin so brief/push admission has a row;
+    the card itself stays pending and unratified. Guards mirror
+    provisional surfacing: cancellation/conflict/moved-deadline
+    cards, partitioned/other-subject captures, and cards whose
+    due date is not a plain resolved date never mint.
+    """
+    from app.services.context import capture_processable
+    from app.services.inbox import obligation_card_facts
+
+    counts = {"minted": 0, "already_tracked": 0, "card_owned": 0,
+              "card_vetoed": 0, "sensitive_owner_only": 0,
+              "out_of_window": 0, "cards": 0, "skipped_wall": 0,
+              "retired": 0}
+    cards = list((await session.execute(
+        select(ReviewItem).where(
+            col(ReviewItem.kind).in_(
+                ["source_obligation", "reader_abstention"]),
+            ReviewItem.status == "pending",
+        ).order_by(col(ReviewItem.created_at).asc()).limit(limit)
+    )).scalars())
+    twins_by_owner: dict[uuid.UUID, list[Commitment]] = {}
+    for card in cards:
+        owner_id = card.user_id
+        if owner_id not in serving:
+            serving[owner_id] = await extraction_lane_serving(
+                session, owner_id)
+        if serving[owner_id]:
+            continue
+        payload = card.payload or {}
+        if (payload.get("cancellation") or payload.get("reinstatement")
+                or payload.get("moved_deadline")
+                or payload.get("conflicting_claim_ids")
+                or payload.get("attribution_quarantined")):
+            counts["skipped_wall"] += 1
+            continue
+        facts = obligation_card_facts(card)
+        if facts is None or not facts[1]:
+            continue
+        try:
+            due = date.fromisoformat(str(facts[1])[:10])
+        except ValueError:
+            continue
+        capture = None
+        if card.capture_id is not None:
+            capture = await session.get(Capture, card.capture_id)
+            if capture is not None and (
+                    capture.user_id != owner_id
+                    or capture.subject_kind != "self"
+                    or capture.subject_id is not None
+                    or not capture_processable(capture)):
+                counts["skipped_wall"] += 1
+                continue
+        if owner_id not in twins_by_owner:
+            twins_by_owner[owner_id] = await _twins(session, owner_id)
+        quote = str(payload.get("obligation_quote")
+                    or (payload.get("obligation") or {}).get("quote")
+                    or card.summary or facts[0])
+        outcome = await _mint_candidate(
+            session, owner_id=owner_id, title=facts[0], due=due,
+            line=quote, now=now, capture=capture, card=card,
+            twins=twins_by_owner[owner_id])
+        counts["cards"] += 1
+        if outcome in ("minted", "sensitive_owner_only"):
+            by_owner = counts.setdefault("minted_by_owner", {})
+            by_owner[str(owner_id)] = by_owner.get(str(owner_id), 0) + 1
+        if outcome == "sensitive_owner_only":
+            counts["minted"] += 1
+            counts["sensitive_owner_only"] += 1
+        else:
+            counts[outcome] += 1
+    # A decided-no card retires its provisional twin: the owner's
+    # rejection must not leave a hedged row naming the work.
+    decided = list((await session.execute(select(ReviewItem).where(
+        col(ReviewItem.status).in_(["rejected", "dismissed"]),
+        col(ReviewItem.kind).in_(
+            ["source_obligation", "reader_abstention"]),
+    ))).scalars())
+    decided_ids = {str(card.id) for card in decided}
+    if decided_ids:
+        rows = list((await session.execute(select(Commitment).where(
+            Commitment.status == "suggested"))).scalars())
+        for row in rows:
+            data = row.data or {}
+            if (data.get("source") == LOCAL_SOURCE
+                    and str(data.get("provisional_card_id") or "")
+                    in decided_ids):
+                row.status = "cancelled"
+                row.data = {**data, "retired_by_card_decision": True}
+                session.add(row)
+                counts["retired"] += 1
+    if counts["minted"] or counts["retired"]:
         await session.flush()
     return counts
 
@@ -255,7 +433,7 @@ async def local_protection_sweep(
     captures = list((await session.execute(
         select(Capture).where(
             col(Capture.user_id).is_not(None),
-            col(Capture.kind).in_(["note", "photo", "scan"]),
+            col(Capture.kind).in_(["note", "photo", "scan", "file"]),
             col(Capture.text_content).is_not(None),
             Capture.captured_at >= moment - timedelta(
                 days=LOCAL_WINDOW_DAYS),
@@ -264,8 +442,9 @@ async def local_protection_sweep(
         ).order_by(col(Capture.captured_at).asc()).limit(limit)
     )).scalars())
     totals = {"captures": 0, "owners": 0, "minted": 0,
-              "already_tracked": 0, "card_owned": 0,
-              "sensitive_withheld": 0, "out_of_window": 0,
+              "already_tracked": 0, "card_owned": 0, "card_vetoed": 0,
+              "sensitive_owner_only": 0, "out_of_window": 0,
+              "provisional_cards": 0, "retired": 0,
               "skipped_lane_serving": 0, "skipped_wall": 0}
     serving: dict[uuid.UUID, bool] = {}
     per_owner: dict[uuid.UUID, dict[str, int]] = {}
@@ -285,19 +464,35 @@ async def local_protection_sweep(
         counts = await _mint_for_capture(session, capture, now=moment)
         totals["captures"] += 1
         slot = per_owner.setdefault(owner_id, {
-            "captures": 0, "minted": 0, "sensitive_withheld": 0})
+            "captures": 0, "minted": 0, "sensitive_owner_only": 0})
         slot["captures"] += 1
         slot["minted"] += counts["minted"]
-        slot["sensitive_withheld"] += counts["sensitive_withheld"]
+        slot["sensitive_owner_only"] += counts["sensitive_owner_only"]
         for key in ("minted", "already_tracked", "card_owned",
-                    "sensitive_withheld", "out_of_window"):
+                    "card_vetoed", "sensitive_owner_only",
+                    "out_of_window"):
             totals[key] += counts[key]
+    # FH: pending provisional cards (incl. capture-less ingest
+    # source types) get their hedged suggested twin here.
+    card_counts = await _mint_for_pending_cards(
+        session, now=moment, serving=serving, limit=limit)
+    totals["provisional_cards"] = card_counts["cards"]
+    totals["retired"] = card_counts["retired"]
+    totals["skipped_wall"] += card_counts["skipped_wall"]
+    for key in ("minted", "already_tracked", "card_owned",
+                "card_vetoed", "sensitive_owner_only", "out_of_window"):
+        totals[key] += card_counts[key]
+    for owner_text, minted in (
+            card_counts.get("minted_by_owner") or {}).items():
+        slot = per_owner.setdefault(uuid.UUID(owner_text), {
+            "captures": 0, "minted": 0, "sensitive_owner_only": 0})
+        slot["minted"] += minted
     totals["owners"] = len(per_owner)
     if per_owner:
         from app.services.audit import record_audit
 
         for owner_id, slot in per_owner.items():
-            if slot["minted"] or slot["sensitive_withheld"]:
+            if slot["minted"]:
                 await record_audit(
                     session, owner_user_id=owner_id,
                     actor_type="system", action="local_protection",
