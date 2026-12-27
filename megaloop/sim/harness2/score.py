@@ -480,7 +480,20 @@ def score(gt: dict, ev: dict) -> dict:
                     "total_actions": ev.get("admin_actions", 0),
                     "inbox_items_total": len(ev.get("inbox_all", [])),
                     "inbox_pending_final": sum(1 for i in ev.get("inbox_all", [])
-                                               if i.get("status") == "pending")}
+                                               if i.get("status") == "pending"),
+                    # EA: front/waiting/suppressed emitted; None =
+                    # unmeasured (old evidence), never silently 0.
+                    "inbox_front_cards": (ev.get("inbox_plan") or {}).get(
+                        "front_cards"),
+                    "inbox_waiting_cards": (ev.get("inbox_plan") or {}).get(
+                        "waiting_cards"),
+                    "inbox_waiting_by_reason": (ev.get("inbox_plan") or {}).get(
+                        "waiting_by_reason"),
+                    "inbox_suppressed_rows": (ev.get("inbox_plan") or {}).get(
+                        "suppressed_rows"),
+                    "inbox_suppressed_by_reason": (
+                        ev.get("inbox_plan") or {}).get(
+                        "suppressed_by_reason")}
 
     # ---- pushes: three-way credit + warranted precision (DJ) --------------
     # named: notification TITLE title-matches a GT obligation (body-only
