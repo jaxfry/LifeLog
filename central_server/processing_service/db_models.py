@@ -65,10 +65,20 @@ class Project(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name = Column(CITEXT, unique=True, nullable=False)
-    embedding = Column(Vector(128)) if PGVECTOR_AVAILABLE else Column(Vector)
+    embedding = Column(Vector(384)) if PGVECTOR_AVAILABLE else Column(Vector)
     manual_creation = Column(Boolean, nullable=False, default=False)
 
     timeline_entries = relationship("TimelineEntryOrm", back_populates="project")
+    aliases = relationship("ProjectAlias", back_populates="project", cascade="all, delete-orphan")
+
+
+class ProjectAlias(Base):
+    __tablename__ = "project_aliases"
+
+    alias = Column(CITEXT, primary_key=True)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+
+    project = relationship("Project", back_populates="aliases")
 
 
 class SuggestionStatus(enum.Enum):
@@ -82,7 +92,7 @@ class ProjectSuggestion(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     suggested_name = Column(CITEXT, nullable=False)
-    embedding = Column(Vector(128)) if PGVECTOR_AVAILABLE else Column(Vector)
+    embedding = Column(Vector(384)) if PGVECTOR_AVAILABLE else Column(Vector)
     confidence_score = Column(Float, nullable=False)
     rationale = Column(JSON, nullable=True)
     status = Column(SQLAlchemyEnum(SuggestionStatus, name='suggestion_status', values_callable=lambda x: [e.value for e in x]), nullable=False, default=SuggestionStatus.PENDING)

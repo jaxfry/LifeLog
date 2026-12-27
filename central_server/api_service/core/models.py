@@ -13,6 +13,13 @@ import enum
 from .database import Base
 from sqlalchemy import Float # Import Float for confidence_score
 
+try:
+    from pgvector.sqlalchemy import Vector
+    PGVECTOR_AVAILABLE = True
+except ImportError:
+    PGVECTOR_AVAILABLE = False
+    Vector = None
+
 class SuggestionStatus(str, enum.Enum):
     pending = 'pending'
     accepted = 'accepted'
@@ -40,7 +47,7 @@ class Project(Base):
     
     id: Mapped[uuid_pkg.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pkg.uuid4)
     name: Mapped[str] = mapped_column(CITEXT, unique=True, nullable=False)
-    embedding: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    embedding: Mapped[Optional[list]] = mapped_column(Vector(384) if PGVECTOR_AVAILABLE else JSONB, nullable=True)
     manual_creation: Mapped[bool] = mapped_column(default=False, nullable=False)
     
     # Relationships
@@ -54,7 +61,7 @@ class ProjectSuggestion(Base):
 
     id: Mapped[uuid_pkg.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pkg.uuid4)
     suggested_name: Mapped[str] = mapped_column(CITEXT, nullable=False)
-    embedding: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True) # Using JSONB for vector in API service
+    embedding: Mapped[Optional[list]] = mapped_column(Vector(384) if PGVECTOR_AVAILABLE else JSONB, nullable=True)
     confidence_score: Mapped[float] = mapped_column(Float, nullable=False)
     status: Mapped[SuggestionStatus] = mapped_column(Enum(SuggestionStatus, name="suggestion_status"), nullable=False, default=SuggestionStatus.pending)
     rationale: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)

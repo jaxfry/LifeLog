@@ -47,7 +47,7 @@ class Settings:
     MIN_GAP_FILL_DURATION_S: int = int(os.getenv("MIN_GAP_FILL_DURATION_S", "900"))
 
     # --- Project Resolution ---
-    PROJECT_EMBEDDING_SIZE: int = int(os.getenv("PROJECT_EMBEDDING_SIZE", "128"))
+    PROJECT_EMBEDDING_SIZE: int = int(os.getenv("PROJECT_EMBEDDING_SIZE", "384"))
     PROJECT_SIMILARITY_THRESHOLD: float = float(os.getenv("PROJECT_SIMILARITY_THRESHOLD", "0.85"))
 
     # --- PostgreSQL Database ---

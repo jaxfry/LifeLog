@@ -49,8 +49,10 @@ class LLMResponseCache:
         Returns:
             A unique string to be used as a cache key.
         """
+        prompt_hash = hashlib.md5(prompts.TIMELINE_ENRICHMENT_SYSTEM_PROMPT.encode()).hexdigest()
+
         if events_df_chunk.is_empty():
-            return f"empty_{local_day.isoformat()}_ps"
+            return f"empty_{local_day.isoformat()}_{prompt_hash}_ps"
 
         cols_for_hash = ["time_display", "duration_s", "app", "title", "url"]
         present_cols = [col for col in cols_for_hash if col in events_df_chunk.columns]
@@ -68,7 +70,7 @@ class LLMResponseCache:
             )
         data_hash = hashlib.md5(data_str.encode()).hexdigest()
         project_hash = hashlib.md5(" ".join(sorted(project_names)).encode()).hexdigest()
-        return f"{local_day.isoformat()}_{data_hash}_{project_hash}_ps"
+        return f"{local_day.isoformat()}_{data_hash}_{project_hash}_{prompt_hash}_ps"
 
     def get_cached_response(self, cache_key: str) -> Optional[List[TimelineEntry]]:
         """
