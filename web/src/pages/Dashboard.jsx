@@ -130,6 +130,11 @@ export default function Dashboard({ workOnly = false }) {
       <p className="mt-1 font-medium text-stone-900">{decision.title}</p>
       {decision.summary && <p className="mt-1 text-sm text-stone-600 line-clamp-2">{decision.summary}</p>}
     </Link>}
+    {workload.data?.attribution_pending_count > 0 && <Link to="/inbox" className="block rounded-xl border border-amber-200 bg-amber-50 p-4 break-words">
+      <p className="text-sm font-medium text-stone-900">
+        {workload.data.attribution_pending_count} held item{workload.data.attribution_pending_count === 1 ? '' : 's'} waiting on whose {workload.data.attribution_pending_count === 1 ? 'it is' : 'they are'} — decide in your Inbox →
+      </p>
+    </Link>}
     {workload.data?.availability_warning && <p className="text-sm text-stone-600">{workload.data.availability_warning}</p>}
     {next && <article className="rounded-2xl bg-teal-900 text-white p-6 break-words">
       <p className="text-xs font-medium text-teal-200 uppercase tracking-widest">{step ? 'Suggested start' : 'Next on your list'}</p>

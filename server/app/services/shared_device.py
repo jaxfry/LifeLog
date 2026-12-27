@@ -1451,6 +1451,144 @@ def commitment_quarantined(data: dict | None) -> bool:
     return bool(data.get("attribution_pending") or data.get("quarantined"))
 
 
+async def surface_held_commitment_ids(
+        session: AsyncSession, owner_user_id, rows) -> set[uuid.UUID]:
+    """EV: ids among ``rows`` held from every owner commitment surface.
+
+    The deterministic wall brief/push already enforce, in bulk for
+    list surfaces (workload/Dashboard, GET /commitments + siblings,
+    anylife shaped, plan/notification lists): held flags
+    (``attribution_pending``/``quarantined`` -- so a decided
+    not-mine row, which keeps ``quarantined=True`` forever, stays
+    excluded, and an attribution_mine row whose flags were cleared
+    returns normally), a title naming a pending-attribution person,
+    a quarantined linked capture, or identity-twinship with a held
+    open row (a plain copy must not leak the held obligation under
+    its own title, before or after the not-mine decision). Own
+    merely-``suggested`` rows are not held: suggested != quarantined.
+    The designed attribution card and a bare held count are the only
+    exceptions, and neither goes through here.
+    """
+    rows = list(rows)
+    if not rows:
+        return set()
+    open_rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_user_id,
+        Commitment.status.in_(  # type: ignore[attr-defined]
+            ["suggested", "planned", "in_progress"]),
+    ))).scalars())
+    by_id = {row.id: row for row in open_rows}
+    for row in rows:
+        by_id.setdefault(row.id, row)
+    # Title-wall labels: guessed/actor names whose attribution is
+    # undecided, plus pending card guesses. Subject labels are
+    # excluded -- "Feed the baby" naming its subject is the owner's
+    # own work, not a plain twin of held work.
+    labels: dict[str, str] = {}
+    for capture in (await session.execute(select(Capture).where(
+            Capture.user_id == owner_user_id))).scalars():
+        if capture.subject_id is not None \
+                or capture.attribution_source == "explicit" \
+                or not capture_quarantined(capture):
+            continue
+        proposal = (capture.context_hints or {}).get(
+            "attribution_proposal") or {}
+        for raw in (proposal.get("guessed_label"), capture.actor_label):
+            label = str(raw or "").strip()
+            if label:
+                labels.setdefault(label.casefold(), label)
+    from app.models.context import ReviewItem
+
+    for card in (await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_user_id,
+            ReviewItem.kind == "attribution_correction",
+            ReviewItem.status == "pending"))).scalars():
+        label = str((card.payload or {}).get("guessed_label")
+                    or "").strip()
+        if label:
+            labels.setdefault(label.casefold(), label)
+    labels = sorted(labels.values())
+
+    def linked_capture_ids(row) -> set[str]:
+        data = row.data or {}
+        ids = {str(raw) for raw in (data.get("capture_ids") or [])}
+        if data.get("source_capture_id"):
+            ids.add(str(data["source_capture_id"]))
+        if row.mapping_key and row.mapping_key.startswith("shared-device:"):
+            ids.add(row.mapping_key.split(":", 1)[1])
+        return ids
+
+    wanted: set[uuid.UUID] = set()
+    for row in by_id.values():
+        for raw in linked_capture_ids(row):
+            try:
+                wanted.add(uuid.UUID(raw))
+            except (ValueError, TypeError):
+                continue
+    quarantined_captures: set[str] = set()
+    if wanted:
+        captures = list((await session.execute(select(Capture).where(
+            Capture.id.in_(list(wanted)),  # type: ignore[attr-defined]
+        ).execution_options(populate_existing=True))).scalars())
+        for capture in captures:
+            if capture.user_id == owner_user_id \
+                    and capture.subject_id is None and (
+                        capture.actor_kind != "owner"
+                        or (capture.subject_kind or "self") == "unknown"):
+                quarantined_captures.add(str(capture.id))
+
+    def base_held(row) -> bool:
+        if commitment_quarantined(row.data):
+            return True
+        if labels and any(text_names_label(row.title, label)
+                          for label in labels):
+            return True
+        return bool(linked_capture_ids(row) & quarantined_captures)
+
+    held_open = [row for row in open_rows if base_held(row)]
+    held = {row.id for row in rows if base_held(row)}
+    if held_open:
+        from app.services.commitments import (
+            commitment_local_due_date,
+            obligation_identity_match,
+        )
+
+        for row in rows:
+            if row.id in held or row.status not in (
+                    "suggested", "planned", "in_progress"):
+                continue
+            row_captures = linked_capture_ids(row)
+            for twin in held_open:
+                if twin.id == row.id \
+                        or (twin.data or {}).get("source_withdrawn"):
+                    continue
+                # Same subject partition only (CZ1 x CZ2): a held
+                # other-partition row never hides self work.
+                if (row.subject_id is None) != (twin.subject_id is None) \
+                        or (row.subject_id is not None
+                            and row.subject_id != twin.subject_id):
+                    continue
+                if obligation_identity_match(
+                        twin.title, commitment_local_due_date(twin),
+                        row.title, commitment_local_due_date(row),
+                        shared_source=bool(
+                            row_captures & linked_capture_ids(twin))):
+                    held.add(row.id)
+                    break
+    return held
+
+
+async def open_held_commitment_ids(
+        session: AsyncSession, owner_user_id) -> set[uuid.UUID]:
+    """All currently held open commitment ids for an owner (EV)."""
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_user_id,
+        Commitment.status.in_(  # type: ignore[attr-defined]
+            ["suggested", "planned", "in_progress"]),
+    ))).scalars())
+    return await surface_held_commitment_ids(session, owner_user_id, rows)
+
+
 def quarantine_proposal(capture: Capture, *, guessed_label: str | None,
                         evidence: list[str], reason: str) -> dict:
     """Route to unknown/quarantine as a proposal (never asserted other)."""

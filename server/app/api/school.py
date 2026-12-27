@@ -717,6 +717,12 @@ async def get_work(
             statement.order_by(col(Commitment.due_at).asc().nulls_last())
         )
     ).all()
+    # EV: held/quarantined work never lists as the owner's schoolwork.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    held_ids = await surface_held_commitment_ids(
+        session, user.id, [commitment for _w, commitment, _c in rows])
+    rows = [row for row in rows if row[1].id not in held_ids]
     now = school_service.normalize_datetime(datetime.now().astimezone())
     return [
         AcademicWorkView(
@@ -741,6 +747,12 @@ async def get_work_detail(
     commitment = await session.get(Commitment, work.commitment_id)
     course = await school_service.owned_course(session, work.course_section_id, user.id)
     if commitment is None or commitment.owner_user_id != user.id or course is None:
+        raise HTTPException(status_code=404, detail="Schoolwork not found")
+    # EV: held work is unaddressable in detail too.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    if commitment.id in await surface_held_commitment_ids(
+            session, user.id, [commitment]):
         raise HTTPException(status_code=404, detail="Schoolwork not found")
     submissions = list(
         (

@@ -356,7 +356,14 @@ async def read_thread(
         records = (await session.execute(select(Commitment).where(
             Commitment.owner_user_id == owner, Commitment.id.in_(work_ids),
         ))).scalars().all()
+        # EV: held work never renders by title in a thread view.
+        from app.services.shared_device import surface_held_commitment_ids
+
+        held_ids = await surface_held_commitment_ids(
+            session, owner, list(records))
         for record in records:
+            if record.id in held_ids:
+                continue
             if await target_visible(session, user_id=owner, target_type="commitment",
                                     target_id=record.id, area_id=area):
                 work.append({"id": str(record.id), "title": record.title, "status": record.status,
@@ -442,9 +449,14 @@ async def capture_understanding(
             Notification.kind.in_(REMINDER_KINDS),
         ))).scalars():
             notices.setdefault(notice.commitment_id, []).append(notice)
+        # EV: held work never renders by title on a capture view.
+        from app.services.shared_device import surface_held_commitment_ids
+
+        held_ids = await surface_held_commitment_ids(session, owner, records)
         seen = set()
         for record in records:
-            if record.id in seen or not await target_visible(
+            if record.id in held_ids or record.id in seen \
+                    or not await target_visible(
                 session, user_id=owner, target_type="commitment", target_id=record.id, area_id=area,
             ):
                 continue

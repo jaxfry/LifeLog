@@ -246,6 +246,22 @@ async def current_workload(
             continue
         visible_rows.append(record)
     rows = visible_rows
+    # EV: held/quarantined (incl. decided not-mine) rows never render
+    # as the owner's work here -- Dashboard "Up next"/"Open
+    # commitments" read this payload. Count-only honesty instead:
+    # how many are held, and how many still await an attribution
+    # decision (the designed card in decisions[] is that prompt).
+    # Own suggested rows are unaffected.
+    from app.services.shared_device import surface_held_commitment_ids
+
+    held_ids = await surface_held_commitment_ids(
+        session, owner_user_id, rows)
+    held_count = len(held_ids)
+    attribution_pending_count = sum(
+        1 for record in rows
+        if record.id in held_ids
+        and (record.data or {}).get("attribution_pending"))
+    rows = [record for record in rows if record.id not in held_ids]
     profile = (await session.execute(select(PlanningProfile).where(
         PlanningProfile.owner_user_id == owner_user_id,
     ))).scalars().first()
@@ -521,6 +537,8 @@ async def current_workload(
             "interpretation": interpretation,
             "scope_coverage": scope_coverage(None if whole_life else [area_id]),
             "suppressed_hidden_count": suppressed_hidden,
+            "held_commitments_count": held_count,
+            "attribution_pending_count": attribution_pending_count,
             "calendar_today": calendar_today,
             "overdue_count": overdue_count,
             "due_today_count": due_today_count,
