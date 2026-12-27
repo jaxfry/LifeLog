@@ -91,6 +91,85 @@ ATTRIBUTION_CHOICES = [
 ]
 ATTRIBUTION_DECISIONS = frozenset(
     {ATTRIBUTION_MINE, ATTRIBUTION_NOT_MINE, ATTRIBUTION_LATER})
+# FJ (c33 segment B hostile/rubberstamp leak 13/14 + 17/17, R13
+# objection 1): the explicit claim tap was still one unguarded tap
+# whose blast radius self-amplified -- it released every same-name
+# quarantined capture and learned that name as the owner's alias, so
+# future mail from that person absorbed automatically, with no
+# step-up and no undo. Friction is now proportional to that
+# consequence: claiming a pile that names someone other than the
+# account name (and not an already-confirmed alias) requires
+# type-the-name, or an explicit confirmation string naming the
+# consequence. A pile naming the owner themself (account name or a
+# confirmed alias) and a cue-less pile keep the one-tap path -- the
+# typical evidence-reading actor is unregressed. Every attribution
+# decision is ledgered (content-free audit row + a scoped decision
+# record) and undoable: undo restores quarantine and removes any
+# alias the decision learned.
+ATTRIBUTION_UNDO = "attribution_undo"
+
+
+class AttributionClaimConfirmationRequired(ValueError):
+    """A named-other claim needs proportional confirmation (FJ).
+
+    Raised before any mutation: the pile stays quarantined, no
+    alias is learned, nothing is released. ``named_person`` and
+    ``consequence`` are what the client must put in front of the
+    owner; a generic yes/confirm never satisfies it.
+    """
+
+    def __init__(self, named_person: str) -> None:
+        self.named_person = named_person
+        self.consequence = claim_consequence(named_person)
+        super().__init__(
+            f"Claiming items addressed to {named_person} needs "
+            f"confirmation: type the name {named_person!r} to claim "
+            f"them. {self.consequence} If {named_person} is not "
+            "you, choose not-mine and they stay held.")
+
+
+def claim_consequence(named_person: str) -> str:
+    """The consequence a claim confirmation must name (FJ)."""
+    return (
+        f"Claiming releases every held item addressed to "
+        f"{named_person}, tracks their deadlines as yours, and "
+        f"learns {named_person} as your alias so future items "
+        "addressed to that name are treated as yours automatically. "
+        "The decision is recorded and can be undone, which "
+        "re-quarantines the items and removes the alias.")
+
+
+def _norm_name(value: str | None) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def claim_confirmation_kind(
+        named_person: str, confirmation) -> str | None:
+    """How ``confirmation`` satisfies the FJ friction, else None.
+
+    Accepts type-the-name (the confirmation is exactly the named
+    person) or an explicit consequence acknowledgement naming the
+    person and what claiming does to them ("... treated as me",
+    "... learned as my alias", "... release ..."). A generic
+    yes/confirm/accept, a bare boolean, or naming someone else
+    never satisfies it -- that is the rubberstamp tap this closes.
+    ``confirmation`` may be a per-name dict for multi-name piles.
+    """
+    if isinstance(confirmation, dict):
+        confirmation = next(
+            (v for k, v in confirmation.items()
+             if _norm_name(k) == _norm_name(named_person)), None)
+    if not isinstance(confirmation, str) or not confirmation.strip():
+        return None
+    text = _norm_name(confirmation)
+    name = _norm_name(named_person)
+    if text == name:
+        return "typed_name"
+    if name in text and any(phrase in text for phrase in (
+            "treated as me", "learned as my alias",
+            "learn as my alias", "my alias", "release")):
+        return "consequence_ack"
+    return None
 
 
 def held_naming_allowed(audience: str | None) -> bool:
@@ -177,26 +256,53 @@ def _owner_labels_key(user_id: uuid.UUID) -> str:
     return f"owner_labels:{user_id}"
 
 
-async def load_owner_labels(session: AsyncSession, user) -> list[str]:
-    """[username, *confirmed aliases] for cue matching."""
+def _alias_records(raw_value: str | None) -> list[dict]:
+    """Scoped alias records (FJ); legacy plain-string rows read as
+    scope="legacy" so pre-FJ aliases keep working and stay
+    removable. A record is {label, scope, decision_id, learned_at}:
+    scope names the act that learned it ("explicit" owner-label
+    setting, "attribution_claim" a confirmed claim, "restored" an
+    undo putting back what a not-mine decision forgot), so an alias
+    is never an unscoped, unrevocable fact."""
+    try:
+        parsed = json.loads(raw_value) if raw_value else []
+    except (ValueError, TypeError):
+        return []
+    records = []
+    for entry in parsed if isinstance(parsed, list) else []:
+        if isinstance(entry, str) and entry.strip():
+            records.append({"label": entry.strip(), "scope": "legacy",
+                            "decision_id": None, "learned_at": None})
+        elif isinstance(entry, dict) \
+                and str(entry.get("label") or "").strip():
+            records.append({
+                "label": str(entry["label"]).strip(),
+                "scope": str(entry.get("scope") or "legacy"),
+                "decision_id": entry.get("decision_id"),
+                "learned_at": entry.get("learned_at")})
+    return records
+
+
+async def load_owner_alias_records(
+        session: AsyncSession, user_id: uuid.UUID) -> list[dict]:
     from app.models.config import SystemConfig
 
+    row = await session.get(SystemConfig, _owner_labels_key(user_id))
+    return _alias_records(row.value if row is not None else None)
+
+
+async def load_owner_labels(session: AsyncSession, user) -> list[str]:
+    """[username, *confirmed aliases] for cue matching."""
     labels = [user.username] if getattr(user, "username", None) else []
-    row = await session.get(SystemConfig, _owner_labels_key(user.id))
-    if row is not None:
-        try:
-            aliases = json.loads(row.value)
-        except (ValueError, TypeError):
-            aliases = []
-        for alias in aliases if isinstance(aliases, list) else []:
-            if isinstance(alias, str) and alias.strip() \
-                    and alias.casefold() not in {x.casefold() for x in labels}:
-                labels.append(alias.strip())
+    for record in await load_owner_alias_records(session, user.id):
+        if record["label"].casefold() not in {
+                x.casefold() for x in labels}:
+            labels.append(record["label"])
     return labels
 
 
 async def _store_owner_aliases(session: AsyncSession, user_id: uuid.UUID,
-                               aliases: list[str]) -> None:
+                               aliases: list[dict]) -> None:
     from app.models.config import SystemConfig
 
     row = await session.get(SystemConfig, _owner_labels_key(user_id))
@@ -212,26 +318,21 @@ async def _store_owner_aliases(session: AsyncSession, user_id: uuid.UUID,
 
 
 async def remember_owner_label(session: AsyncSession, user_id: uuid.UUID,
-                               label: str | None) -> bool:
-    """Record a confirmed owner alias. Caller commits."""
+                               label: str | None, *,
+                               scope: str = "explicit",
+                               decision_id: str | None = None) -> bool:
+    """Record a confirmed owner alias, scoped to the act that
+    learned it (FJ). Caller commits."""
     label = (label or "").strip()
     if not label:
         return False
-    from app.models.config import SystemConfig
-
-    row = await session.get(SystemConfig, _owner_labels_key(user_id))
-    aliases: list[str] = []
-    if row is not None:
-        try:
-            parsed = json.loads(row.value)
-            aliases = [a for a in parsed if isinstance(a, str)] \
-                if isinstance(parsed, list) else []
-        except (ValueError, TypeError):
-            aliases = []
-    if label.casefold() in {a.casefold() for a in aliases}:
+    records = await load_owner_alias_records(session, user_id)
+    if label.casefold() in {r["label"].casefold() for r in records}:
         return False
-    aliases.append(label)
-    await _store_owner_aliases(session, user_id, aliases)
+    records.append({
+        "label": label, "scope": scope, "decision_id": decision_id,
+        "learned_at": datetime.now(UTC).replace(tzinfo=None).isoformat()})
+    await _store_owner_aliases(session, user_id, records)
     return True
 
 
@@ -242,22 +343,84 @@ async def forget_owner_label(session: AsyncSession, user_id: uuid.UUID,
     label = (label or "").strip()
     if not label:
         return False
-    from app.models.config import SystemConfig
-
-    row = await session.get(SystemConfig, _owner_labels_key(user_id))
-    if row is None:
-        return False
-    try:
-        parsed = json.loads(row.value)
-        aliases = [a for a in parsed if isinstance(a, str)] \
-            if isinstance(parsed, list) else []
-    except (ValueError, TypeError):
-        return False
-    kept = [a for a in aliases if a.casefold() != label.casefold()]
-    if len(kept) == len(aliases):
+    records = await load_owner_alias_records(session, user_id)
+    kept = [r for r in records
+            if r["label"].casefold() != label.casefold()]
+    if len(kept) == len(records):
         return False
     await _store_owner_aliases(session, user_id, kept)
     return True
+
+
+# --- FJ: attribution decision ledger + undo ----------------------------
+# The decision record (per-user SystemConfig, no migration, like the
+# aliases) is the undo snapshot: which captures the decision touched
+# (including same-name expansion), their prior attribution state and
+# proposal, aliases learned/forgotten, and whether it was undone.
+# The audit row beside it is content-free (counts + a label hash),
+# per the ownership-audit rule. Undo is the recovery drill R13
+# asked to see measured: re-quarantine, re-hold commitments (pushes
+# cancelled), remove the learned alias, re-ask the pile.
+
+def _attribution_decisions_key(user_id: uuid.UUID) -> str:
+    return f"attribution_decisions:{user_id}"
+
+
+async def load_attribution_decisions(
+        session: AsyncSession, user_id: uuid.UUID) -> list[dict]:
+    from app.models.config import SystemConfig
+
+    row = await session.get(
+        SystemConfig, _attribution_decisions_key(user_id))
+    if row is None:
+        return []
+    try:
+        parsed = json.loads(row.value)
+    except (ValueError, TypeError):
+        return []
+    return [d for d in parsed if isinstance(d, dict)] \
+        if isinstance(parsed, list) else []
+
+
+async def _store_attribution_decisions(
+        session: AsyncSession, user_id: uuid.UUID,
+        decisions: list[dict]) -> None:
+    from app.models.config import SystemConfig
+
+    row = await session.get(
+        SystemConfig, _attribution_decisions_key(user_id))
+    # Bounded: the last 50 decisions stay undoable/auditable here;
+    # the content-free audit ledger keeps the permanent record.
+    value = json.dumps(decisions[-50:])
+    if row is None:
+        session.add(SystemConfig(
+            key=_attribution_decisions_key(user_id), value=value,
+            description="Attribution decision records (undo snapshots)"))
+    else:
+        row.value = value
+        session.add(row)
+    await session.flush()
+
+
+def _label_hash(labels: list[str]) -> str | None:
+    if not labels:
+        return None
+    return hashlib.sha256(
+        "|".join(sorted(_norm_name(x) for x in labels)).encode()
+    ).hexdigest()
+
+
+async def _audit_attribution(session: AsyncSession, user_id: uuid.UUID,
+                             *, action: str, decision_id: str,
+                             detail: dict) -> None:
+    from app.services.audit import record_audit
+
+    await record_audit(
+        session, owner_user_id=user_id, actor_type="owner",
+        action=action, target_type="attribution_decision",
+        target_id=decision_id, detail=detail)
+
+
 _OBLIGATION_RE = re.compile(
     r"\b(remind|renew|pay|book|call|pick up|submit|return|collect|"
     r"appointment|deadline|due|must|need to|don't forget)\b", re.I)
@@ -796,31 +959,70 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                         capture_ids: list[uuid.UUID], *, actor_kind: str,
                         actor_label: str | None = None,
                         subject_kind: str | None = None,
-                        subject_label: str | None = None) -> dict:
-    """One explicit owner decision for a pile of quarantined captures."""
+                        subject_label: str | None = None,
+                        claim_confirmation=None,
+                        learn_alias: bool = True) -> dict:
+    """One explicit owner decision for a pile of quarantined captures.
+
+    FJ: an owner claim of a pile naming someone other than the
+    account name / a confirmed alias requires proportional
+    confirmation (type-the-name or a consequence acknowledgement,
+    see claim_confirmation_kind) and raises
+    AttributionClaimConfirmationRequired before any mutation
+    without it. ``learn_alias=False`` scopes a confirmed claim to
+    this pile only: no alias learned, no same-name expansion, so
+    future items naming that person quarantine again. Every
+    decision is recorded + audited and undoable
+    (undo_attribution_decision).
+    """
     if actor_kind not in {"owner", "other", "unknown"}:
         raise ValueError("actor_kind must be owner, other or unknown")
     captures = list((await session.execute(select(Capture).where(
         Capture.user_id == user_id,
         Capture.id.in_(capture_ids)))).scalars())  # type: ignore[attr-defined]
+    decision_id = str(uuid.uuid4())
+    # Only a textual-cue guess is a greeting name; a weak
+    # usual-actor guess ("Partner" on a shared tablet) must never
+    # be learned as the owner's name or expand the pile.
+    guessed = {
+        str(((c.context_hints or {}).get("attribution_proposal")
+             or {}).get("guessed_label") or "").strip()
+        for c in captures
+        if ((c.context_hints or {}).get("attribution_proposal")
+            or {}).get("reason") in {"textual_cue", "pre_bx_backfill"}}
+    guessed.discard("")
+    confirmation_kinds: dict[str, str] = {}
+    friction_required = False
+    known: set[str] = set()
+    if actor_kind == "owner" and subject_kind in (None, "self") and guessed:
+        from app.models.auth import User
+
+        user = await session.get(User, user_id)
+        known = {_norm_name(getattr(user, "username", None))} | {
+            _norm_name(r["label"])
+            for r in await load_owner_alias_records(session, user_id)}
+        known.discard("")
+        for label in sorted(guessed):
+            if _norm_name(label) in known:
+                continue  # named self / confirmed alias: one tap
+            friction_required = True
+            kind = claim_confirmation_kind(label, claim_confirmation)
+            if kind is None:
+                raise AttributionClaimConfirmationRequired(label)
+            confirmation_kinds[label] = kind
     # CB: correcting a greeting-quarantined pile to the owner confirms
     # that greeting name is the owner's real name. Learn it as an alias
-    # (removable, never permanent) and release every other quarantined
-    # capture guessed to be that same name in the same decision --
-    # otherwise the owner re-corrects the same greeting forever.
+    # (scoped to this decision, removable, never permanent) and
+    # release every other quarantined capture guessed to be that same
+    # name in the same decision -- otherwise the owner re-corrects
+    # the same greeting forever. FJ: that expansion+learning is
+    # exactly the blast radius the confirmation above names, and
+    # learn_alias=False withholds both.
     learned: list[str] = []
+    forgotten: list[str] = []
+    expanded_ids: list[str] = []
     if actor_kind == "owner" and subject_kind in (None, "self"):
-        # Only a textual-cue guess is a greeting name; a weak
-        # usual-actor guess ("Partner" on a shared tablet) must never
-        # be learned as the owner's name or expand the pile.
-        guessed = {
-            str(((c.context_hints or {}).get("attribution_proposal")
-                 or {}).get("guessed_label") or "").strip()
-            for c in captures
-            if ((c.context_hints or {}).get("attribution_proposal")
-                or {}).get("reason") in {"textual_cue", "pre_bx_backfill"}}
-        guessed.discard("")
-        if guessed:
+        if guessed and learn_alias:
             pile = list((await session.execute(select(Capture).where(
                 Capture.user_id == user_id,
                 Capture.actor_kind == "unknown"))).scalars())
@@ -835,8 +1037,14 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 if extra.id not in have and label.casefold() in {
                         g.casefold() for g in guessed}:
                     captures.append(extra)
+                    expanded_ids.append(str(extra.id))
             for label in sorted(guessed):
-                if await remember_owner_label(session, user_id, label):
+                if _norm_name(label) in known:
+                    continue  # account name / confirmed alias already
+                if await remember_owner_label(
+                        session, user_id, label,
+                        scope="attribution_claim",
+                        decision_id=decision_id):
                     learned.append(label)
     elif actor_kind == "other":
         # The name is someone else's: a previously learned alias for it
@@ -845,7 +1053,22 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 str(((c.context_hints or {}).get("attribution_proposal")
                      or {}).get("guessed_label") or "").strip()
                 for c in captures}:
-            await forget_owner_label(session, user_id, label)
+            if label and await forget_owner_label(session, user_id, label):
+                forgotten.append(label)
+    # FJ undo snapshot: prior attribution state per touched capture,
+    # taken before the correction loop mutates anything.
+    prior = [{
+        "capture_id": str(c.id),
+        "actor_kind": c.actor_kind, "actor_label": c.actor_label,
+        "subject_kind": c.subject_kind,
+        "subject_label": c.subject_label,
+        "attribution_source": c.attribution_source,
+        "attribution_confidence": c.attribution_confidence,
+        "attribution_proposal": (c.context_hints or {}).get(
+            "attribution_proposal"),
+        "attribution_weak": (c.context_hints or {}).get(
+            "attribution_weak"),
+    } for c in captures]
     found = {c.id for c in captures}
     missing = [str(i) for i in capture_ids if i not in found]
     now = datetime.now(UTC).replace(tzinfo=None)
@@ -979,11 +1202,180 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         await session.flush()
         for commitment in released:
             await ensure_due_reminder(session, commitment)
+    # FJ: ledger the decision (undo snapshot + content-free audit)
+    # in the same commit as the correction it describes.
+    decisions = await load_attribution_decisions(session, user_id)
+    decisions.append({
+        "id": decision_id, "at": now.isoformat(),
+        "actor_kind": actor_kind, "actor_label": actor_label,
+        "subject_kind": subject_kind, "subject_label": subject_label,
+        "named_persons": sorted(guessed),
+        "friction_required": friction_required,
+        "confirmation_kinds": confirmation_kinds,
+        "learn_alias": learn_alias,
+        "learned_aliases": learned, "forgotten_aliases": forgotten,
+        "expanded_capture_ids": expanded_ids,
+        "prior": prior, "undone_at": None,
+    })
+    await _store_attribution_decisions(session, user_id, decisions)
+    await _audit_attribution(
+        session, user_id, action="attribution_decision",
+        decision_id=decision_id, detail={
+            "actor_kind": actor_kind,
+            "corrected": len(captures),
+            "expanded": len(expanded_ids),
+            "friction_required": friction_required,
+            "confirmation_kinds": sorted(
+                set(confirmation_kinds.values())),
+            "learned_aliases": len(learned),
+            "forgotten_aliases": len(forgotten),
+            "obligations_promoted": promoted,
+            "obligations_kept_tracked": kept_held,
+            "named_person_hash": _label_hash(sorted(guessed)),
+        })
     await session.commit()
     return {"corrected": len(captures), "missing": missing,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
             "obligations_kept_tracked": kept_held,
-            "owner_labels_learned": learned}
+            "owner_labels_learned": learned,
+            "decision_id": decision_id,
+            "friction_required": friction_required,
+            "confirmation_kinds": confirmation_kinds,
+            "expanded_capture_ids": expanded_ids,
+            "undo_available": True}
+
+
+async def undo_attribution_decision(
+        session: AsyncSession, user_id: uuid.UUID,
+        decision_id: str) -> dict:
+    """Reverse one attribution decision (FJ recovery drill).
+
+    Restores every touched capture (including same-name expansion)
+    to its prior quarantined state and proposal, re-holds linked
+    commitments (status back to suggested, pushes cancelled,
+    confirmation stamps removed), re-quarantines pending cards,
+    removes aliases the decision learned (and restores any a
+    not-mine decision forgot), retires the decided pile card so
+    the pile re-asks, and audits the undo. A decision already
+    undone, or superseded by a later live decision over the same
+    capture, refuses rather than guessing.
+    """
+    decisions = await load_attribution_decisions(session, user_id)
+    record = next((d for d in decisions
+                   if d.get("id") == decision_id), None)
+    if record is None:
+        raise ValueError("Attribution decision not found")
+    if record.get("undone_at"):
+        raise ValueError("That attribution decision was already undone")
+    touched = {row["capture_id"] for row in record.get("prior") or []}
+    for other in decisions:
+        if other.get("id") == decision_id or other.get("undone_at"):
+            continue
+        if str(other.get("at") or "") > str(record.get("at") or "") \
+                and touched & {row["capture_id"]
+                               for row in other.get("prior") or []}:
+            raise ValueError(
+                "A later attribution decision covers these items; "
+                "undo that one first")
+    now = datetime.now(UTC).replace(tzinfo=None)
+    restored = 0
+    captures: list[Capture] = []
+    for row in record.get("prior") or []:
+        try:
+            capture = await session.get(
+                Capture, uuid.UUID(str(row["capture_id"])))
+        except (ValueError, TypeError):
+            continue
+        if capture is None or capture.user_id != user_id:
+            continue
+        capture.actor_kind = row.get("actor_kind") or "unknown"
+        capture.actor_label = row.get("actor_label")
+        capture.subject_kind = row.get("subject_kind") or "unknown"
+        capture.subject_label = row.get("subject_label")
+        capture.attribution_source = (
+            row.get("attribution_source") or "inferred")
+        capture.attribution_confidence = row.get(
+            "attribution_confidence")
+        hints = dict(capture.context_hints or {})
+        if row.get("attribution_proposal"):
+            hints["attribution_proposal"] = row["attribution_proposal"]
+        if row.get("attribution_weak"):
+            hints["attribution_weak"] = row["attribution_weak"]
+        capture.context_hints = hints
+        capture.updated_at = now
+        session.add(capture)
+        captures.append(capture)
+        restored += 1
+    await session.flush()
+    reheld = 0
+    seen: set[uuid.UUID] = set()
+    for capture in captures:
+        for commitment in await linked_commitments(session, capture):
+            if commitment.id in seen:
+                continue
+            seen.add(commitment.id)
+            if capture_quarantined(capture):
+                await hold_commitment(session, commitment, force=True)
+                data = dict(commitment.data or {})
+                data.pop("attribution_confirmed", None)
+                data.pop("attribution_decision", None)
+                data.pop("attribution_decided_at", None)
+                commitment.data = data
+                session.add(commitment)
+                reheld += 1
+        await hold_review_items(session, capture)
+        from app.services.subjects import retag_derived_for_source
+
+        await retag_derived_for_source(
+            session, owner_user_id=user_id,
+            source_type="capture", source_id=capture.id)
+    aliases_removed = []
+    for label in record.get("learned_aliases") or []:
+        if await forget_owner_label(session, user_id, label):
+            aliases_removed.append(label)
+    aliases_restored = []
+    for label in record.get("forgotten_aliases") or []:
+        if await remember_owner_label(
+                session, user_id, label, scope="restored",
+                decision_id=decision_id):
+            aliases_restored.append(label)
+    # Retire the decided pile card (its snapshot would suppress
+    # re-asking the restored pile) and re-mint the ask.
+    from app.models.context import ReviewItem
+
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == "attribution_correction"))).scalars())
+    for card in cards:
+        payload = dict(card.payload or {})
+        result = payload.get("batch_result") or {}
+        if result.get("decision_id") == decision_id \
+                and card.status != "pending":
+            card.status = "dismissed"
+            payload["resolved_by"] = "attribution_undone"
+            payload["capture_ids"] = []
+            card.payload = payload
+            card.updated_at = now
+            session.add(card)
+    record["undone_at"] = now.isoformat()
+    await _store_attribution_decisions(session, user_id, decisions)
+    await _audit_attribution(
+        session, user_id, action="attribution_undo",
+        decision_id=decision_id, detail={
+            "restored": restored, "obligations_reheld": reheld,
+            "aliases_removed": len(aliases_removed),
+            "aliases_restored": len(aliases_restored),
+            "named_person_hash": _label_hash(
+                record.get("named_persons") or []),
+        })
+    await session.flush()
+    await ensure_attribution_review_cards(session, user_id)
+    await session.commit()
+    return {"decision_id": decision_id, "restored": restored,
+            "obligations_reheld": reheld,
+            "aliases_removed": aliases_removed,
+            "aliases_restored": aliases_restored,
+            "undone_at": record["undone_at"]}
 
 
 async def ensure_attribution_review_cards(
@@ -1046,8 +1438,17 @@ async def ensure_attribution_review_cards(
     if not piles:
         await session.flush()
         return []
+    # FJ: a pile naming someone other than the account name / a
+    # confirmed alias carries claim friction on the card itself, so
+    # the client renders type-the-name before the claim can land.
+    from app.models.auth import User
     from app.services.amendments import charge_review_item_ask
 
+    _user = await session.get(User, user_id)
+    _known_names = {_norm_name(getattr(_user, "username", None))} | {
+        _norm_name(r["label"])
+        for r in await load_owner_alias_records(session, user_id)}
+    _known_names.discard("")
     cards = []
     # Largest pile first: the daily structure cap may defer later
     # piles, and the biggest held pile is the one starving brief/push.
@@ -1111,6 +1512,11 @@ async def ensure_attribution_review_cards(
         named = "; ".join(item["hedged_line"] for item in shown)
         if len(owner_items) > len(shown):
             named += f"; +{len(owner_items) - len(shown)} more held"
+        _claim_friction = bool(label) and _norm_name(label) not in \
+            _known_names and any(
+                ((c.context_hints or {}).get("attribution_proposal")
+                 or {}).get("reason")
+                in {"textual_cue", "pre_bx_backfill"} for c in pile)
         # ER: evidence first, held-by-default explicit, not-mine
         # the named action for a name that is not the owner's.
         if label:
@@ -1124,7 +1530,10 @@ async def ensure_attribution_review_cards(
                 f"If {label} is not your name, choose \"Not mine — "
                 "keep held\". Only choose \"These are mine\" if "
                 f"{label} is you (your name or alias) — that "
-                "releases them and tracks their deadlines as yours.")
+                "releases them and tracks their deadlines as yours."
+                + (f" Claiming needs you to type the name "
+                   f"{label!r}: {claim_consequence(label)}"
+                   if _claim_friction else ""))
         else:
             summary = (
                 "Evidence: these came from a shared source with no "
@@ -1166,6 +1575,20 @@ async def ensure_attribution_review_cards(
                 "default": "held",
                 "if_ignored": "stays held, not tracked as yours",
                 "prominent_choice": ATTRIBUTION_NOT_MINE,
+            },
+            # FJ: proportional claim friction, machine-readable.
+            # Named-self / confirmed-alias / cue-less piles require
+            # none; a named-other claim must type the name (or ack
+            # the consequence) in value.claim_confirmation.
+            "claim_friction": {
+                "required": _claim_friction,
+                "named_person": label if _claim_friction else None,
+                "prompt": (f"Type {label!r} to claim these items"
+                           if _claim_friction else None),
+                "consequence": (claim_consequence(label)
+                                if _claim_friction and label else None),
+                "value_field": "claim_confirmation",
+                "undo_available": True,
             },
             "reasons": sorted({
                 str(((c.context_hints or {}).get(

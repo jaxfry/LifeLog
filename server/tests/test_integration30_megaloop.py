@@ -249,7 +249,8 @@ async def test_em_wall_holds_against_eo_corroboration_and_bulk(
 
     # Explicit attribution is the only release door; then the
     # same card may accept.
-    await decide_review_item(session, pile[0], "attribution_mine")
+    await decide_review_item(session, pile[0], "attribution_mine",
+                             {"claim_confirmation": "Robin Ashford"})  # FJ
     await session.commit()
     card = await session.get(ReviewItem, second.id)
     await decide_review_item(session, card, "accept")

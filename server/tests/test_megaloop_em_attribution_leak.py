@@ -214,9 +214,13 @@ async def test_other_person_obligation_and_structure_walls(
     assert not [n for n in notices
                 if n.status == "pending" and title in (n.title or "")]
 
-    # The explicit attribution choice is the release door.
+    # The explicit attribution choice is the release door. FJ: a
+    # pile naming someone other than the account name also needs
+    # type-the-name confirmation (one tap no longer releases it).
     card = await session.get(ReviewItem, card_id)
-    await decide_review_item(session, card, "attribution_mine")
+    await decide_review_item(
+        session, card, "attribution_mine",
+        {"claim_confirmation": "Robin Ashford"})
     await session.commit()
     held = await session.get(Commitment, held_id)
     assert held.status == "planned"
