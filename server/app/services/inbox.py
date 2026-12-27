@@ -1875,6 +1875,182 @@ async def _maybe_corroboration_track(
     await session.flush()
     return True
 
+async def ensure_suggested_commitment_cards(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+) -> list[ReviewItem]:
+    """Acceptance surface for ordinary suggested commitments (DB).
+
+    Extraction lands obligations as ``suggested`` with no ask card;
+    CZ2 briefs/pushes them hedged, but the owner had no surface to
+    accept them on, so they never promoted (smoke c18 seam). Mint
+    one ``commitment_acceptance`` card per ordinary suggested row,
+    charged through the BW commitment digest (members coalesce into
+    one card per window, expandable by batch, bulk-acceptable on
+    explicit expansion; caps and ledger accounting unchanged).
+
+    Never minted for: held/quarantined rows or linked captures
+    (attribution decision owns those), conditional/negated/
+    sensitive readings, unresolved/conflicting dates, sealed
+    subject partitions, CZ1 identity duplicates (earliest row is
+    the representative; a planned twin already owns surfacing, a
+    held twin suppresses), rows a pending provisional card already
+    asks about, or rows whose acceptance card was already decided
+    (silence/dismissal is not re-asked). Caller commits.
+    """
+    from app.models.files import Commitment
+    from app.services.amendments import (
+        charge_review_item_ask,
+        obligation_title,
+        sensitive_category_for,
+    )
+    from app.services.commitments import (
+        commitment_capture_ids,
+        commitment_local_due_date,
+        obligation_identity_match,
+        open_identity_twins,
+    )
+    from app.services.shared_device import (
+        commitment_link_quarantined,
+        commitment_quarantined,
+    )
+    from app.services.subjects import list_subjects, subject_is_open
+
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == user_id,
+        Commitment.status == "suggested",
+    ))).scalars())
+    if not rows:
+        return []
+    rows.sort(key=lambda r: (r.created_at, str(r.id)))
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        col(ReviewItem.kind).in_([
+            "commitment_acceptance", "source_obligation",
+            "claim_confirmation"]),
+    ))).scalars())
+    decided_for: set[str] = set()
+    pending_for: dict[str, ReviewItem] = {}
+    pending_asks: list[tuple[str, str | None]] = []
+    for card in cards:
+        payload = card.payload or {}
+        raw = payload.get("commitment_id") or (
+            str(card.source_id)
+            if card.source_type == "commitment" else None)
+        if card.kind == "commitment_acceptance" and raw:
+            if card.status == "pending":
+                pending_for[str(raw)] = card
+            else:
+                decided_for.add(str(raw))
+        if card.status == "pending":
+            due = payload.get("due_date") or payload.get("due_local_date")
+            if not due and payload.get("due_at"):
+                due = str(payload["due_at"])[:10]
+            pending_asks.append((
+                obligation_title(card.title),
+                str(due)[:10] if due else None))
+    subjects = {s.id: s for s in await list_subjects(session, user_id)}
+    representatives: list[tuple[str, str | None]] = []
+    ensured: list[ReviewItem] = []
+    for row in rows:
+        if str(row.id) in pending_for:
+            ensured.append(pending_for[str(row.id)])
+            representatives.append(
+                (row.title, commitment_local_due_date(row)))
+            continue
+        if str(row.id) in decided_for:
+            continue
+        data = row.data or {}
+        title = str(row.title or "").strip()
+        if not title or sensitive_category_for(None, title) is not None:
+            continue
+        if commitment_quarantined(data) or data.get("cancellation"):
+            continue
+        if str(data.get("modality") or "").casefold() in {
+                "possible", "uncertain"}:
+            continue
+        if str(data.get("polarity") or "").casefold() == "negative":
+            continue
+        if data.get("date_status") in {"conflict", "unknown", "ambiguous"}:
+            continue
+        if (data.get("date_needs_review") or data.get("requires_review")
+                or data.get("extraction_uncertain")):
+            continue
+        if row.subject_id is not None:
+            subject = subjects.get(row.subject_id)
+            if subject is None or not subject_is_open(subject):
+                continue
+        if await commitment_link_quarantined(
+                session, user_id, data, row.mapping_key):
+            continue
+        due_date = commitment_local_due_date(row)
+        # CZ1 identity: one acceptance ask per obligation. A pending
+        # provisional card, an earlier suggested representative, a
+        # planned twin, or a held twin each already own/suppress it.
+        if any(obligation_identity_match(title, due_date, ask_title, ask_due)
+               for ask_title, ask_due in pending_asks):
+            continue
+        if any(obligation_identity_match(title, due_date, rep_title, rep_due)
+               for rep_title, rep_due in representatives):
+            continue
+        twins = await open_identity_twins(
+            session, owner=user_id, title=title, due_date=due_date,
+            subject_id=row.subject_id,
+            capture_ids=commitment_capture_ids(row), exclude_id=row.id)
+        suppress = False
+        for twin in twins:
+            if twin.status in {"planned", "in_progress"}:
+                suppress = True
+                break
+            if await commitment_link_quarantined(
+                    session, user_id, twin.data, twin.mapping_key):
+                suppress = True
+                break
+        if suppress:
+            continue
+        interpretation = data.get("interpretation_confidence")
+        if interpretation is None and isinstance(
+                data.get("extraction"), dict):
+            interpretation = data["extraction"].get(
+                "interpretation_confidence")
+        confidence = (
+            float(interpretation) if interpretation is not None
+            else row.confidence)
+        card = ReviewItem(
+            user_id=user_id, kind="commitment_acceptance",
+            source_type="commitment", source_id=row.id,
+            title=f"Review discovered work: {title}",
+            summary=(
+                "Spotted in your sources and not confirmed yet. "
+                "It is named as a possible deadline until you "
+                "decide; silence will not confirm it."),
+            payload={
+                "commitment_id": str(row.id),
+                "due_date": due_date,
+                "due_at": row.due_at.isoformat() if row.due_at else None,
+                "suggested_surface": True,
+            },
+            consequential=bool(
+                data.get("consequential")
+                or (data.get("s1_metadata") or {}).get("consequential")),
+            confidence=confidence, priority="normal",
+            choices=[
+                {"id": "accept", "label": "Track this"},
+                {"id": "reject", "label": "Not my work"},
+                {"id": "dismiss", "label": "Decide later"},
+            ])
+        session.add(card)
+        await session.flush()
+        await charge_review_item_ask(session, card, now=now)
+        ensured.append(card)
+        representatives.append((title, due_date))
+        pending_asks.append((title, due_date))
+    await session.flush()
+    return ensured
+
+
 def _bulk_reasons(preview: dict) -> list[str]:
     """Why bulk accept must skip this item (empty = accept).
 
@@ -1937,21 +2113,85 @@ async def bulk_accept_confident(
     from app.services.amendments import charge_review_item_ask
 
     for item in found.values():
-        if item.kind == "source_obligation" and item.status == "pending":
+        if item.kind in {"source_obligation", "commitment_acceptance"} \
+                and item.status == "pending":
             await charge_review_item_ask(session, item)
     previews = await obligation_previews(
         session, [found[item_id] for item_id in ordered_ids if item_id in found],
     )
+    # DB: explicit expansion bulk-accept for suggested-commitment
+    # digest members. The owner expanded the one digest card and
+    # named these ids; gates are the surfacing walls (held /
+    # conditional / negated / sensitive / unresolved date), not the
+    # source-obligation confidence bar -- the card itself was the
+    # ask, already charged. Default (no ids) bulk stays source-only.
+    acceptance_plan: dict[uuid.UUID, dict] = {}
+    if item_ids is not None:
+        from app.models.files import Commitment
+        from app.services.amendments import sensitive_category_for
+        from app.services.commitments import commitment_local_due_date
+        from app.services.shared_device import (
+            commitment_link_quarantined,
+            commitment_quarantined,
+        )
+
+        for item in found.values():
+            if item.kind != "commitment_acceptance":
+                continue
+            reasons: list[str] = []
+            raw = (item.payload or {}).get("commitment_id") or (
+                str(item.source_id)
+                if item.source_type == "commitment" else None)
+            try:
+                row = await session.get(Commitment, uuid.UUID(str(raw)))
+            except (ValueError, TypeError):
+                row = None
+            if row is None or row.owner_user_id != user_id:
+                reasons.append("commitment_missing")
+                acceptance_plan[item.id] = {"reasons": reasons}
+                continue
+            data = row.data or {}
+            if row.status != "suggested":
+                reasons.append("not_suggested")
+            if commitment_quarantined(data) or await \
+                    commitment_link_quarantined(
+                        session, user_id, data, row.mapping_key):
+                reasons.append("attribution_quarantined")
+            if str(data.get("modality") or "").casefold() in {
+                    "possible", "uncertain"}:
+                reasons.append("conditional")
+            if str(data.get("polarity") or "").casefold() == "negative":
+                reasons.append("negated")
+            if sensitive_category_for(None, row.title) is not None:
+                reasons.append("sensitive")
+            if data.get("date_status") in {
+                    "conflict", "unknown", "ambiguous"} or \
+                    data.get("date_needs_review") or \
+                    data.get("requires_review"):
+                reasons.append("date_unresolved")
+            if (item.payload or {}).get("ask_deferred"):
+                reasons.append("ask_budget_deferred")
+            acceptance_plan[item.id] = {
+                "reasons": list(dict.fromkeys(reasons)),
+                "title": row.title,
+                "due_date": commitment_local_due_date(row),
+                "due_at": row.due_at.isoformat() if row.due_at else None,
+                "score": item.confidence,
+            }
     # Plain data only from here: savepoint rollbacks expire ORM objects.
     plan = []
     for item_id in ordered_ids:
         item = found.get(item_id)
         if item is None:
             plan.append({"item_id": item_id, "reasons": ["not_found"]})
-        elif item.kind != "source_obligation":
+        elif item.kind not in {"source_obligation", "commitment_acceptance"}:
             plan.append({"item_id": item_id, "reasons": ["not_source_obligation"]})
         elif item.status != "pending":
             plan.append({"item_id": item_id, "reasons": ["not_pending"]})
+        elif item.kind == "commitment_acceptance":
+            entry = acceptance_plan.get(item_id) or {
+                "reasons": ["not_source_obligation"]}
+            plan.append({"item_id": item_id, "flags": [], **entry})
         else:
             preview = previews.get(item_id) or {}
             moved = preview.get("moved_deadline") or {}
@@ -1992,7 +2232,8 @@ async def bulk_accept_confident(
         # would now merge into — a merge the preview never showed. That
         # is a possible duplicate for the user to decide, not a bulk merge.
         current_item = await session.get(ReviewItem, item_id)
-        if current_item is not None and current_item.status == "pending":
+        if current_item is not None and current_item.status == "pending" \
+                and current_item.kind == "source_obligation":
             fresh = (await obligation_previews(session, [current_item])).get(item_id) or {}
             fresh_moved = fresh.get("moved_deadline") or {}
             fresh_target = (
@@ -2509,9 +2750,17 @@ async def decide_review_item(
                 # card closes, the row stays suggested + held, and
                 # brief/push keep excluding it.
                 pass
+            elif item.kind == "commitment_acceptance":
+                # DB: same DA promotion as every accept path
+                # (planned + confirmed + deadline default + reminder),
+                # not a bare status flip that can leave due_at unset.
+                from app.services.commitments import (
+                    promote_accepted_commitment,
+                )
+
+                await promote_accepted_commitment(
+                    session, record, via=str(item.id))
             else:
-                if item.kind == "commitment_acceptance":
-                    record.status = "planned"
                 record.data = {**record.data, "user_confirmed": True, "confirmed_via": str(item.id)}
             await record_schedule_change(session, record, old_due, old_before)
             item.status = "accepted"

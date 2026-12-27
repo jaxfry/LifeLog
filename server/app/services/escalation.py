@@ -1400,6 +1400,20 @@ async def sweep_inbox_escalations(
     from app.services.audit import record_audit
 
     moment = now or _utcnow()
+    # DB: acceptance surfaces ride the same triggers as the ladder
+    # (Inbox open, device schedule sync, push scheduler, card
+    # creation) so protection never depends on a worker the harness
+    # does not run. Ordinary suggested rows get their coalesced
+    # digest acceptance card; a deferred attribution re-ask retries
+    # its reserved structure slot. Both are ask-charged inside BW
+    # caps and ratify nothing.
+    from app.services.inbox import ensure_suggested_commitment_cards
+    from app.services.shared_device import ensure_attribution_review_cards
+
+    await ensure_attribution_review_cards(
+        session, owner_user_id, now=moment)
+    await ensure_suggested_commitment_cards(
+        session, owner_user_id, now=moment)
     entries = await pending_escalations(session, owner_user_id, now=moment)
     result: dict[str, Any] = {
         "escalated": entries, "notification_id": None, "suppressed_reason": None,

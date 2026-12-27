@@ -591,9 +591,29 @@ async def budget_denial_reason(
     surface: str,
     batch_id: uuid.UUID | None = None,
     now: datetime | None = None,
+    attribution_exempt: bool = False,
 ) -> str | None:
     """Why this ask may not surface now, or None if budget allows it."""
     moment = now or _now()
+    # DB (smoke c18): a deferred attribution re-ask reserves the
+    # structure budget. DA's card is structure-class; cold caps
+    # (structure <=2/7d, all <=3/7d) were spent by commitment
+    # digests + inferred-structure asks, so the card that releases
+    # the held pile sat ask_deferred/invisible for the whole run
+    # while brief/push starved. The attribution decision gates the
+    # owner's real deadlines; inferred structure/merge asks wait
+    # until it surfaces (caps unchanged, charges still measured).
+    if ask_class in STRUCTURE_ASK_CLASSES and not attribution_exempt:
+        from app.models.context import ReviewItem
+
+        waiting = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_user_id,
+            ReviewItem.kind == "attribution_correction",
+            ReviewItem.status == "pending",
+        ))).scalars())
+        if any((card.payload or {}).get("ask_deferred")
+               for card in waiting):
+            return "attribution_reserve"
     phase = budget_phase_for_age(
         await account_age_days(session, owner_user_id, now=moment)
     )
@@ -739,6 +759,7 @@ async def check_and_record_ask(
     surface_privacy_tier: int = 1,
     now: datetime | None = None,
     snapshot: dict | None = None,
+    attribution_exempt: bool = False,
 ) -> tuple[AskLedgerEntry | None, str | None]:
     """Budget-check then insert the ledger row BEFORE surfacing (§1.2).
 
@@ -756,6 +777,7 @@ async def check_and_record_ask(
     reason = await budget_denial_reason(
         session, owner_user_id, ask_class=ask_class, surface=surface,
         batch_id=batch_id, now=moment,
+        attribution_exempt=attribution_exempt,
     )
     if reason is not None:
         return None, reason
@@ -1708,6 +1730,7 @@ async def charge_review_item_ask(
         session, item.user_id, ask_class=ask_class,
         subject_type="review_item", subject_id=item.id, surface="inbox",
         value_score=value_score, now=moment,
+        attribution_exempt=item.kind == "attribution_correction",
     )
     if entry is None:
         item.payload = {

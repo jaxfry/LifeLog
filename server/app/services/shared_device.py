@@ -676,8 +676,9 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "owner_labels_learned": learned}
 
 
-async def ensure_attribution_review_cards(session: AsyncSession,
-                                          user_id: uuid.UUID) -> list:
+async def ensure_attribution_review_cards(
+        session: AsyncSession, user_id: uuid.UUID, *,
+        now: datetime | None = None) -> list:
     """One coalesced Inbox ask per quarantined pile (DA).
 
     Smoke c17: held obligations starved brief/push forever because
@@ -776,7 +777,7 @@ async def ensure_attribution_review_cards(session: AsyncSession,
             session.add(card)
             existing.append(card)
         await session.flush()
-        await charge_review_item_ask(session, card)
+        await charge_review_item_ask(session, card, now=now)
         cards.append(card)
     await session.flush()
     return cards
