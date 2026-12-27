@@ -1191,6 +1191,10 @@ class NotificationClientRegister(BaseModel):
     # phone), or opt a secondary phone into receiving alerts too.
     make_primary: bool = False
     alerts_opt_in: bool | None = None
+    # APNs (CH2): optional; omitted = untouched, "" token = clear.
+    push_token: str | None = Field(default=None, max_length=512)
+    push_environment: str | None = Field(default=None, max_length=20)
+    push_bundle_id: str | None = Field(default=None, max_length=200)
 
 
 @router.post("/notifications/clients/register")
@@ -1216,7 +1220,9 @@ async def register_notification_client_endpoint(
             db_session, owner_id, client_id=body.client_id,
             client_kind=body.client_kind, name=body.name,
             rotate_key=body.rotate_key, make_primary=body.make_primary,
-            alerts_opt_in=body.alerts_opt_in,
+            alerts_opt_in=body.alerts_opt_in, push_token=body.push_token,
+            push_environment=body.push_environment,
+            push_bundle_id=body.push_bundle_id,
         )
         await db_session.commit()
         return result
@@ -1226,7 +1232,8 @@ async def register_notification_client_endpoint(
         # the loser retries and lands as secondary, not a 500.
         return await _with_stale_retry(db_session, _register)
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        status_code = 422 if str(exc).startswith("push_") else 409
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
 
 class NotificationClientPreferences(BaseModel):

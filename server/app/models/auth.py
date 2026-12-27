@@ -60,6 +60,13 @@ class Device(SQLModel, table=True):
     # register/PATCH. Migration 058 backfills from raw-log history.
     allowed_extension_ids: list[str] = Field(
         default_factory=list, sa_column=Column(JSONB, nullable=False))
+    # APNs push routing (CH2): token registered by the phone install,
+    # its APNs environment (sandbox|production) and bundle id (topic).
+    # Cleared on APNs 410/Unregistered. Never echoed back to clients.
+    push_token: str | None = None
+    push_environment: str | None = None
+    push_bundle_id: str | None = None
+    push_updated_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utcnow, nullable=False)
     updated_at: datetime = Field(default_factory=_utcnow, nullable=False)
 

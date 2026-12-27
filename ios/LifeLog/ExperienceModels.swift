@@ -519,6 +519,29 @@ struct AssistantReply: Decodable, Sendable {
         case conversationID = "conversation_id"
     }
 }
+/// Spoken Ask reply (POST /api/v1/voice/ask): one speakable line quoting
+/// saved evidence, or the canonical abstention spoken verbatim.
+struct VoiceAskReply: Decodable, Sendable {
+    struct Citation: Decodable, Sendable {
+        let sourceType: String
+        let title: String?
+        let quote: String?
+        enum CodingKeys: String, CodingKey {
+            case title, quote
+            case sourceType = "source_type"
+        }
+    }
+    let spokenText: String
+    let displayText: String
+    let abstained: Bool
+    let confidence: String
+    let citations: [Citation]
+    enum CodingKeys: String, CodingKey {
+        case abstained, confidence, citations
+        case spokenText = "spoken_text"
+        case displayText = "display_text"
+    }
+}
 struct AccountTokens: Decodable, Sendable {
     let accessToken: String
     let refreshToken: String

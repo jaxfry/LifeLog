@@ -211,11 +211,10 @@ struct ConnectLifeLogView: View {
                 .interactiveDismissDisabled(connecting)
                 #if os(iOS)
                 .sheet(isPresented: $scanning) {
-                    PairingCodeScanner { payload in
+                    PairingScannerSheet { payload in
                         pastedCode = payload
                         usePastedCode()
                     }
-                    .ignoresSafeArea()
                 }
                 #endif
         }
@@ -666,6 +665,7 @@ struct PairingView: View {
         // Redeem answers "not approved yet" until the other surface
         // confirms the digits. Poll gently: the endpoint rate-limits.
         let deadline = invite.expiresAt ?? Date.now.addingTimeInterval(300)
+        var rateLimitDelay: Double = 7
         while !Task.isCancelled, Date.now < deadline {
             do {
                 let redeemed = try await LifeLogAPI(
@@ -682,6 +682,11 @@ struct PairingView: View {
             } catch APIError.httpStatus(409, let detail)
                         where detail.localizedCaseInsensitiveContains("approved") {
                 try? await Task.sleep(for: .seconds(7))
+            } catch APIError.httpStatus(429, _) {
+                // Rate-limited polling must not strand an approved
+                // pairing: back off (capped) within the expiry deadline.
+                try? await Task.sleep(for: .seconds(rateLimitDelay))
+                rateLimitDelay = min(rateLimitDelay * 2, 60)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
                 return
@@ -694,7 +699,54 @@ struct PairingView: View {
 }
 
 #if os(iOS)
+import AVFoundation
 import VisionKit
+
+/// Scanner sheet with honest fallbacks: unsupported device or denied
+/// camera gets plain words and the paste path, never a black sheet.
+struct PairingScannerSheet: View {
+    let found: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var cameraAllowed: Bool?
+
+    var body: some View {
+        Group {
+            if !DataScannerViewController.isSupported
+                || !DataScannerViewController.isAvailable {
+                fallback("This iPhone can't scan codes here. Paste the pairing link instead — it's on the screen behind this one.")
+            } else if cameraAllowed == false {
+                fallback("Camera access is off for LifeLog, so scanning can't start. Paste the pairing link instead, or allow the camera in iPhone Settings.")
+            } else if cameraAllowed == true {
+                PairingCodeScanner(found: found).ignoresSafeArea()
+            } else {
+                ProgressView("Checking camera…")
+            }
+        }
+        .task {
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                cameraAllowed = true
+            case .notDetermined:
+                cameraAllowed = await AVCaptureDevice.requestAccess(for: .video)
+            default:
+                cameraAllowed = false
+            }
+        }
+    }
+
+    private func fallback(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Scanning isn't available").font(.title2.bold())
+            Text(message).font(.body).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Paste the link instead") { dismiss() }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
 
 /// Camera QR scanner for the pairing code shown on the other device.
 struct PairingCodeScanner: UIViewControllerRepresentable {
@@ -718,11 +770,23 @@ struct PairingCodeScanner: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: DataScannerViewController, context: Context) {
+        // Start once: SwiftUI updates must not restart scanning (and a
+        // start failure is surfaced by the sheet's fallback checks,
+        // not swallowed on every update).
+        guard !context.coordinator.started else { return }
+        context.coordinator.started = true
         try? controller.startScanning()
+    }
+
+    static func dismantleUIViewController(
+        _ controller: DataScannerViewController, coordinator: Coordinator
+    ) {
+        controller.stopScanning()
     }
 
     @MainActor final class Coordinator: NSObject, @preconcurrency DataScannerViewControllerDelegate {
         let parent: PairingCodeScanner
+        var started = false
         private var delivered = false
         init(parent: PairingCodeScanner) { self.parent = parent }
 

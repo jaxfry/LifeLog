@@ -276,6 +276,18 @@ async def _run_school_notifications() -> None:
             logger.info("Scheduled %d School notification(s)", count)
 
 
+async def _run_apns_push_sweep() -> None:
+    # CH2: no-op unless APNs env-configured; wakes routed phones so a
+    # reminder created elsewhere reaches a phone that stays closed.
+    async with async_session_factory() as session:
+        from app.services.apns import sweep_due_pushes
+
+        attempted = await sweep_due_pushes(session)
+        await session.commit()
+        if attempted:
+            logger.info("APNs sweep attempted %d push(es)", attempted)
+
+
 async def _run_school_timetables() -> None:
     async with async_session_factory() as session:
         from app.services.school import materialize_upcoming_meetings
@@ -451,6 +463,15 @@ async def lifespan(app: FastAPI):
             enabled=settings.SHARED_SOURCE_SWEEP_ENABLED,
             interval_minutes=settings.SHARED_SOURCE_SWEEP_INTERVAL_MINUTES,
             runner=_run_shared_source_sweep,
+        )
+        scheduler.add_job(
+            _run_apns_push_sweep,
+            "interval",
+            minutes=5,
+            id="apns_push_sweep",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True
         )
         from app.services.extension_runtime import configure_extension_pollers
 

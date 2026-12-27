@@ -208,18 +208,27 @@ final class SyncEngine: ObservableObject {
         afterSync: (@MainActor () async -> Void)? = nil
     ) {
         scheduleProcessingTask()
+        // Exactly-once completion: expiration and normal finish race,
+        // and Apple requires setTaskCompleted exactly once. The gate
+        // decides; the loser does nothing. Task boxed for the hop.
+        let completion = OnceOnlyGate()
+        let boxed = UncheckedSendableBox(task)
         let work = Task {
             await syncNow()
             // Reconcile the reminder schedule while the system has granted
             // background time: without this, a reminder created elsewhere
-            // cannot reach a phone that stays closed (no APNs), even when
+            // cannot reach a phone that stays closed, even when
             // background processing runs. Expiration cancels both phases.
             if !Task.isCancelled { await afterSync?() }
-            if !Task.isCancelled { task.setTaskCompleted(success: true) }
+            if completion.claim() {
+                boxed.value.setTaskCompleted(success: !Task.isCancelled)
+            }
         }
         task.expirationHandler = {
             work.cancel()
-            task.setTaskCompleted(success: false)
+            if completion.claim() {
+                boxed.value.setTaskCompleted(success: false)
+            }
         }
     }
 
