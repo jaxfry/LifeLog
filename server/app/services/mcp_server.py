@@ -631,6 +631,7 @@ async def compile_context_brief(
         commitment_salience,
         decided_obligation_claim_ids,
         due_bucket,
+        is_closed_entry,
         is_protected_due,
         load_suppression_patterns,
         matches_suppression,
@@ -638,6 +639,7 @@ async def compile_context_brief(
         obligation_group,
         overflow_line,
         render_compact,
+        scrub_closed_entries,
         thread_salience,
         trim_brief,
     )
@@ -1165,6 +1167,13 @@ async def compile_context_brief(
                 entry["closure_announced"] = True
         needs_review = [
             e for e in needs_review if not e.get("closure_announced")]
+    # FM brief cleanliness: closed entries (cancelled/completed/
+    # ended/closure-announced/title-announced) are neither named
+    # nor counted anywhere in the brief -- counts/summary/highlights
+    # must not resurrect what admission dropped. State still waits
+    # for the owner's closure verdict; only surfacing stops.
+    open_commitments = scrub_closed_entries(open_commitments)
+    needs_review = scrub_closed_entries(needs_review)
     needs_review.sort(key=lambda e: admission_sort_key(e, today))
     counts: dict[str, int] = {
         "open_commitments": len(open_commitments),
@@ -1765,6 +1774,7 @@ async def compile_context_brief(
                 session, obligation_items, now=now, today=today,
             )
             if not entry.get("owner_only")
+            and not is_closed_entry(entry)
             and not matches_suppression(entry["title"], patterns)
             # BX x BW: quarantined attribution is never named in the
             # brief (subject_brief/pending_escalations already filter
@@ -1944,9 +1954,27 @@ async def compile_context_brief(
                 col(_ReviewItem.source_id).in_(
                     [row.id for row in missed_visible]),
             ))).scalars())
+    # FM: a missed reminder for work since completed/cancelled is
+    # stale naming, not reliability honesty -- never named (the
+    # pending-count path below already excluded closed rows; the
+    # naming path did not).
+    _closed_missed_commitments: set[uuid.UUID] = set()
+    if missed_visible:
+        from app.models.files import Commitment as _MissedCommitment
+
+        _closed_missed_commitments = set((await session.execute(select(
+            _MissedCommitment.id).where(
+            col(_MissedCommitment.id).in_(
+                [row.commitment_id for row in missed_visible
+                 if row.commitment_id]),
+            _MissedCommitment.status.in_(
+                ["completed", "cancelled", "dismissed", "superseded"]),
+        ))).scalars())
     named_missed = [
         row for row in reversed(missed_visible)
         if row.id not in decided_missed_ids
+        and row.commitment_id not in _closed_missed_commitments
+        and not is_closed_entry({"title": row.title})
         and row.scheduled_for >= now - timedelta(days=7)
     ][:3]
     missed_reminders = [{
@@ -2124,6 +2152,11 @@ async def compile_context_brief(
                 if due_txt else msg(language, "overdue_plain", title=item["title"])
             )
     for item in due_today_items:
+        # FM: due-today highlights obey the same naming gate as
+        # recent-overdue (closure-announced/closed never named);
+        # this loop previously bypassed named_in_brief entirely.
+        if not named_in_brief(item, today):
+            continue
         if item.get("brief_line_source") == "model" and not item.get("due_at"):
             today_lines.append(item["brief_line"])
         elif item.get("due_at"):
@@ -2262,6 +2295,8 @@ async def compile_context_brief(
     for item in all_open_commitments:
         cadence = item.get("cadence") or {}
         if cadence.get("phase") not in {"approaching", "due"}:
+            continue
+        if is_closed_entry(item):
             continue
         if item["is_overdue"] or item["is_due_today"]:
             continue

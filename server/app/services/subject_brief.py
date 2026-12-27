@@ -128,6 +128,11 @@ async def compile_subject_brief(
         if len(recent) >= 20:
             break
 
+    # FM brief cleanliness: walled brief inherits the closed gate
+    # (cancelled/completed/ended/title-announced never named/counted).
+    from app.services.brief_quality import scrub_closed_entries
+
+    open_commitments = scrub_closed_entries(open_commitments)
     overdue = sum(1 for c in open_commitments
                   if c["due_at"] and datetime.fromisoformat(c["due_at"]).replace(tzinfo=None) < moment_now)
     # Slow cadences approaching their next occurrence surface by name
@@ -184,6 +189,10 @@ async def compile_subject_brief(
     for entry in provisional_all:
         # DL: scoped-grant payloads never name sensitive entries.
         if entry.get("owner_only"):
+            continue
+        from app.services.brief_quality import is_closed_entry
+
+        if is_closed_entry(entry):
             continue
         if matches_suppression(entry["title"], patterns):
             continue

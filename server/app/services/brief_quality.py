@@ -242,6 +242,23 @@ def entry_tier(entry: dict[str, Any]) -> str | None:
     return tier if tier in _TIER_RANK and tier is not None else None
 
 
+# FM brief cleanliness (panel c32 R03/R06/R17): deterministic stale
+# suppression at every brief admission surface, not only admit_
+# obligations. A closure announcement baked into the title itself
+# ("cancelled and no longer required: X" twin carried as planned,
+# c32) is a status signal, not a keyword hunt: only an announcement
+# prefix counts, so live work merely mentioning cancellation
+# ("Submit cancellation form") still names. Ended structures carry
+# ended_announced_at/ended_likely/state; all are closed here so any
+# section built from entry dicts inherits the gate.
+_CLOSED_TITLE_PREFIXES = (
+    "cancelled and no longer required",
+    "canceled and no longer required",
+    "cancelled:", "canceled:", "completed:", "done:",
+    "no longer required:", "ended:",
+)
+
+
 def is_closed_entry(entry: dict[str, Any]) -> bool:
     # BY (c7 stale mentions): a pending closure card ("Done? Stop
     # tracking: X") means a source announced this work finished or
@@ -254,7 +271,27 @@ def is_closed_entry(entry: dict[str, Any]) -> bool:
     # exactly closure-pending work named daily for a week.
     if entry.get("closure_announced"):
         return True
-    return str(entry.get("status") or "").casefold() in CLOSED_ENTRY_STATUSES
+    if entry.get("ended_announced_at") or entry.get("ended_likely"):
+        return True
+    if str(entry.get("status") or "").casefold() in CLOSED_ENTRY_STATUSES:
+        return True
+    if str(entry.get("state") or "").casefold() in CLOSED_ENTRY_STATUSES:
+        return True
+    title = str(entry.get("title") or entry.get("label") or "").strip().casefold()
+    return title.startswith(_CLOSED_TITLE_PREFIXES)
+
+
+def scrub_closed_entries(
+    entries: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """FM: closed entries are neither named nor counted in a brief.
+
+    Defence in depth for callers that hand pre-admitted lists to
+    trim_brief/render_compact: admission already filters, but a
+    future entry source must not resurrect cancelled/completed/
+    ended naming by bypassing admit_obligations.
+    """
+    return [e for e in (entries or []) if not is_closed_entry(e)]
 
 
 def named_in_brief(entry: dict[str, Any], today: date) -> bool:
@@ -550,6 +587,13 @@ def trim_brief(
     """
     limit = max_chars - _budget_reserve(max_chars)
     overflow: dict[str, int] = dict(brief.get("overflow") or {})
+    # FM: closed (cancelled/completed/ended/closure-announced)
+    # entries never named and never overflow-counted, even if a
+    # caller pre-populated the lists bypassing admission.
+    for _section in ("open_commitments", "needs_review", "unaccepted_due",
+                     "structures", "open_loops"):
+        if isinstance(brief.get(_section), list):
+            brief[_section] = scrub_closed_entries(brief[_section])
 
     def record(entry: dict[str, Any], bucket: str | None = None) -> None:
         key = bucket or _entry_bucket(entry, today)
@@ -767,6 +811,34 @@ def render_compact(
         return bool(entry.get("protected") and entry.get("due_at")
                     and _entry_bucket(entry, today) == "due_today")
 
+    # FM: compact/wake shape inherits the closed gate even when the
+    # caller hands in unadmitted lists; closed rows are dropped from
+    # naming AND from the totals that would count them stale.
+    _closed_due = sum(1 for e in due if is_closed_entry(e))
+    due = scrub_closed_entries(due)
+    _closed_review = sum(1 for e in needs_review if is_closed_entry(e))
+    needs_review = scrub_closed_entries(needs_review)
+    if needs_review_count is not None:
+        needs_review_count = max(0, needs_review_count - _closed_review)
+    if unaccepted_due is not None:
+        _closed_unaccepted = sum(
+            1 for e in unaccepted_due if is_closed_entry(e))
+        unaccepted_due = scrub_closed_entries(unaccepted_due)
+        if unaccepted_due_count is not None:
+            unaccepted_due_count = max(
+                0, unaccepted_due_count - _closed_unaccepted)
+    if missed_reminders is not None:
+        _closed_missed = sum(
+            1 for e in missed_reminders if is_closed_entry(e))
+        missed_reminders = scrub_closed_entries(missed_reminders)
+        if missed_count is not None:
+            missed_count = max(0, missed_count - _closed_missed)
+    if overflow and _closed_due:
+        # Caller overflow may have counted closed due rows; buckets
+        # are anonymous, so only decrement when a bucket clearly
+        # covers them is unknowable -- leave overflow untouched and
+        # let admission (which never counts closed) own exactness.
+        pass
     ancient_overflow = 0
     if today is not None:
         kept: list[dict[str, Any]] = []

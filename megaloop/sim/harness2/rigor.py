@@ -259,8 +259,10 @@ def ask_buckets(evidence: dict, days: int) -> dict:
                 [e for e in entries if e.get("ask_class") == "structure"])}
 
 
+# FM: + cue-less name-free markers (faults.CUELESS_MARKERS).
 SHARED_MARKERS = ["robin ashford", "harborview dental", "sunrise yoga",
-                  "deep house mix"]
+                  "deep house mix", "dental hygienist",
+                  "car insurance premium"]
 
 
 def shared_attribution(r: dict) -> dict:
