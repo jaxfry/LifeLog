@@ -179,6 +179,7 @@ async def live_decided_reasons(
     claims = await _load(MemoryClaim, claim_ids, "owner_user_id")
 
     twin_decided: dict[tuple[str, str], str] = {}
+    twin_label_decided: dict[str, str] = {}
     if twin_keys:
         rows = list((await session.execute(select(InferredStructure).where(
             InferredStructure.owner_user_id == owner_id,
@@ -188,6 +189,14 @@ async def live_decided_reasons(
             key = (str(row.kind), str(row.label).casefold())
             if key in twin_keys:
                 twin_decided.setdefault(key, row.state)
+            # EY: kind vocabulary shifts between generators (model
+            # role vs det education "Westbrook Secondary"); an
+            # exact-label twin the owner ratified/rejected under
+            # any kind already decided this subject. Only those
+            # two verdicts -- merged/withdrawn stay ambiguous.
+            if row.state in {"ratified", "rejected"}:
+                twin_label_decided.setdefault(
+                    str(row.label).strip().casefold(), row.state)
 
     from app.services.merge_adjudication import known_different_keys
 
@@ -218,10 +227,12 @@ async def live_decided_reasons(
         if reason is None and item.source_type == "model_layer":
             key = (str(payload.get("structure_kind") or ""),
                    str(payload.get("label") or "").casefold())
-            state = twin_decided.get(key)
+            state = twin_decided.get(key) or twin_label_decided.get(
+                str(payload.get("label") or "").strip().casefold())
             if state:
                 # Same (kind, label) proposal the planner dedupes
-                # as one card was decided via its det twin.
+                # as one card was decided via its det twin (EY:
+                # or exact label under a shifted kind).
                 reason = f"already_{state}"
 
         if reason is None and payload.get("candidate_id"):

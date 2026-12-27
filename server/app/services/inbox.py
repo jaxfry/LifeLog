@@ -4585,8 +4585,9 @@ async def suggest_entity_merges(session: AsyncSession, user_id: uuid.UUID, limit
 
     suggested = 0
     for survivor, merged, confidence, matched in pairs[:limit]:
-        await _upsert_merge_item(session, user_id, survivor, merged, confidence, matched)
-        suggested += 1
+        item = await _upsert_merge_item(
+            session, user_id, survivor, merged, confidence, matched)
+        suggested += int(item is not None)
     return suggested
 
 
@@ -4630,8 +4631,9 @@ async def suggest_entity_merges_for(
     suggested = 0
     for peer, confidence, matched in scored[:limit]:
         survivor, merged = _ordered_pair(entity, peer)
-        await _upsert_merge_item(session, user_id, survivor, merged, confidence, matched)
-        suggested += 1
+        item = await _upsert_merge_item(
+            session, user_id, survivor, merged, confidence, matched)
+        suggested += int(item is not None)
     return suggested
 
 
@@ -4875,7 +4877,42 @@ async def _upsert_merge_item(
     merged: Entity,
     confidence: float,
     matched: str,
-) -> ReviewItem:
+) -> ReviewItem | None:
+    # EY cluster convergence: a pending merge card already asks
+    # about one of these entities, or names the same label pair
+    # as a structure_merge (c32 Coding Club entity twin beside
+    # its structure pair). Account on the owning card; the pair
+    # re-opens once that card is decided. Exact-pair re-suggest
+    # of this same entity pair still upserts below.
+    from app.services.merge_adjudication import (
+        _card_label_pair,
+        _card_side_ids,
+        pending_merge_cards,
+        stamp_cluster_pair,
+    )
+
+    label_pair = frozenset({
+        str(merged.name or "").strip().casefold(),
+        str(survivor.name or "").strip().casefold()})
+    for card in await pending_merge_cards(session, user_id):
+        if _card_side_ids(card) == {str(survivor.id), str(merged.id)}:
+            continue  # this pair's own card: upsert path
+        if _card_side_ids(card) & {str(survivor.id), str(merged.id)} \
+                or (all(label_pair)
+                    and _card_label_pair(card) == label_pair):
+            stamp_cluster_pair(
+                card,
+                key=f"entity:{min(str(survivor.id), str(merged.id))}"
+                    f":{max(str(survivor.id), str(merged.id))}",
+                payload={
+                    "left_id": str(merged.id),
+                    "right_id": str(survivor.id),
+                    "left_label": merged.name,
+                    "right_label": survivor.name,
+                    "reason": matched, "similarity": confidence})
+            session.add(card)
+            await session.flush()
+            return None
     pair_key = ":".join(sorted((str(survivor.id), str(merged.id))))
     pair_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lifelog:entity-merge:{user_id}:{pair_key}")
     item = await upsert_review_item(
@@ -4895,6 +4932,13 @@ async def _upsert_merge_item(
             "merged_id": str(merged.id),
             "merged_name": merged.name,
             "survivor_name": survivor.name,
+            # EY: uniform side identity for planner cluster
+            # batching across merge kinds.
+            "left_id": str(merged.id),
+            "right_id": str(survivor.id),
+            "left_label": merged.name,
+            "right_label": survivor.name,
+            "similarity": round(confidence, 3),
             "matched": matched,
         },
         confidence=round(confidence, 2),

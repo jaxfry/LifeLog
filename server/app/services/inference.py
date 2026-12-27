@@ -3438,6 +3438,15 @@ async def surface_proposals(
     }
     live_pending = []
     for item in pending:
+        # EY (c32 churn): this sweep retires det proposal cards
+        # whose structure left proposed. Model-layer cards share
+        # the kind but their source_id is not a structure id, so
+        # every nightly sweep auto-dismissed them undecided and
+        # the model re-minted variants next night (11-15/cell).
+        # Their retirement is live-decided suppression + the
+        # owner's verdict, never this sweep.
+        if item.source_type == "model_layer":
+            continue
         is_dormant_ask = (item.payload or {}).get("ask_class") == "dormant_reask"
         structure = (
             dormant_by_id.get(item.source_id) if is_dormant_ask
@@ -3990,28 +3999,53 @@ async def _reconcile_duplicate_structures(
         s for s in structures
         if s.state in {"candidate", "proposed", "withdrawn"}
     ]
+    # EY (c32): ratified rows are keepers too. Marking only ran
+    # live-vs-live, so a re-detected twin of an already-ratified
+    # structure (Anime Lounge proposed beside ratified Anime
+    # Lounge) was proposed and carded as a fresh subject, then
+    # merge-carded against its own ratified twin -- duplicate
+    # proposal + duplicate ask for one subject. The weaker live
+    # twin is marked against the ratified keeper and demoted to
+    # tentative candidate (unasked) until adjudication says
+    # different; the merge question itself stays user-decided.
+    ratified = [s for s in structures if s.state == "ratified"]
     marked = 0
-    for i, a in enumerate(live):
-        for b in live[i + 1:]:
-            reason = _near_duplicate_reason(a, b)
-            if reason is None:
-                continue
-            keeper, weaker = (
-                (a, b) if _strength(a) >= _strength(b) else (b, a))
-            if (weaker.pattern or {}).get("merge_candidate"):
-                continue
-            weaker.pattern = {
-                **(weaker.pattern or {}),
-                "merge_candidate": {
-                    "with_structure_id": str(keeper.id),
-                    "with_label": keeper.label,
-                    "with_detector": keeper.detector,
-                    "reason": reason,
-                },
-            }
-            weaker.updated_at = _now()
-            session.add(weaker)
-            marked += 1
+    pairs = [(a, b) for i, a in enumerate(live) for b in live[i + 1:]]
+    pairs += [(a, b) for a in live for b in ratified]
+    for a, b in pairs:
+        reason = _near_duplicate_reason(a, b)
+        if reason is None:
+            continue
+        keeper, weaker = (
+            (a, b) if _strength(a) >= _strength(b) else (b, a))
+        if weaker.state not in {"candidate", "proposed", "withdrawn"}:
+            continue
+        prior_mark = (weaker.pattern or {}).get("merge_candidate") or {}
+        if prior_mark and prior_mark.get("keeper_state") == "ratified":
+            continue
+        if prior_mark and keeper.state != "ratified":
+            continue
+        adjudication = (weaker.pattern or {}).get(
+            "merge_adjudication") or {}
+        if adjudication.get("verdict") == "different" and str(
+                adjudication.get("pair_key") or "").endswith(
+                str(keeper.id)):
+            continue  # owner/model already said different
+        weaker.pattern = {
+            **(weaker.pattern or {}),
+            "merge_candidate": {
+                "with_structure_id": str(keeper.id),
+                "with_label": keeper.label,
+                "with_detector": keeper.detector,
+                "reason": reason,
+                "keeper_state": keeper.state,
+            },
+        }
+        if keeper.state == "ratified" and weaker.state == "proposed":
+            weaker.state = "candidate"
+        weaker.updated_at = _now()
+        session.add(weaker)
+        marked += 1
     if marked:
         await session.flush()
     if merged:
@@ -4071,6 +4105,16 @@ def _proposed_or_candidate(
     if quality is not None and float(quality) < LABEL_QUALITY_FLOOR \
             and structure.kind not in {"place", "household"} \
             and structure.label_source not in {"user", "llm"}:
+        return "candidate"
+    # EY: weaker twin of a ratified keeper stays tentative until
+    # the merge question is adjudicated different -- re-proposing
+    # it every run is the c32 duplicate-proposal churn. The
+    # structure is persisted/recoverable, never withdrawn, and
+    # the merge card (not a second ratification card) is the ask.
+    mark = pattern.get("merge_candidate") or {}
+    if mark.get("keeper_state") == "ratified" and (
+            pattern.get("merge_adjudication") or {}).get(
+            "verdict") != "different":
         return "candidate"
     return "proposed"
 
@@ -5405,6 +5449,27 @@ async def _project_life_area(
             str((c.payload or {}).get("right_id"))} == pair_ids
            for c in siblings):
         return
+    # EY cluster convergence: a pending merge card already asks
+    # about one of these structures; account this pair there.
+    from app.services.merge_adjudication import (
+        _card_side_ids,
+        stamp_cluster_pair,
+    )
+
+    for sibling in siblings:
+        if sibling.status == "pending" \
+                and _card_side_ids(sibling) & pair_ids:
+            stamp_cluster_pair(
+                sibling, key=key,
+                payload={"left_id": str(other.id),
+                         "right_id": str(structure.id),
+                         "left_label": other.label,
+                         "right_label": structure.label,
+                         "reason": "same_name_life_area",
+                         "similarity": 0.8})
+            session.add(sibling)
+            await session.flush()
+            return
     item = ReviewItem(
         user_id=structure.owner_user_id, kind="structure_merge",
         source_type="life_area_duplicate", source_id=source_id,

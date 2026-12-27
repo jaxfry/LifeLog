@@ -560,15 +560,18 @@ async def test_merge_preserves_privacy_metadata_and_can_reverse(session, mock_us
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_each_merge_candidate_pair_gets_its_own_review_item(session, mock_user):
+    # EY cluster convergence supersedes pairwise minting: three
+    # lookalikes are one merge cluster -- one pending card, the
+    # other pairs accounted on it (cluster_pairs) and re-opened
+    # sequentially once it is decided, not three twin cards.
     await _user(session, mock_user)
     for name in ("Calculus 12", "calc 12", "calculus12"):
         await create_entity(session, "course", name, owner_user_id=mock_user.id)
     await session.commit()
     count = await suggest_entity_merges(session, mock_user.id)
     items = (await session.execute(select(ReviewItem))).scalars().all()
-    assert count == len(items)
-    assert len(items) >= 2
-    assert len({item.source_id for item in items}) == len(items)
+    assert count == len(items) == 1
+    assert len((items[0].payload or {}).get("cluster_pairs") or []) >= 1
 
 
 @pytest.mark.asyncio
