@@ -46,10 +46,10 @@ export default function TimelinePageContent() {
   const [selectedEntry, setSelectedEntry] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const { setSidebarFooter } = useSidebarContext();
-  const { state: sidebarState } = useSidebar();
+  const { state: sidebarState, isMobile } = useSidebar();
 
   useEffect(() => {
-    if (sidebarState === "expanded") {
+    if (sidebarState === "expanded" || isMobile) {
       setSidebarFooter(
         <TimelineSidebarCalendar
           date={selectedDate}
@@ -62,7 +62,7 @@ export default function TimelinePageContent() {
     return () => {
       setSidebarFooter(null);
     };
-  }, [selectedDate, setSidebarFooter, sidebarState]);
+  }, [selectedDate, setSidebarFooter, sidebarState, isMobile]);
 
   useEffect(() => {
     if (!selectedDate) return;
