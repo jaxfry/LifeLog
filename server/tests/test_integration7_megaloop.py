@@ -311,13 +311,17 @@ async def test_closure_matching_stays_in_partition(
         capture_id=unknown_capture.id) is None
 
     # Seal the partition after the card surfaced: accepting the stale
-    # card must not cancel sealed work.
+    # card must not cancel sealed work. FD contract update: the card
+    # is sealed-retired/dismissed at revoke and ED idempotent decide
+    # makes the stale accept a no-op (was ValueError pre-int29);
+    # safety is the sealed commitment staying planned below.
     await subj.revoke_consent(
         session, owner_user_id=owner.id, subject_id=baby.id)
     await session.commit()
-    with pytest.raises(ValueError):
-        await decide_review_item(session, item, "accept")
-    await session.rollback()
+    await decide_review_item(session, item, "accept")
+    await session.commit()
+    await session.refresh(item)
+    assert item.status == "dismissed"
     refreshed = await session.get(Commitment, baby_id)
     assert refreshed.status == "planned"
     refreshed_self = await session.get(Commitment, self_id)

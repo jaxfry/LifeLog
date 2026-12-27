@@ -45,7 +45,7 @@ from pathlib import Path
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
+from sqlmodel import col, func, select
 
 from app.core.files import UPLOAD_DIR
 from app.models.ask_ledger import AskLedgerEntry
@@ -179,7 +179,7 @@ def _write_export_zip_sync(
     egress_ledger_payload: list[dict],
     subjects_payload: list[dict],
     consent_payload: dict,
-    truncated: dict[str, bool],
+    truncated: dict[str, object],
 ) -> None:
     """Write the archive to disk off the async event loop, streaming media files."""
     file_checksums: dict[str, dict[str, object]] = {}
@@ -532,6 +532,20 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
     )
     claims_truncated = len(claims_rows) > _CLAIMS_LIMIT
     claims = claims_rows[:_CLAIMS_LIMIT]
+    # FD scale honesty: a boolean flag hides how much of a real life
+    # the cap dropped. Count the eligible total (same filter) so the
+    # archive + restore summary name the loss exactly; pagination /
+    # raising the cap is a separate product decision.
+    claims_total = len(claims)
+    if claims_truncated:
+        claims_total = int(await session.scalar(
+            select(func.count()).select_from(MemoryClaim).where(
+                MemoryClaim.owner_user_id == user.id,
+                MemoryClaim.invalidated_at.is_(None),
+                ~((MemoryClaim.extractor == "inference")
+                  & (MemoryClaim.reconciliation_status != "accepted")),
+            )) or len(claims))
+    claims_dropped = claims_total - len(claims)
 
     conversations = list(
         (
@@ -921,6 +935,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
     claims_payload = {
         "note": "Derived interpretations kept separate from raw originals in captures/.",
         "truncated": claims_truncated,
+        "claims_total": claims_total,
+        "claims_dropped": claims_dropped,
         "claims": [
             {
                 "id": str(claim.id),
@@ -1147,7 +1163,8 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             egress_ledger_payload=egress_ledger_payload,
             subjects_payload=subjects_payload,
             consent_payload=consent_payload,
-            truncated={"claims": claims_truncated},
+            truncated={"claims": claims_truncated, "claims_total": claims_total,
+                       "claims_dropped": claims_dropped},
         )
     except Exception:
         zip_path.unlink(missing_ok=True)

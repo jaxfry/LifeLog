@@ -1503,6 +1503,14 @@ async def import_account_export(
         "commitments": len(restored_commitments),
         "steps": len(step_ids),
         "memories": restored_claims,
+        # FD: a truncated archive must say so on restore, not just in
+        # the manifest nobody opens. Legacy archives: False/0.
+        "claims_truncated": bool(claims_payload.get("truncated")),
+        "claims_dropped": (
+            claims_payload.get("claims_dropped")
+            if isinstance(claims_payload.get("claims_dropped"), int)
+            and not isinstance(claims_payload.get("claims_dropped"), bool)
+            else 0),
         "about_me": restored_about,
         "conversations": restored_conversations,
         "suppressions": restored_suppressions,
