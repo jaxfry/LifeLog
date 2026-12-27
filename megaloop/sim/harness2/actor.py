@@ -56,6 +56,18 @@ the card's own claim_friction prompt). Pre-FW styles stay bare
 tappers. A completed mistaken/rubberstamp claim releasing the
 other person's pile is a leak and the scorer counts it as one;
 consent-by-typing does not narrow the leak definition.
+
+GF actor note (labelled, behaviour frozen): after an undo the
+product rests the pile -- re-claim is cooldown-blocked, then
+needs an undo-aware acknowledgement. Step-up actors keep doing
+exactly what FW defined (type the name / generic consequence
+ack, every triage day); they do NOT learn to supply the
+undo-aware ack, because a claimant who just undid supplying
+"I undid and am claiming again" is a different, deliberate act
+than the mistaken/rubberstamp churn being measured. Their
+repeated attempts are the resting-state measurement: every
+one must be refused, final state held. Bare rubberstamp
+(shared_rubberstamp arm) still types nothing.
 """
 from __future__ import annotations
 

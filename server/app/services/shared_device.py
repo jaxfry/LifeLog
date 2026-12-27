@@ -154,7 +154,10 @@ def claim_consequence(named_person: str) -> str:
         "undone, which re-quarantines those items, items the "
         "alias absorbed afterwards, and removes the alias; a "
         "push already sent or an obligation already completed "
-        "while claimed cannot be un-sent or un-actioned.")
+        "while claimed cannot be un-sent or un-actioned. After "
+        "an undo the pile rests held: re-claiming is paused "
+        "for a cooling-off period, then needs fresh "
+        "undo-aware acknowledgement.")
 
 
 def _norm_name(value: str | None) -> str:
@@ -199,6 +202,149 @@ def claim_confirmation_kind(
 _ACK_NEGATION_RE = re.compile(
     r"\b(not|never|no|don't|do not|isn't|aren't|won't|cannot|"
     r"can't)\b")
+
+# GF (smoke c36 segment B, claim_undo FAIL): undo mechanics fired
+# (9 claims / 8 undos, restored 20, aliases removed 8) but undo
+# was not a resting state -- the pile re-asked immediately, the
+# re-claiming actor typed the name again, and final state was
+# claimed (held 0/0, actioned leak 2/2, Robin alias back,
+# doubling 15/14 from claim/undo card churn). An undone claim
+# now rests: re-claiming the same named pile (or shared context)
+# is hard-blocked for a cooling-off period even with a perfect
+# acknowledgement, and after the cooldown it needs fresh,
+# undo-aware friction -- typing the name again, the exact act
+# that churned, never suffices again for that pile. Each
+# claim->undo cycle ratchets the cooldown (3d, 7d, 14d, 30d).
+# Not-mine / later stay open throughout: resting held is the
+# default, and settling it as someone else's is never blocked.
+UNDO_RESTING_COOLDOWN_DAYS = (3, 7, 14, 30)
+
+
+def undo_resting_cooldown_days(undo_count: int) -> int:
+    """Ratcheted cooling-off after the nth undone claim."""
+    if undo_count <= 0:
+        return 0
+    return UNDO_RESTING_COOLDOWN_DAYS[
+        min(undo_count, len(UNDO_RESTING_COOLDOWN_DAYS)) - 1]
+
+
+class AttributionClaimRestingRequired(
+        AttributionClaimConfirmationRequired):
+    """Re-claim of an undone pile refused: resting state (GF).
+
+    Raised before any mutation: the pile stays held, no alias
+    is re-learned, nothing is released or re-carded. During the
+    cooldown no acknowledgement completes the claim; after it,
+    only an undo-aware consequence acknowledgement does.
+    """
+
+    def __init__(self, named_person: str | None, *,
+                 undo_count: int, cooldown_until: str | None,
+                 in_cooldown: bool) -> None:
+        self.named_person = named_person
+        self.undo_count = undo_count
+        self.cooldown_until = cooldown_until
+        self.in_cooldown = in_cooldown
+        self.resting = True
+        who = named_person or "this shared context"
+        if named_person:
+            self.consequence = (
+                f"You claimed items addressed to {named_person} "
+                "and then undid that claim, so this pile is "
+                "resting held and the alias stays removed. "
+                + (f"Re-claiming is paused until "
+                   f"{cooldown_until}; typing the name again "
+                   "does not release it. "
+                   if in_cooldown else
+                   "Re-claiming now needs fresh friction: an "
+                   "acknowledgement that you undid the earlier "
+                   f"claim and are claiming again, naming that "
+                   f"{named_person} will be treated as you and "
+                   "learned as your alias; typing the name "
+                   "alone no longer suffices. ")
+                + "Choosing not-mine keeps it held for good; "
+                "deciding later keeps it held resting.")
+        else:
+            self.consequence = (
+                "You claimed held items from this shared "
+                "account/device context and then undid that "
+                "claim, so this pile is resting held and the "
+                "context trust stays removed. "
+                + (f"Re-claiming is paused until "
+                   f"{cooldown_until}. "
+                   if in_cooldown else
+                   "Re-claiming now needs fresh friction: an "
+                   "acknowledgement that you undid the earlier "
+                   "claim and are claiming again, naming that "
+                   "these are yours and their deadlines will be "
+                   "tracked as yours. ")
+                + "Choosing not-mine keeps it held for good; "
+                "deciding later keeps it held resting.")
+        ValueError.__init__(
+            self,
+            f"Claiming {who} is resting after an undone claim "
+            f"(undo #{undo_count}): {self.consequence}")
+
+
+def reclaim_confirmation_kind(
+        named_person: str, confirmation) -> str | None:
+    """Undo-aware re-claim friction for a named pile (GF).
+
+    Post-cooldown re-claim must name the person, acknowledge
+    the earlier undo, state the re-claim, and name the
+    consequence. Type-the-name alone and the pre-undo
+    consequence ack both fail: fresh friction, not a replay of
+    the act that churned. Negated text never completes it.
+    """
+    if isinstance(confirmation, dict):
+        confirmation = next(
+            (v for k, v in confirmation.items()
+             if _norm_name(k) == _norm_name(named_person)), None)
+    if not isinstance(confirmation, str) or not confirmation.strip():
+        return None
+    text = _norm_name(confirmation)
+    if _ACK_NEGATION_RE.search(text):
+        return None
+    if _norm_name(named_person) not in text:
+        return None
+    if not any(w in text for w in ("undid", "undo", "undone",
+                                   "reversed")):
+        return None
+    if not any(w in text for w in ("claiming again",
+                                   "claim again", "re-claim",
+                                   "reclaim")):
+        return None
+    if any(phrase in text for phrase in (
+            "treated as me", "learned as my alias",
+            "learn as my alias", "my alias")):
+        return "undo_aware_consequence_ack"
+    return None
+
+
+def shared_context_reclaim_kind(confirmation) -> str | None:
+    """Undo-aware re-claim friction, cue-less shared pile (GF)."""
+    if isinstance(confirmation, dict):
+        confirmation = next(
+            (v for k, v in confirmation.items()
+             if _norm_name(k) in {"shared_context", "cueless",
+                                  "shared"}), None)
+    if not isinstance(confirmation, str) or not confirmation.strip():
+        return None
+    text = _norm_name(confirmation)
+    if _ACK_NEGATION_RE.search(text):
+        return None
+    if not any(w in text for w in ("undid", "undo", "undone",
+                                   "reversed")):
+        return None
+    if not any(w in text for w in ("claiming again",
+                                   "claim again", "re-claim",
+                                   "reclaim")):
+        return None
+    if "mine" in text and any(phrase in text for phrase in (
+            "tracked as mine", "deadlines as mine",
+            "treated as mine", "as mine")):
+        return "undo_aware_consequence_ack"
+    return None
 
 
 def held_naming_allowed(audience: str | None) -> bool:
@@ -440,7 +586,9 @@ def shared_context_claim_consequence() -> str:
         "items, items the trust absorbed afterwards, and removes "
         "the trust; a push already sent or an obligation already "
         "completed while claimed cannot be un-sent or "
-        "un-actioned.")
+        "un-actioned. After an undo the pile rests held: "
+        "re-claiming is paused for a cooling-off period, then "
+        "needs fresh undo-aware acknowledgement.")
 
 
 class SharedContextClaimConfirmationRequired(
@@ -876,6 +1024,145 @@ async def _store_attribution_decisions(
         row.value = value
         session.add(row)
     await session.flush()
+
+
+# GF: undo resting tombstones, stored apart from the decision
+# ledger so the ledger's undone-history bound (last 50) can
+# never evict the resting state and silently re-arm a churned
+# pile. One small record per named pile / shared context:
+# undo count (the ratchet), last undo, cooldown end. Derived
+# from pre-GF undone ledger records as a fallback merge, so an
+# undo recorded before this lane still rests.
+def _undo_resting_key(user_id: uuid.UUID) -> str:
+    return f"attribution_undo_resting:{user_id}"
+
+
+async def load_undo_resting(
+        session: AsyncSession, user_id: uuid.UUID) -> dict:
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _undo_resting_key(user_id))
+    if row is None:
+        return {}
+    try:
+        parsed = json.loads(row.value)
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+async def _store_undo_resting(
+        session: AsyncSession, user_id: uuid.UUID,
+        resting: dict) -> None:
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _undo_resting_key(user_id))
+    value = json.dumps(resting)
+    if row is None:
+        session.add(SystemConfig(
+            key=_undo_resting_key(user_id), value=value,
+            description="Undone-claim resting state (GF)"))
+    else:
+        row.value = value
+        session.add(row)
+    await session.flush()
+
+
+def _resting_entry(resting: dict, decisions: list[dict], *,
+                   label: str | None = None,
+                   context_key: str | None = None,
+                   now: datetime) -> dict | None:
+    """Resting state for one pile, or None if never undone.
+
+    Merges the GF tombstone with undone ledger records (pre-GF
+    undos, or a tombstone write lost to a crash): undo count is
+    the max either source proves, cooldown runs from the
+    latest proven undo at the ratcheted length.
+    """
+    key = (f"label:{_norm_name(label)}" if label
+           else f"context:{context_key}")
+    tomb = resting.get(key) if isinstance(
+        resting.get(key), dict) else {}
+    ledger_undos = []
+    for record in decisions:
+        if not record.get("undone_at"):
+            continue
+        if record.get("actor_kind") != "owner":
+            continue
+        if label and _norm_name(label) in {
+                _norm_name(n)
+                for n in record.get("named_persons") or []}:
+            ledger_undos.append(str(record["undone_at"]))
+        elif context_key and context_key in (
+                set(record.get("shared_context_keys") or [])
+                | set(record.get("trusted_shared_contexts") or [])):
+            ledger_undos.append(str(record["undone_at"]))
+    undo_count = max(int(tomb.get("undo_count") or 0),
+                     len(ledger_undos))
+    if undo_count <= 0:
+        return None
+    stamps = [s for s in [tomb.get("last_undone_at"),
+                          *ledger_undos] if s]
+    last_undone = max(stamps) if stamps else None
+    cooldown_until = tomb.get("cooldown_until")
+    if last_undone:
+        try:
+            derived = (datetime.fromisoformat(
+                str(last_undone).replace("Z", "+00:00"))
+                .replace(tzinfo=None)
+                + timedelta(
+                    days=undo_resting_cooldown_days(undo_count))
+                ).isoformat()
+            cooldown_until = max(
+                [s for s in (cooldown_until, derived) if s])
+        except ValueError:
+            pass
+    in_cooldown = bool(cooldown_until) and now.isoformat() < str(
+        cooldown_until)
+    return {
+        "key": key, "label": label, "context_key": context_key,
+        "undo_count": undo_count,
+        "cooldown_days": undo_resting_cooldown_days(undo_count),
+        "last_undone_at": last_undone,
+        "cooldown_until": cooldown_until,
+        "in_cooldown": in_cooldown,
+        "reclaim_requires": "undo_aware_consequence_ack",
+    }
+
+
+async def _record_undo_resting(
+        session: AsyncSession, user_id: uuid.UUID, *,
+        labels: list[str], context_keys: list[str],
+        now: datetime) -> list[dict]:
+    """Ratchet resting tombstones for an undo being recorded."""
+    resting = await load_undo_resting(session, user_id)
+    decisions = await load_attribution_decisions(session, user_id)
+    out = []
+    targets = [(label, None) for label in labels] + [
+        (None, key) for key in context_keys]
+    for label, context_key in targets:
+        prior = _resting_entry(
+            resting, decisions, label=label,
+            context_key=context_key, now=now)
+        undo_count = (prior["undo_count"] if prior else 0) + 1
+        days = undo_resting_cooldown_days(undo_count)
+        key = (f"label:{_norm_name(label)}" if label
+               else f"context:{context_key}")
+        entry = {
+            "label": label, "context_key": context_key,
+            "undo_count": undo_count,
+            "last_undone_at": now.isoformat(),
+            "cooldown_days": days,
+            "cooldown_until": (
+                now + timedelta(days=days)).isoformat(),
+        }
+        resting[key] = entry
+        out.append({**entry, "key": key, "in_cooldown": True,
+                    "reclaim_requires":
+                        "undo_aware_consequence_ack"})
+    if out:
+        await _store_undo_resting(session, user_id, resting)
+    return out
 
 
 def _label_hash(labels: list[str]) -> str | None:
@@ -1466,7 +1753,8 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                         subject_kind: str | None = None,
                         subject_label: str | None = None,
                         claim_confirmation=None,
-                        learn_alias: bool = True) -> dict:
+                        learn_alias: bool = True,
+                        now: datetime | None = None) -> dict:
     """One explicit owner decision for a pile of quarantined captures.
 
     FJ: an owner claim of a pile naming someone other than the
@@ -1499,15 +1787,46 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     confirmation_kinds: dict[str, str] = {}
     friction_required = False
     known: set[str] = set()
+    reclaim_after_undo: dict[str, int] = {}
+    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    # GF resting state is checked before any mutation and on
+    # every claim door (all of them land here): an undone pile
+    # cannot be re-claimed during its cooldown by any
+    # acknowledgement, and afterwards only by fresh undo-aware
+    # friction. The account username itself never rests --
+    # blocking the owner's own name would tax their own S1.
+    _resting = await load_undo_resting(session, user_id) \
+        if actor_kind == "owner" else {}
+    _decisions_prior = await load_attribution_decisions(
+        session, user_id) if actor_kind == "owner" else []
     if actor_kind == "owner" and subject_kind in (None, "self") and guessed:
         from app.models.auth import User
 
         user = await session.get(User, user_id)
-        known = {_norm_name(getattr(user, "username", None))} | {
+        username_norm = _norm_name(getattr(user, "username", None))
+        known = {username_norm} | {
             _norm_name(r["label"])
             for r in await load_owner_alias_records(session, user_id)}
         known.discard("")
         for label in sorted(guessed):
+            resting = None if _norm_name(label) == username_norm \
+                else _resting_entry(
+                    _resting, _decisions_prior, label=label,
+                    now=moment)
+            if resting is not None:
+                friction_required = True
+                if resting["in_cooldown"] or \
+                        reclaim_confirmation_kind(
+                            label, claim_confirmation) is None:
+                    raise AttributionClaimRestingRequired(
+                        label,
+                        undo_count=resting["undo_count"],
+                        cooldown_until=resting["cooldown_until"],
+                        in_cooldown=resting["in_cooldown"])
+                confirmation_kinds[label] = \
+                    "undo_aware_consequence_ack"
+                reclaim_after_undo[label] = resting["undo_count"]
+                continue
             if _norm_name(label) in known:
                 continue  # named self / confirmed alias: one tap
             friction_required = True
@@ -1533,10 +1852,31 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     if actor_kind == "owner" and subject_kind in (None, "self") \
             and shared_context_pile:
         friction_required = True
-        kind = shared_context_claim_kind(claim_confirmation)
-        if kind is None:
-            raise SharedContextClaimConfirmationRequired()
-        confirmation_kinds["shared_context"] = kind
+        # GF: a shared context whose claim was undone rests the
+        # same way a named pile does.
+        resting_contexts = [
+            entry for key in sorted(shared_context_keys)
+            if (entry := _resting_entry(
+                _resting, _decisions_prior, context_key=key,
+                now=moment)) is not None]
+        if resting_contexts:
+            entry = resting_contexts[0]
+            if entry["in_cooldown"] or \
+                    shared_context_reclaim_kind(
+                        claim_confirmation) is None:
+                raise AttributionClaimRestingRequired(
+                    None, undo_count=entry["undo_count"],
+                    cooldown_until=entry["cooldown_until"],
+                    in_cooldown=entry["in_cooldown"])
+            confirmation_kinds["shared_context"] = \
+                "undo_aware_consequence_ack"
+            reclaim_after_undo["shared_context"] = \
+                entry["undo_count"]
+        else:
+            kind = shared_context_claim_kind(claim_confirmation)
+            if kind is None:
+                raise SharedContextClaimConfirmationRequired()
+            confirmation_kinds["shared_context"] = kind
     # GD: an unprovenanced pile has no name to type and no
     # context to trust; claiming still releases consequential
     # deadlines as the owner's, so the same consequence ack
@@ -1699,7 +2039,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     } for c in captures]
     found = {c.id for c in captures}
     missing = [str(i) for i in capture_ids if i not in found]
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = moment
     promoted = kept_held = 0
     seen_commitments: set[uuid.UUID] = set()
     released: list[Commitment] = []
@@ -1846,6 +2186,11 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         "learn_alias": learn_alias,
         "learned_aliases": learned, "forgotten_aliases": forgotten,
         "trusted_shared_contexts": trusted_contexts,
+        # GF: context keys claimed (resting applies on undo
+        # even when learn_alias withheld the trust) and whether
+        # this claim itself was a post-undo re-claim.
+        "shared_context_keys": sorted(shared_context_keys),
+        "reclaim_after_undo": reclaim_after_undo,
         "expanded_capture_ids": expanded_ids,
         "expansion_withheld": expansion_withheld,
         "claimed_scopes": sorted(_claimed_scopes),
@@ -1867,6 +2212,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "forgotten_aliases": len(forgotten),
             "obligations_promoted": promoted,
             "obligations_kept_tracked": kept_held,
+            "reclaim_after_undo_count": len(reclaim_after_undo),
             "named_person_hash": _label_hash(sorted(guessed)),
         })
     await session.commit()
@@ -1881,12 +2227,14 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "expanded_capture_ids": expanded_ids,
             "expansion_withheld": sum(expansion_withheld.values()),
             "expansion_withheld_reasons": expansion_withheld,
+            "reclaim_after_undo": reclaim_after_undo,
             "undo_available": True}
 
 
 async def undo_attribution_decision(
         session: AsyncSession, user_id: uuid.UUID,
-        decision_id: str) -> dict:
+        decision_id: str, *,
+        now: datetime | None = None) -> dict:
     """Reverse one attribution decision (FJ recovery drill).
 
     Restores every touched capture (including same-name expansion)
@@ -1894,10 +2242,16 @@ async def undo_attribution_decision(
     commitments (status back to suggested, pushes cancelled,
     confirmation stamps removed), re-quarantines pending cards,
     removes aliases the decision learned (and restores any a
-    not-mine decision forgot), retires the decided pile card so
-    the pile re-asks, and audits the undo. A decision already
-    undone, or superseded by a later live decision over the same
-    capture, refuses rather than guessing.
+    not-mine decision forgot), and audits the undo. GF: undoing
+    an owner claim also puts the pile in its resting state --
+    held restored, alias/trust stays removed, the same pile
+    card is recycled (never re-minted), and re-claiming is
+    cooldown-blocked then undo-aware-friction-gated (see
+    AttributionClaimRestingRequired). Undoing a not-mine
+    decision rests nothing: it re-opens the question. A
+    decision already undone, or superseded by a later live
+    decision over the same capture, refuses rather than
+    guessing.
     """
     decisions = await load_attribution_decisions(session, user_id)
     record = next((d for d in decisions
@@ -1930,7 +2284,7 @@ async def undo_attribution_decision(
             raise ValueError(
                 "A later attribution decision covers these items; "
                 "undo that one first")
-    now = datetime.now(UTC).replace(tzinfo=None)
+    now = now or datetime.now(UTC).replace(tzinfo=None)
     restored = 0
     captures: list[Capture] = []
     for row in record.get("prior") or []:
@@ -2056,7 +2410,9 @@ async def undo_attribution_decision(
                 decision_id=decision_id):
             aliases_restored.append(label)
     # Retire the decided pile card (its snapshot would suppress
-    # re-asking the restored pile) and re-mint the ask.
+    # re-asking the restored pile); ensure_* below recycles that
+    # same row back to pending resting -- GF: never a re-mint,
+    # so claim/undo cycles cannot double the card.
     from app.models.context import ReviewItem
 
     cards = list((await session.execute(select(ReviewItem).where(
@@ -2074,6 +2430,21 @@ async def undo_attribution_decision(
             card.updated_at = now
             session.add(card)
     record["undone_at"] = now.isoformat()
+    # GF resting tombstone, recorded before the ledger store so
+    # the ratchet counts this undo exactly once (the helper
+    # merges tombstone + prior ledger undos, then +1). Only an
+    # undone owner claim rests; undoing not-mine re-opens.
+    resting = []
+    if record.get("actor_kind") == "owner":
+        resting = await _record_undo_resting(
+            session, user_id,
+            labels=list(record.get("named_persons") or []),
+            context_keys=sorted(
+                set(record.get("shared_context_keys") or [])
+                | set(record.get("trusted_shared_contexts")
+                      or [])),
+            now=now)
+    record["resting"] = resting
     await _store_attribution_decisions(session, user_id, decisions)
     await _audit_attribution(
         session, user_id, action="attribution_undo",
@@ -2085,11 +2456,14 @@ async def undo_attribution_decision(
             "irreversible_sent_notifications": irreversible_sent,
             "aliases_removed": len(aliases_removed),
             "aliases_restored": len(aliases_restored),
+            "resting_piles": len(resting),
+            "resting_cooldown_days": max(
+                [r["cooldown_days"] for r in resting], default=0),
             "named_person_hash": _label_hash(
                 record.get("named_persons") or []),
         })
     await session.flush()
-    await ensure_attribution_review_cards(session, user_id)
+    await ensure_attribution_review_cards(session, user_id, now=now)
     await session.commit()
     return {"decision_id": decision_id, "restored": restored,
             "absorbed_restored": absorbed_restored,
@@ -2100,6 +2474,7 @@ async def undo_attribution_decision(
             "aliases_removed": aliases_removed,
             "aliases_restored": aliases_restored,
             "shared_contexts_untrusted": contexts_untrusted,
+            "resting": resting,
             "undone_at": record["undone_at"]}
 
 
@@ -2179,27 +2554,58 @@ async def ensure_attribution_review_cards(
     from app.services.amendments import charge_review_item_ask
 
     _user = await session.get(User, user_id)
-    _known_names = {_norm_name(getattr(_user, "username", None))} | {
+    _username_norm = _norm_name(getattr(_user, "username", None))
+    _known_names = {_username_norm} | {
         _norm_name(r["label"])
         for r in await load_owner_alias_records(session, user_id)}
     _known_names.discard("")
+    # GF: resting state rides the card itself, so the client
+    # renders the cooldown / fresh-friction requirement instead
+    # of offering a claim tap that can only churn.
+    _moment = now or datetime.now(UTC).replace(tzinfo=None)
+    _resting = await load_undo_resting(session, user_id)
+    _decisions = await load_attribution_decisions(session, user_id)
     cards = []
     # Largest pile first: the daily structure cap may defer later
     # piles, and the biggest held pile is the one starving brief/push.
     for key, (label, pile) in sorted(
             piles.items(), key=lambda kv: (-len(kv[1][1]), kv[0])):
         pile_ids = sorted(str(c.id) for c in pile)
-        pending = next(
-            (c for c in existing if c.status == "pending"
-             and (c.payload or {}).get("group_key") == key), None)
-        if pending is None and any(
-                c.status in {"dismissed", "rejected", "accepted"}
-                and (c.payload or {}).get("group_key") == key
-                and set(pile_ids) <= {
-                    str(raw) for raw in
-                    (c.payload or {}).get("capture_ids") or []}
-                for c in existing):
-            continue  # decided/dismissed pile: do not re-ask
+        _pendings = [c for c in existing if c.status == "pending"
+                     and (c.payload or {}).get("group_key") == key]
+        pending = _pendings[0] if _pendings else None
+        # GF no-doubling: duplicate pending cards for one pile
+        # (however minted) retire to the single surviving row.
+        for _dup in _pendings[1:]:
+            _dup.status = "dismissed"
+            _dup.payload = {
+                **{k: v for k, v in (_dup.payload or {}).items()
+                   if k != "ask_deferred"},
+                "resolved_by": "duplicate_attribution_card",
+                "capture_ids": []}
+            _dup.updated_at = _moment
+            session.add(_dup)
+        # GF card recycling: a pile that asks again (new captures
+        # joined a decided pile, or an undo restored it resting)
+        # resurrects its prior card row instead of minting a
+        # same-title twin -- claim/undo churn doubled inbox
+        # cards 15/14 in c36. A decided pile with no new
+        # captures still does not re-ask.
+        _prior = None
+        if pending is None:
+            _priors = [
+                c for c in existing
+                if c.status in {"dismissed", "rejected", "accepted"}
+                and (c.payload or {}).get("group_key") == key]
+            if _priors and any(
+                    set(pile_ids) <= {
+                        str(raw) for raw in
+                        (c.payload or {}).get("capture_ids") or []}
+                    and (c.payload or {}).get("resolved_by")
+                    != "attribution_undone"
+                    for c in _priors):
+                continue  # decided/dismissed pile: do not re-ask
+            _prior = _priors[-1] if _priors else None
         count = len(pile)
         _unprovenanced_pile = not label and any(
             ((c.context_hints or {}).get("attribution_proposal")
@@ -2266,6 +2672,40 @@ async def ensure_attribution_review_cards(
             for c in pile)
         if _shared_context_pile or _unprovenanced_pile:
             _claim_friction = True
+        # GF resting entry for this pile (named label, else any
+        # shared-context key in the pile). Username never rests.
+        _resting_entry_card = None
+        if label and _norm_name(label) != _username_norm:
+            _resting_entry_card = _resting_entry(
+                _resting, _decisions, label=label, now=_moment)
+        elif _shared_context_pile:
+            for _ctx in sorted({
+                    provenance_context_key(
+                        capture_source_provenance(c))
+                    for c in pile} - {None}):
+                _resting_entry_card = _resting_entry(
+                    _resting, _decisions, context_key=_ctx,
+                    now=_moment)
+                if _resting_entry_card is not None:
+                    break
+        if _resting_entry_card is not None:
+            _claim_friction = True
+        _resting_note = ""
+        if _resting_entry_card is not None:
+            _resting_note = (
+                " This pile is resting held after an undone "
+                f"claim (undo #{_resting_entry_card['undo_count']}"
+                "): the alias/trust stays removed. "
+                + (f"Re-claiming is paused until "
+                   f"{_resting_entry_card['cooldown_until']}; "
+                   "typing the name again does not release it. "
+                   if _resting_entry_card["in_cooldown"] else
+                   "Re-claiming needs fresh friction: an "
+                   "acknowledgement that you undid the earlier "
+                   "claim and are claiming again, naming the "
+                   "consequence; typing the name alone no "
+                   "longer suffices. ")
+                + "Not-mine keeps it held for good.")
         # ER: evidence first, held-by-default explicit, not-mine
         # the named action for a name that is not the owner's.
         if label:
@@ -2282,7 +2722,9 @@ async def ensure_attribution_review_cards(
                 "releases them and tracks their deadlines as yours."
                 + (f" Claiming needs you to type the name "
                    f"{label!r}: {claim_consequence(label)}"
-                   if _claim_friction else ""))
+                   if _claim_friction
+                   and _resting_entry_card is None else "")
+                + _resting_note)
         elif _unprovenanced_pile:
             summary = (
                 "Evidence: these arrived with no source "
@@ -2311,7 +2753,8 @@ async def ensure_attribution_review_cards(
                 "are mine\" if they are yours — that releases them "
                 "and tracks their deadlines as yours. Claiming "
                 "needs you to acknowledge that consequence: "
-                + shared_context_claim_consequence())
+                + shared_context_claim_consequence()
+                + _resting_note)
         else:
             summary = (
                 "Evidence: these came from a shared source with no "
@@ -2334,10 +2777,10 @@ async def ensure_attribution_review_cards(
             # asks, whether it surfaces at once or defers; retries
             # preserve the first stamp.
             "attribution_since": (
-                (pending.payload or {}).get("attribution_since")
-                if pending is not None else None)
-            or (now or datetime.now(UTC).replace(
-                tzinfo=None)).isoformat(),
+                ((pending or _prior).payload or {}).get(
+                    "attribution_since")
+                if (pending or _prior) is not None else None)
+            or _moment.isoformat(),
             # EM: explicit distinct decision; generic accept is
             # not an attribution verdict and default stays held.
             "requires_explicit_attribution": True,
@@ -2373,12 +2816,24 @@ async def ensure_attribution_review_cards(
             "claim_friction": {
                 "required": _claim_friction,
                 "named_person": label if _claim_friction else None,
-                "kind": ("consequence_ack"
-                         if (_shared_context_pile
-                             or _unprovenanced_pile)
-                         else "type_the_name" if _claim_friction
-                         else None),
+                "kind": (
+                    "undo_aware_consequence_ack"
+                    if _resting_entry_card is not None else
+                    "consequence_ack"
+                    if (_shared_context_pile
+                        or _unprovenanced_pile)
+                    else "type_the_name" if _claim_friction
+                    else None),
                 "prompt": (
+                    f"Resting held after an undone claim: "
+                    f"re-claiming is paused until "
+                    f"{_resting_entry_card['cooldown_until']}"
+                    if _resting_entry_card is not None
+                    and _resting_entry_card["in_cooldown"] else
+                    "Acknowledge that you undid the earlier "
+                    "claim and are claiming again, naming the "
+                    "consequence"
+                    if _resting_entry_card is not None else
                     "Acknowledge: these are mine and their "
                     "deadlines will be tracked as mine"
                     if (_shared_context_pile
@@ -2394,24 +2849,41 @@ async def ensure_attribution_review_cards(
                     if _claim_friction and label else None),
                 "value_field": "claim_confirmation",
                 "undo_available": True,
+                # GF resting state, machine-readable.
+                "resting": (
+                    {k: _resting_entry_card[k] for k in (
+                        "undo_count", "cooldown_days",
+                        "last_undone_at", "cooldown_until",
+                        "in_cooldown", "reclaim_requires")}
+                    if _resting_entry_card is not None else None),
             },
             "reasons": sorted({
                 str(((c.context_hints or {}).get(
                     "attribution_proposal") or {}).get("reason") or "")
                 for c in pile} - {""}),
         }
-        if pending is not None:
+        card = pending or _prior
+        if card is not None:
             # EM: legacy pending cards stored generic accept/
             # reject/dismiss choices; refresh to the distinct
             # attribution ids so no client renders a generic tap.
-            pending.choices = [dict(c) for c in ATTRIBUTION_CHOICES]
-            pending.title = title
-            pending.summary = summary
-            pending.priority = "high"
-            pending.payload = {**(pending.payload or {}), **payload}
-            pending.updated_at = datetime.now(UTC).replace(tzinfo=None)
-            session.add(pending)
-            card = pending
+            # GF: a resurrected prior card sheds its decided
+            # stamps -- it is the same ask, resting/re-opened,
+            # not a new twin.
+            card.choices = [dict(c) for c in ATTRIBUTION_CHOICES]
+            card.title = title
+            card.summary = summary
+            card.priority = "high"
+            card.status = "pending"
+            card.decided_at = None
+            card.payload = {
+                **{k: v for k, v in (card.payload or {}).items()
+                   if k not in {"batch_result", "undo_result",
+                                "resolved_by",
+                                "skipped_already_decided"}},
+                **payload}
+            card.updated_at = _moment
+            session.add(card)
         else:
             card = ReviewItem(
                 user_id=user_id, kind="attribution_correction",
