@@ -134,6 +134,8 @@ class FakeCheapClient:
             raw, purpose = '{"obligations": []}', "obligation_extraction"
         elif "Judge the stakes" in text:
             raw, purpose = self._stakes(text), "stakes_tier"
+        elif "judge layer of LifeLog" in text:
+            raw, purpose = self._judge_keep_all(text), "nightly_judge"
         elif "Phrase each admitted brief entry" in text:
             raw, purpose = self._phrase(text), "brief_phrasing"
         else:
@@ -142,6 +144,22 @@ class FakeCheapClient:
         return SimpleNamespace(
             raw_text=raw, provider=self.provider, model=self.model,
             input_tokens=len(text) // 4, output_tokens=len(raw) // 4)
+
+    @staticmethod
+    def _judge_keep_all(prompt: str) -> str:
+        # EZ standin judge: permissive keep-all (labelled; the real
+        # cheap judge is measured in experimental/ez, not here).
+        try:
+            payload = json.loads(prompt.rsplit("<proposals>\n", 1)[1]
+                                 .rsplit("\n</proposals>", 1)[0])
+        except (ValueError, IndexError):
+            payload = {}
+        return json.dumps({
+            "verdicts": [{"kind": p.get("kind"), "label": p.get("label"),
+                          "verdict": "keep", "merge_into": None,
+                          "reason": "standin permissive judge"}
+                         for p in payload.get("proposals") or []],
+            "asks": payload.get("asks") or [], "abstentions": []})
 
     @staticmethod
     def _labelling(prompt: str) -> str:
