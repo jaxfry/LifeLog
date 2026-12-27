@@ -29,6 +29,7 @@ from app.services.amendments import (
 )
 from app.services.escalation import pending_escalations
 from app.services.inbox import upsert_review_item
+from app.services.stakes_gate import stakes_hash
 
 BASE = datetime(2027, 1, 6, 15, 0)  # naive UTC
 
@@ -167,8 +168,11 @@ async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
     # Tier A but escalation-flipped consequential: not S1 as proposed.
     flipped = await _item(
         session, mock_user.id, title="Flipped tier A", due_days=1, at=at,
-        payload_extra={"stakes": {"tier": "A"},
-                       "escalation_consequential": True})
+        payload_extra={
+            "stakes": {"tier": "A", "hash": stakes_hash(
+                "Flipped tier A",
+                (at + timedelta(days=1)).date().isoformat())},
+            "escalation_consequential": True})
     assert not is_named_s1_escalation(
         flipped, at + timedelta(days=1), at)
     entry, reason = await charge_review_item_ask(session, flipped, now=at)
@@ -177,7 +181,10 @@ async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
     # Named tier-A S1 due tomorrow: exempt, individually charged.
     s1 = await _item(
         session, mock_user.id, title="Renew licence payment",
-        due_days=1, at=at, payload_extra={"stakes": {"tier": "A"}})
+        due_days=1, at=at, payload_extra={
+            "stakes": {"tier": "A", "hash": stakes_hash(
+                "Renew licence payment",
+                (at + timedelta(days=1)).date().isoformat())}})
     entry, reason = await charge_review_item_ask(session, s1, now=at)
     assert entry is not None and reason is None
     assert s1.payload["ask_ledger"]["s1_named_exempt"] is True

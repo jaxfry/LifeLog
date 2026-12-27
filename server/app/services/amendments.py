@@ -829,13 +829,169 @@ DIGEST_WINDOW_DAYS: dict[str, int] = {"cold": 2, "forming": 3, "steady": 10}
 S1_MIN_CONFIDENCE = 0.70
 
 
+# CA: S1 metadata is stamped, never inferred from a bare tier flag.
+# BW left tier-A stamping upstream incomplete, so the exemption was a
+# tested gate no real card could pass: BQ caches the tier on the
+# commitment, while the card carried a prefixed title, maybe no due
+# in its payload, and maybe no confidence column (school acceptance
+# cards). The stamp below copies tier/consequential/confidence/
+# title/due from authoritative rows (linked commitment's hash-valid
+# BQ cache, claim/preview, item columns) into payload["s1_metadata"]
+# at commitment creation, review-card creation/charge, and nightly
+# classification. Fail-closed throughout: a bare {"tier": "A"} with
+# no stakes hash matching this exact title+due, a stale hash after a
+# rename/re-date, missing confidence, or an escalation-flipped
+# consequential flag stamps tier/eligible as unproven and the card
+# rides the BW digest (AT ladder still names it). Stamping ratifies
+# nothing: silence is not consent.
+_S1_TITLE_PREFIXES = (
+    "Track this obligation? ", "Check the photo before tracking: ",
+    "Confirm this task: ", "Confirm this obligation: ",
+    "Review discovered work: ", "Review actions from your note",
+    "Back on? Reopen tracking: ", "Track this? ",
+    "Check this deadline? ",
+)
+_S1_TIERS = frozenset({"A", "B", "C", "none"})
+
+
+def obligation_title(title: str | None) -> str:
+    """The obligation's own name, stripped of card framing prefixes."""
+    text = str(title or "").strip()
+    for prefix in _S1_TITLE_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip(" :.-")
+            break
+    return text
+
+
+def _valid_stakes(stakes, title: str, due_date: str | None) -> dict | None:
+    """Hash-valid cached stakes for this exact title+due, else None.
+
+    The hash is BQ's rename/re-date guard: a tier judged for another
+    title or date must not keep exempting (or silencing) this one.
+    A tier with no hash is an unproven assertion, not a cache.
+    """
+    if not isinstance(stakes, dict) or stakes.get("tier") not in _S1_TIERS:
+        return None
+    if not title:
+        return None
+    from app.services.stakes_gate import stakes_hash
+
+    if stakes.get("hash") != stakes_hash(title, due_date):
+        return None
+    return stakes
+
+
+def build_s1_metadata(
+    *, title: str, due_date: str | None, due_at: str | None = None,
+    tier: str | None = None, push: bool | None = None,
+    consequential: bool = False, confidence: float | None = None,
+    source: str = "stamp", stakes_hash_value: str | None = None,
+) -> dict:
+    """One stamped S1 metadata block (commitment data / card payload)."""
+    clean_title = obligation_title(title)
+    if tier not in _S1_TIERS:
+        tier = None
+        push = None
+    if stakes_hash_value is None and tier is not None and clean_title:
+        from app.services.stakes_gate import stakes_hash
+
+        stakes_hash_value = stakes_hash(clean_title, due_date)
+    proven_confidence = (
+        float(confidence) if isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and 0.0 <= float(confidence) <= 1.0 else None
+    )
+    eligible = bool(
+        tier == "A" and consequential
+        and proven_confidence is not None
+        and proven_confidence >= S1_MIN_CONFIDENCE
+        and clean_title
+        and clean_title.casefold().strip(" :.-") not in _GENERIC_S1_TITLES
+        and (due_date or due_at)
+    )
+    return {
+        "tier": tier,
+        "push": push,
+        "consequential": bool(consequential),
+        "confidence": proven_confidence,
+        "title": clean_title,
+        "due_date": due_date,
+        "due_at": due_at,
+        "stakes_hash": stakes_hash_value if tier is not None else None,
+        "source": source,
+        "eligible_named_s1": eligible,
+    }
+
+
+def stamp_commitment_s1_metadata(
+    commitment, *, consequential: bool | None = None,
+    confidence: float | None = None, source: str = "commitment_creation",
+) -> dict:
+    """Stamp S1 metadata on a commitment at creation / tier arrival.
+
+    Tier comes only from the hash-valid BQ cache already on the row;
+    a forged or stale ``data["stakes"]`` is dropped, not stamped.
+    Consequential/confidence are taken from the caller/row as
+    proposed -- never invented from due-soon-ness or user capture.
+    The caller flushes/commits.
+    """
+    from app.services.commitments import commitment_local_due_date
+
+    data = dict(getattr(commitment, "data", None) or {})
+    title = str(getattr(commitment, "title", "") or "")
+    due_date = commitment_local_due_date(commitment)
+    stakes = _valid_stakes(data.get("stakes"), title, due_date)
+    if stakes is None:
+        data.pop("stakes", None)
+        data.pop("stakes_tier", None)
+    prior = data.get("s1_metadata") if isinstance(
+        data.get("s1_metadata"), dict) else {}
+    if consequential is None:
+        consequential = bool(
+            data.get("consequential", prior.get("consequential", False)))
+    if confidence is None:
+        confidence = getattr(commitment, "confidence", None)
+        if confidence is None:
+            confidence = prior.get("confidence")
+    due_at = getattr(commitment, "due_at", None)
+    metadata = build_s1_metadata(
+        title=title, due_date=due_date,
+        due_at=due_at.isoformat() if due_at else None,
+        tier=(stakes or {}).get("tier"),
+        push=(stakes or {}).get("push"),
+        consequential=bool(consequential), confidence=confidence,
+        source=source,
+        stakes_hash_value=(stakes or {}).get("hash"),
+    )
+    data["s1_metadata"] = metadata
+    commitment.data = data
+    return metadata
+
+
 def stakes_tier_for_item(item) -> str | None:
-    """Cached BQ stakes tier stamped on a review item, if any."""
+    """Proven stakes tier stamped on a review item, if any.
+
+    Only the stamped metadata / hash-valid stakes cache count; a
+    bare payload tier assertion is unproven and reads as unknown.
+    """
     payload = getattr(item, "payload", None) or {}
-    stakes = payload.get("stakes")
-    tier = stakes.get("tier") if isinstance(stakes, dict) else None
-    tier = tier or payload.get("stakes_tier")
-    return str(tier) if tier else None
+    metadata = payload.get("s1_metadata")
+    if isinstance(metadata, dict) and metadata.get("tier") in _S1_TIERS:
+        stakes = _valid_stakes(
+            {"tier": metadata["tier"], "hash": metadata.get("stakes_hash")},
+            str(metadata.get("title") or ""),
+            metadata.get("due_date"),
+        )
+        if stakes is not None:
+            return str(metadata["tier"])
+        return None
+    title = obligation_title(getattr(item, "title", ""))
+    due_date = payload.get("due_date") or payload.get("due_local_date")
+    stakes = _valid_stakes(
+        payload.get("stakes"), title,
+        str(due_date)[:10] if due_date else None)
+    return str(stakes["tier"]) if stakes else None
 
 
 # Titles that name nothing: a generic placeholder is not a named S1
@@ -849,10 +1005,14 @@ _GENERIC_S1_TITLES = frozenset({
 
 def is_named_s1_escalation(item, due_at: datetime | None,
                            moment: datetime) -> bool:
-    """The only cap exemption: a named, tier-A, due-soon obligation."""
+    """The only cap exemption: a named, tier-A, due-soon obligation.
+
+    CA: every element must be *stamped* in payload["s1_metadata"]
+    and still consistent with the card (title, due, hash,
+    consequential as proposed, proven confidence). Unstamped,
+    stale, or bare-tier cards fail closed to the digest.
+    """
     if due_at is None or due_at > moment + DUE_ESCALATION_WINDOW:
-        return False
-    if stakes_tier_for_item(item) != "A":
         return False
     payload = getattr(item, "payload", None) or {}
     # Quarantined attribution is never S1 (BX x BW): an un-attributed
@@ -860,20 +1020,56 @@ def is_named_s1_escalation(item, due_at: datetime | None,
     if payload.get("attribution_pending") or payload.get("quarantined") \
             or payload.get("attribution_quarantined"):
         return False
+    if payload.get("cancellation"):
+        return False
     # Consequential as proposed; the escalation sweep's priority flip
     # must not launder a low-stakes item into S1 (same wall as AT).
     if not getattr(item, "consequential", False):
         return False
     if payload.get("escalation_consequential"):
         return False
-    # Confidence >= 0.70 must be proven, not merely unrefuted: a
-    # missing confidence is not a named S1 (integration-14).
-    confidence = getattr(item, "confidence", None)
-    if confidence is None or float(confidence) < S1_MIN_CONFIDENCE:
+    metadata = payload.get("s1_metadata")
+    if not isinstance(metadata, dict) or not metadata.get(
+            "eligible_named_s1"):
         return False
-    title = str(getattr(item, "title", "") or "").strip()
-    return bool(title) and title.casefold().strip(" :.-") \
-        not in _GENERIC_S1_TITLES
+    if metadata.get("tier") != "A" or not metadata.get("consequential"):
+        return False
+    title = obligation_title(
+        str(metadata.get("title") or getattr(item, "title", "") or ""))
+    if not title or title.casefold().strip(" :.-") in _GENERIC_S1_TITLES:
+        return False
+    # The stamp must describe this card, not another obligation that
+    # once shared the payload (upsert merges payloads).
+    card_title = obligation_title(str(getattr(item, "title", "") or ""))
+    if card_title and card_title.casefold() != title.casefold() \
+            and not card_title.casefold().endswith(title.casefold()):
+        return False
+    due_date = metadata.get("due_date")
+    if due_date and str(due_date)[:10] != due_at.date().isoformat() \
+            and not metadata.get("due_at"):
+        # Date-only stamps govern by calendar date; an exact due_at
+        # stamp (below) governs by instant instead.
+        return False
+    if metadata.get("due_at"):
+        stamped_due = _parse_due_value(metadata.get("due_at"))
+        if stamped_due is None or abs(
+                (stamped_due - due_at).total_seconds()) > 36 * 3600:
+            return False
+    if _valid_stakes(
+            {"tier": "A", "hash": metadata.get("stakes_hash")},
+            title, str(due_date)[:10] if due_date else None) is None:
+        return False
+    # Confidence >= 0.70 must be proven in the stamp, and a present
+    # card confidence below the gate vetoes a stale stamp.
+    confidence = metadata.get("confidence")
+    if not isinstance(confidence, (int, float)) \
+            or float(confidence) < S1_MIN_CONFIDENCE:
+        return False
+    card_confidence = getattr(item, "confidence", None)
+    if card_confidence is not None \
+            and float(card_confidence) < S1_MIN_CONFIDENCE:
+        return False
+    return True
 
 
 async def review_item_quarantined(session: AsyncSession, item) -> bool:
@@ -1033,6 +1229,203 @@ def review_item_due_at(item) -> datetime | None:
     return min(parsed) if parsed else None
 
 
+
+def _linked_commitment_ids(item) -> list[uuid.UUID]:
+    payload = getattr(item, "payload", None) or {}
+    raw_values = [
+        payload.get("commitment_id"),
+        payload.get("existing_commitment_id"),
+        (payload.get("moved_deadline") or {}).get("commitment_id"),
+        (payload.get("cancellation") or {}).get("commitment_id"),
+        (payload.get("reinstatement") or {}).get("commitment_id"),
+        (payload.get("restated_completed") or {}).get("commitment_id"),
+    ]
+    if getattr(item, "source_type", None) == "commitment":
+        raw_values.append(str(item.source_id))
+    out: list[uuid.UUID] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        try:
+            value = raw if isinstance(raw, uuid.UUID) else uuid.UUID(str(raw))
+        except (ValueError, TypeError):
+            continue
+        if value not in out:
+            out.append(value)
+    return out
+
+
+async def stamp_review_item_s1_metadata(
+    session: AsyncSession, item, *, now: datetime | None = None,
+) -> dict:
+    """Stamp tier/consequential/confidence/title/due on a review card.
+
+    Sources, in authority order: the linked commitment (title, due,
+    confidence, hash-valid BQ tier, creation stamp), the claim /
+    accept-preview behind a source obligation, then the card's own
+    columns/payload. Anything unproven stamps as None/False --
+    fail-closed to the BW digest, never exempt on assertion. A bare
+    or stale payload tier is removed so no other surface trusts it.
+    Fills missing payload due/title fields from the linked rows so
+    the AT ladder and due parsing see the same obligation. Ratifies
+    nothing; the caller commits.
+    """
+    from app.models.files import Commitment
+    from app.services.commitments import commitment_local_due_date
+
+    payload = dict(getattr(item, "payload", None) or {})
+    commitment = None
+    for commitment_id in _linked_commitment_ids(item):
+        row = (await session.execute(select(Commitment).where(
+            Commitment.id == commitment_id).execution_options(
+            populate_existing=True))).scalars().first()
+        if row is not None and row.owner_user_id == item.user_id:
+            commitment = row
+            break
+
+    claim = None
+    claim_raw = payload.get("claim_id") or (
+        str(item.source_id)
+        if getattr(item, "source_type", None) == "memory_claim" else None)
+    if claim_raw:
+        try:
+            from app.models.claims import MemoryClaim
+
+            row = await session.get(MemoryClaim, uuid.UUID(str(claim_raw)))
+            if row is not None and row.owner_user_id == item.user_id:
+                claim = row
+                if commitment is None and row.canonical_target_type \
+                        == "commitment" and row.canonical_target_id:
+                    linked = await session.get(
+                        Commitment, row.canonical_target_id)
+                    if linked is not None \
+                            and linked.owner_user_id == item.user_id:
+                        commitment = linked
+        except (ValueError, TypeError):
+            claim = None
+
+    preview: dict = {}
+    if getattr(item, "kind", None) == "source_obligation":
+        try:
+            from app.services.inbox import obligation_previews
+
+            preview = (await obligation_previews(
+                session, [item], now=now or _now(),
+                include_moved=False)).get(item.id) or {}
+        except Exception:
+            preview = {}
+
+    action = payload.get("action") or {}
+    proposed = {}
+    if claim is not None:
+        proposed = (claim.data or {}).get("proposed_action") or {}
+    title_candidates = [
+        getattr(commitment, "title", None),
+        preview.get("title"),
+        proposed.get("title"),
+        (payload.get("moved_deadline") or {}).get("title"),
+        action.get("title"),
+        obligation_title(getattr(item, "title", "")),
+    ]
+    title = next(
+        (obligation_title(str(t)) for t in title_candidates
+         if t and obligation_title(str(t))), "")
+
+    due_at_value = (
+        payload.get("due_at") or payload.get("new_due_at")
+        or preview.get("due_at") or action.get("due_at")
+        or (commitment.due_at.isoformat()
+            if commitment is not None and commitment.due_at else None)
+    )
+    due_date_value = (
+        payload.get("due_date") or payload.get("due_local_date")
+        or (payload.get("moved_deadline") or {}).get("to_due_date")
+        or preview.get("due_date") or action.get("due_date")
+        or (commitment_local_due_date(commitment)
+            if commitment is not None else None)
+    )
+    if due_date_value:
+        due_date_value = str(due_date_value)[:10]
+    elif due_at_value:
+        parsed_due = _parse_due_value(due_at_value)
+        due_date_value = parsed_due.date().isoformat() if parsed_due else None
+
+    confidences = [
+        value for value in (
+            getattr(item, "confidence", None),
+            preview.get("confidence"),
+            getattr(claim, "conclusion_confidence", None),
+            getattr(commitment, "confidence", None),
+        ) if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+    ]
+    # Minimum of proven confidences: disagreement fails closed.
+    confidence = min(confidences) if confidences else None
+
+    commitment_meta = {}
+    if commitment is not None:
+        raw_meta = (commitment.data or {}).get("s1_metadata")
+        if isinstance(raw_meta, dict):
+            commitment_meta = raw_meta
+    consequential = bool(getattr(item, "consequential", False))
+    if not consequential and commitment_meta.get("consequential") \
+            and getattr(item, "kind", None) in {
+                "commitment_acceptance", "commitment_update",
+                "commitment_revision"}:
+        # Creation-stamped consequential-as-proposed for a card whose
+        # minting lane forgot the column; never for source cards the
+        # proposer deliberately left non-consequential.
+        consequential = True
+    if payload.get("escalation_consequential") or payload.get("cancellation"):
+        consequential = False
+
+    stakes = None
+    source = "review_card"
+    if commitment is not None:
+        stakes = _valid_stakes(
+            (commitment.data or {}).get("stakes"), title, due_date_value)
+        if stakes is not None:
+            source = "commitment_stakes_cache"
+    if stakes is None:
+        stakes = _valid_stakes(payload.get("stakes"), title, due_date_value)
+        if stakes is not None:
+            source = "payload_stakes_cache"
+    if stakes is None and claim is not None:
+        stakes = _valid_stakes(
+            (claim.data or {}).get("stakes"), title, due_date_value)
+        if stakes is not None:
+            source = "claim_stakes_cache"
+
+    metadata = build_s1_metadata(
+        title=title, due_date=due_date_value,
+        due_at=str(due_at_value) if due_at_value else None,
+        tier=(stakes or {}).get("tier"), push=(stakes or {}).get("push"),
+        consequential=consequential, confidence=confidence,
+        source=source, stakes_hash_value=(stakes or {}).get("hash"),
+    )
+    payload["s1_metadata"] = metadata
+    if stakes is not None:
+        payload["stakes"] = {
+            "tier": stakes["tier"], "push": stakes.get("push"),
+            "hash": stakes["hash"], "source": source,
+        }
+    else:
+        payload.pop("stakes", None)
+        payload.pop("stakes_tier", None)
+    if title:
+        payload.setdefault("obligation_title", title)
+    if due_date_value and not payload.get("due_date"):
+        payload["due_date"] = due_date_value
+    if due_at_value and not payload.get("due_at"):
+        payload["due_at"] = str(due_at_value)
+    if commitment is not None and not payload.get("commitment_id"):
+        payload["commitment_id"] = str(commitment.id)
+    item.payload = payload
+    session.add(item)
+    await session.flush()
+    return metadata
+
+
 async def charge_commitment_digest_ask(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -1131,6 +1524,14 @@ async def charge_review_item_ask(
     ask_class = review_ask_class(item)
     if ask_class is None:
         return None, None
+    if ask_class == "commitment":
+        # CA: stamp tier/consequential/confidence/title/due from the
+        # linked commitment/claim/preview before any exemption or
+        # digest decision, however the card was minted (upsert or
+        # direct ReviewItem). Fail-closed: unproven stamps ride the
+        # digest. Re-stamping on re-charge lets a nightly tier-A
+        # arrival surface a previously deferred real S1.
+        await stamp_review_item_s1_metadata(session, item, now=moment)
     existing = await outstanding_ask(
         session, item.user_id, subject_type="review_item",
         subject_id=item.id, surface="inbox",
@@ -1138,7 +1539,10 @@ async def charge_review_item_ask(
     if existing is not None:
         _clear_ask_deferred(item)
         return existing, None
-    value_score = float(getattr(item, "confidence", None) or 0.0)
+    _meta = (item.payload or {}).get("s1_metadata") or {}
+    value_score = float(
+        getattr(item, "confidence", None)
+        or _meta.get("confidence") or 0.0)
     due_at = review_item_due_at(item)
     if ask_class == "commitment" and is_named_s1_escalation(
             item, due_at, moment):

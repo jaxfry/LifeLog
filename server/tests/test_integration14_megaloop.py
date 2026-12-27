@@ -22,6 +22,7 @@ from app.models.context import ReviewItem
 from app.models.files import Commitment, Notification
 from app.models.open_loops import OpenLoop
 from app.services.amendments import (
+    build_s1_metadata,
     charge_commitment_digest_ask,
     charge_review_item_ask,
     is_named_s1_escalation,
@@ -30,6 +31,7 @@ from app.services.commitments import ensure_due_reminder
 from app.services.escalation import pending_escalations
 from app.services.mcp_server import compile_context_brief
 from app.services.open_loops import brief_open_loops
+from app.services.stakes_gate import stakes_hash
 
 NOW = datetime.now(UTC).replace(tzinfo=None)
 
@@ -88,7 +90,10 @@ async def test_quarantined_card_no_digest_s1_brief_push_or_bulk(
     # Tier-A, consequential, due tomorrow: S1-shaped, but quarantined.
     held_card = _card(
         mock_user.id, title="Renew Robin Ashford licence",
-        capture_id=robin.id, payload_extra={"stakes": {"tier": "A"}})
+        capture_id=robin.id, payload_extra={
+            "stakes": {"tier": "A", "hash": stakes_hash(
+                "Renew Robin Ashford licence",
+                (NOW + timedelta(days=1)).date().isoformat())}})
     clean_card = _card(
         mock_user.id, title="Renew library card", capture_id=mine.id)
     session.add_all([held_card, clean_card])
@@ -171,19 +176,40 @@ async def test_precharged_digest_member_hidden_then_restored_no_recharge(
 @pytest.mark.integration
 async def test_s1_exempt_named_only(session, mock_user):
     due = NOW + timedelta(days=1)
-    base = {"stakes": {"tier": "A"}}
+    due_date = due.date().isoformat()
+
+    def stamped(title, confidence=0.9):
+        # CA: exemption reads stamped metadata, not a bare tier.
+        return {
+            "stakes": {"tier": "A",
+                       "hash": stakes_hash(title, due_date)},
+            "s1_metadata": build_s1_metadata(
+                title=title, due_date=due_date, tier="A",
+                consequential=True, confidence=confidence),
+        }
+
+    base = stamped("Renew licence payment")
     named = _card(mock_user.id, title="Renew licence payment",
                   payload_extra=base)
     assert is_named_s1_escalation(named, due, NOW)
+    # A bare tier assertion without stamp/hash is unproven (CA).
+    bare = _card(mock_user.id, title="Renew licence payment",
+                 payload_extra={"stakes": {"tier": "A"}})
+    assert not is_named_s1_escalation(bare, due, NOW)
     # Missing confidence is unproven, not exempt.
     no_conf = _card(mock_user.id, title="Renew licence payment",
-                    payload_extra=base, confidence=None)
+                    payload_extra=stamped(
+                        "Renew licence payment", confidence=None),
+                    confidence=None)
     assert not is_named_s1_escalation(no_conf, due, NOW)
     low_conf = _card(mock_user.id, title="Renew licence payment",
-                     payload_extra=base, confidence=0.69)
+                     payload_extra=stamped(
+                         "Renew licence payment", confidence=0.69),
+                     confidence=0.69)
     assert not is_named_s1_escalation(low_conf, due, NOW)
     # A generic placeholder names nothing.
-    generic = _card(mock_user.id, title="Deadline", payload_extra=base)
+    generic = _card(mock_user.id, title="Deadline",
+                    payload_extra=stamped("Deadline"))
     assert not is_named_s1_escalation(generic, due, NOW)
     # Quarantine flags defeat S1 even with tier/confidence/title.
     held = _card(mock_user.id, title="Renew licence payment",

@@ -549,6 +549,14 @@ async def ensure_due_reminder(
     if fresh is None:
         return None
     commitment = fresh
+    # CA: refresh the S1 stamp from the hash-valid stakes cache so
+    # lead/main notifications carry tier/consequential/confidence/
+    # title/due for whole-cap push accounting, however the
+    # commitment was created. Forged/stale stakes are dropped.
+    from app.services.amendments import stamp_commitment_s1_metadata
+
+    stamp_commitment_s1_metadata(commitment, source="ensure_due_reminder")
+    session.add(commitment)
     scheduled = reminder_time(commitment)
     terminal = commitment.status in {"completed", "cancelled"}
     data = commitment.data or {}
@@ -740,6 +748,13 @@ async def ensure_due_reminder(
         title=commitment.title, body=commitment.description, deep_link=resolved_deep_link, payload=payload or {},
     )
     incoming = {k: v for k, v in (payload or {}).items() if k != "delivery"}
+    # CA whole-cap accounting identity for this main push.
+    incoming.setdefault("push_metadata", {
+        **((commitment.data or {}).get("s1_metadata") or {}),
+        "candidate_id": str(commitment.id), "push_kind": "main",
+        "explicit": bool(data.get("explicit_reminder_requested")
+                         or data.get("reminder_at")),
+    })
     if previous is None or resurrecting:
         notification.status = "pending"
         notification.delivered_at = None
@@ -886,7 +901,12 @@ async def _ensure_lead_reminder(
             throttle_key=f"commitment:{commitment.id}",
             scheduled_for=lead_at, title=commitment.title,
             body=commitment.description, deep_link=main.deep_link,
-            payload={"lead_for": str(main.id)},
+            payload={"lead_for": str(main.id), "push_metadata": {
+                **((commitment.data or {}).get("s1_metadata") or {}),
+                "candidate_id": str(commitment.id), "push_kind": "lead",
+                "explicit": bool(data.get("explicit_reminder_requested")
+                                 or data.get("reminder_at")),
+            }},
         )
         mark_scheduled(keeper, at=now)
     else:
@@ -895,6 +915,12 @@ async def _ensure_lead_reminder(
         keeper.scheduled_for = lead_at
         keeper.title, keeper.body = commitment.title, commitment.description
         keeper.deep_link = main.deep_link
+        keeper.payload = {**(keeper.payload or {}), "push_metadata": {
+            **((commitment.data or {}).get("s1_metadata") or {}),
+            "candidate_id": str(commitment.id), "push_kind": "lead",
+            "explicit": bool(data.get("explicit_reminder_requested")
+                             or data.get("reminder_at")),
+        }}
     session.add(keeper)
     await session.flush()
     return keeper
@@ -1420,6 +1446,17 @@ async def confirm_source_obligation(
         await session.flush()
         await apply_deadline_default(session, record)
         await ensure_due_reminder(session, record)
+    # CA: creation stamp -- consequential as proposed on the source
+    # card, confidence as grounded on the claim, tier only if the
+    # hash-valid BQ cache already judged this title+due.
+    from app.services.amendments import stamp_commitment_s1_metadata
+
+    stamp_commitment_s1_metadata(
+        record, consequential=True,
+        confidence=claim.conclusion_confidence,
+        source="confirmed_source_creation")
+    session.add(record)
+    await session.flush()
     return record
 
 
@@ -1771,6 +1808,13 @@ async def reconcile_reading_commitment(
         await ensure_due_reminder(session, record)
     elif not created:
         await cancel_superseded_reminders(session, record)
+    from app.services.amendments import stamp_commitment_s1_metadata
+
+    stamp_commitment_s1_metadata(
+        record, consequential=True,
+        confidence=getattr(claim, "conclusion_confidence", None),
+        source="reading_commitment_creation")
+    session.add(record)
     await session.flush()
     return record
 

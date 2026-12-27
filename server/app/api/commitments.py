@@ -402,6 +402,12 @@ async def create_commitment(
     db_session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ) -> Commitment:
+    # CA fail-closed: client-supplied stakes/S1 metadata is an
+    # assertion, not a classification -- drop it and stamp from
+    # proven fields only (tier stays unknown until nightly BQ).
+    _client_data = {
+        k: v for k, v in body.data.items()
+        if k not in {"stakes", "stakes_tier", "s1_metadata"}}
     commitment = Commitment(
         owner_user_id=current_user.id,
         title=body.title,
@@ -409,13 +415,16 @@ async def create_commitment(
         status=body.status,
         due_at=_normalize_dt(body.due_at),
         not_before=_normalize_dt(body.not_before),
-        data={**body.data, "fulfillment_action": body.fulfillment_action or body.data.get("fulfillment_action")},
+        data={**_client_data, "fulfillment_action": body.fulfillment_action or body.data.get("fulfillment_action")},
     )
     _apply_shape_fields(
         commitment, shape=body.shape, subject=body.subject,
         time_semantics=body.time_semantics,
     )
     _validate_window(commitment)
+    from app.services.amendments import stamp_commitment_s1_metadata
+
+    stamp_commitment_s1_metadata(commitment)
     db_session.add(commitment)
     await db_session.flush()
     await apply_deadline_default(db_session, commitment)
