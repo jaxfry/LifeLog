@@ -178,9 +178,12 @@ def test_dp_dg_no_cap_returns_and_waiting_visible_in_compact():
         source_type="test", source_id=uuid.uuid4(),
         created_at=now, status="pending") for i in range(40)]
     plan = plan_asks(pile, now=now)
-    # DG uncapping stands: DP quality never re-caps visibility.
-    assert len(plan.cards) == 40
-    assert plan.waiting == [] and plan.suppressed == []
+    # DG uncapping stands, EA presentation: front is sized (10),
+    # the ranked remainder waits visibly -- all 40 accounted,
+    # none denied (include_waiting returns the whole pile).
+    assert len(plan.cards) == 10
+    assert len(plan.waiting) == 30 and plan.suppressed == []
+    assert plan.accounting()["accounted_rows"] == 40
 
     # Waiting-only pile: compact brief must still show the waiting
     # count (decayed is ordering, not hiding).

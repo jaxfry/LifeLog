@@ -139,6 +139,10 @@ async def list_inbox(
     # headers; expansion is the owner's pull, never a cap bypass
     # because there is no cap.
     include_waiting: bool = False,
+    # EA: suppressed (answered/expired/stale-low-value) rows are
+    # counted by reason in headers + /inbox/plan and pull-expandable
+    # here -- suppression is presentation, never deletion/denial.
+    include_suppressed: bool = False,
     expand_group: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
@@ -216,8 +220,15 @@ async def list_inbox(
     from app.services.ask_quality import plan_asks
 
     plan = plan_asks(visible)
+    acct = plan.accounting()
     response.headers["X-Inbox-Suppressed"] = str(len(plan.suppressed))
-    response.headers["X-Inbox-Decayed"] = str(len(plan.waiting))
+    response.headers["X-Inbox-Decayed"] = str(
+        acct["waiting_by_reason"].get("decayed", 0))
+    # EA accounting headers: front/waiting/suppressed always emitted
+    # together so no surface can report a front-only pile.
+    response.headers["X-Inbox-Front"] = str(acct["front_cards"])
+    response.headers["X-Inbox-Waiting-Cards"] = str(acct["waiting_cards"])
+    response.headers["X-Inbox-Pending-Rows"] = str(acct["pending_rows"])
     if expand_group is not None:
         for card in plan.cards + plan.waiting:
             if card.representative.id == expand_group:
@@ -238,8 +249,61 @@ async def list_inbox(
     response.headers["X-Inbox-Total"] = str(plan.total_cards)
     response.headers["X-Inbox-Waiting"] = str(
         plan.total_cards - len(shown_cards))
-    return await _serialize(
-        session, [c.representative for c in shown_cards], overrides)
+    shown = [c.representative for c in shown_cards]
+    if include_suppressed:
+        shown = shown + list(plan.suppressed)
+    return await _serialize(session, shown, overrides)
+
+
+@router.get("/inbox/plan")
+async def inbox_plan(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """EA ask-pile accounting: front/waiting/suppressed, emitted.
+
+    Same planner + visibility gate as GET /inbox (attribution-
+    quarantined rows excluded, as there). Evidence export and any
+    client read bucket counts + member ids from here instead of
+    inferring a pile from the front list alone.
+    """
+    from app.services.amendments import charge_review_item_ask
+    from app.services.ask_quality import plan_asks
+
+    items = list((await session.execute(
+        select(ReviewItem).where(
+            ReviewItem.user_id == user.id,
+            ReviewItem.status == "pending"))).scalars().all())
+    visible = []
+    for item in items:
+        _entry, reason = await charge_review_item_ask(session, item)
+        if reason is None:
+            visible.append(item)
+    await session.commit()
+    plan = plan_asks(visible)
+
+    def card_out(card):
+        return {
+            "representative_id": str(card.representative.id),
+            "title": str(card.representative.title),
+            "kind": str(card.representative.kind),
+            "reason": card.reason,
+            "bucket_reason": card.bucket_reason,
+            "member_ids": [str(m.id) for m in card.members],
+            "member_source_types": [
+                str(getattr(m, "source_type", "")) for m in card.members],
+        }
+
+    return {
+        **plan.accounting(),
+        "front": [card_out(c) for c in plan.cards],
+        "waiting": [card_out(c) for c in plan.waiting],
+        "suppressed": [
+            {"id": str(i.id), "title": str(i.title),
+             "kind": str(i.kind),
+             "reason": plan.suppressed_reasons.get(str(i.id))}
+            for i in plan.suppressed],
+    }
 
 
 class BulkAcceptRequest(BaseModel):

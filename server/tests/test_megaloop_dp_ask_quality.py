@@ -87,13 +87,17 @@ def test_c24_pile_cards_before_after():
         "digest_batch_id") or i.id for i in pile})
     plan = plan_asks(pile, now=NOW)
     assert before == 35
-    # After: 17 front cards, 6 waiting, 4 suppressed; every row
-    # accounted for exactly once (no cap, nothing dropped).
-    assert len(plan.cards) == 17
-    assert len(plan.waiting) == 6
+    # After: 17 live cards -> EA front 10 + 7 rank-overflow waiting,
+    # 6 decayed waiting, 4 suppressed; every row accounted for
+    # exactly once (no cap, nothing dropped, waiting pull-expandable).
+    assert len(plan.cards) == 10
+    assert len(plan.waiting) == 13
+    assert plan.accounting()["waiting_by_reason"] == {
+        "decayed": 6, "rank_overflow": 7}
     assert len(plan.suppressed) == 4
     assert plan.member_rows + len(plan.suppressed) == 40
-    reasons = [c.reason for c in plan.cards if c.member_count > 1]
+    reasons = [c.reason for c in plan.cards + plan.waiting
+               if c.member_count > 1]
     assert reasons.count("digest") == 1
     assert reasons.count("near_duplicate") == 4
     assert reasons.count("same_structure") == 2
@@ -101,7 +105,8 @@ def test_c24_pile_cards_before_after():
     assert plan.cards[0].representative.kind == "attribution_correction"
     assert "Licence" in plan.cards[1].representative.title
     # Grouped card names members + decisions, expandable.
-    grouped = next(c for c in plan.cards if c.reason == "same_structure")
+    grouped = next(c for c in plan.cards + plan.waiting
+                   if c.reason == "same_structure")
     override = grouped.payload_override()
     assert override["ask_group"]["member_count"] == 3
     assert len(override["ask_group"]["decisions"]) == 3

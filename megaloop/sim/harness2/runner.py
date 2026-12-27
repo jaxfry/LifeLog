@@ -780,8 +780,18 @@ async def run_persona(args) -> dict:
     }
     inbox_all = []
     for status in ("pending", "accepted", "rejected", "dismissed"):
-        inbox_all += await get_json(f"/api/v1/inbox?status={status}&limit=500")
+        # EA: pending evidence must include waiting + suppressed
+        # rows, not the front list alone (ignorer pile was
+        # front/waiting UNMEASURED because this fetch hid waiting).
+        extra = ("&include_waiting=true&include_suppressed=true"
+                 if status == "pending" else "")
+        inbox_all += await get_json(
+            f"/api/v1/inbox?status={status}&limit=500{extra}")
     evidence["inbox_all"] = inbox_all
+    # EA ask-pile accounting (front/waiting/suppressed + reasons +
+    # member ids) straight from the planner surface.
+    plan = await get_json("/api/v1/inbox/plan")
+    evidence["inbox_plan"] = plan if isinstance(plan, dict) else {}
     # DQ evidence: mode label + ledger counts by purpose, so a report
     # can never present an off/fake cell as cheap-model evidence.
     model_evidence = dict(run.model_on_info)

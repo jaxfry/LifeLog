@@ -13,7 +13,23 @@ carries -- never whether an ask may exist:
   (counted in a header, rows untouched, nothing deleted);
 - stale low-value asks decay to a waiting bucket: visible count,
   pull-expandable via ``include_waiting`` -- decay is ordering,
-  not a cap, and fresh/high-value asks never decay.
+  not a cap, and fresh/high-value asks never decay;
+- EA: the front list itself is presentation-sized (FRONT_SIZE
+  ranked cards; attribution/named-S1 always front). Ranked cards
+  beyond it wait visibly (``rank_overflow``) -- uncapped, ordered,
+  pull-expandable, never denied. c27 showed front30/waiting0:
+  a 30-card front is the pile, renamed.
+- EA: suppression derives from row data (explicit answered
+  markers were set by nobody, so suppressed was always 0):
+  answered markers, expired non-consequential cards, payload
+  state already decided (ratified/rejected/merged/withdrawn),
+  and very-stale very-low-value. Every suppressed row is counted
+  by reason and pull-expandable (``include_suppressed``); rows
+  are never deleted or decided by planning.
+- EA: LLM (model_layer, title=label) and deterministic
+  (inferred_structure, title=claim sentence) proposals of the
+  same structure dedupe by (structure kind, label tokens) --
+  title-token dedupe could never match those two phrasings.
 
 Pure functions over duck-typed review items; no DB, no model.
 """
@@ -38,6 +54,18 @@ DECAY_VALUE_FLOOR = 0.35
 # Very stale asks decay at a higher floor unless consequential.
 DECAY_STALE_DAYS = 45
 DECAY_STALE_FLOOR = 0.8
+# EA front presentation size. Not a visibility cap: waiting is
+# uncapped and ranked, counts are emitted everywhere the front is,
+# and include_waiting returns the whole ranked remainder.
+FRONT_SIZE = 10
+# Very stale + very low value leaves waiting for suppressed
+# (counted by reason, pull-expandable, row untouched).
+SUPPRESS_STALE_DAYS = 45
+SUPPRESS_VALUE_CEILING = 0.2
+_DECIDED_STATES = frozenset({
+    "ratified", "rejected", "merged", "withdrawn", "split",
+    "dismissed", "accepted", "ended", "dormant_ended",
+})
 
 _STOPWORDS = frozenset({
     "a", "an", "the", "is", "are", "was", "were", "to", "of", "for",
@@ -171,6 +199,60 @@ def answered_by_data(item) -> bool:
     return any(payload.get(key) for key in _ANSWERED_KEYS)
 
 
+def suppression_reason(item, *, now: datetime) -> str | None:
+    """Why this row is not a live decision, from row data only.
+
+    Explicit answered markers win for any card. Derived reasons
+    (expired / decided-state / stale-low-value) never suppress
+    attribution, named S1, consequential or high-priority cards:
+    those stay decidable however old they get.
+    """
+    if answered_by_data(item):
+        return "answered_by_data"
+    if getattr(item, "kind", None) == "attribution_correction":
+        return None
+    if getattr(item, "consequential", False):
+        return None
+    if str(getattr(item, "priority", "normal")) == "high":
+        return None
+    if is_named_s1(item, now=now):
+        return None
+    payload = _payload(item)
+    state = str(payload.get("state") or payload.get("structure_state")
+                or "")
+    if state in _DECIDED_STATES:
+        return f"already_{state}"
+    expires = getattr(item, "expires_at", None)
+    if expires is not None and expires <= now:
+        return "expired"
+    created = getattr(item, "created_at", None)
+    if created is not None:
+        age_days = (now - created).total_seconds() / 86400
+        if age_days > SUPPRESS_STALE_DAYS and \
+                value_unlock(item, now=now) < SUPPRESS_VALUE_CEILING:
+            return "stale_low_value"
+    return None
+
+
+def _proposal_key(item) -> tuple[str, frozenset[str]] | None:
+    """Identity of a structure proposal across generators.
+
+    Deterministic cards carry payload {kind, label}; LLM
+    model_layer cards carry {structure_kind, label}. Same kind +
+    same label tokens = same proposal, whoever phrased the title.
+    """
+    payload = _payload(item)
+    label = payload.get("label")
+    kind = payload.get("structure_kind") or (
+        payload.get("kind")
+        if getattr(item, "kind", None) == "inferred_structure"
+        else None)
+    if not label or not kind:
+        return None
+    tokens = title_tokens(str(label))
+    return (str(kind), tokens) if tokens else None
+
+
 def _structure_key(item) -> str | None:
     payload = _payload(item)
     for key in ("structure_id", "proposal_id", "same_structure_id"):
@@ -245,7 +327,9 @@ class AskCard:
 
     representative: object
     members: list = field(default_factory=list)
-    reason: str = "single"  # single|digest|same_structure|near_duplicate
+    # single|digest|same_structure|near_duplicate|same_proposal
+    reason: str = "single"
+    bucket_reason: str = "front"  # front|decayed|rank_overflow
 
     @property
     def member_count(self) -> int:
@@ -262,7 +346,8 @@ class AskCard:
             "member_titles": [str(m.title) for m in self.members],
             "decisions": [
                 {"id": str(m.id), "kind": str(m.kind),
-                 "title": str(m.title)}
+                 "title": str(m.title),
+                 "source_type": str(getattr(m, "source_type", ""))}
                 for m in self.members
             ],
             "expand": f"expand_group={rep.id}",
@@ -283,6 +368,8 @@ class AskPlan:
     cards: list[AskCard] = field(default_factory=list)
     waiting: list[AskCard] = field(default_factory=list)
     suppressed: list = field(default_factory=list)
+    suppressed_reasons: dict = field(default_factory=dict)
+    input_rows: int = 0
 
     @property
     def total_cards(self) -> int:
@@ -292,21 +379,66 @@ class AskPlan:
     def member_rows(self) -> int:
         return sum(c.member_count for c in self.cards + self.waiting)
 
+    def accounting(self) -> dict:
+        """EA emitted accounting: every input row exactly once.
 
-def plan_asks(items, *, now: datetime | None = None) -> AskPlan:
+        front_rows + waiting_rows + suppressed_rows == pending_rows
+        is the invariant evidence/brief/API all report; a pile can
+        no longer read as front-only with waiting unmeasured.
+        """
+        def rows(cards):
+            return sum(c.member_count for c in cards)
+        waiting_by: dict[str, int] = {}
+        for card in self.waiting:
+            waiting_by[card.bucket_reason] = \
+                waiting_by.get(card.bucket_reason, 0) + 1
+        suppressed_by: dict[str, int] = {}
+        for reason in self.suppressed_reasons.values():
+            suppressed_by[reason] = suppressed_by.get(reason, 0) + 1
+        grouped = sum(c.member_count - 1
+                      for c in self.cards + self.waiting)
+        return {
+            "pending_rows": self.input_rows,
+            "front_cards": len(self.cards),
+            "front_rows": rows(self.cards),
+            "waiting_cards": len(self.waiting),
+            "waiting_rows": rows(self.waiting),
+            "waiting_by_reason": waiting_by,
+            "suppressed_rows": len(self.suppressed),
+            "suppressed_by_reason": suppressed_by,
+            "grouped_member_rows": grouped,
+            "accounted_rows": rows(self.cards) + rows(self.waiting)
+            + len(self.suppressed),
+        }
+
+
+def plan_asks(items, *, now: datetime | None = None,
+              front_size: int = FRONT_SIZE) -> AskPlan:
     """Dedupe/batch/rank/decay a pending pile into cards.
 
     Every input item lands in exactly one of cards, waiting or
-    suppressed -- planning never drops an ask silently.
+    suppressed -- planning never drops an ask silently. The front
+    list is presentation-sized (front_size ranked cards plus any
+    attribution/named-S1 beyond it); the ranked remainder waits
+    visibly and pull-expandably. front_size=None disables the
+    presentation split (decay-only waiting, DP behaviour).
     """
     moment = now or datetime.now(UTC).replace(tzinfo=None)
-    suppressed = [i for i in items if answered_by_data(i)]
-    live = [i for i in items if not answered_by_data(i)]
+    items = list(items)
+    suppressed, reasons, live = [], {}, []
+    for item in items:
+        reason = suppression_reason(item, now=moment)
+        if reason is None:
+            live.append(item)
+        else:
+            suppressed.append(item)
+            reasons[str(getattr(item, "id", ""))] = reason
     live.sort(key=lambda i: rank_key(i, now=moment))
 
     cards: list[AskCard] = []
     by_digest: dict[str, AskCard] = {}
     by_structure: dict[str, AskCard] = {}
+    by_proposal: dict[tuple, AskCard] = {}
     for item in live:
         batch = _digest_batch(item)
         if batch is not None and _groupable(item, now=moment):
@@ -325,8 +457,24 @@ def plan_asks(items, *, now: datetime | None = None) -> AskPlan:
                 card = AskCard(item, [item], "same_structure")
                 by_structure[structure] = card
                 cards.append(card)
+                proposal = _proposal_key(item)
+                if proposal is not None:
+                    by_proposal.setdefault(proposal, card)
             else:
                 card.members.append(item)
+            continue
+        proposal = _proposal_key(item)
+        if proposal is not None and _groupable(item, now=moment):
+            card = by_proposal.get(proposal)
+            if card is not None:
+                card.members.append(item)
+                if card.reason == "single":
+                    card.reason = "same_proposal"
+                continue
+            # fall through to create the card, then register it
+            duplicate = None
+            cards.append(AskCard(item, [item]))
+            by_proposal[proposal] = cards[-1]
             continue
         duplicate = None
         if _groupable(item, now=moment):
@@ -346,10 +494,28 @@ def plan_asks(items, *, now: datetime | None = None) -> AskPlan:
     # input was rank-sorted); a card decays only if every member is
     # stale low-value, so one live decision keeps the card front.
     cards.sort(key=lambda c: rank_key(c.representative, now=moment))
-    front = [c for c in cards
-             if not all(_decays(m, now=moment) for m in c.members)]
-    waiting = [c for c in cards if c not in front]
-    return AskPlan(cards=front, waiting=waiting, suppressed=suppressed)
+    ranked, waiting = [], []
+    for card in cards:
+        if all(_decays(m, now=moment) for m in card.members):
+            card.bucket_reason = "decayed"
+            waiting.append(card)
+        else:
+            ranked.append(card)
+    front = []
+    for index, card in enumerate(ranked):
+        rep = card.representative
+        always_front = (
+            getattr(rep, "kind", None) == "attribution_correction"
+            or is_named_s1(rep, now=moment))
+        if front_size is None or index < front_size or always_front:
+            card.bucket_reason = "front"
+            front.append(card)
+        else:
+            card.bucket_reason = "rank_overflow"
+            waiting.append(card)
+    waiting.sort(key=lambda c: rank_key(c.representative, now=moment))
+    return AskPlan(cards=front, waiting=waiting, suppressed=suppressed,
+                   suppressed_reasons=reasons, input_rows=len(items))
 
 
 def ask_class_of(item) -> str | None:

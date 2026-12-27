@@ -852,6 +852,8 @@ def render_compact(
                 "count": inbox_review.get("count") or 0,
                 **({"waiting": inbox_review.get("waiting")}
                    if inbox_review.get("waiting") else {}),
+                **({"suppressed": inbox_review.get("suppressed")}
+                   if inbox_review.get("suppressed") else {}),
                 "top": inbox_review.get("top")}}
            if inbox_review and (inbox_review.get("count")
                                 or inbox_review.get("waiting")) else {}),

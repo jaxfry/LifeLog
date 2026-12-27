@@ -1783,9 +1783,13 @@ async def compile_context_brief(
     _unswept_missed = pending_inbox_count - len(_scoped_pending_rows)
     _card_count = len(_plan.cards) + max(0, _unswept_missed)
     _waiting_count = len(_plan.waiting)
+    _suppressed_count = len(_plan.suppressed)
     inbox_review = {
         "count": _card_count,
         "waiting": _waiting_count,
+        # EA: suppressed emitted with front/waiting, never silent.
+        "suppressed": _suppressed_count,
+        "plan": _plan.accounting(),
         "top": inbox_top,
         "line": (
             f"{_card_count} to review in your Inbox"
