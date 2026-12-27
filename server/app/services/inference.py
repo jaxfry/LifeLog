@@ -3368,6 +3368,37 @@ JUDGE_GATED_KINDS = frozenset({
     "recurring_context",
 })
 _MECHANICAL_PLACE_LABEL = re.compile(r"^Place [0-9A-F]{4}$")
+# GH (aged c36 A7 p2): St Mary Hospital structured by d14,
+# evidence maintained to Apr 2, existence 0.740->0.839 -- and
+# withdrawn at every checkpoint. Trace: kind=project (FY
+# residual, not employment), so the FU standing judge drops it
+# as an org-echo project; no employment keeper exists to
+# merge_into, the card retires before scripted triage can accept
+# it, refresh evidence re-opens re-adjudication and the judge
+# re-drops. Label preserved throughout rules out the sensitive
+# screen (that relabels mechanical). A judge drop is a model
+# verdict on cited evidence; it must not silently withdraw a
+# structure whose structured evidence is strong, multi-day and
+# fresh -- that disagreement is exactly an owner question.
+# Guard: existence >=0.70, >=4 distinct evidence days, evidence
+# <=21d old -> proposed + card (silence ratifies nothing; the
+# owner decides). Weak/stale/thin drops withdraw as before.
+# Sensitive screen is untouched and still wins (privacy never
+# weakens): it runs before this state machine.
+JUDGE_DROP_OVERRIDE_EXISTENCE = 0.70
+JUDGE_DROP_OVERRIDE_EVIDENCE_DAYS = 4
+JUDGE_DROP_OVERRIDE_FRESH_DAYS = 21
+
+
+def judge_drop_overridden_by_evidence(
+        existence: float, evidence_days: int,
+        evidence_age_days: float | None) -> bool:
+    """GH: strong fresh structured evidence beats a judge drop."""
+    return bool(
+        existence >= JUDGE_DROP_OVERRIDE_EXISTENCE
+        and evidence_days >= JUDGE_DROP_OVERRIDE_EVIDENCE_DAYS
+        and evidence_age_days is not None
+        and evidence_age_days <= JUDGE_DROP_OVERRIDE_FRESH_DAYS)
 
 
 def proposal_quality_holds(
@@ -3440,7 +3471,11 @@ def proposal_quality_holds(
     if judge_gate and structure.kind in JUDGE_GATED_KINDS \
             and structure.label_source != "user" \
             and (pattern.get("judge") or {}).get("verdict") \
-            not in {"keep", "uncertain"}:
+            not in {"keep", "uncertain"} \
+            and not pattern.get("judge_drop_overridden"):
+        # GC+GH: uncertain asks, drop_review stays held, and an
+        # evidence-overridden drop cards for the owner -- the ask
+        # IS the adjudication in both cases.
         holds.append("awaiting_judge")
     return tuple(holds)
 
@@ -4914,7 +4949,8 @@ async def run_inference(
                     # FU: judge verdict stamp survives detector touch;
                     # without it a judge-dropped row resurrects as
                     # proposed on the next inference run.
-                    "judge", "merged_into_label", "merged_reason"):
+                    "judge", "judge_drop_overridden",
+                    "merged_into_label", "merged_reason"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         # DZ: an LLM-adjudicated label survives re-inference (it was
@@ -5005,6 +5041,24 @@ async def run_inference(
             structure.state = "dormant"
             pattern["ended_likely"] = True
             structure.pattern = pattern
+        elif (pattern.get("judge") or {}).get("verdict") == "drop" \
+                and structure.label_source != "user" \
+                and judge_drop_overridden_by_evidence(
+                    existence, _distinct_days(candidate.units),
+                    stale_days):
+            # GH A7: judge drop vs strong fresh evidence -> ask
+            # the owner, never withdraw, never ratify by silence.
+            pattern["judge_drop_overridden"] = {
+                "reason": "strong_fresh_structured_evidence",
+                "existence": round(existence, 3),
+                "evidence_days": _distinct_days(candidate.units),
+                "evidence_age_days": stale_days,
+            }
+            pattern.pop("withdrawn_reason", None)
+            pattern.pop("below_threshold_runs", None)
+            structure.pattern = pattern
+            structure.state = _proposed_or_candidate(
+                existence, pattern, structure)
         elif (pattern.get("judge") or {}).get("verdict") == "drop" \
                 and structure.label_source != "user" \
                 and _distinct_days(candidate.units) <= int(

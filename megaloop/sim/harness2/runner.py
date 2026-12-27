@@ -485,8 +485,13 @@ async def cold_start_setup(run: Run) -> dict:
             presented = bool(status.get("next_step")
                              or not (status.get("ratification")
                                      or {}).get("ratified"))
-            decision = arms_mod.user_ratification_decision(
-                run.actor.style)
+            # GH steady pair: ratified-then-ignores overrides the
+            # ignorer default at the bundle decision only; triage
+            # behaviour stays ignorer (decisions=0 thereafter).
+            decision = (getattr(run.args, "ratification_decision",
+                                None)
+                        or arms_mod.user_ratification_decision(
+                            run.actor.style))
             if decision == "ratify":
                 before = run.actor.admin_seconds
                 run.actor.charge("read_evidence")
@@ -1249,6 +1254,11 @@ def main() -> int:
                          "production daily caps verbatim (caps_x1 "
                          "arm), 14=historical smoke scaling; unset="
                          "legacy shell env, labelled unrecorded")
+    ap.add_argument("--ratification-decision", default=None,
+                    choices=["ratify", "never"],
+                    help="GH steady arms: bundle decision override "
+                         "(ratify-then-ignore vs never); provenance "
+                         "stays user")
     ap.add_argument("--ratification", default=None,
                     choices=["harness", "user"],
                     help="EI ratification provenance: harness=DQ "
@@ -1273,6 +1283,9 @@ def main() -> int:
             args.ratification = cell["ratification"]
         if "--caps-scale" not in argv and cell.get("caps_scale"):
             args.caps_scale = cell["caps_scale"]
+        if "--ratification-decision" not in argv and \
+                cell.get("ratification_decision"):
+            args.ratification_decision = cell["ratification_decision"]
         if "--days" not in argv and args.tier == "persona":
             args.days = cell["days"]
     args.ratification = args.ratification or "harness"
@@ -1308,6 +1321,9 @@ def main() -> int:
             cmd += ["--arm", args.arm]
         if getattr(args, "caps_scale", None) is not None:
             cmd += ["--caps-scale", f"{args.caps_scale:g}"]
+        if getattr(args, "ratification_decision", None):
+            cmd += ["--ratification-decision",
+                    args.ratification_decision]
         if getattr(args, "fireworks_helper", None):
             cmd += ["--fireworks-helper", args.fireworks_helper,
                     "--fireworks-model", args.fireworks_model]

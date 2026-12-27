@@ -130,7 +130,11 @@ ASK_LOAD_GATE = {
     "pending_bound_14d": 45,
     "pending_bound_30d": 25,
     "pending_bound_90d": 15,
-    "decay_measured_span_days": 45,
+    # GH: weak tier crosses at >14d, so a 30d steady-state span
+    # can measure decay firing (waiting bucket); forgiveness of
+    # weak asks (45d) is only judged at >=45d spans. 14d stays
+    # honestly unmeasured: cards minted day 0 are 14d old, not >14.
+    "decay_measured_span_days": 30,
 }
 # EA front presentation size. Not a visibility cap: waiting is
 # uncapped and ranked, counts are emitted everywhere the front is,
@@ -723,7 +727,7 @@ def ask_load_gate(*, pending_rows: int, days_span: int,
         failures.append(f"pending {pending_rows} > bound {bound}")
     if decay_measured and fired == 0:
         failures.append("decay never fired")
-    if decay_measured and stale_weak_pending:
+    if days_span >= FORGIVE_WEAK_DAYS and stale_weak_pending:
         failures.append(
             f"{stale_weak_pending} weak ask(s) pending past forgiveness")
     return {
@@ -824,9 +828,9 @@ class AskPlan:
         age_buckets = {"0_14d": 0, "15_45d": 0, "46_90d": 0,
                        "91_plus_d": 0, "unknown": 0}
         oldest = None
+        members = [m for c in self.cards + self.waiting
+                   for m in c.members] + list(self.suppressed)
         if self.moment is not None:
-            members = [m for c in self.cards + self.waiting
-                       for m in c.members] + list(self.suppressed)
             for member in members:
                 age = _age_days(member, self.moment)
                 if age is None:
@@ -841,6 +845,29 @@ class AskPlan:
                     age_buckets["46_90d"] += 1
                 else:
                     age_buckets["91_plus_d"] += 1
+        # GH: decay firing must be readable from evidence alone.
+        # Suppressed stale rows are decay-tier rows suppression
+        # partitioned first (pre-GH aged shape); count them beside
+        # waiting-decayed so fired>0 cannot read 0 while stale
+        # rows sit suppressed. stale_weak = weak asks past their
+        # 45d forgiveness age still pending (gate denominator).
+        decayed_waiting_rows = sum(
+            c.member_count for c in self.waiting
+            if c.bucket_reason == "decayed")
+        stale_suppressed_rows = suppressed_by.get("stale_low_value", 0)
+        stale_weak_pending = 0
+        if self.moment is not None:
+            # Suppressed moot rows are not pending decisions;
+            # only front/waiting members count stale-weak.
+            for member in [m for c in self.cards + self.waiting
+                           for m in c.members]:
+                age = _age_days(member, self.moment)
+                if age is not None and age > FORGIVE_WEAK_DAYS \
+                        and _confidence(member) < DECAY_WEAK_CONFIDENCE \
+                        and not decay_exempt(member, now=self.moment) \
+                        and not _payload(member).get(
+                            "sensitive_category"):
+                    stale_weak_pending += 1
         return {
             "pending_rows": self.input_rows,
             "front_cards": len(self.cards),
@@ -855,6 +882,11 @@ class AskPlan:
             # it actually ran.
             "answered_checked_rows": self.answered_checked_rows,
             "grouped_member_rows": grouped,
+            "decayed_waiting_rows": decayed_waiting_rows,
+            "stale_suppressed_rows": stale_suppressed_rows,
+            "decay_fired_rows": decayed_waiting_rows
+            + stale_suppressed_rows,
+            "stale_weak_pending": stale_weak_pending,
             "pending_age_buckets": age_buckets,
             "oldest_pending_days": (int(oldest)
                                      if oldest is not None else None),
@@ -889,6 +921,21 @@ def plan_asks(items, *, now: datetime | None = None,
             item, now=moment, answered_verdicts=answered_verdicts,
             decided_reasons=decided_reasons)
         if reason is None:
+            live.append(item)
+        elif reason in {"stale_low_value", "expired"} \
+                and _decays(item, now=moment):
+            # GH (aged c36 A5): suppression partitioned before
+            # decay at the identical tiers -- stale_low_value is
+            # the 45d/<0.70 decay tier, and det cards expire at
+            # mint+14d exactly when weak decay (>14d/<0.50) opens
+            # -- so the decayed waiting bucket could never fire
+            # for the rows it exists for (waiting_by_reason={}
+            # every aged checkpoint; p2 Kiln House suppressed
+            # stale, never decayed). Decay-eligible rows wait
+            # visibly (counted, pull-expandable) until the FV
+            # sweep withdraws them at forgiveness/moot grace.
+            # Answered/decided suppression still wins: moot is
+            # not decay. Exemptions live in _decays.
             live.append(item)
         else:
             suppressed.append(item)

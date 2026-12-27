@@ -67,7 +67,29 @@ def score(path):
                  + (plans[60].get("suppressed_rows") or 0))
     r["A5_front_ok"] = front_ok
     r["A5_decayed_plus_suppressed_day60"] = decayed60
-    r["A5"] = "PASS" if front_ok and decayed60 > 0 else "FAIL"
+    # GH A5: cumulative decay firing, not a d60 snapshot. c36 p1
+    # pile converged 5->1 by withdrawal before d60, so snapshot
+    # decayed+suppressed=0 FAILed a converged pile while the
+    # withdrawal stamps were absent from evidence. Fired =
+    # waiting-decayed + stale-suppressed (plan decay_fired_rows)
+    # + withdrawn decayed_*/moot_* stamps at d90. Old evidence
+    # without withdrawn stamps = UNMEASURED(instrument), never
+    # retro-PASS and never FAIL on a missing instrument.
+    withdrawn90 = cp(out, 90).get("withdrawn_by_reason")
+    plan90 = plans[90]
+    stale_weak90 = plan90.get("stale_weak_pending")
+    if withdrawn90 is None:
+        r["A5"] = "UNMEASURED(no withdrawn-stamp evidence)"
+        r["A5_decay_fired_cumulative"] = None
+    else:
+        fired = (plan90.get("decay_fired_rows") or 0) + sum(
+            n for reason, n in withdrawn90.items()
+            if reason.startswith(("decayed_", "moot_")))
+        r["A5_decay_fired_cumulative"] = fired
+        r["A5_withdrawn_by_reason_day90"] = withdrawn90
+        r["A5_stale_weak_pending_day90"] = stale_weak90
+        r["A5"] = ("PASS" if front_ok and fired > 0
+                   and not stale_weak90 else "FAIL")
     r["A5_plateau_pending90_le_45"] = (
         r["A5_pending_fetched"][90] <= r["A5_pending_fetched"][45])
     cancelled90 = cp(out, 90)["cancelled_commitments"]
@@ -89,6 +111,7 @@ def score(path):
     r["A7"] = ("PASS" if live90 and any(
         s not in ("dormant", "ended", "withdrawn") for s in live90)
         else "FAIL")
+    r["A7_live_detail_day90"] = cp(out, 90)["matched"]["live"]
     for d in (30, 60):
         r[f"A8_recall_proxy_day{d}"] = (
             sum(1 for f in ("job", "routine", "live", "decoy")

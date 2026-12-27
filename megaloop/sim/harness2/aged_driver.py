@@ -167,7 +167,19 @@ async def checkpoint(run, day, out):
         matched[f] = [{"label": s.get("label"), "kind": s.get("kind"),
                        "state": s.get("state"),
                        "confidence": s.get("existence_confidence"),
-                       "last_evidence_at": s.get("last_evidence_at")}
+                       "last_evidence_at": s.get("last_evidence_at"),
+                       # GH: withdrawal mechanism must be in
+                       # evidence (A7 c36: withdrawn every
+                       # checkpoint, reason nowhere recorded).
+                       "withdrawn_reason": (s.get("pattern") or {}).get(
+                           "withdrawn_reason"),
+                       "judge_verdict": ((s.get("pattern") or {}).get(
+                           "judge") or {}).get("verdict"),
+                       "judge_drop_overridden": bool(
+                           (s.get("pattern") or {}).get(
+                               "judge_drop_overridden")),
+                       "evidence_day_count": s.get(
+                           "evidence_day_count")}
                       for s in structures
                       if script[f][0] in (s.get("label") or "").lower()]
     com_r = await run.api("GET", "/api/v1/commitments?limit=1000")
@@ -193,6 +205,22 @@ async def checkpoint(run, day, out):
     pending = inbox_r.json() if inbox_r.status_code == 200 else []
     decoy_pending = [i.get("title") for i in pending
                      if script["decoy"][0] in json.dumps(i).lower()]
+    # GH: cumulative withdrawn stamps -- decay/moot/judge
+    # withdrawals are the firing evidence A5 lacked c36 (pile
+    # converged 5->1 by withdrawal while snapshot decayed+
+    # suppressed read 0; stamps were nowhere in evidence).
+    dis_r = await run.api(
+        "GET", "/api/v1/inbox?status=dismissed&limit=500"
+               "&include_waiting=true&include_suppressed=true")
+    dismissed = dis_r.json() if dis_r.status_code == 200 else []
+    withdrawn_by_reason = {}
+    for i in dismissed:
+        payload = i.get("payload") or {}
+        reason = ((payload.get("decay") or {}).get("reason")
+                  or payload.get("retired_reason")
+                  or "dismissed_unstamped")
+        withdrawn_by_reason[reason] = \
+            withdrawn_by_reason.get(reason, 0) + 1
     out["checkpoints"].append({
         "day": day, "brief_day": day + 1, "brief_status": brief.get("status"),
         "brief_mentions": mentions,
@@ -203,7 +231,14 @@ async def checkpoint(run, day, out):
         "plan": {k: plan.get(k) for k in (
             "front_cards", "waiting_cards", "waiting_by_reason",
             "suppressed_rows", "suppressed_by_reason", "pending_rows",
-            "total_cards", "member_rows") if k in plan},
+            "total_cards", "member_rows",
+            # GH decay instrument: age buckets / stale-weak /
+            # fired rows were UNMEASURED in aged evidence c36.
+            "pending_age_buckets", "oldest_pending_days",
+            "decayed_waiting_rows", "stale_suppressed_rows",
+            "decay_fired_rows", "stale_weak_pending") if k in plan},
+        "withdrawn_by_reason": withdrawn_by_reason,
+        "dismissed_rows_fetched": len(dismissed),
         "plan_keys": sorted(plan.keys()),
         "pending_rows_fetched": len(pending),
         "pending_titles": [i.get("title") for i in pending][:60],

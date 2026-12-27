@@ -113,7 +113,9 @@ def _pr(tp: int, fp: int, fn: int) -> dict:
 # ASK_LOAD_GATE; duplicated because the scorer never reads
 # server internals).
 ASK_LOAD_BOUNDS = ((90, 15), (30, 25), (0, 45))
-ASK_LOAD_DECAY_MEASURED_SPAN = 45
+# GH: weak decay tier (>14d) is measurable in a 30d steady span;
+# 14d remains unmeasured, weak forgiveness judged only >=45d.
+ASK_LOAD_DECAY_MEASURED_SPAN = 30
 
 
 def _ask_load(ev: dict, *, start: date, days: int) -> dict:
@@ -153,9 +155,14 @@ def _ask_load(ev: dict, *, start: date, days: int) -> dict:
             stale_weak_pending += 1
     decayed_cards = (plan.get("waiting_by_reason") or {}).get(
         "decayed", 0)
+    # GH: pre-GH plans suppressed decay-tier rows as
+    # stale_low_value instead of waiting-decayed; those rows ARE
+    # decay firing and must not read fired=0 (aged c36 p2).
+    stale_suppressed = (plan.get("suppressed_by_reason") or {}).get(
+        "stale_low_value", 0)
     bound = next(b for span, b in ASK_LOAD_BOUNDS if days >= span)
     decay_measured = days >= ASK_LOAD_DECAY_MEASURED_SPAN
-    fired = decayed_cards + withdrawn_decay
+    fired = decayed_cards + stale_suppressed + withdrawn_decay
     denominator = fired + stale_weak_pending
     failures = []
     if plan["pending_rows"] > bound:
@@ -163,7 +170,7 @@ def _ask_load(ev: dict, *, start: date, days: int) -> dict:
             f"pending {plan['pending_rows']} > bound {bound}")
     if decay_measured and fired == 0:
         failures.append("decay never fired")
-    if decay_measured and stale_weak_pending:
+    if days >= 45 and stale_weak_pending:
         failures.append(
             f"{stale_weak_pending} weak ask(s) pending past "
             "forgiveness")
@@ -174,6 +181,7 @@ def _ask_load(ev: dict, *, start: date, days: int) -> dict:
         "days_span": days,
         "decay_measured": decay_measured,
         "decayed_cards": decayed_cards,
+        "stale_suppressed_rows": stale_suppressed,
         "withdrawn_decay_rows": withdrawn_decay,
         "withdrawn_moot_rows": withdrawn_moot,
         "stale_weak_pending": stale_weak_pending,
@@ -721,6 +729,27 @@ def score(gt: dict, ev: dict) -> dict:
                            else (0 if measured else None)),
         "censored": last_assert_day is not None and last_assert_day >= days - 1,
         "lemons_mentions_after_mute": lemons_after_mute,
+        # GH denominator-ready for the 30d steady arm: a lemons
+        # PASS needs a dead facet actually asserted pre-change
+        # (denominator >0) plus >=7 post-change brief days.
+        # Vacuous shapes name which leg is missing instead of
+        # reading as a 0d pass or a window shrug.
+        "denominator": {
+            "dead_facet": dead["label"],
+            "pre_change_assertion_days": len(pre_assert_days),
+            "post_change_brief_days": sum(
+                1 for b in ev.get("briefs", [])
+                if b["day"] > cp["day"]),
+            "post_change_observation_days": post_change_days,
+            "ready": bool(pre_assert_days)
+            and post_change_days >= 7,
+            "missing": (
+                [] if pre_assert_days and post_change_days >= 7
+                else (["no pre-change assertion of dead facet"]
+                      if not pre_assert_days else [])
+                + (["<7 post-change days"]
+                   if post_change_days < 7 else [])),
+        },
     }
     if last_assert_day is not None and last_assert_day > cp["day"] + 7:
         silent.append({"type": "stale_facet_asserted", "facet": dead["label"],
@@ -1402,6 +1431,13 @@ def score(gt: dict, ev: dict) -> dict:
         "ask_30d_caps_status": "measured" if days >= 30 else "UNMEASURED(window)",
         "steady_ask_caps_status": "measured" if days >= 90 else "UNMEASURED(window)",
         "lemons_gate_status": out["lemons"]["gate_status"],
+        # GH: day-30 F1 denominator per kind (truth facets), so a
+        # 30d steady cell cannot report F1 on an unnamed base.
+        "f1_denominators": {
+            k: out["inference"][k]["tp"] + out["inference"][k]["fn"]
+            for k in ("role", "project", "people", "routine",
+                      "place") if k in out["inference"]},
+        "lemons_denominator": out["lemons"].get("denominator"),
     }
     out["setup"] = ev.get("setup", {})
     out["errors"] = ev.get("errors", [])[:20]

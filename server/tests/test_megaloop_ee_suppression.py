@@ -115,7 +115,13 @@ def test_stale_ceiling_reachable_but_honestly_outside_14d():
     strong_stale = _item("entity_merge", "Merge strong old contact?",
                          age_days=50, confidence=0.9)
     plan = plan_asks([stale, in_window, strong_stale], now=NOW)
-    assert plan.suppressed_reasons == {str(stale.id): "stale_low_value"}
+    # GH: stale_low_value rows are decay-tier rows; they wait in
+    # the decayed bucket (visible, counted) instead of suppression
+    # partitioning before decay (aged c36 waiting_by_reason={}).
+    assert plan.suppressed_reasons == {}
+    assert [c.bucket_reason for c in plan.waiting
+            if c.representative.id == stale.id] == ["decayed"]
+    assert plan.accounting()["decay_fired_rows"] == 1
     live = {c.representative.id
             for c in plan.cards + plan.waiting}
     assert in_window.id in live and strong_stale.id in live
