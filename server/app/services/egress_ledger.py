@@ -35,6 +35,7 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlmodel import col, select
@@ -180,6 +181,21 @@ async def _write_ledger_row(
                                      expire_on_commit=False)
         try:
             async with factory() as ledger_session:
+                if bind.dialect.name == "sqlite":
+                    # DN: if the caller already holds an uncommitted
+                    # write transaction this commit can never win; the
+                    # default busy_timeout just stalls every model call
+                    # before the fallback below. Fail fast instead.
+                    # When the caller holds no write lock the side
+                    # commit still succeeds independently -- that
+                    # matters: flushing in the caller's transaction
+                    # instead would hold SQLite's write lock across the
+                    # provider call and deadlock concurrent writers
+                    # (c2 rescope hook). Ported into this shared helper
+                    # at integration-26 (DN predated the refactor), so
+                    # withheld/queue rows fail fast the same way.
+                    await ledger_session.execute(
+                        text("PRAGMA busy_timeout = 100"))
                 ledger_session.add(row)
                 await ledger_session.commit()
             return True

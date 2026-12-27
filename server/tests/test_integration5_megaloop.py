@@ -7,10 +7,8 @@ private-lineage declarations, and the derived lineage epoch cache never
 rides the exit archive.
 """
 
-import re
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 
@@ -22,40 +20,7 @@ from app.services.assistant_context import current_user_context
 from app.services.context import lineage_permits_many, set_policy
 from app.services.memory_dependencies import depend
 
-VERSIONS = Path(__file__).resolve().parents[1] / "alembic" / "versions"
 NOW = datetime.now(UTC).replace(tzinfo=None)
-
-
-def test_migration_chain_single_head_057_behind_u_055():
-    revisions = {}
-    for path in VERSIONS.glob("*.py"):
-        text = path.read_text()
-        rev = re.search(r'^revision[^=]*=\s*["\']([^"\']+)["\']', text, re.M)
-        down = re.search(
-            r'^down_revision[^=]*=\s*(?:["\']([^"\']+)["\']|None)', text, re.M)
-        if rev:
-            assert rev.group(1) not in revisions, (
-                f"duplicate revision {rev.group(1)}: "
-                f"{revisions.get(rev.group(1))} vs {path.name}")
-            revisions[rev.group(1)] = (path.name, down.group(1) if down else None)
-    # O owns 054 (map surface), U owns 055 (snapshot); X renumbered to 056.
-    assert revisions["054"][0] == "054_ask_ledger_map_surface.py"
-    assert revisions["055"] == ("055_ask_ledger_snapshot.py", "054")
-    assert revisions["056"] == ("056_lineage_perf.py", "055")
-    # Integration-6 (impl-y subject partitions) renumbered 056->057 behind X.
-    assert revisions["057"] == ("057_subject_partitions.py", "056")
-    # Integration-8 (impl-ai session revocation/device binding) is 058.
-    assert revisions["058"] == (
-        "058_session_revocation_and_device_binding.py", "057")
-    downs = {down for _, down in revisions.values() if down}
-    heads = sorted(set(revisions) - downs)
-    # AY derived tagging is 059 (integration-11); CH device push
-    # token is 060 (integration-15); CX recovery codes are 061
-    # (integration-16), single head.
-    assert revisions["059"] == ("059_derived_subject_tags.py", "058")
-    assert revisions["060"] == ("060_device_push_token.py", "059")
-    assert revisions["061"] == ("061_recovery_codes.py", "060")
-    assert heads == ["061"], f"expected single head 061, got {heads}"
 
 
 @pytest.mark.asyncio

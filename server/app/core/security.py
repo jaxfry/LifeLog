@@ -1,4 +1,5 @@
 import base64
+import os
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -22,8 +23,17 @@ def _bcrypt_input(password: str) -> bytes:
     return base64.b64encode(hashlib.sha256(raw).digest())
 
 
+# Production cost 12. LIFELOG_BCRYPT_ROUNDS exists so the test suite
+# (synthetic accounts only) does not pay ~250ms per hash; never set it
+# in a real deployment. DUMMY_PASSWORD_HASH uses the same cost, so the
+# timing-equalization property holds at whatever cost is configured.
+_BCRYPT_ROUNDS = int(os.environ.get("LIFELOG_BCRYPT_ROUNDS", "12"))
+
+
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(_bcrypt_input(password), bcrypt.gensalt()).decode("utf-8")
+    return bcrypt.hashpw(
+        _bcrypt_input(password), bcrypt.gensalt(rounds=_BCRYPT_ROUNDS)
+    ).decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
