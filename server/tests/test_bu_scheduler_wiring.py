@@ -99,7 +99,11 @@ async def test_defaults_fail_closed_off(session):
     assert enablement["ask_pipeline"] is False
     assert (await run_extraction_sweep(session))["enabled"] is False
     lanes = await run_model_nightly_lanes(session, now=NOW)
-    assert set(lanes) == {"enabled"}  # no lane ran
+    # FV: no model lane ran; deterministic ask decay always runs
+    # (egress-free forgiveness must not warehouse pending debt
+    # behind model ratification).
+    assert set(lanes) == {"enabled", "ask_decay"}
+    assert lanes["ask_decay"]["owners"] == 0
     user = await _user(session)
     capture = await _capture(session, user)
     assert (await run_capture_extraction(

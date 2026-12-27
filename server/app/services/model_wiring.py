@@ -1017,4 +1017,12 @@ async def run_model_nightly_lanes(
         lanes["ask_suppression"] = \
             await run_suppression_sweep_all_owners(
                 session, checker=ask_checker, now=moment)
+    # FV: deterministic ask decay/forgiveness runs every night,
+    # model lanes on or off -- warehoused pending debt must not
+    # depend on egress ratification. Withdraws only forgiven/moot
+    # rows accounted; fresh asks and push budget untouched.
+    from app.services.ask_suppression import run_ask_decay_all_owners
+
+    lanes["ask_decay"] = await run_ask_decay_all_owners(
+        session, now=moment)
     return lanes

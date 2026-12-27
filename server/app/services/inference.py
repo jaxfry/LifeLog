@@ -3650,9 +3650,45 @@ async def surface_proposals(
 
     judge_gate = await lane_enabled(
         session, owner_user_id, "nightly_adjudication")
+    # FV decay cooldown: a card the nightly sweep withdrew as
+    # forgiven/moot must not re-mint/reopen the next night (the
+    # upsert below explicitly reopens dismissed cards). It may
+    # return after reask_after, or sooner on evidence newer than
+    # the decay stamp -- a fresh question, not churn. The decay
+    # stamp on the dismissed card is the audit record.
+    decay_cooldown: dict = {}
+    for item in (await session.execute(
+        select(ReviewItem).where(
+            ReviewItem.user_id == owner_user_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.source_type == "inferred_structure",
+            ReviewItem.status == "dismissed",
+        )
+    )).scalars():
+        decay = (item.payload or {}).get("decay") or {}
+        if decay.get("reask_after"):
+            decay_cooldown[item.source_id] = decay
+
+    def _in_decay_cooldown(structure) -> bool:
+        decay = decay_cooldown.get(structure.id)
+        if not decay:
+            return False
+        try:
+            reask_after = datetime.fromisoformat(
+                str(decay["reask_after"]))
+            decayed_at = datetime.fromisoformat(str(decay.get("at")))
+        except (ValueError, TypeError):
+            return False
+        if now >= reask_after:
+            return False
+        last_evidence = structure.last_evidence_at
+        return not (last_evidence is not None
+                    and last_evidence > decayed_at)
+
     waiting = [
         s for s in proposed
         if s.id not in already
+        and not _in_decay_cooldown(s)
         and not (s.pattern or {}).get("quiet_list_only")
         and not (
             (s.pattern or {}).get("snooze_until")

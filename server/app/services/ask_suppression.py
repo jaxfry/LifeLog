@@ -26,6 +26,17 @@ checker outage would silently shrink the pile), and the sweep
 accounting says checked/answered/unchecked honestly.
 Attribution and named-S1 are never checked or suppressed.
 Suppressed-topic/sensitive cards never reach the checker.
+
+FV: ``sweep_ask_decay`` is the deterministic forgiveness half.
+Planner suppression/decay was presentation only, so moot and
+stale rows warehoused as pending forever (aged p1: 5 answered
+rows still pending at d90; ignorer pile 42/31). The sweep
+withdraws forgiven (age x confidence tiers in ask_quality) and
+moot (answered/already-decided/expired past grace) rows as
+accounted system dismissals -- subject undecided, silence
+ratifies/merges nothing, re-ask only after cooldown or on new
+evidence. No model, no egress: it runs nightly whether or not
+any model lane is enabled (defaults-off must not warehouse debt).
 """
 
 import uuid
@@ -42,8 +53,14 @@ from app.models.files import Commitment
 from app.models.inference import InferredStructure
 from app.models.kernel import Entity
 from app.services.ask_quality import (
+    MOOT_GRACE_DAYS,
+    REASK_COOLDOWN_DAYS,
     answered_by_data,
+    confidence_of,
+    decay_exempt,
+    forgiveness_reason,
     never_suppressed,
+    suppression_reason,
     unlock_score,
 )
 
@@ -527,6 +544,134 @@ async def run_suppression_sweep_all_owners(
         except Exception:
             logger.exception(
                 "Ask suppression sweep failed for owner %s", owner_id)
+            await session.rollback()
+            failed += 1
+    return {"enabled": True, "owners": len(results),
+            "failed": failed, "results": results}
+
+
+def _moot_withdrawal_reason(item: ReviewItem, *, now: datetime,
+                            decided: dict[str, str]) -> str | None:
+    """Moot pending row past grace -> withdrawal reason (FV).
+
+    Already-decided twins are moot the moment the sibling verdict
+    lands (they 409 on decide); answered/expired rows get
+    MOOT_GRACE_DAYS of pull-expandable suppressed visibility
+    first, in case the checker/TTL was wrong.
+    """
+    decided_reason = decided.get(str(item.id))
+    if decided_reason:
+        return f"moot_{decided_reason}"
+    reason = suppression_reason(item, now=now)
+    if reason == "answered_by_data":
+        check = _check_stamp(item) or {}
+        try:
+            checked_at = datetime.fromisoformat(
+                str(check.get("checked_at") or ""))
+        except ValueError:
+            checked_at = item.created_at
+        if checked_at is not None and \
+                now - checked_at > timedelta(days=MOOT_GRACE_DAYS):
+            return "moot_answered_by_data"
+    elif reason == "expired":
+        if item.expires_at is not None and \
+                now - item.expires_at > timedelta(days=MOOT_GRACE_DAYS):
+            return "moot_expired"
+    return None
+
+
+async def sweep_ask_decay(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        now: datetime | None = None,
+) -> dict[str, Any]:
+    """Withdraw forgiven/moot pending asks, accounted (FV).
+
+    Every withdrawal stamps payload.decay {reason, at, by:
+    system_not_user, age_days, confidence, reask_after} and
+    dismisses only the card: structure/commitment/claim rows are
+    untouched and undecided. Attribution, named S1, high
+    priority, live-due and sensitive-category asks are never
+    withdrawn. Fresh/high-value asks are untouched, so the
+    uncapped ranked Inbox and its ratification window stay as
+    DG left them; push budget is not read here at all.
+    """
+    moment = now or _now()
+    items = list((await session.execute(
+        select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.status == "pending",
+        ).order_by(col(ReviewItem.created_at).asc())
+    )).scalars())
+    decided = await live_decided_reasons(
+        session, owner_id, items, now=moment)
+    withdrawn_by_reason: dict[str, int] = {}
+    kept_exempt = 0
+    for item in items:
+        if _payload(item).get("sensitive_category") or \
+                decay_exempt(item, now=moment):
+            kept_exempt += 1
+            continue
+        reason = forgiveness_reason(item, now=moment) or \
+            _moot_withdrawal_reason(item, now=moment, decided=decided)
+        if reason is None:
+            continue
+        age_days = (moment - item.created_at).total_seconds() / 86400 \
+            if item.created_at else None
+        item.status = "dismissed"
+        item.decided_at = moment
+        item.updated_at = moment
+        item.payload = {
+            **_payload(item),
+            "decay": {
+                "reason": reason,
+                "at": moment.isoformat(),
+                "by": "system_not_user",
+                "age_days": round(age_days, 1)
+                if age_days is not None else None,
+                "confidence": round(confidence_of(item), 3),
+                "reask_after": (moment + timedelta(
+                    days=REASK_COOLDOWN_DAYS)).isoformat(),
+            },
+        }
+        session.add(item)
+        withdrawn_by_reason[reason] = \
+            withdrawn_by_reason.get(reason, 0) + 1
+    withdrawn = sum(withdrawn_by_reason.values())
+    if withdrawn:
+        await session.flush()
+    return {
+        "status": "complete",
+        "pending_before": len(items),
+        "withdrawn": withdrawn,
+        "withdrawn_by_reason": withdrawn_by_reason,
+        "pending_after": len(items) - withdrawn,
+        "kept_exempt": kept_exempt,
+    }
+
+
+async def run_ask_decay_all_owners(
+        session: AsyncSession, *, now: datetime | None = None,
+) -> dict[str, Any]:
+    """Nightly decay sweep for every owner with a pending pile.
+
+    Deterministic and egress-free, so unlike the BR suppression
+    sweep it is not gated on a model lane being enabled.
+    """
+    moment = now or _now()
+    owner_ids = list((await session.execute(
+        select(ReviewItem.user_id).where(
+            ReviewItem.status == "pending").distinct()
+    )).scalars())
+    results: dict[str, Any] = {}
+    failed = 0
+    for owner_id in sorted(owner_ids, key=str):
+        try:
+            results[str(owner_id)] = await sweep_ask_decay(
+                session, owner_id, now=moment)
+            await session.commit()
+        except Exception:
+            logger.exception(
+                "Ask decay sweep failed for owner %s", owner_id)
             await session.rollback()
             failed += 1
     return {"enabled": True, "owners": len(results),

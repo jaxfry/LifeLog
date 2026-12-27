@@ -45,6 +45,26 @@ carries -- never whether an ask may exist:
   >14d mechanism by design -- not lowered to manufacture sim
   suppressions; answered/already-decided fire in-window.
 
+- FV (c35 panel top objection: ignorer pending 42/31, cold 26/20,
+  aged 14/45d decay bucket never fired c33-c35,
+  waiting_by_reason={} every checkpoint): the decay floors
+  (value<0.35 at 14d, <0.8 at 45d) sat below the value scale --
+  confidence x unlock(1.5-3 structure, 2+ merge) puts even the
+  weakest model card (possible routine, value 0.945) and aged
+  person/place cards (1.3-2.1) above both floors at any age;
+  suppression partitioned before decay (aged p1: every row
+  answered_by_data, decay never evaluated); a 14d smoke cannot
+  cross a >14d age gate, so ignorer waiting was rank_overflow
+  only; and planning never withdrew a row, so suppressed/decayed
+  rows warehoused as pending forever. Decay now tiers on
+  confidence (the normalized value) at reachable floors, high
+  confidence persists front to 90d and waiting to 180d (bounded,
+  pull-expandable -- ordering, not a cap; Inbox stays uncapped
+  ranked, push budget untouched), and the nightly sweep in
+  ask_suppression actually withdraws forgiven/moot rows accounted
+  (system_not_user; silence ratifies/merges nothing). Ask-load
+  gate pre-registered below (ASK_LOAD_GATE) for scorer PASS/FAIL.
+
 - EY (c32, structure volume restored, pile back: typ p1 pending
   17 = merge 8 + inferred 5 + missed 4, shared doubling 7/11):
   merge asks were pairwise -- 3 variant rows made 3 cards, an
@@ -75,27 +95,55 @@ from app.services.amendments import (
     review_item_due_at,
 )
 
-# Decay: an ask older than this whose value x unlock is below the
-# floor leaves the front list for the waiting bucket. Both bounds
-# must hold, and the exemptions in ``_decays`` always win.
+# FV decay tiers on confidence (value normalized by unlock: the
+# old value floors 0.35/0.8 were below confidence x unlock for
+# every structure/merge card, so the bucket could not fire).
+# Weak asks (possible/guessing, det near the 0.40 floor) leave the
+# front after the 14d ratification window; likely-and-below after
+# 45d; any non-exempt ask after 90d. Decay is waiting/pull-
+# expandable ordering, never denial -- exemptions in ``_decays``
+# (attribution, named S1, high priority, live due window) win.
 DECAY_AGE_DAYS = 14
-DECAY_VALUE_FLOOR = 0.35
-# Very stale asks decay at a higher floor unless consequential.
+DECAY_WEAK_CONFIDENCE = 0.50
 DECAY_STALE_DAYS = 45
-DECAY_STALE_FLOOR = 0.8
+DECAY_STALE_CONFIDENCE = 0.70
+DECAY_ANCIENT_DAYS = 90
+# Forgiveness (nightly withdrawal, ask_suppression sweep): the
+# system withdraws its own stale question, accounted
+# system_not_user; the subject stays undecided and new evidence
+# may re-ask after the cooldown. High-confidence asks persist
+# (front to 90d, waiting after) but bounded at 180d of silence.
+FORGIVE_WEAK_DAYS = 45
+FORGIVE_STALE_DAYS = 90
+FORGIVE_ANCIENT_DAYS = 180
+REASK_COOLDOWN_DAYS = 30
+# Moot rows (answered/already-decided/expired) withdraw after a
+# grace window instead of warehousing as pending forever.
+MOOT_GRACE_DAYS = 7
+# FV pre-registered ask-load gate (scorer mirrors these numbers;
+# scorer never reads server internals). Pending bound tightens as
+# decay tiers engage; decay must demonstrably fire once the span
+# can cross a tier, and no weak ask may still be pending past
+# its forgiveness age. This is a measurement gate on the pile,
+# not a visibility cap: nothing here denies a fresh ask.
+ASK_LOAD_GATE = {
+    "pending_bound_14d": 45,
+    "pending_bound_30d": 25,
+    "pending_bound_90d": 15,
+    "decay_measured_span_days": 45,
+}
 # EA front presentation size. Not a visibility cap: waiting is
 # uncapped and ranked, counts are emitted everywhere the front is,
 # and include_waiting returns the whole ranked remainder.
 FRONT_SIZE = 10
-# Very stale + low value leaves waiting for suppressed (counted
-# by reason, pull-expandable, row untouched). EE: ceiling 0.8,
-# mirroring DECAY_STALE_FLOOR -- the old 0.2 was below the value
-# scale (unknown confidence 0.5 x unlock>=1), so almost no real
-# card could ever qualify. Age stays 45d: decay (waiting, visible
-# count) owns 14-45d; suppression is the long-horizon tier and
-# honestly contributes ~0 inside a 14-day window.
+# Very stale + low confidence is suppressed (counted by reason,
+# pull-expandable) until the FV sweep withdraws it at its
+# forgiveness tier. EE raised the value ceiling 0.2 -> 0.8; FV
+# moves it onto the confidence scale (0.70 at 45d) for the same
+# reason decay moved: value x unlock put structure/merge cards
+# above 0.8 at any age.
 SUPPRESS_STALE_DAYS = 45
-SUPPRESS_VALUE_CEILING = 0.8
+SUPPRESS_CONFIDENCE_CEILING = 0.70
 _DECIDED_STATES = frozenset({
     "ratified", "rejected", "merged", "withdrawn", "split",
     "dismissed", "accepted", "ended", "dormant_ended",
@@ -347,7 +395,7 @@ def suppression_reason(item, *, now: datetime,
     if created is not None:
         age_days = (now - created).total_seconds() / 86400
         if age_days > SUPPRESS_STALE_DAYS and \
-                value_unlock(item, now=now) < SUPPRESS_VALUE_CEILING:
+                _confidence(item) < SUPPRESS_CONFIDENCE_CEILING:
             return "stale_low_value"
     return None
 
@@ -570,27 +618,126 @@ def _near_duplicate(a, b) -> bool:
     return jaccard >= 0.8 or containment >= 0.9
 
 
-def _decays(item, *, now: datetime) -> bool:
-    if getattr(item, "kind", None) == "attribution_correction":
-        return False
-    if is_named_s1(item, now=now):
-        return False
-    if str(getattr(item, "priority", "normal")) == "high":
-        return False
-    due = review_item_due_at(item)
-    if due is not None and now - timedelta(days=30) <= due \
-            <= now + timedelta(days=14):
-        return False  # live deadline, however low the score
+def confidence_of(item) -> float:
+    """Normalized ask strength in [0,1] (FV decay tiers read this,
+    not value x unlock, whose scale buried the old floors)."""
+    return _confidence(item)
+
+
+def _age_days(item, now: datetime) -> float | None:
     created = getattr(item, "created_at", None)
     if created is None:
-        return False
-    age_days = (now - created).total_seconds() / 86400
-    value = value_unlock(item, now=now)
-    if age_days > DECAY_AGE_DAYS and value < DECAY_VALUE_FLOOR:
+        return None
+    return (now - created).total_seconds() / 86400
+
+
+def decay_exempt(item, *, now: datetime) -> bool:
+    if getattr(item, "kind", None) == "attribution_correction":
         return True
-    return bool(age_days > DECAY_STALE_DAYS
-                and value < DECAY_STALE_FLOOR
-                and not getattr(item, "consequential", False))
+    if is_named_s1(item, now=now):
+        return True
+    if str(getattr(item, "priority", "normal")) == "high":
+        return True
+    due = review_item_due_at(item)
+    return bool(due is not None
+                and now - timedelta(days=30) <= due
+                <= now + timedelta(days=14))
+
+
+def _decays(item, *, now: datetime) -> bool:
+    """FV: stale ask leaves the front for waiting (pull-expandable).
+
+    Consequential is no longer an exemption: identity asks decay
+    to waiting like any other (counted, expandable, undecided);
+    only attribution/named-S1/high/live-due stay front at any age.
+    """
+    if decay_exempt(item, now=now):
+        return False
+    age_days = _age_days(item, now)
+    if age_days is None:
+        return False
+    confidence = _confidence(item)
+    if age_days > DECAY_ANCIENT_DAYS:
+        return True
+    if age_days > DECAY_STALE_DAYS \
+            and confidence < DECAY_STALE_CONFIDENCE:
+        return True
+    return bool(age_days > DECAY_AGE_DAYS
+                and confidence < DECAY_WEAK_CONFIDENCE)
+
+
+def forgiveness_reason(item, *, now: datetime) -> str | None:
+    """FV: why the nightly sweep may withdraw this pending ask.
+
+    Withdrawal dismisses the system's question only -- subject
+    undecided, silence ratifies/merges nothing, new evidence may
+    re-ask after REASK_COOLDOWN_DAYS. Sensitive-category asks are
+    never auto-withdrawn (consent questions are the owner's to
+    close); attribution/named-S1/high/live-due likewise exempt.
+    """
+    if _payload(item).get("sensitive_category"):
+        return None
+    if decay_exempt(item, now=now):
+        return None
+    age_days = _age_days(item, now)
+    if age_days is None:
+        return None
+    confidence = _confidence(item)
+    if age_days > FORGIVE_ANCIENT_DAYS:
+        return "decayed_ancient_180d"
+    if age_days > FORGIVE_STALE_DAYS \
+            and confidence < DECAY_STALE_CONFIDENCE:
+        return "decayed_stale_90d"
+    if age_days > FORGIVE_WEAK_DAYS \
+            and confidence < DECAY_WEAK_CONFIDENCE:
+        return "decayed_low_value_45d"
+    return None
+
+
+def ask_load_gate(*, pending_rows: int, days_span: int,
+                  decayed_cards: int, withdrawn_decay_rows: int,
+                  stale_weak_pending: int) -> dict:
+    """FV pre-registered ask-load gate: pending bound + decay rate.
+
+    PASS requires the final pending pile inside the bound for the
+    span and, once the span can cross a decay tier (>=45d), decay
+    demonstrably fired (decayed waiting cards + withdrawn decay
+    rows > 0) with no weak ask still pending past forgiveness.
+    Inside 14d decay is honestly unmeasured (age gate cannot
+    cross), so only the bound judges -- regrowth past c35's
+    ignorer 42 fails instead of passing silently.
+    """
+    if days_span >= 90:
+        bound = ASK_LOAD_GATE["pending_bound_90d"]
+    elif days_span >= 30:
+        bound = ASK_LOAD_GATE["pending_bound_30d"]
+    else:
+        bound = ASK_LOAD_GATE["pending_bound_14d"]
+    decay_measured = days_span >= ASK_LOAD_GATE[
+        "decay_measured_span_days"]
+    fired = decayed_cards + withdrawn_decay_rows
+    denominator = fired + stale_weak_pending
+    decay_rate = round(fired / denominator, 3) if denominator else None
+    failures = []
+    if pending_rows > bound:
+        failures.append(f"pending {pending_rows} > bound {bound}")
+    if decay_measured and fired == 0:
+        failures.append("decay never fired")
+    if decay_measured and stale_weak_pending:
+        failures.append(
+            f"{stale_weak_pending} weak ask(s) pending past forgiveness")
+    return {
+        "status": "FAIL" if failures else "PASS",
+        "pending_rows": pending_rows,
+        "pending_bound": bound,
+        "days_span": days_span,
+        "decay_measured": decay_measured,
+        "decayed_cards": decayed_cards,
+        "withdrawn_decay_rows": withdrawn_decay_rows,
+        "stale_weak_pending": stale_weak_pending,
+        "decay_rate": decay_rate,
+        "failures": failures,
+    }
 
 
 @dataclass
@@ -643,6 +790,7 @@ class AskPlan:
     suppressed_reasons: dict = field(default_factory=dict)
     input_rows: int = 0
     answered_checked_rows: int = 0
+    moment: datetime | None = None
 
     @property
     def total_cards(self) -> int:
@@ -670,6 +818,29 @@ class AskPlan:
             suppressed_by[reason] = suppressed_by.get(reason, 0) + 1
         grouped = sum(c.member_count - 1
                       for c in self.cards + self.waiting)
+        # FV: pending age shape beside the counts, so steady-state
+        # load/decay is measurable from evidence instead of a final
+        # pending number with no ages (c35: UNMEASURED(window)).
+        age_buckets = {"0_14d": 0, "15_45d": 0, "46_90d": 0,
+                       "91_plus_d": 0, "unknown": 0}
+        oldest = None
+        if self.moment is not None:
+            members = [m for c in self.cards + self.waiting
+                       for m in c.members] + list(self.suppressed)
+            for member in members:
+                age = _age_days(member, self.moment)
+                if age is None:
+                    age_buckets["unknown"] += 1
+                    continue
+                oldest = age if oldest is None else max(oldest, age)
+                if age <= 14:
+                    age_buckets["0_14d"] += 1
+                elif age <= 45:
+                    age_buckets["15_45d"] += 1
+                elif age <= 90:
+                    age_buckets["46_90d"] += 1
+                else:
+                    age_buckets["91_plus_d"] += 1
         return {
             "pending_rows": self.input_rows,
             "front_cards": len(self.cards),
@@ -684,6 +855,9 @@ class AskPlan:
             # it actually ran.
             "answered_checked_rows": self.answered_checked_rows,
             "grouped_member_rows": grouped,
+            "pending_age_buckets": age_buckets,
+            "oldest_pending_days": (int(oldest)
+                                     if oldest is not None else None),
             "accounted_rows": rows(self.cards) + rows(self.waiting)
             + len(self.suppressed),
         }
@@ -862,7 +1036,7 @@ def plan_asks(items, *, now: datetime | None = None,
     waiting.sort(key=lambda c: rank_key(c.representative, now=moment))
     return AskPlan(cards=front, waiting=waiting, suppressed=suppressed,
                    suppressed_reasons=reasons, input_rows=len(items),
-                   answered_checked_rows=checked)
+                   answered_checked_rows=checked, moment=moment)
 
 
 def ask_class_of(item) -> str | None:

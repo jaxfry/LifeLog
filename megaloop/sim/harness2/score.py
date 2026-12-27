@@ -25,6 +25,18 @@ Gates whose denominator cannot exist in the span (day-30 F1 at 14d,
 lemons <=7d without 7 post-change days, 30d/90d ask caps in a 14d
 smoke) read UNMEASURED(window), not PASS/FAIL.
 
+FV ask-load gate (pre-registered c37, panel c35 top objection:
+ignorer pending 42/31, aged decay bucket never fired c33-c35):
+admin.ask_load reports pending bound + decay firing from evidence
+only (inbox_plan accounting + dismissed payload.decay stamps).
+Bound tightens with span (45 at <=14d, 25 at 30d, 15 at 90d);
+once span >=45d decay must have fired (decayed waiting cards +
+withdrawn decay rows > 0) with no weak (conf<0.5, non-exempt)
+ask still pending past its 45d forgiveness age. Inside 14d decay
+is UNMEASURED(window) within the block and only the bound judges.
+Old evidence without inbox_plan reads UNMEASURED, never PASS.
+Numbers mirror server ASK_LOAD_GATE; scorer reads no internals.
+
 FM brief cleanliness (panel c32 R03/R06/R17: brief named 1.0 coexisted
 with stale mentions 6/7 typical, 5/5 ignorer, reported as a raw count
 with no denominator and no gate): ``brief.brief_cleanliness``
@@ -95,6 +107,82 @@ def _pr(tp: int, fp: int, fn: int) -> dict:
     f1 = 2 * p * r / (p + r) if p + r else 0.0
     return {"tp": tp, "fp": fp, "fn": fn, "precision": round(p, 3),
             "recall": round(r, 3), "f1": round(f1, 3)}
+
+
+# FV pre-registered ask-load gate constants (mirror server
+# ASK_LOAD_GATE; duplicated because the scorer never reads
+# server internals).
+ASK_LOAD_BOUNDS = ((90, 15), (30, 25), (0, 45))
+ASK_LOAD_DECAY_MEASURED_SPAN = 45
+
+
+def _ask_load(ev: dict, *, start: date, days: int) -> dict:
+    """Pending bound + decay-rate block from evidence only (FV)."""
+    plan = ev.get("inbox_plan") or {}
+    if not plan or plan.get("pending_rows") is None:
+        return {"status": "UNMEASURED", "reason": "no inbox_plan"}
+    items = ev.get("inbox_all", []) or []
+    withdrawn_decay = withdrawn_moot = 0
+    stale_weak_pending = 0
+    end = start + timedelta(days=days)
+    for item in items:
+        payload = item.get("payload") or {}
+        decay = payload.get("decay") or {}
+        if item.get("status") == "dismissed" and decay.get("reason"):
+            if str(decay["reason"]).startswith("decayed_"):
+                withdrawn_decay += 1
+            elif str(decay["reason"]).startswith("moot_"):
+                withdrawn_moot += 1
+        if item.get("status") != "pending":
+            continue
+        if item.get("kind") == "attribution_correction" \
+                or item.get("priority") == "high" \
+                or payload.get("sensitive_category"):
+            continue
+        conf = item.get("confidence")
+        if not isinstance(conf, (int, float)):
+            conf = {"possible": 0.35, "guessing": 0.2}.get(
+                str(payload.get("confidence_word") or "").casefold())
+        created = str(item.get("created_at") or "")[:10]
+        try:
+            age_days = (end - date.fromisoformat(created)).days
+        except ValueError:
+            continue
+        if age_days > 45 and isinstance(conf, (int, float)) \
+                and conf < 0.5:
+            stale_weak_pending += 1
+    decayed_cards = (plan.get("waiting_by_reason") or {}).get(
+        "decayed", 0)
+    bound = next(b for span, b in ASK_LOAD_BOUNDS if days >= span)
+    decay_measured = days >= ASK_LOAD_DECAY_MEASURED_SPAN
+    fired = decayed_cards + withdrawn_decay
+    denominator = fired + stale_weak_pending
+    failures = []
+    if plan["pending_rows"] > bound:
+        failures.append(
+            f"pending {plan['pending_rows']} > bound {bound}")
+    if decay_measured and fired == 0:
+        failures.append("decay never fired")
+    if decay_measured and stale_weak_pending:
+        failures.append(
+            f"{stale_weak_pending} weak ask(s) pending past "
+            "forgiveness")
+    return {
+        "status": "FAIL" if failures else "PASS",
+        "pending_rows": plan["pending_rows"],
+        "pending_bound": bound,
+        "days_span": days,
+        "decay_measured": decay_measured,
+        "decayed_cards": decayed_cards,
+        "withdrawn_decay_rows": withdrawn_decay,
+        "withdrawn_moot_rows": withdrawn_moot,
+        "stale_weak_pending": stale_weak_pending,
+        "decay_rate": round(fired / denominator, 3)
+        if denominator else None,
+        "pending_age_buckets": plan.get("pending_age_buckets"),
+        "oldest_pending_days": plan.get("oldest_pending_days"),
+        "failures": failures,
+    }
 
 
 def score(gt: dict, ev: dict) -> dict:
@@ -571,6 +659,7 @@ def score(gt: dict, ev: dict) -> dict:
                     "inbox_suppressed_by_reason": (
                         ev.get("inbox_plan") or {}).get(
                         "suppressed_by_reason")}
+    out["admin"]["ask_load"] = _ask_load(ev, start=start, days=days)
 
     # ---- pushes: three-way credit + warranted precision (DJ) --------------
     # named: notification TITLE title-matches a GT obligation (body-only
@@ -1119,6 +1208,13 @@ GATES = [
                 if s["brief"]["brief_cleanliness"]["gate_status"]
                 in ("PASS", "FAIL") else None)),
     ("admin median <= 2 min/day", lambda s: s["admin"]["minutes_per_day_median"] <= 2),
+    # FV ask-load: pending bound + decay fired (decay UNMEASURED
+    # inside the block at <45d; whole gate UNMEASURED on old
+    # evidence without inbox_plan).
+    ("ask load: pending bound + decay fired (FV)",
+     lambda s: (s["admin"]["ask_load"]["status"] == "PASS"
+                if s["admin"].get("ask_load", {}).get("status")
+                in ("PASS", "FAIL") else None)),
     ("lemons half-life <= 7d (UNMEASURED(window) without 7 post-change days)",
      lambda s: (s["lemons"]["half_life_days"] <= 7
                 if s["lemons"].get("gate_status") in ("measured", "FAIL")
