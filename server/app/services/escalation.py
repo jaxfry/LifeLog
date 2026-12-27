@@ -1417,8 +1417,11 @@ async def sweep_inbox_escalations(
     entries = await pending_escalations(session, owner_user_id, now=moment)
     # DC: count-only held-due hedge rides the same digest -- same
     # proactive caps, quiet/night clamp, and attention-off wall as
-    # named provisional entries; never a held title/label. It can
-    # stand alone (no named entries) under those same caps.
+    # named provisional entries; never a held title/label.
+    # DD (smoke c20): it appends to a named digest only, never
+    # standalone -- 3 standalone count-only pushes cost p1 push
+    # precision 1.0 -> 0.727. The brief hedge carries the signal
+    # when no named digest exists to append to.
     from app.services.brief_quality import load_suppression_patterns
     from app.services.personal_day import owner_anchor, resolve_personal_day
     from app.services.shared_device import held_due_signal
@@ -1485,6 +1488,13 @@ async def sweep_inbox_escalations(
     existing = (await session.execute(select(Notification).where(
         Notification.idempotency_key == idempotency_key,
     ))).scalars().first()
+
+    # DD: held-due alone never creates a push and never spends
+    # proactive cap -- it only appends to today's pending digest.
+    if not entries and held_due and (
+            existing is None or existing.status != "pending"):
+        result["suppressed_reason"] = "held_due_no_digest"
+        return result
 
     if existing is None:
         from app.services.attention import preempt_pending_digest, weekly_cap_for
@@ -1602,7 +1612,20 @@ async def sweep_inbox_escalations(
         payload["held_due"] = held_due
     # AR+AT: title names the top deadline, its due date, and the hedge
     # (AT's _digest_title supersets AR's inline title).
-    title = _digest_title(entries) if entries else held_due["message"]
+    # DD append-only: held-only appends to the existing digest,
+    # preserving its named title/body/payload items and fire time
+    # (quiet/night clamp from creation stands).
+    if not entries and existing is not None \
+            and existing.status == "pending":
+        title = existing.title
+        prior_body = existing.body or ""
+        body = prior_body if held_due["message"] in prior_body else (
+            f"{prior_body}; {held_due['message']}" if prior_body
+            else held_due["message"])
+        payload = {**(existing.payload or {}), **payload,
+                   "items": (existing.payload or {}).get("items") or []}
+    else:
+        title = _digest_title(entries) if entries else held_due["message"]
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief

@@ -31,6 +31,7 @@ from app.services.amendments import (
     check_and_record_ask,
     record_ask_verdict,
 )
+from app.services.inbox import decide_review_item
 from app.services.inference import surface_proposals
 from app.services.mcp_server import compile_context_brief
 from app.services.shared_device import (
@@ -108,12 +109,13 @@ def _held_row(user, title, due, **data):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_dc_reserve_expiry_not_refreshed_by_retries(session, mock_user):
-    """DC x DB: expiry runs from first deferral, not latest retry.
+    """DC/DD x DB: expiry runs from first ask, not latest retry.
 
     ensure_attribution_review_cards retries on every sweep/Inbox
-    open; if each denied retry rewrites ask_deferred.at, the 10-day
+    open; if each retry rewrites the reserve clock, the 10-day
     bound never arrives and structure starves indefinitely (the c19
-    ratified-0 watch item, unbounded).
+    ratified-0 watch item, unbounded). DD surfaces the card day 0
+    (cold exemption); the reserve still bounds structure delay.
     """
     await _profile(session, mock_user)
     await _spend_decided_plus_digests(session, mock_user)
@@ -124,16 +126,34 @@ async def test_dc_reserve_expiry_not_refreshed_by_retries(session, mock_user):
         session, mock_user.id, now=BASE + timedelta(hours=2))
     await session.commit()
     card = [c for c in cards if c.status == "pending"][0]
-    first_at = (card.payload or {})["ask_deferred"]["at"]
+    assert not (card.payload or {}).get("ask_deferred"), card.payload
+    first_at = (card.payload or {})["attribution_since"]
 
     for day in (3, 6):
         cards = await ensure_attribution_review_cards(
             session, mock_user.id, now=BASE + timedelta(days=day))
         await session.commit()
         card = [c for c in cards if c.status == "pending"][0]
-        deferred = (card.payload or {}).get("ask_deferred") or {}
-        assert deferred.get("at") == first_at, (day, card.payload)
+        assert (card.payload or {}).get("attribution_since") == first_at, (
+            day, card.payload)
+        entry, reason = await check_and_record_ask(
+            session, mock_user.id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=uuid.uuid4(),
+            surface="inbox", value_score=0.8,
+            now=BASE + timedelta(days=day))
+        await session.commit()
+        assert entry is None and reason == "attribution_reserve", reason
 
+    # Decide digests: outstanding depth is exact, the exempt
+    # attribution charge occupies one slot meanwhile.
+    for digest in list((await session.execute(select(AskLedgerEntry).where(
+            AskLedgerEntry.owner_user_id == mock_user.id,
+            AskLedgerEntry.ask_class == "commitment"))).scalars()):
+        await record_ask_verdict(
+            session, mock_user.id, subject_type="review_item",
+            subject_id=digest.subject_id, verdict="ratified",
+            now=BASE + timedelta(days=7))
+    await session.commit()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -145,15 +165,16 @@ async def test_dc_reserve_expiry_not_refreshed_by_retries(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_dc_displacement_rollback_when_still_denied(session, mock_user):
-    """DC x BW: displacement that cannot admit attribution hides nothing.
+    """DC/DD x BW: displacement that cannot admit attribution hides nothing.
 
-    Cap spent by a decided structure ask + 2 digests (weekly window);
-    an old outstanding structure ask can be withdrawn but frees no
-    weekly slot, so the attribution card still defers -- the old card
-    must stay visible and its ledger row outstanding, not be hidden
-    gratuitously (and its charge silently erased from the caps).
+    Forming phase (no DD cold exemption): all-7 cap spent by two
+    decided structure asks + 2 digests; an old outstanding structure
+    ask can be withdrawn but frees no weekly slot, so the
+    attribution card still defers -- the old card must stay visible
+    and its ledger row outstanding, not be hidden gratuitously
+    (and its charge silently erased from the caps).
     """
-    await _profile(session, mock_user)
+    await _profile(session, mock_user, age_days=40)
     old_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
@@ -167,7 +188,32 @@ async def test_dc_displacement_rollback_when_still_denied(session, mock_user):
         consequential=False, confidence=0.8)
     session.add(old_card)
     await session.commit()
-    await _spend_decided_plus_digests(session, mock_user)
+    # Two decided structure asks + 2 decided digests spend forming
+    # all<=4/7d; verdicts free outstanding depth, charges count.
+    for offset in (2, 1):
+        decided_id = uuid.uuid4()
+        entry, reason = await check_and_record_ask(
+            session, mock_user.id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=decided_id,
+            surface="inbox", value_score=0.8,
+            now=BASE - timedelta(days=offset))
+        assert entry is not None, reason
+        await record_ask_verdict(
+            session, mock_user.id, subject_type="inferred_structure",
+            subject_id=decided_id, verdict="ratified",
+            now=BASE - timedelta(days=offset) + timedelta(hours=1))
+    for _ in range(2):
+        subject_id = uuid.uuid4()
+        entry, reason = await check_and_record_ask(
+            session, mock_user.id, ask_class="commitment",
+            subject_type="review_item", subject_id=subject_id,
+            surface="inbox", batch_id=uuid.uuid4(), now=BASE)
+        assert entry is not None, reason
+        await record_ask_verdict(
+            session, mock_user.id, subject_type="review_item",
+            subject_id=subject_id, verdict="ratified",
+            now=BASE + timedelta(hours=1))
+    await session.commit()
 
     await _held_capture(
         session, mock_user, title="Submit Physics lab report 1",
@@ -191,14 +237,15 @@ async def test_dc_displacement_rollback_when_still_denied(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_dc_displaced_card_invisible_then_resurfaces(session, mock_user):
-    """DC x BW: displaced card leaves the visible set, caps exact.
+    """DC/DD x BW: displaced card leaves the visible set, caps exact.
 
-    inferred_structure is not a REVIEW_ASK_CLASSES kind, so the Inbox
-    list gate (charge_review_item_ask) must still hide a displaced
-    card while caps are full -- otherwise visible cards exceed the
-    cold all-cap by one -- and re-charge it once the window rolls.
+    Forming phase (no DD cold exemption). inferred_structure is not
+    a REVIEW_ASK_CLASSES kind, so the Inbox list gate
+    (charge_review_item_ask) must still hide a displaced card while
+    caps are full -- otherwise visible cards exceed the caps by
+    one -- and re-charge it once the window rolls.
     """
-    await _profile(session, mock_user)
+    await _profile(session, mock_user, age_days=20)
     structure_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
@@ -239,10 +286,7 @@ async def test_dc_displaced_card_invisible_then_resurfaces(session, mock_user):
     # depth is exact too): the displaced ask re-surfaces, charged
     # exactly once more, deferral cleared.
     attribution = [c for c in cards if c.status == "pending"][0]
-    await record_ask_verdict(
-        session, mock_user.id, subject_type="review_item",
-        subject_id=attribution.id, verdict="ratified",
-        now=BASE + timedelta(days=8))
+    await decide_review_item(session, attribution, "accept")
     await session.commit()
     entry, reason = await charge_review_item_ask(
         session, structure_card, now=BASE + timedelta(days=8))
@@ -259,10 +303,11 @@ async def test_dc_displaced_card_invisible_then_resurfaces(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_dc_surface_proposals_no_charge_free_backfill(session, mock_user):
-    """DC x inference/BW: surface_proposals must not resurrect a
-    displaced card's ledger row via record_existing_ask (no budget
-    check, surfaced_at=created_at) -- that re-blocks caps with an
-    invisible ask and inflates member_rows every run."""
+    """DC/DD x inference/BW: surface_proposals must not resurrect a
+    card's ledger row via record_existing_ask (no budget check,
+    surfaced_at=created_at) -- that re-blocks caps with an invisible
+    ask and inflates member_rows every run. DD cold exemption
+    surfaces attribution without displacing the structure card."""
     now = datetime.now(UTC).replace(tzinfo=None)
     await _profile(session, mock_user, base=now)
     structure = InferredStructure(
@@ -310,8 +355,7 @@ async def test_dc_surface_proposals_no_charge_free_backfill(session, mock_user):
     assert not ([c for c in cards if c.status == "pending"][0]
                 .payload or {}).get("ask_deferred")
     await session.refresh(card)
-    assert ((card.payload or {}).get("ask_deferred") or {}).get(
-        "reason") == "attribution_displaced", card.payload
+    assert not (card.payload or {}).get("ask_deferred"), card.payload
     before = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
 
@@ -322,11 +366,8 @@ async def test_dc_surface_proposals_no_charge_free_backfill(session, mock_user):
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     assert len(after) == len(before), (
         [(e.ask_class, e.subject_type, e.verdict) for e in after])
-    assert not [e for e in after
-                if e.subject_type == "inferred_structure"
-                and e.verdict is None]
     await session.refresh(card)
-    assert (card.payload or {}).get("ask_deferred"), card.payload
+    assert not (card.payload or {}).get("ask_deferred"), card.payload
 
 
 @pytest.mark.asyncio

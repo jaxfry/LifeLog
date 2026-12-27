@@ -304,15 +304,10 @@ async def test_direct_suggested_guards_quarantine_and_low_reading(
     await session.commit()
     assert await pending_escalations(session, mock_user.id, now=now) == []
     result = await sweep_inbox_escalations(session, mock_user.id, now=now)
-    # DC: the held row still never names -- the only push is the
-    # count-only held-due hedge (weak/unresolved rows contribute
+    # DC/DD: the held row still never names and never pushes
+    # standalone -- the count-only held-due hedge is reported for
+    # the brief/digest-append only (weak/unresolved rows contribute
     # nothing, not even to the count).
     assert result["held_due"]["count"] == 1
-    assert result["notification_id"] is not None
-    from app.models.files import Notification
-
-    digest = await session.get(
-        Notification, uuid.UUID(result["notification_id"]))
-    assert "Held other person" not in (digest.title or "")
-    assert "Held other person" not in (digest.body or "")
-    assert "1 held item" in (digest.title or "")
+    assert result["notification_id"] is None
+    assert result["suppressed_reason"] == "held_due_no_digest"

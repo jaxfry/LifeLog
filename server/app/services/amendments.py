@@ -601,9 +601,39 @@ async def budget_denial_reason(
     batch_id: uuid.UUID | None = None,
     now: datetime | None = None,
     attribution_exempt: bool = False,
+    attribution_subject_id: uuid.UUID | None = None,
+    attribution_cold_exempt: bool = True,
 ) -> str | None:
     """Why this ask may not surface now, or None if budget allows it."""
     moment = now or _now()
+    # DD (smoke c20): attribution-first in the cold phase. DC's
+    # displacement never fired in c20 because the cold all-cap was
+    # spent by *decided* asks + commitment digests -- nothing pending
+    # to displace -- so the unblocking card waited until day 8/9.
+    # The attribution card is therefore exempt from the cold caps,
+    # bounded to max 1 outstanding attribution card; its charge is
+    # still recorded and counted exactly (ledger/member_rows, and it
+    # consumes cap room for every later ask), so net visible cards
+    # stay bounded at cold cap + 1 and ask load stays honest. No
+    # exemption in forming/steady: there attribution counts inside
+    # the caps (steady <=4/30d exact).
+    if attribution_exempt and attribution_cold_exempt \
+            and surface == "inbox":
+        phase = budget_phase_for_age(
+            await account_age_days(session, owner_user_id, now=moment))
+        if phase == "cold":
+            from app.models.context import ReviewItem
+
+            others = list((await session.execute(select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "attribution_correction",
+                ReviewItem.status == "pending",
+            ))).scalars())
+            if any(card.id != attribution_subject_id
+                   and not (card.payload or {}).get("ask_deferred")
+                   for card in others):
+                return "attribution_outstanding_cap"
+            return None
     # DB (smoke c18): a deferred attribution re-ask reserves the
     # structure budget. DA's card is structure-class; cold caps
     # (structure <=2/7d, all <=3/7d) were spent by commitment
@@ -622,12 +652,15 @@ async def budget_denial_reason(
         ))).scalars())
         deferred = []
         for card in waiting:
-            deferral = (card.payload or {}).get("ask_deferred")
-            if not deferral:
-                continue
+            # DD: the reserve covers a pending attribution card
+            # whether deferred or already visible -- structure asks
+            # resume after the attribution decision (or expiry), not
+            # while the unblocking question is still outstanding.
+            deferral = (card.payload or {}).get("ask_deferred") or {}
             # DC: bounded reserve -- an undecided pile may delay
             # inferred structure at most ATTRIBUTION_RESERVE_MAX_DAYS
-            # from deferral; after that structure asks resume (the
+            # from deferral (or card creation when it surfaced at
+            # once); after that structure asks resume (the
             # attribution card itself still surfaces when caps allow,
             # and displacement below still gives it priority).
             try:
@@ -635,7 +668,15 @@ async def budget_denial_reason(
                     str(deferral.get("at") or ""))
             except ValueError:
                 deferred_at = None
-            if deferred_at is not None and moment - deferred_at \
+            if deferred_at is None:
+                try:
+                    deferred_at = datetime.fromisoformat(str(
+                        (card.payload or {}).get(
+                            "attribution_since") or ""))
+                except ValueError:
+                    deferred_at = None
+            reserve_since = deferred_at or card.created_at
+            if reserve_since is not None and moment - reserve_since \
                     > timedelta(days=ATTRIBUTION_RESERVE_MAX_DAYS):
                 continue
             deferred.append(card)
@@ -835,19 +876,36 @@ async def check_and_record_ask(
         session, owner_user_id, ask_class=ask_class, surface=surface,
         batch_id=batch_id, now=moment,
         attribution_exempt=attribution_exempt,
+        attribution_subject_id=subject_id,
     )
     if reason is not None:
         return None, reason
     phase = budget_phase_for_age(
         await account_age_days(session, owner_user_id, now=moment)
     )
+    entry_snapshot = _snapshot_copy(snapshot)
+    if attribution_exempt:
+        # DD: stamp attribution charges so ask load can name the
+        # cold exemption honestly -- attribution_cold_exempt only
+        # when the normal caps would have denied this card.
+        entry_snapshot["attribution"] = True
+        if phase == "cold":
+            probe = await budget_denial_reason(
+                session, owner_user_id, ask_class=ask_class,
+                surface=surface, batch_id=batch_id, now=moment,
+                attribution_exempt=True,
+                attribution_subject_id=subject_id,
+                attribution_cold_exempt=False,
+            )
+            if probe is not None:
+                entry_snapshot["attribution_cold_exempt"] = True
     entry = AskLedgerEntry(
         owner_user_id=owner_user_id, ask_class=ask_class,
         subject_type=subject_type, subject_id=subject_id, surface=surface,
         batch_id=batch_id, budget_phase=phase,
         value_score=float(value_score), surfaced_at=moment,
         surface_privacy_tier=surface_privacy_tier,
-        snapshot=_snapshot_copy(snapshot),
+        snapshot=entry_snapshot,
     )
     session.add(entry)
     await session.flush()
@@ -1929,6 +1987,7 @@ async def charge_review_item_ask(
     # asks (bounded retries; caps themselves never move).
     displaced: list[tuple] = []
     while entry is None and item.kind == "attribution_correction" \
+            and reason != "attribution_outstanding_cap" \
             and len(displaced) < 3:
         victim = await _displace_pending_structure_ask(
             session, item.user_id, moment=moment)
@@ -1969,7 +2028,10 @@ async def charge_review_item_ask(
     item.payload = {
         **(item.payload or {}),
         "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
-                       "due_escalation_exempt": False},
+                       "due_escalation_exempt": False,
+                       **({"attribution_cold_exempt": True}
+                          if (entry.snapshot or {}).get(
+                              "attribution_cold_exempt") else {})},
     }
     _clear_ask_deferred(item)
     session.add(item)
