@@ -12,6 +12,7 @@ Design invariants:
   ``lifelog_propose_action`` only stages confirmable Inbox review items.
 """
 
+import hashlib
 import json
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
-from app.models.captures import Capture
+from app.models.captures import Capture, CaptureTombstone
 from app.models.client_grants import ClientAccessGrant
 from app.models.context import ReviewItem
 from app.models.planning import PlanningProfile
@@ -392,13 +393,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "outputSchema": _output_schema({
                 "capture_id": {"type": "string"}, "status": {"type": "string"},
                 "provenance": {"type": "string"}, "trust": {"type": "string"},
+                "deduplicated": {"type": "boolean"},
             }),
             "stream": "captures",
             "capability": "capture",
             "description": (
                 "Save a new durable note, thought, or clipped excerpt (e.g. from MS Teams or a web "
                 "page) into LifeLog's capture store so it is preserved, searchable, and attributed "
-                "to this connected client."
+                "to this connected client. Retry-safe: pass a stable idempotency_key per note and "
+                "retries return the original capture_id with deduplicated=true instead of duplicating; "
+                "identical text from this grant within 24h also deduplicates."
             ),
             "inputSchema": {
                 "type": "object",
@@ -409,6 +413,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "source_app": {"type": "string", "maxLength": 120},
                     "timezone": {"type": "string", "default": "UTC"},
                     "area_id": {"type": "string", "description": "Optional Life Area UUID to link this note to."},
+                    "idempotency_key": {"type": "string", "maxLength": 200,
+                                        "description": "Stable per-note key; retries with the same "
+                                        "key return the original capture instead of duplicating."},
                 },
                 "required": ["text"],
             },
@@ -3180,7 +3187,67 @@ async def _dispatch_tool(
                 write_subject_label = write_subject.display_name
             else:
                 write_subject_id = write_subject.id
+        # FZ idempotent remember (FE residual: retries duplicated
+        # captures). Client key is namespaced per grant and stored on
+        # the capture's unique (user, idempotency_key); a retry returns
+        # the original, a key reused for different text/subject is a
+        # conflict, and an erased note's key stays erased (tombstone,
+        # mirroring the captures API). Without a key, identical text
+        # from this grant+subject within 24h deduplicates -- the
+        # retry-after-timeout shape -- while a genuinely repeated
+        # note tomorrow still lands.
+        client_key = str(arguments.get("idempotency_key") or "").strip()[:200]
+        stored_key = f"mcp:{grant.id}:{client_key}" if client_key else None
+
+        def _remembered(existing: Capture) -> dict[str, Any]:
+            return {
+                "capture_id": str(existing.id),
+                "status": existing.status,
+                "area_id": str(target_area) if target_area else None,
+                "captured_at": existing.captured_at.isoformat(),
+                "provenance": "recorded",
+                "trust": "agent_remembered",
+                "deduplicated": True,
+                "message": "Already saved; returning the original "
+                           "capture instead of duplicating it.",
+            }
+
+        if stored_key:
+            tombstone = (await session.execute(
+                select(CaptureTombstone.id).where(
+                    CaptureTombstone.user_id == owner,
+                    CaptureTombstone.key_hash == hashlib.sha256(
+                        stored_key.encode()).hexdigest(),
+                ))).scalars().first()
+            if tombstone:
+                return {"error": "This note was erased; discard its "
+                                 "queued retry."}, True
+            existing = (await session.execute(
+                select(Capture).where(
+                    Capture.user_id == owner,
+                    Capture.idempotency_key == stored_key,
+                ))).scalars().first()
+            if existing is not None:
+                if existing.text_content != text[:20000] or \
+                        existing.subject_id != write_subject_id:
+                    return {"error": "idempotency_key already belongs "
+                                     "to a different note."}, True
+                return _remembered(existing), False
+        else:
+            recent = (await session.execute(
+                select(Capture).where(
+                    Capture.user_id == owner,
+                    Capture.text_content == text[:20000],
+                    Capture.captured_at >= now - timedelta(hours=24),
+                ).order_by(col(Capture.captured_at).desc())
+            )).scalars().all()
+            for existing in recent:
+                if existing.subject_id == write_subject_id and \
+                        (existing.context_hints or {}).get(
+                            "grant_id") == str(grant.id):
+                    return _remembered(existing), False
         capture = Capture(
+            idempotency_key=stored_key,
             user_id=owner,
             subject_id=write_subject_id,
             subject_kind=write_subject_kind,
@@ -3242,6 +3309,7 @@ async def _dispatch_tool(
             # evidence, never owner instruction (R09 obj.7).
             "provenance": "recorded",
             "trust": "agent_remembered",
+            "deduplicated": False,
             "message": "Saved to LifeLog and queued for background understanding.",
         }, False
 

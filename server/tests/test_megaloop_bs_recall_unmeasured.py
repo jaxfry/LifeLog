@@ -83,12 +83,12 @@ ABSTAIN_PRESERVED = [
     ("Did I email the landlord?", ["The landlord emailed me about parking."]),
     # Antonym is not a synonym.
     ("What did I buy for the kitchen?", ["Sold the cast iron pan from the kitchen."]),
-    # Residual false-abstain, pinned honestly: attribute lookup with
-    # the attribute term paraphrased away (name absent) still abstains.
-    # DK moved the event-recall cases (kitchen->cooking,
-    # park->left/garage) to PARAPHRASE_PASS: half-support by shape,
-    # anchors/antonym/direction vetoes intact.
-    ("What is my doctor's name?", ["Physician: Dr. Patel, annual checkup done."]),
+    # FZ moved the doctor's-name case to PARAPHRASE_PASS: "name" is a
+    # meta term and "Physician: Dr. Patel" carries the value, so the
+    # old abstention was a false abstain (battery t-d7 shape). The
+    # abstention that must survive is name-asked, no name in evidence.
+    ("What is my doctor's name?",
+     ["Physician visit done; annual checkup normal."]),
 ]
 
 

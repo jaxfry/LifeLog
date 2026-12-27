@@ -159,7 +159,12 @@ appear):
   total_matching, dateless_count, needs_review_count, scope_coverage}`.
   Date-only deadlines keep `due_at: null` + exact `due_date`.
 - `lifelog_user_context`: `{declarations[], observations[]}`.
-- `lifelog_remember`: `{capture_id, status, area_id, captured_at, message}`.
+- `lifelog_remember`: `{capture_id, status, area_id, captured_at, message, deduplicated}`.
+  Retry-safe (FZ): pass a stable `idempotency_key` per note; retries
+  return the original `capture_id` with `deduplicated: true` instead
+  of duplicating, a key reused for different text is an error, and an
+  erased note's key stays erased. Without a key, identical text from
+  the same grant+subject within 24h also deduplicates.
 - `lifelog_propose_action`: `{review_item_id, ...}` (pending Inbox item).
 - `scope_coverage` (brief/search/commitments): `{scope, area_ids,
   includes_global, includes_selected_areas, excludes[]}` — note
