@@ -424,8 +424,10 @@ async def test_cz_cp_hypothetical_and_sensitive_no_mint_push_egress(
 async def test_held_twin_suppresses_plain_twin_brief_push_promote(
         session, mock_user):
     """Legacy plain + held pair: naming the plain copy would leak
-    the quarantined obligation. Neither briefs/pushes; the held
-    copy is never promoted by its twin's presence."""
+    the quarantined obligation. Neither briefs/pushes by name
+    (DE/DF: the held copy may surface as a count-only push, which
+    leaks no title); the held copy is never promoted by its
+    twin's presence."""
     await _profile(session, mock_user)
     held = _suggested(
         mock_user, "Robin Ashford: Renew dental hygienist licence",
@@ -450,8 +452,14 @@ async def test_held_twin_suppresses_plain_twin_brief_push_promote(
     result = await run_push_plan_sweep(
         session, now=NOW, owner_ids=[mock_user.id],
         daily_cap=5, weekly_cap=10)
-    assert result["materialized"] == 0, result
-    assert await _notifications(session, mock_user) == []
+    # DF: the scheduler now sweeps a held-only owner, so the DE
+    # count-only rung materializes -- count only, no leaked title.
+    assert result["materialized"] == 1, result
+    notices = await _notifications(session, mock_user)
+    assert len(notices) == 1, notices
+    assert "1 held item due tomorrow" in (notices[0].title or "")
+    blob = f"{notices[0].title} {notices[0].body} {notices[0].payload}"
+    assert "licence" not in blob and "Robin" not in blob, blob
     await session.refresh(held)
     assert held.status == "suggested"
     assert (held.data or {}).get("attribution_pending") is True

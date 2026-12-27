@@ -811,6 +811,7 @@ async def ensure_attribution_review_cards(
 async def held_due_signal(
     session: AsyncSession, user_id: uuid.UUID, *, today: date,
     suppression_patterns: list | None = None,
+    horizon_days: int = 1,
 ) -> dict | None:
     """Count-only hedged signal for still-held due items (DC, c19).
 
@@ -828,6 +829,13 @@ async def held_due_signal(
     still-held rows keep counting after their pile is rejected
     ("not mine" leaves them held; the hedge stays count-only and
     its wording stops asking for a decision already made).
+
+    DF (smoke c22): the push rungs pass ``horizon_days=3`` so the
+    count opens in the AT lead window (due-3d..due-48h reads "due
+    soon", never "overdue") instead of first surfacing on/after the
+    due day. The brief keeps the default tomorrow horizon, so its
+    signal shape is unchanged; the lead signal additionally carries
+    ``earliest_due`` for the sweep's fire-time computation.
     """
     from app.services.amendments import sensitive_category_for
     from app.services.brief_quality import matches_suppression
@@ -901,7 +909,8 @@ async def held_due_signal(
             except ValueError:
                 due = None
         if due is None or not (today - timedelta(days=7) <= due
-                               <= today + timedelta(days=1)):
+                               <= today + timedelta(
+                                   days=max(1, horizon_days))):
             continue
         if any(obligation_identity_match(kept_title, kept_due.isoformat(),
                                          title, due.isoformat())
@@ -915,15 +924,26 @@ async def held_due_signal(
         window, when = "overdue", "overdue"
     elif earliest == today:
         window, when = "today", "due today"
-    else:
+    elif earliest == today + timedelta(days=1):
         window, when = "tomorrow", "due tomorrow"
+    else:
+        # DF lead window: due in 2-3 days is "due soon", and the
+        # count in the message is that bucket only -- a due-soon
+        # row must never inflate an "overdue" count (or vice versa).
+        window, when = "due_soon", "due soon"
     count = len(kept)
+    if window == "due_soon":
+        message_count = count
+    else:
+        message_count = sum(
+            1 for _t, due, _u in kept
+            if due <= today + timedelta(days=1))
     # Post-reject still-held rows keep counting, but the decision
     # was already made -- only undecided piles ask for attribution.
     suffix = ("decide attribution"
               if any(undecided for _t, _d, undecided in kept)
               else "still held")
-    return {
+    signal = {
         "count": count,
         # DE: how many counted rows still await an attribution
         # decision. A standalone count push (escalation sweep) is
@@ -933,9 +953,13 @@ async def held_due_signal(
             1 for _t, _d, undecided in kept if undecided),
         "window": window,
         "message": (
-            f"{count} held item{'s' if count != 1 else ''} {when} "
+            f"{message_count} held item"
+            f"{'s' if message_count != 1 else ''} {when} "
             f"-- {suffix}"),
     }
+    if horizon_days > 1:
+        signal["earliest_due"] = earliest.isoformat()
+    return signal
 
 
 # --- BX: default-self hole -------------------------------------------------

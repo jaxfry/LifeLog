@@ -1486,6 +1486,66 @@ def _digest_title(entries: list[dict[str, Any]]) -> str:
     )
 
 
+# DF (smoke c22): held count push lead timing. The signal opens at
+# due-3d ("due soon"); the standalone's nominal slot is 09:00
+# owner-local, quiet/night clamped like every provisional rung.
+HELD_LEAD_HORIZON_DAYS = 3
+HELD_LEAD_FIRE_TIME = time(9, 0)
+# An attribution decision/deferral this recent means the owner is
+# already deciding piles (c22 typical p1): suppress the lead rung
+# only -- the urgent rung (due tomorrow or sooner) still protects.
+HELD_RECENTLY_DECIDING_WINDOW = timedelta(hours=48)
+
+
+async def attribution_decided_recently(
+    session: AsyncSession, owner_user_id: uuid.UUID, *, now: datetime,
+) -> bool:
+    """Owner decided/deferred an attribution pile within 48h."""
+    row = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_user_id,
+        ReviewItem.kind == "attribution_correction",
+        ReviewItem.status.in_(  # type: ignore[attr-defined]
+            ["accepted", "rejected", "dismissed"]),
+        ReviewItem.decided_at.is_not(None),  # type: ignore[attr-defined]
+        ReviewItem.decided_at >= now - HELD_RECENTLY_DECIDING_WINDOW,
+        ReviewItem.decided_at <= now,
+    ))).scalars().first()
+    return row is not None
+
+
+def _held_standalone_fire(
+    moment: datetime, *, zone: ZoneInfo, quiet_hours: dict,
+    earliest_due: date,
+) -> datetime:
+    """09:00 owner-local lead slot for a standalone held count push.
+
+    Lead window (due in 2-3d): an early-morning sweep defers to
+    today's 09:00; an afternoon/evening sweep on due-3d defers to
+    the due-48h 09:00 slot instead of buzzing that evening and
+    again next morning. First sighting at/inside due-48h (or
+    urgent: due tomorrow/today/overdue) fires at once -- waiting
+    for the next 09:00 would miss the warning deadline. A night
+    sweep keeps the hard guard's 08:00 clamp (DE), never a later
+    09:00. Quiet hours clamp every case.
+    """
+    local_now = moment.replace(tzinfo=UTC).astimezone(zone)
+    local_today = local_now.date()
+    target: datetime | None = None
+    if time(8, 0) <= local_now.time() < HELD_LEAD_FIRE_TIME:
+        target = datetime.combine(
+            local_today, HELD_LEAD_FIRE_TIME, tzinfo=zone)
+    elif (earliest_due - local_today).days >= 3 \
+            and local_now.hour < 21:
+        # Due-3 afternoon: tomorrow 09:00 is the due-48h slot.
+        target = datetime.combine(
+            local_today + timedelta(days=1), HELD_LEAD_FIRE_TIME,
+            tzinfo=zone)
+    fire = target.astimezone(UTC).replace(tzinfo=None) \
+        if target is not None else moment
+    return _clamp_provisional_fire(
+        fire, zone=zone, quiet_hours=quiet_hours)
+
+
 async def sweep_inbox_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -1524,13 +1584,21 @@ async def sweep_inbox_escalations(
     # DE (smoke c21 ignorer): append-only starves the never-deciding
     # user -- p4 had no named digest all run, so held S1s pushed
     # nothing (push S1 0/3). A count-only urgent push may now stand
-    # alone when attribution is still undecided, the held due window
-    # is <=48h (the signal window is overdue..tomorrow), and no
-    # pending digest exists to append to. It takes the day's digest
-    # slot (idempotency key below), so it is bounded 1/day and a
+    # alone when attribution is still undecided and no pending
+    # digest exists to append to. It takes the day's digest slot
+    # (idempotency key below), so it is bounded 1/day and a
     # delivered/dismissed digest is never resurrected or doubled;
     # caps/quiet/night/attention walls are the digest's own.
     # Post-reject still-held piles never stand alone.
+    # DF (smoke c22): that rung fired overdue-framed on/after due --
+    # the signal window was overdue..tomorrow, the CM scheduler
+    # never swept a held-only owner, and the fire time was
+    # clamp(sweep moment) with no lead slot. The push signal now
+    # opens at due-3d ("due soon"), the standalone takes a 09:00
+    # owner-local slot (quiet/night clamped, by due-48h), the plan
+    # carries a count-only held candidate so the scheduler sweeps,
+    # and an owner already deciding attribution piles is spared
+    # the lead rung (urgent rung still fires).
     from app.services.brief_quality import load_suppression_patterns
     from app.services.personal_day import owner_anchor, resolve_personal_day
     from app.services.shared_device import held_due_signal
@@ -1540,7 +1608,8 @@ async def sweep_inbox_escalations(
         session, owner_user_id,
         today=resolve_personal_day(moment, _anchor_tz, _anchor).label,
         suppression_patterns=await load_suppression_patterns(
-            session, owner_user_id))
+            session, owner_user_id),
+        horizon_days=HELD_LEAD_HORIZON_DAYS)
     result: dict[str, Any] = {
         "escalated": entries, "notification_id": None, "suppressed_reason": None,
         "held_due": held_due,
@@ -1555,6 +1624,35 @@ async def sweep_inbox_escalations(
     # the 48h digest window yet. Idempotent; budget-shared below.
     result["leads"] = await schedule_provisional_leads(
         session, owner_user_id, now=moment)
+    # DF reconcile: a pending standalone held push whose pile has
+    # since been decided (or whose lead rung the owner is already
+    # deciding their way through) must never deliver stale -- that
+    # is the precision cost of scheduling the 09:00 slot ahead.
+    held_undecided = bool(
+        held_due and held_due.get("undecided_count", 0) > 0)
+    held_recently_deciding = bool(
+        held_undecided and held_due.get("window") == "due_soon"
+        and await attribution_decided_recently(
+            session, owner_user_id, now=moment))
+    if not held_undecided or held_recently_deciding:
+        for row in list((await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner_user_id,
+            Notification.kind == NOTIFICATION_KIND,
+            Notification.status == "pending",
+        ))).scalars()):
+            payload = row.payload or {}
+            if not payload.get("standalone_held_due"):
+                continue
+            if held_recently_deciding and (
+                    (payload.get("held_due") or {}).get("window")
+                    != "due_soon"):
+                continue
+            row.status = "cancelled"
+            row.payload = {**payload, "held_standalone_cancelled": (
+                "recently_deciding" if held_recently_deciding
+                else "attribution_decided")}
+            session.add(row)
+        await session.flush()
     if not entries and not held_due:
         return result
 
@@ -1599,19 +1697,62 @@ async def sweep_inbox_escalations(
     ))).scalars().first()
 
     # DE: held-due appends to today's pending digest when one
-    # exists; with none to append to, an undecided pile due <=48h
-    # earns one standalone count-only push in today's digest slot
+    # exists; with none to append to, an undecided pile earns one
+    # standalone count-only push in today's digest slot
     # (cap-checked below like any digest). Anything else -- a
     # post-reject still-held pile, or a digest already delivered/
     # dismissed today (1/day bound) -- never pushes standalone.
+    # DF: a standalone deferred to tomorrow's 09:00 slot keeps
+    # yesterday's idempotency key, so the 1/day bound is also
+    # checked on the *firing* day: a pending standalone firing
+    # today-or-later is the slot (updated, never doubled, even at
+    # cap > 1), and one already delivered/dismissed firing today
+    # is today's verdict.
+    if existing is None and not entries and held_undecided:
+        _zone = await owner_timezone(session, owner_user_id)
+        for row in list((await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner_user_id,
+            Notification.kind == NOTIFICATION_KIND,
+            Notification.status.in_(  # type: ignore[attr-defined]
+                ["pending", "delivered", "dismissed"]),
+            Notification.scheduled_for.is_not(None),  # type: ignore[attr-defined]
+        ).order_by(col(Notification.scheduled_for)))).scalars()):
+            if not (row.payload or {}).get("standalone_held_due"):
+                continue
+            fire_day = row.scheduled_for.replace(tzinfo=UTC) \
+                .astimezone(_zone).date()
+            if fire_day >= local_today:
+                existing = row
+                break
     held_standalone = bool(
-        not entries and held_due
-        and held_due.get("undecided_count", 0) > 0
-        and existing is None)
+        not entries and held_undecided and existing is None)
+    if held_standalone and held_recently_deciding:
+        result["suppressed_reason"] = "held_due_recently_deciding"
+        return result
     if not entries and held_due and not held_standalone and (
             existing is None or existing.status != "pending"):
-        result["suppressed_reason"] = "held_due_no_digest"
+        result["suppressed_reason"] = (
+            "held_due_recently_deciding" if held_recently_deciding
+            and held_undecided else "held_due_no_digest")
         return result
+    # DF fire slot for a new standalone, computed before the cap
+    # check so a push deferred to tomorrow is charged to
+    # tomorrow's daily budget, not today's (caps exact).
+    standalone_fire: datetime | None = None
+    standalone_fire_day: date | None = None
+    if held_standalone:
+        from app.models.planning import PlanningProfile
+
+        _zone = await owner_timezone(session, owner_user_id)
+        _profile = await session.scalar(select(PlanningProfile).where(
+            PlanningProfile.owner_user_id == owner_user_id))
+        standalone_fire = _held_standalone_fire(
+            moment, zone=_zone,
+            quiet_hours=_profile.quiet_hours if _profile else {},
+            earliest_due=date.fromisoformat(
+                held_due["earliest_due"]))
+        standalone_fire_day = standalone_fire.replace(tzinfo=UTC) \
+            .astimezone(_zone).date()
 
     if existing is None:
         from app.services.attention import preempt_pending_digest, weekly_cap_for
@@ -1679,14 +1820,26 @@ async def sweep_inbox_escalations(
                  for start in range(-6, 1)),
                 default=0))
         daily_full = created_today >= settings.proactive_daily_cap
+        if standalone_fire_day is not None \
+                and standalone_fire_day != local_today:
+            # DF: a standalone deferred to tomorrow's 09:00 slot
+            # spends tomorrow's daily budget (the weekly windows
+            # above already reach into scheduled future pushes).
+            daily_full = allocated_days.get(
+                standalone_fire_day, 0) >= settings.proactive_daily_cap
         weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
         if daily_full or weekly_full:
             # Escalation is P1 (§4.3): a still-pending non-P1 digest yields
             # its slot rather than blocking an unaccepted deadline. Cap
             # window is the personal day (impl-e); weekly ceiling is impl-c.
-            preempted = settings.proactive_daily_cap > 0 and await preempt_pending_digest(
-                session, owner_user_id,
-            )
+            # Preemption only frees today's slot, so it cannot rescue
+            # a standalone deferred to tomorrow.
+            preempted = settings.proactive_daily_cap > 0 and (
+                standalone_fire_day is None
+                or standalone_fire_day == local_today) \
+                and await preempt_pending_digest(
+                    session, owner_user_id,
+                )
             if not preempted:
                 await _audit_suppressed_once(
                     session, owner_user_id, cap=settings.proactive_daily_cap,
@@ -1742,13 +1895,24 @@ async def sweep_inbox_escalations(
     # (quiet/night clamp from creation stands).
     if not entries and existing is not None \
             and existing.status == "pending":
-        title = existing.title
-        prior_body = existing.body or ""
-        body = prior_body if held_due["message"] in prior_body else (
-            f"{prior_body}; {held_due['message']}" if prior_body
-            else held_due["message"])
-        payload = {**(existing.payload or {}), **payload,
-                   "items": (existing.payload or {}).get("items") or []}
+        if (existing.payload or {}).get("standalone_held_due"):
+            # DF: re-sweep of the firing-day standalone slot --
+            # refresh the count/window in place, still count-only.
+            title = held_due["message"]
+            body = (
+                f"{held_due['message']}. Held until you say whose "
+                "they are; nothing is tracked yet. Open LifeLog "
+                "to decide.")
+            payload = {**payload, "standalone_held_due": True,
+                       "items": []}
+        else:
+            title = existing.title
+            prior_body = existing.body or ""
+            body = prior_body if held_due["message"] in prior_body else (
+                f"{prior_body}; {held_due['message']}" if prior_body
+                else held_due["message"])
+            payload = {**(existing.payload or {}), **payload,
+                       "items": (existing.payload or {}).get("items") or []}
     else:
         title = _digest_title(entries) if entries else held_due["message"]
     if existing is not None:
@@ -1784,7 +1948,10 @@ async def sweep_inbox_escalations(
     zone = await owner_timezone(session, owner_user_id)
     profile = await session.scalar(select(PlanningProfile).where(
         PlanningProfile.owner_user_id == owner_user_id))
-    fire_at = _clamp_provisional_fire(
+    # DF: a standalone held push takes its 09:00 lead slot
+    # (computed above, cap-charged to its firing day); named
+    # digests/appends keep the sweep-moment clamp.
+    fire_at = standalone_fire or _clamp_provisional_fire(
         moment, zone=zone,
         quiet_hours=profile.quiet_hours if profile else {})
     notification = Notification(

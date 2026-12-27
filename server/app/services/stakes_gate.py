@@ -1349,14 +1349,64 @@ async def plan_owner_pushes(
             member_ids=tuple(
                 e["review_item_id"] for e in digest_entries),
         ))
+    held_digest = False
+    if digest_id is None:
+        # DF (smoke c22): a held-only owner had no digest candidate,
+        # so the CM scheduler never swept them on its cadence and
+        # DE's count push rode irregular surface opens, firing
+        # overdue-framed on/after due. Carry a count-only held
+        # digest candidate in the lead window (due-3d..due-48h
+        # "due soon", then urgent) so the scheduler materializes
+        # the sweep itself. Title is the count message only -- held
+        # titles/labels never enter the plan. No tier/consequential
+        # stamp: a count push earns no displacement rights. With a
+        # named digest planned, the count appends to it instead
+        # (DD/DE), and an owner already deciding attribution piles
+        # is spared the lead rung (urgent still plans).
+        from app.services.brief_quality import load_suppression_patterns
+        from app.services.escalation import (
+            HELD_LEAD_HORIZON_DAYS,
+            attribution_decided_recently,
+        )
+        from app.services.personal_day import (
+            owner_anchor,
+            resolve_personal_day,
+        )
+        from app.services.shared_device import held_due_signal
+
+        _anchor, _anchor_tz = await owner_anchor(session, owner_id)
+        held_due = await held_due_signal(
+            session, owner_id,
+            today=resolve_personal_day(
+                moment, _anchor_tz, _anchor).label,
+            suppression_patterns=await load_suppression_patterns(
+                session, owner_id),
+            horizon_days=HELD_LEAD_HORIZON_DAYS)
+        if held_due and held_due.get("undecided_count", 0) > 0 and not (
+                held_due.get("window") == "due_soon"
+                and await attribution_decided_recently(
+                    session, owner_id, now=moment)):
+            digest_id = f"digest:{owner_id}:{today.isoformat()}"
+            held_digest = True
+            candidates.append(PushCandidate(
+                id=digest_id,
+                title=held_due["message"],
+                due=date.fromisoformat(held_due["earliest_due"]),
+                kind="digest", fire_date=today, fire_time=time(9, 0),
+            ))
     existing = await existing_push_allocations(
         session, owner_id, zone=zone)
     if digest_id is not None:
         # A digest already pushed today is this candidate already
         # planned (one digest/day coalescing), not a second spend
-        # on top of the existing allocation.
+        # on top of the existing allocation. DF: a held standalone
+        # deferred to tomorrow's 09:00 slot is likewise already
+        # planned, not a second spend today.
         for push in existing:
-            if push.kind == "digest" and push.day == today:
+            if push.kind == "digest" and (
+                    push.day == today or (
+                        held_digest
+                        and push.day == today + timedelta(days=1))):
                 push.candidate_id = digest_id
     await session.flush()
     return plan_pushes(
