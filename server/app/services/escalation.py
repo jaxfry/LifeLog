@@ -272,6 +272,8 @@ def escalation_entries(
             # BY: interpretation confidence when known (see
             # _effective_confidence); lead eligibility reads this.
             "confidence": _effective_confidence(item, preview),
+            "commitment_id": preview.get("commitment_id") or (
+                (item.payload or {}).get("commitment_id")),
             "capture_id": preview.get("capture_id")
             or (str(item.capture_id) if item.capture_id else None),
             "date_status": preview.get("date_status"),
@@ -331,6 +333,34 @@ async def provisional_entries_for_items(
     previews = await obligation_previews(
         session, candidates, now=now, include_moved=False,
     )
+    # CZ2: BY corrected the gate quantity (interpretation, not
+    # conclusion) for source_obligation previews only. A claim card
+    # carries conclusion confidence on the item while the claim holds
+    # interpretation/modality/polarity -- without reading them here,
+    # the same cleanly-read S1 died hedged-naming as a claim card
+    # that BY rescued as a source card, once BW digest budgeting
+    # stopped the typical actor accepting it into a planned row.
+    claim_ids = []
+    for item in candidates:
+        if item.kind != "claim_confirmation":
+            continue
+        raw = (item.payload or {}).get("claim_id") or (
+            str(item.source_id)
+            if item.source_type == "memory_claim" else None)
+        try:
+            claim_ids.append(uuid.UUID(str(raw)))
+        except (ValueError, TypeError):
+            pass
+    claims = {}
+    if claim_ids:
+        from app.models.claims import MemoryClaim
+
+        claims = {
+            row.id: row for row in (await session.execute(
+                select(MemoryClaim).where(col(MemoryClaim.id).in_(claim_ids))
+            )).scalars()
+            if row.owner_user_id in {i.user_id for i in candidates}
+        }
     commitment_ids = []
     for item in candidates:
         if item.kind == "claim_confirmation":
@@ -340,11 +370,22 @@ async def provisional_entries_for_items(
             if not str(item.title or "").startswith("Confirm this task:"):
                 continue
             payload = item.payload or {}
+            raw = payload.get("claim_id") or (
+                str(item.source_id)
+                if item.source_type == "memory_claim" else None)
+            try:
+                claim = claims.get(uuid.UUID(str(raw))) if raw else None
+            except ValueError:
+                claim = None
             previews[item.id] = {
                 "title": _provisional_title(item, {}),
                 "due_date": payload.get("due_date") or payload.get("due_local_date"),
                 "due_at": payload.get("due_at"),
                 "confidence": item.confidence,
+                "interpretation_confidence": (
+                    claim.interpretation_confidence if claim else None),
+                "modality": claim.modality if claim else None,
+                "polarity": claim.polarity if claim else None,
                 "flags": list(payload.get("surface_flags") or []),
             }
         elif item.kind == "commitment_acceptance":
@@ -397,6 +438,16 @@ async def provisional_entries_for_items(
                 or preview["due_date"])
             if preview["confidence"] is None:
                 preview["confidence"] = record.confidence
+            # CZ2: same quantity correction as claim cards -- the
+            # suggested row may carry interpretation confidence /
+            # modality in its data while item+record confidence are
+            # conclusion-shaped.
+            data = record.data or {}
+            preview["commitment_id"] = str(record.id)
+            preview["interpretation_confidence"] = data.get(
+                "interpretation_confidence")
+            preview["modality"] = data.get("modality")
+            preview["polarity"] = data.get("polarity")
     entries = escalation_entries(
         candidates, previews, now=now, today=today, due_label=due_label,
         window_days=window_days,
@@ -553,6 +604,173 @@ async def _annotate_partitions(session, items, entries) -> None:
         entry["attribution_quarantined"] = quarantined
 
 
+async def _suggested_commitment_entries(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    today: date,
+    window_days: int,
+    existing: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Provisional entries read directly from suggested commitments.
+
+    CZ2 (RESULTS-c8): push depended on the ask-card surface. A
+    suggested commitment minted without a provisional card (BU/BN
+    extraction commits the date reading, owner ratifies later) had
+    no push rung at all -- ensure_due_reminder skips suggested,
+    plan_owner_pushes read only planned, the AT ladder only cards --
+    and a digest-deferred member whose card kind gated on conclusion
+    confidence never named. The brief already reads commitments
+    directly; the push ladder now does too, hedged, deduped against
+    card entries for the same obligation (one naming, whichever
+    surface saw it first), and under the same safety walls:
+    quarantine, closure-pending, unresolved/conflicting date,
+    conditional/negated reading, sensitive title, and a known
+    reading confidence under the provisional floor all hold it.
+    Unknown confidence (extraction word only) may digest/brief
+    hedged but cannot lead: lead eligibility still requires
+    consequential-as-proposed + confidence >= 0.70, checked by the
+    caller. Nothing here ratifies or charges an ask.
+    """
+    from app.models.files import Commitment
+    from app.services.amendments import sensitive_category_for
+    from app.services.shared_device import (
+        commitment_link_quarantined,
+        commitment_quarantined,
+    )
+    from app.services.subjects import list_subjects, subject_is_open
+
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_user_id,
+        Commitment.status == "suggested",
+    ))).scalars())
+    if not rows:
+        return []
+    # BY closure wall, push side: work a source announced done/
+    # cancelled, verdict outstanding, is not named as due.
+    closure_rows = list((await session.execute(select(
+        ReviewItem.payload,
+    ).where(
+        ReviewItem.user_id == owner_user_id,
+        ReviewItem.kind == "source_obligation",
+        ReviewItem.status == "pending",
+        ReviewItem.payload["cancellation"]["commitment_id"]
+        .as_string().is_not(None),
+    ))).scalars())
+    closure_ids = {
+        str((payload or {}).get("cancellation", {}).get("commitment_id"))
+        for payload in closure_rows
+    }
+    subjects = {
+        subject.id: subject
+        for subject in await list_subjects(session, owner_user_id)
+    }
+    seen_commitments = {
+        str(entry["commitment_id"]) for entry in existing
+        if entry.get("commitment_id")
+    }
+    seen_named = {
+        (entry["title"].casefold(), entry["due_date"],
+         str(entry.get("subject_id")))
+        for entry in existing
+    }
+    entries: list[dict[str, Any]] = []
+    for row in rows:
+        if str(row.id) in seen_commitments or str(row.id) in closure_ids:
+            continue
+        data = row.data or {}
+        title = str(row.title or "").strip()
+        if not title or sensitive_category_for(None, title) is not None:
+            continue
+        if commitment_quarantined(data) or data.get("cancellation"):
+            continue
+        if data.get("date_status") in {"conflict", "unknown", "ambiguous"}:
+            continue
+        if (data.get("date_needs_review") or data.get("requires_review")
+                or data.get("extraction_uncertain")):
+            continue
+        if str(data.get("modality") or "").casefold() in {
+                "possible", "uncertain"}:
+            continue
+        if str(data.get("polarity") or "").casefold() == "negative":
+            continue
+        if await commitment_link_quarantined(
+                session, owner_user_id, data, row.mapping_key):
+            continue
+        due_date: date | None = None
+        raw_due = data.get("due_local_date") or data.get("due_date")
+        if raw_due:
+            try:
+                due_date = date.fromisoformat(str(raw_due)[:10])
+            except ValueError:
+                due_date = None
+        if due_date is None and row.due_at is not None:
+            try:
+                zone = ZoneInfo(str(data.get("deadline_timezone") or "UTC"))
+            except Exception:
+                zone = ZoneInfo("UTC")
+            due_date = row.due_at.replace(tzinfo=UTC).astimezone(zone).date()
+        if due_date is None:
+            continue
+        bucket = escalation_bucket(due_date, today, window_days=window_days)
+        if bucket is None:
+            continue
+        interpretation = data.get("interpretation_confidence")
+        if interpretation is None and isinstance(
+                data.get("extraction"), dict):
+            interpretation = data["extraction"].get(
+                "interpretation_confidence")
+        confidence = (
+            float(interpretation) if interpretation is not None
+            else row.confidence)
+        if confidence is not None and confidence < PROVISIONAL_MIN_CONFIDENCE:
+            continue
+        subject_id = row.subject_id
+        if subject_id is not None:
+            subject = subjects.get(subject_id)
+            subject_kind = (
+                "self" if subject is not None and subject.kind == "self"
+                else "other")
+            subject_open = subject is not None and subject_is_open(subject)
+        else:
+            subject_kind, subject_open = "self", True
+        key = (title.casefold(), due_date.isoformat(), str(subject_id))
+        if key in seen_named:
+            continue
+        seen_named.add(key)
+        meta = data.get("s1_metadata") or {}
+        consequential = bool(
+            data.get("consequential") or meta.get("consequential"))
+        capture_ids = data.get("capture_ids") or []
+        entries.append({
+            "review_item_id": f"commitment:{row.id}",
+            "commitment_id": str(row.id),
+            "title": title,
+            "due_date": due_date.isoformat(),
+            "due_at": row.due_at.isoformat() if row.due_at else None,
+            "bucket": bucket,
+            "days_until_due": (due_date - today).days,
+            "priority": "high",
+            "unaccepted": True,
+            "provisional": True,
+            "hedge": (
+                f"Possible deadline (not confirmed): {title} "
+                f"due {due_date.isoformat()}"),
+            "kind": "suggested_commitment",
+            "consequential": consequential,
+            "confidence": confidence,
+            "capture_id": data.get("capture_id") or (
+                str(capture_ids[0]) if capture_ids else None),
+            "date_status": data.get("date_status"),
+            "flags": [],
+            "subject_id": str(subject_id) if subject_id else None,
+            "subject_kind": subject_kind,
+            "subject_open": subject_open,
+            "attribution_quarantined": False,
+        })
+    return entries
+
+
 async def pending_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -583,12 +801,22 @@ async def pending_escalations(
         col(ReviewItem.kind).in_(list(PROVISIONAL_KINDS)),
         ReviewItem.status == "pending",
     ))).scalars())
-    if not items:
-        return []
     entries = await provisional_entries_for_items(
         session, items, now=moment, today=today, due_label=due_label,
         window_days=window_days,
+    ) if items else []
+    # CZ2: suggested commitments are provisional obligations in
+    # their own right, not only via an ask card (see
+    # _suggested_commitment_entries). Deduped against card entries.
+    entries = entries + await _suggested_commitment_entries(
+        session, owner_user_id, today=today, window_days=window_days,
+        existing=entries,
     )
+    rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
+            "due_within_48h": 3, "due_within_lead_window": 4}
+    entries.sort(key=lambda e: (
+        rank[e["bucket"]], e["due_date"], e["title"].casefold(),
+        e["review_item_id"]))
     patterns = await load_suppression_patterns(session, owner_user_id)
     return [
         entry for entry in entries
@@ -1089,7 +1317,14 @@ async def sweep_inbox_escalations(
         return result
 
     # Priority rises in the Inbox itself, whatever the notification policy.
-    item_ids = [uuid.UUID(entry["review_item_id"]) for entry in entries]
+    # CZ2 direct suggested entries carry commitment:<id>, no card
+    # row to raise; card entries keep the priority flip.
+    item_ids = []
+    for entry in entries:
+        try:
+            item_ids.append(uuid.UUID(entry["review_item_id"]))
+        except (ValueError, TypeError):
+            continue
     for item in (await session.execute(select(ReviewItem).where(
         col(ReviewItem.id).in_(item_ids),
     ))).scalars():

@@ -1255,7 +1255,11 @@ async def compile_context_brief(
         select(
             ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
             ReviewItem.source_id, ReviewItem.capture_id,
-            ReviewItem.life_area_id, ReviewItem.title, ReviewItem.payload,
+            ReviewItem.life_area_id, ReviewItem.title,
+            # c8 crash (CZ1/CZ2): loop below reads row.payload
+            # (rescue_obligations); omitting it raises AttributeError
+            # on PG / silently reads no-rescue on SQLite.
+            ReviewItem.payload,
         ).where(ReviewItem.user_id == owner, ReviewItem.status == "pending")
     )).all())
     _anchor_types = {
