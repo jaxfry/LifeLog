@@ -96,7 +96,11 @@ async def test_defaults_off_zero_egress_even_with_key(session, monkeypatch):
     assert (await run_capture_extraction(
         session, capture))["status"] == "disabled"
     lanes = await run_model_nightly_lanes(session, now=NOW)
-    assert set(lanes) == {"enabled"}
+    # Integration-36 pin update: FV ask-decay sweep is
+    # deterministic/egress-free and runs model-lanes-off by
+    # design (warehoused pending debt must not depend on egress
+    # ratification); it is not a model lane and makes no call.
+    assert set(lanes) == {"enabled", "ask_decay"}
     assert lanes["enabled"]["model_configured"] is True
     assert (await run_ask_generation_for_owner(
         session, user.id, now=NOW))["status"] == "disabled"

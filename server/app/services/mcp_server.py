@@ -2048,6 +2048,12 @@ async def compile_context_brief(
             # can exclude it -- c35 shared/cueless .941 counted-
             # timely was this held fold laundered as union-2.
             overflow["held_due_count"] = held_due["count"]
+            # Integration-36 FXxFY: the held fold must also carry
+            # FY's labelled count-only attribution, or the aged
+            # scorer reads it as an anonymous count. Count-only:
+            # no ref, no title, held wall intact.
+            overflow_items.append(count_only_overflow_item(
+                "unaccepted_due", held_due["count"], "held_wall"))
     if _sensitive_due_count:
         # Count-only hedge, same shape as held due: the grant
         # learns a private deadline is due, never its title.

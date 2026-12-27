@@ -3691,6 +3691,18 @@ async def surface_proposals(
             return False
         if now >= reask_after:
             return False
+        # Integration-36 FUxFV: a judge-keep stamped after the
+        # decay withdrawal is a fresh adjudication, not churn --
+        # the carding gate lifted, so cooldown must not re-hold
+        # it for 30d. A keep stamped before decay does not lift.
+        judge = (structure.pattern or {}).get("judge") or {}
+        if judge.get("verdict") == "keep":
+            try:
+                if datetime.fromisoformat(
+                        str(judge.get("at"))) > decayed_at:
+                    return False
+            except (ValueError, TypeError):
+                pass
         last_evidence = structure.last_evidence_at
         return not (last_evidence is not None
                     and last_evidence > decayed_at)
