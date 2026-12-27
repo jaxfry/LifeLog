@@ -183,7 +183,12 @@ async def _seed_source_obligation(session, user, *, title, due):
         user_id=user.id, kind="source_obligation", source_type="memory_claim",
         source_id=claim.id, capture_id=capture.id,
         title=f"Track this obligation? {title}", summary=quote,
-        payload={"claim_id": str(claim.id)}, consequential=True,
+        # Production mint shape (inbox.review_source_obligation_claim
+        # carries due_date/due_local_date; DP urgency ranks on it).
+        payload={"claim_id": str(claim.id),
+                 "due_date": due.isoformat(),
+                 "due_local_date": due.isoformat()},
+        consequential=True,
         confidence=0.95,
     )
     session.add(item)

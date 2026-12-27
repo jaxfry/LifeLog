@@ -1430,6 +1430,11 @@ async def compile_context_brief(
     _scoped_pending_rows: list[Any] = []
     inbox_top: dict[str, Any] | None = None
     _inbox_top_key: tuple | None = None
+    # Integration-25 (DP): nameable top candidates by row id; the
+    # final top is chosen among planned front-card representatives
+    # below, so a suppressed/decayed/grouped-away row can never be
+    # named as top while absent from the planned count.
+    _nameable_tops: dict[Any, tuple[tuple, dict[str, Any]]] = {}
     abstention_count = 0
     unreadable_captures = 0
     scoped_obligation_ids: list[uuid.UUID] = []
@@ -1504,12 +1509,13 @@ async def compile_context_brief(
                     is None \
                     and not await review_item_quarantined(session, row):
                 _key = ask_rank_key(row, now=now)
+                _nameable_tops[row.id] = (_key, {
+                    "id": str(row.id), "kind": row.kind,
+                    "title": str(row.title)[:140],
+                })
                 if _inbox_top_key is None or _key < _inbox_top_key:
                     _inbox_top_key = _key
-                    inbox_top = {
-                        "id": str(row.id), "kind": row.kind,
-                        "title": str(row.title)[:140],
-                    }
+                    inbox_top = _nameable_tops[row.id][1]
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
         if row.kind in {"source_obligation", "claim_confirmation",
@@ -1764,6 +1770,16 @@ async def compile_context_brief(
     from app.services.ask_quality import plan_asks as _plan_asks
 
     _plan = _plan_asks(_scoped_pending_rows, now=now)
+    # Top must be a card the count actually contains: best-ranked
+    # nameable representative of a planned front card. Suppressed
+    # (answered-by-data), waiting (decayed) and grouped members are
+    # counted elsewhere and never named as top.
+    _front_reps = {card.representative.id for card in _plan.cards}
+    _top_candidates = [
+        (key, top) for row_id, (key, top) in _nameable_tops.items()
+        if row_id in _front_reps]
+    inbox_top = (min(_top_candidates, key=lambda item: item[0])[1]
+                 if _top_candidates else None)
     _unswept_missed = pending_inbox_count - len(_scoped_pending_rows)
     _card_count = len(_plan.cards) + max(0, _unswept_missed)
     _waiting_count = len(_plan.waiting)

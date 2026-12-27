@@ -333,6 +333,15 @@ def _parse_consent_state(payloads: dict[str, bytes]) -> dict | None:
         if lane not in LANES or not isinstance(enabled, bool):
             raise ImportRejected(
                 f"consent_state.json has an invalid lane switch: {lane!r}")
+    # DQ consent scope: ratified_lanes (snapshot) and per-decision
+    # lanes, when present, must name known lanes only.
+    ratified_lanes = lanes.get("ratified_lanes")
+    if ratified_lanes is not None and (
+            not isinstance(ratified_lanes, list)
+            or any(lane not in LANES for lane in ratified_lanes)
+            or len(set(ratified_lanes)) != len(ratified_lanes)):
+        raise ImportRejected(
+            "consent_state.json ratified_lanes is invalid")
     if len(lanes["decisions"]) > 10_000:
         raise ImportRejected("consent_state.json has too many decisions")
     last_seq = 0
@@ -348,6 +357,12 @@ def _parse_consent_state(payloads: dict[str, bytes]) -> dict | None:
             if not isinstance(entry.get("ratified"), bool):
                 raise ImportRejected(
                     "consent_state.json ratification is not a bool")
+            entry_lanes = entry.get("lanes")
+            if entry_lanes is not None and (
+                    not isinstance(entry_lanes, list)
+                    or any(lane not in LANES for lane in entry_lanes)):
+                raise ImportRejected(
+                    "consent_state.json ratification lanes are invalid")
         elif entry.get("action") == SWITCH_ACTION:
             if entry.get("lane") not in LANES \
                     or not isinstance(entry.get("enabled"), bool):
@@ -417,13 +432,23 @@ async def _apply_consent_state(
             "capture_tombstones": [],
         }
     lanes_state = state["model_lanes"]
+    # DQ consent scope (integration-25): replay each ratification
+    # with exactly the lanes it covered. Archives predating scope
+    # export (DS era) covered the original five lanes -- never
+    # widen to today's bundle on restore.
+    legacy_lanes = [lane for lane in LANES
+                    if lane != "memory_synthesis"]
+    wanted_lanes = lanes_state.get("ratified_lanes")
+    if wanted_lanes is None:
+        wanted_lanes = legacy_lanes if lanes_state["ratified"] else []
     prior = await _owner_decisions(session, user.id)
     seq = prior["decisions"]
     replayed = 0
     for entry in lanes_state["decisions"]:
         seq += 1
         if entry["action"] == RATIFICATION_ACTION:
-            detail = {"ratified": entry["ratified"], "lanes": list(LANES),
+            detail = {"ratified": entry["ratified"],
+                      "lanes": list(entry.get("lanes") or legacy_lanes),
                       "seq": seq, "restored_from_export": True}
         else:
             detail = {"lane": entry["lane"], "enabled": entry["enabled"],
@@ -442,13 +467,15 @@ async def _apply_consent_state(
     # correcting an absent switch to on loses nothing.
     current = await _owner_decisions(session, user.id)
     corrections = 0
-    if current["ratified"] != lanes_state["ratified"]:
+    wanted_scope = set(wanted_lanes) if lanes_state["ratified"] else set()
+    if current["ratified"] != lanes_state["ratified"] or (
+            set(current["ratified_lanes"]) != wanted_scope):
         seq += 1
         await record_audit(
             session, owner_user_id=user.id, actor_type="owner",
             action=RATIFICATION_ACTION, target_type="model_lanes",
             detail={"ratified": lanes_state["ratified"],
-                    "lanes": list(LANES), "seq": seq,
+                    "lanes": list(wanted_lanes), "seq": seq,
                     "restored_from_export": True})
         corrections += 1
     for lane in LANES:

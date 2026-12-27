@@ -654,7 +654,7 @@ def trim_brief(
     # titles yield here; if due-soon titles still cannot fit, fall
     # back to compact (None), which names them hedged inside the
     # adaptive wake budget instead of counting them.
-    while _size(brief) > limit and brief.get("unaccepted_due"):
+    while _size(brief) > limit and len(brief.get("unaccepted_due") or []) > 1:
         idx = next(
             (i for i in range(len(brief["unaccepted_due"]) - 1, -1, -1)
              if _entry_bucket(brief["unaccepted_due"][i], today)
@@ -843,12 +843,18 @@ def render_compact(
             for entry in due
         ],
         "pending_inbox_count": pending_inbox_count,
-        # DG: brief surfaces the review count + top ranked ask
-        # (compact keeps the structured form; the spoken line is
-        # the full brief's highlight, not duplicated here).
-        **({"inbox_review": {"count": inbox_review.get("count"),
-                             "top": inbox_review.get("top")}}
-           if inbox_review and inbox_review.get("count") else {}),
+        # DG + DP (integration-25): brief surfaces the planned-card
+        # count + decayed waiting count + top ranked ask (compact
+        # keeps the structured form; the spoken line is the full
+        # brief's highlight, not duplicated here). Waiting-only
+        # piles stay visible: decay is ordering, not hiding.
+        **({"inbox_review": {
+                "count": inbox_review.get("count") or 0,
+                **({"waiting": inbox_review.get("waiting")}
+                   if inbox_review.get("waiting") else {}),
+                "top": inbox_review.get("top")}}
+           if inbox_review and (inbox_review.get("count")
+                                or inbox_review.get("waiting")) else {}),
         **({"truncated": True} if truncated else {}),
         **({"timezone": timezone} if timezone else {}),
         **({"calendar_today": [dict(ev) for ev in calendar_today]}
@@ -1004,7 +1010,12 @@ def render_compact(
     # before inbox_review/timezone/scope/missed detail below yield --
     # counted the second due-tomorrow item away on ignorer p3 days
     # 8-9 while ambient metadata survived.
-    while _trim_size() > limit and brief.get("unaccepted_due"):
+    # Keep at least the most urgent provisional at this stage
+    # (integration-25): a sole within-48h provisional (bucket
+    # later_soon, due day-after-tomorrow) is the AB named-hedged
+    # contract and must survive until ambient detail has yielded;
+    # the later last-resort stage may still count it at tiny caps.
+    while _trim_size() > limit and len(brief.get("unaccepted_due") or []) > 1:
         provisional = brief["unaccepted_due"]
         idx = next(
             (i for i in range(len(provisional) - 1, -1, -1)
@@ -1031,10 +1042,13 @@ def render_compact(
         if _trim_size() > limit and pending_inbox_count >= unreadable_captures:
             brief.pop("unreadable_captures", None)
     if _trim_size() > limit and brief.get("inbox_review"):
-        # Count stays in pending_inbox_count; the top title yields
-        # only after ambient detail and redundant counts, before
-        # protected due names do.
-        brief["inbox_review"] = {"count": pending_inbox_count, "top": None}
+        # The planned-card count + waiting count never yield and are
+        # never rewritten to raw pending rows (DP: count means
+        # decision cards, pending_inbox_count carries raw rows);
+        # only the top title yields, after ambient detail and
+        # redundant counts, before protected due names do.
+        brief["inbox_review"] = {
+            **brief["inbox_review"], "top": None}
     if _trim_size() > limit:
         # The zone name yields before any protected title shortens.
         brief.pop("timezone", None)

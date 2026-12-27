@@ -1001,6 +1001,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
     # erased. All content-free apart from the aliases themselves.
     from app.services.amendments import sensitive_consent
     from app.services.model_lanes import (
+        LANES,
         RATIFICATION_ACTION,
         SWITCH_ACTION,
         resolve_lanes,
@@ -1024,6 +1025,18 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         }
         if row.action == RATIFICATION_ACTION:
             entry["ratified"] = bool(detail.get("ratified"))
+            # DQ consent scope (integration-25): a ratification
+            # covers exactly the lanes named when the owner
+            # decided. Carry that scope, or restore would widen an
+            # old five-lane ratification to today's bundle
+            # (memory_synthesis consented by nobody). Legacy rows
+            # without a lane list cover the original five.
+            named = detail.get("lanes")
+            entry["lanes"] = (
+                [lane for lane in LANES if lane in named]
+                if isinstance(named, list) and named
+                else [lane for lane in LANES
+                      if lane != "memory_synthesis"])
         else:
             entry["lane"] = detail.get("lane")
             entry["enabled"] = bool(detail.get("enabled"))
@@ -1047,6 +1060,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
     consent_payload = {
         "model_lanes": {
             "ratified": lanes_now["ratified"],
+            "ratified_lanes": list(lanes_now["ratified_lanes"]),
             "switches": {
                 lane: state["switch"]
                 for lane, state in lanes_now["lanes"].items()
