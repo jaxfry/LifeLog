@@ -4677,7 +4677,8 @@ async def run_inference(
                     # survive a detector touch of the ratified row.
                     "ratified_via", "source_refs", "model_snapshot",
                     "confidence_word", "ended_announced_at",
-                    "twin_merged_from", "last_evidence_derived_from"):
+                    "twin_merged_from", "last_evidence_derived_from",
+                    "last_evidence_refreshed_from"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         # DZ: an LLM-adjudicated label survives re-inference (it was
@@ -5085,6 +5086,116 @@ async def run_inference(
                 }
                 session.add(item)
             await session.flush()
+    # FI evidence-clock maintenance (aged c33 defect 1): FG refreshed
+    # a ratified row's clock only when a detector candidate restated
+    # its subject or a dormant twin merged. The live anchor's refresh
+    # evidence is email clips the detectors never propose from
+    # (candidates=0 on the aged shape; the model layer created the
+    # row), so its clock froze at ratification evidence and decay
+    # took the live structure with the ended one. Maintenance is
+    # deterministic enforcement, not judgment: the latest owner/self
+    # evidence whose tokens contain the ratified label's subject
+    # tokens advances the clock (forward only). Closure-governed
+    # mentions ("Robotics Build is cancelled") are not signs of
+    # life; weak-attribution captures and automated units never
+    # refresh; a dormant was-ratified row with fresh evidence
+    # revives as ratified (ratification survives dormancy) and its
+    # dormant-reask card retires -- evidence answered the ask.
+    evidence_clock_refreshed = 0
+    evidence_clock_revived = 0
+    _maintained = [
+        s for s in existing_rows
+        if s.state == "ratified" or (
+            s.state == "dormant"
+            and (s.pattern or {}).get("was_ratified"))
+    ]
+    if _maintained:
+        from app.services.inbox import closure_candidate
+        from app.services.shared_device import attribution_weak_tag
+
+        _evidence: list[tuple[datetime, frozenset[str], list[str]]] = []
+        for capture in captures:
+            if attribution_weak_tag(capture):
+                continue
+            text = capture.text_content or ""
+            _evidence.append((
+                capture.captured_at,
+                subject_tokens(f"{capture.intent or ''} {text}"),
+                [text, capture.intent or ""],
+            ))
+        for unit in seeding_units:
+            if unit.automated:
+                continue
+            _evidence.append((
+                unit.end,
+                subject_tokens(" ".join(
+                    [*unit.titles, *sorted(unit.people)])),
+                list(unit.titles),
+            ))
+        _horizon = reference + timedelta(days=1)
+        _revived_ids: list[uuid.UUID] = []
+        for structure in _maintained:
+            label_tokens = subject_tokens(structure.label)
+            if len(label_tokens) < 2 and not (
+                    len(label_tokens) == 1
+                    and len(next(iter(label_tokens))) >= 6):
+                continue
+            latest: datetime | None = None
+            for when, tokens, texts in _evidence:
+                if when > _horizon or not label_tokens <= tokens:
+                    continue
+                if structure.last_evidence_at \
+                        and when <= structure.last_evidence_at:
+                    continue
+                if latest is not None and when <= latest:
+                    continue
+                if any(
+                        (closure := closure_candidate(text)) is not None
+                        and subject_match(closure[1], structure.label)
+                        for text in texts if text):
+                    continue
+                latest = when
+            if latest is None:
+                continue
+            structure.last_evidence_at = latest
+            pattern = {
+                **(structure.pattern or {}),
+                "last_evidence_refreshed_from": "evidence_maintenance",
+            }
+            evidence_clock_refreshed += 1
+            if structure.state == "dormant":
+                if (reference - latest).days <= \
+                        _stale_threshold_days(pattern):
+                    structure.state = "ratified"
+                    pattern.pop("dormant_since", None)
+                    pattern.pop("ended_likely", None)
+                    _revived_ids.append(structure.id)
+                    evidence_clock_revived += 1
+                else:
+                    pattern["dormant_since"] = latest.isoformat()
+            structure.pattern = pattern
+            structure.updated_at = _now()
+            session.add(structure)
+        if _revived_ids:
+            for item in (await session.execute(select(ReviewItem).where(
+                ReviewItem.user_id == owner_user_id,
+                ReviewItem.kind == "inferred_structure",
+                ReviewItem.status == "pending",
+                col(ReviewItem.source_id).in_(_revived_ids),
+            ))).scalars():
+                if (item.payload or {}).get("ask_class") \
+                        != "dormant_reask":
+                    continue
+                item.status = "dismissed"
+                item.decided_at = _now()
+                item.updated_at = _now()
+                item.payload = {
+                    **(item.payload or {}),
+                    "retired_reason": "evidence_returned",
+                }
+                session.add(item)
+        if evidence_clock_refreshed:
+            await session.flush()
     # Sweep: a ratified structure whose candidate no longer forms (or with
     # no units at all in this pass) still goes dormant on schedule; the
     # nightly reference_time is what makes staleness real. The
@@ -5146,6 +5257,8 @@ async def run_inference(
         "dormant_asks_surfaced": dormant_asks,
         "ratified_dormant_transitioned": ratified_dormant_transitioned,
         "rejection_tombstone_withdrawn": tombstone_withdrawn,
+        "evidence_clock_refreshed": evidence_clock_refreshed,
+        "evidence_clock_revived": evidence_clock_revived,
         "claim_signals": len(claim_signals),
         "reference_time": reference.isoformat(),
         "detector_version": DETECTOR_VERSION,

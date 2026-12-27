@@ -200,6 +200,15 @@ async def _mint_for_capture(
         ):
             counts["already_tracked"] += 1
             continue
+        # FI: pre-closure evidence re-scanned after the closure
+        # announcement mints no suggested row for cancelled work.
+        from app.services.inbox import closure_retired_subject
+
+        if await closure_retired_subject(
+                session, owner=owner_id, title=item["title"],
+                evidence_at=capture.captured_at):
+            counts["already_tracked"] += 1
+            continue
         card_owner = await find_obligation_card_owner(
             session, owner=owner_id, title=item["title"],
             due=item["due_date"], capture_id=capture.id)
