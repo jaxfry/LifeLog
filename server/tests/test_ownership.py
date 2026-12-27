@@ -159,7 +159,7 @@ async def test_export_import_round_trip_into_fresh_account(
         monkeypatch.setattr(f"{module}.UPLOAD_DIR", tmp_path, raising=False)
     await _seed(session, mock_user, tmp_path)
 
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200, exported.text
     before = _semantic(exported.content)
 
@@ -201,7 +201,7 @@ async def test_export_import_round_trip_into_fresh_account(
     )).scalars().all()
     assert reminders, "open commitment should remind again after restore"
 
-    reexported = await async_client.get("/api/v1/account/export")
+    reexported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert reexported.status_code == 200, reexported.text
     assert _semantic(reexported.content) == before
 
@@ -215,7 +215,7 @@ async def test_import_rejects_tampered_and_unsafe_archives(
     for module in ("app.services.account_export", "app.services.account_import"):
         monkeypatch.setattr(f"{module}.UPLOAD_DIR", tmp_path, raising=False)
     await _seed(session, mock_user, tmp_path)
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     payloads = _zip_payloads(exported.content)
     payloads["commitments.json"] = b'{"commitments": [], "steps": []}'  # checksum now wrong
     buf = io.BytesIO()
@@ -290,7 +290,7 @@ async def test_commitment_forget_propagates_without_touching_siblings_or_capture
     assert workload.status_code == 200
     assert "Chemistry Lab" not in workload.text
 
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert b"Finish Chemistry Lab 4" not in exported.content
 
     audit = await async_client.get("/api/v1/account/audit")

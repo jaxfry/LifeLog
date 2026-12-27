@@ -329,7 +329,7 @@ async def test_import_restores_area_links_and_privacy_policies(
     await _commitment(session, mock_user, "Private school deadline",
                       area=school, policy="private")
     await session.commit()
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200, exported.text
 
     fresh, resp = await _import_as(async_client, session, exported.content, "imp-privacy")

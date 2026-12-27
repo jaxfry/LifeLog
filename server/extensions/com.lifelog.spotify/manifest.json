@@ -30,5 +30,8 @@
     ],
     "byo_client_id": true
   },
-  "poll_cadence_hint": "*/20 * * * *"
+  "poll_cadence_hint": "*/20 * * * *",
+  "secret_keys": [
+    "access_token"
+  ]
 }

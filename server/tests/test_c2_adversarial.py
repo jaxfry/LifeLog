@@ -466,7 +466,7 @@ async def test_restore_into_grant_only_account_refused_until_revoked(
     session.add(mock_user)
     await session.commit()
     await _note(async_client, f"Restore source task {_phrase(7)}")
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200, exported.text
 
     fresh = User(username="grant-only", hashed_password=mock_user.hashed_password)

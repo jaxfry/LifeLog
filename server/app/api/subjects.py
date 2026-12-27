@@ -167,7 +167,8 @@ async def assign_row(
 @limiter.limit("3/minute")
 async def export_subject(
     request: Request, subject_id: uuid.UUID,
-    encrypted: bool = False,
+    encrypted: bool | None = None,
+    confirm_plaintext: bool = False,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
     export_passphrase: str | None = Header(
@@ -176,13 +177,26 @@ async def export_subject(
 ) -> Response:
     require_step_up(user, step_up_password,
                     action="export a subject partition")
+    # Encrypted by default (CE/R06), same contract as account export:
+    # plaintext only via ?encrypted=false&confirm_plaintext=true.
+    from app.services.encrypted_export import (
+        EncryptedExportError as _EncErr,
+    )
+    from app.services.encrypted_export import resolve_export_encryption
+
+    try:
+        use_encryption = resolve_export_encryption(
+            encrypted, confirm_plaintext=confirm_plaintext,
+            passphrase_present=bool(export_passphrase))
+    except _EncErr as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         payload = await subject_service.build_subject_export_zip(
             session, owner_user_id=user.id, subject_id=subject_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     stamp = datetime.now(UTC).strftime("%Y%m%d")
-    if encrypted:
+    if use_encryption:
         # Same .llenc container as account export (finding 9).
         import asyncio
 
@@ -191,11 +205,6 @@ async def export_subject(
             encrypt_export_bytes,
         )
 
-        if not export_passphrase:
-            raise HTTPException(
-                status_code=400,
-                detail="Encrypted export requires the "
-                       "X-LifeLog-Export-Passphrase header")
         try:
             payload = await asyncio.to_thread(
                 encrypt_export_bytes, payload, export_passphrase)

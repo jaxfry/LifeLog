@@ -20,5 +20,6 @@
     "power",
     "contact",
     "bluetooth"
-  ]
+  ],
+  "secret_keys": []
 }

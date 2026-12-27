@@ -249,7 +249,7 @@ async def test_step_up_required_for_whole_life_grant_and_export(
     )
     assert whole.status_code == 403, whole.text
     assert "step_up_required" in whole.text
-    export = await async_client.get("/api/v1/account/export")
+    export = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert export.status_code == 403, export.text
     assert "step_up_required" in export.text
 
@@ -278,7 +278,7 @@ async def test_step_up_required_for_whole_life_grant_and_export(
     )
     assert ok.status_code == 201, ok.text
     exported = await async_client.get(
-        "/api/v1/account/export",
+        "/api/v1/account/export?encrypted=false&confirm_plaintext=true",
         headers={"X-LifeLog-Step-Up-Password": "test-password"},
     )
     assert exported.status_code == 200, exported.text

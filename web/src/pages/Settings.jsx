@@ -146,14 +146,28 @@ const Settings = () => {
       'Confirm your password to export your full LifeLog archive.',
     );
     if (!password) return;
+    const passphrase = window.prompt(
+      'Choose an export passphrase (12+ characters). The archive is '
+      + 'encrypted with it — without it, the export cannot be opened, '
+      + 'and LifeLog cannot recover it for you.',
+    );
+    if (!passphrase || passphrase.length < 12) {
+      setExportError('Export passphrase must be at least 12 characters.');
+      return;
+    }
+    const confirmPassphrase = window.prompt('Re-enter the export passphrase.');
+    if (confirmPassphrase !== passphrase) {
+      setExportError('Export passphrases did not match. Nothing was exported.');
+      return;
+    }
     setExporting(true);
     setExportError('');
     try {
-      const blob = await accountAPI.exportZip(password);
+      const blob = await accountAPI.exportZip(password, passphrase);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `lifelog-export-${new Date().toISOString().slice(0, 10)}.zip`;
+      link.download = `lifelog-export-${new Date().toISOString().slice(0, 10)}.zip.llenc`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {

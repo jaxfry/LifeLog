@@ -26,6 +26,37 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+# Long-lived credentials that must never enter the extension sandbox
+# (CE): the broker refreshes in the parent, so a poller needs at most
+# the short-lived access token. Declaring these in a manifest does
+# not widen past this.
+NEVER_CROSS_SECRET_KEYS = frozenset({
+    "refresh_token", "client_secret", "oauth_client_secret"})
+
+
+def sandbox_secrets(
+    secrets: dict[str, str], manifest: ExtensionManifest,
+) -> dict[str, str]:
+    """The exact secret set allowed across the sandbox boundary.
+
+    Reserved broker state and long-lived credentials are stripped
+    unconditionally; a declared ``secret_keys`` (including ``[]`` =
+    none) then capability-scopes further. Undeclared (None) is the
+    legacy all-of-this-connection set, still stripped as above.
+    """
+    from app.services.oauth_broker import RESERVED_SECRET_KEYS
+
+    kept = {
+        key: value for key, value in secrets.items()
+        if key not in RESERVED_SECRET_KEYS
+        and key not in NEVER_CROSS_SECRET_KEYS
+    }
+    if manifest.secret_keys is not None:
+        kept = {k: v for k, v in kept.items()
+                if k in manifest.secret_keys}
+    return kept
+
+
 def _redact_error(error: Exception, secrets: dict[str, str]) -> RuntimeError:
     message = f"{type(error).__name__}: {error}"
     for value in secrets.values():
@@ -104,7 +135,6 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
             # Done before loading checkpoints so the commit cannot expire
             # objects the poll loop is about to read.
             from app.services.oauth_broker import (
-                RESERVED_SECRET_KEYS,
                 connected_and_fresh,
                 refresh_oauth,
             )
@@ -118,17 +148,7 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                 await session.commit()
                 connection = await session.get(SourceConnection, connection_id)
                 secrets = await get_source_secrets(session, connection_id)
-            secrets = {
-                key: value for key, value in secrets.items()
-                if key not in RESERVED_SECRET_KEYS
-            }
-            if manifest.secret_keys:
-                # Capability scope: only declared keys cross into the
-                # sandbox, even though the connection holds more.
-                secrets = {
-                    key: value for key, value in secrets.items()
-                    if key in manifest.secret_keys
-                }
+            secrets = sandbox_secrets(secrets, manifest)
             checkpoints = (
                 await session.execute(
                     select(SourceCheckpoint).where(

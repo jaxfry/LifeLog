@@ -196,9 +196,39 @@ async def _seal_grants(session: AsyncSession, subject: Subject) -> dict[str, int
     for row in brief_rows:
         await session.delete(row)
     retired = await retire_review_items_for_subject(session, subject)
+    # CE sealed-derived: pending notifications about this partition
+    # must not fire after sealing (push title/body is a derived copy
+    # AY's card retirement did not cover). Cancel + scrub, by
+    # commitment link or payload reference.
+    from app.models.files import Notification
+
+    _captures, commitments = await _subject_content_ids(session, subject)
+    pending = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == subject.owner_user_id,
+        Notification.status == "pending",
+    ))).scalars())
+    notifications_cancelled = 0
+    for note in pending:
+        payload = note.payload or {}
+        if (
+            (note.commitment_id is not None
+             and note.commitment_id in commitments)
+            or str(payload.get("subject_id") or "") == str(subject.id)
+            or str(payload.get("commitment_id") or "")
+            in {str(c) for c in commitments}
+        ):
+            note.status = "cancelled"
+            note.title = "Sealed subject item retired"
+            note.body = None
+            note.payload = {"sealed_retired": True}
+            session.add(note)
+            notifications_cancelled += 1
+    if notifications_cancelled:
+        await session.flush()
     return {"client_grants_revoked": revoked,
             "brief_grants_deleted": len(brief_rows),
-            "inbox_cards_retired": retired}
+            "inbox_cards_retired": retired,
+            "notifications_cancelled": notifications_cancelled}
 
 
 async def record_consent(

@@ -15,12 +15,21 @@ subprocess (``_sandbox_child.py``, ``python -I``) with
   manifest's optional ``secret_keys`` in extension_runtime), a
   normalizer receives only the payload it is normalizing.
 
+CE mitigations on top of AY: long-lived credentials (refresh_token /
+client_secret) never cross into the sandbox (extension_runtime strips
+them even if declared; bundled manifests declare secret_keys, [] =
+none), proxy credentials are stripped from the child environment,
+the child runs with umask 077 and an address-space rlimit, and
+normalizers get no proxy environment at all (they need no network).
+
 Honest residual: same uid, so a hostile extension can still read files
 the server user can read (e.g. a local .env / SQLite DB) and use the
-network. Process isolation removes ambient in-memory secrets, other
-connections' decrypted secrets, and DB-session access; it is not a
-filesystem/network jail. Deployments that install third-party
-extensions should run the worker as a dedicated user / container.
+network directly. Process isolation removes ambient in-memory
+secrets, other connections' decrypted secrets, long-lived
+credentials, and DB-session access; it is not a filesystem/network
+jail. Deployments that install third-party extensions should run the
+worker as a dedicated user / container -- that remains the structural
+fix, and no in-process trick substitutes for it.
 """
 
 import asyncio
@@ -100,10 +109,20 @@ def _preexec(timeout: float):  # POSIX only; parent checks os.name
 
     def apply() -> None:
         os.setsid()
+        os.umask(0o077)
         resource.setrlimit(resource.RLIMIT_CPU, (int(timeout) + 5,) * 2)
         resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # Address-space cap (CE): a hostile/buggy extension cannot
+        # OOM the host. 2 GiB default, env-tunable, floor 256 MiB.
+        try:
+            mem_mb = int(os.environ.get(
+                "LIFELOG_EXTENSION_MEMORY_MB", "2048"))
+        except ValueError:
+            mem_mb = 2048
+        mem = max(256, mem_mb) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
 
     return apply
 
@@ -122,9 +141,30 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
+_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
+
+def _strip_proxy_credentials(value: str) -> str:
+    """Proxy env may embed user:pass@ credentials; the extension may
+    use the proxy endpoint but must never learn the credential."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(value if "://" in value else f"//{value}")
+    except ValueError:
+        return value
+    if not parts.username and not parts.password:
+        return value
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urlunsplit((parts.scheme, host, parts.path, parts.query, ""))
+
+
 def _run_sandboxed(
     extension_id: str, filename: str, function: str,
     args: list[Any], *, timeout: float, require_async: bool = False,
+    network: bool = True,
 ) -> Any:
     module_path = _resolve_module_path(extension_id, filename)
     request = json.dumps({
@@ -137,6 +177,14 @@ def _run_sandboxed(
     timeout = _timeout(timeout)
     with tempfile.TemporaryDirectory(prefix="lifelog-ext-") as sandbox_dir:
         env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+        for key in _PROXY_KEYS:
+            if key in env:
+                if network:
+                    env[key] = _strip_proxy_credentials(env[key])
+                else:
+                    # Normalizers transform a payload; they need no
+                    # network plumbing at all (CE).
+                    del env[key]
         env.update({
             "HOME": sandbox_dir, "TMPDIR": sandbox_dir,
             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
@@ -216,7 +264,8 @@ def _run_sandboxed(
 def run_normalization(extension_id: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize one payload in the sandbox; no secrets are passed."""
     result = _run_sandboxed(
-        extension_id, "processor.py", "normalize", [payload], timeout=30)
+        extension_id, "processor.py", "normalize", [payload], timeout=30,
+        network=False)
     if not isinstance(result, list):
         raise ExtensionSandboxError(
             f"Extension {extension_id} normalize must return a list")

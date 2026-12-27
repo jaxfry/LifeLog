@@ -7,7 +7,6 @@ import httpx
 from lifelog_sdk import PollContext, PollPage, SourceRecord, stable_revision
 
 API_ROOT = "https://classroom.googleapis.com/v1/"
-OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 
 def _parse_datetime(value: object | None) -> datetime | None:
@@ -166,30 +165,16 @@ def _submission(course_id: str, value: dict[str, Any]) -> list[SourceRecord]:
 
 
 async def _access_token(context: PollContext, client: httpx.AsyncClient) -> str:
-    """Use a supplied short-lived token or mint one from encrypted OAuth secrets."""
-    access_token = context.secrets.get("access_token")
+    """Short-lived token only (CE): the broker refreshes in the parent
+    process; refresh_token/client_secret never enter the sandbox, so
+    this poller cannot (and must not) mint its own token. Missing
+    token = reconnect, loudly."""
+    access_token = str(context.secrets.get("access_token") or "")
     if access_token:
         return access_token
-    refresh_token = context.require_secret("refresh_token")
-    client_secret = context.require_secret("client_secret")
-    client_id = str(context.config.get("oauth_client_id") or context.config.get("client_id") or context.secrets.get("client_id") or "")
-    if not client_id:
-        raise ValueError("Google Classroom source requires config.client_id")
-    response = await client.post(
-        OAUTH_TOKEN_URL,
-        data={
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        },
-    )
-    response.raise_for_status()
-    payload = response.json()
-    if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str):
-        raise ValueError("Google OAuth returned an invalid token response")
-    return payload["access_token"]
-
+    raise ValueError(
+        "Google Classroom source has no access token; reconnect it "
+        "so the broker can mint one")
 
 async def poll(config: dict[str, Any]) -> PollPage:
     context = PollContext.model_validate(config)

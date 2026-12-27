@@ -134,7 +134,8 @@ EXPORT_PASSPHRASE_HEADER = "X-LifeLog-Export-Passphrase"
 @limiter.limit("3/minute")
 async def export_account_archive(
     request: Request,
-    encrypted: bool = False,
+    encrypted: bool | None = None,
+    confirm_plaintext: bool = False,
     current_user: User = Depends(get_current_user),
     db_session: AsyncSession = Depends(get_session),
     step_up_password: str | None = Header(default=None, alias=STEP_UP_PASSWORD_HEADER),
@@ -146,19 +147,40 @@ async def export_account_archive(
     Step-up: the whole life in one ZIP requires password confirmation,
     not just a (possibly stolen) session token.
 
-    ``?encrypted=true`` wraps the ZIP in a passphrase-encrypted
-    ``.llenc`` container (scrypt + AES-256-GCM; passphrase in the
-    ``X-LifeLog-Export-Passphrase`` header, never stored). The plain
-    ZIP temp file is deleted as soon as encryption finishes, so the
-    readable life never sits on disk longer than the build itself.
-    Import accepts either form.
+    Encrypted by default (CE/R06): omitting ``encrypted`` requires a
+    passphrase in the ``X-LifeLog-Export-Passphrase`` header and returns
+    a scrypt + AES-256-GCM ``.llenc`` container (passphrase never
+    stored). Plaintext ZIP is an explicit anti-lock-in opt-in only:
+    ``?encrypted=false&confirm_plaintext=true``. The plain ZIP temp
+    file is deleted as soon as encryption finishes, so the readable
+    life never sits on disk longer than the build itself. Import
+    accepts either form. Every export is audit-logged (content-free).
     """
     require_step_up(current_user, step_up_password,
                     action="export your full LifeLog archive")
     from app.services.account_export import build_account_export_file
+    from app.services.encrypted_export import (
+        EncryptedExportError as _EncErr,
+    )
+    from app.services.encrypted_export import resolve_export_encryption
 
+    try:
+        use_encryption = resolve_export_encryption(
+            encrypted, confirm_plaintext=confirm_plaintext,
+            passphrase_present=bool(export_passphrase))
+    except _EncErr as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    from app.services.audit import record_audit
+
+    await record_audit(
+        db_session, owner_user_id=current_user.id, actor_type="owner",
+        action="account_exported", target_type="account",
+        detail={"encrypted": use_encryption,
+                "plaintext_confirmed": bool(
+                    confirm_plaintext and not use_encryption)})
+    await db_session.commit()
     stamp = datetime.now(UTC).strftime("%Y%m%d")
-    if not encrypted:
+    if not use_encryption:
         zip_path = await build_account_export_file(db_session, current_user)
         return FileResponse(
             path=zip_path,
@@ -172,11 +194,6 @@ async def export_account_archive(
         encrypt_export_file,
     )
 
-    if not export_passphrase:
-        raise HTTPException(
-            status_code=400,
-            detail="Encrypted export requires the "
-                   f"{EXPORT_PASSPHRASE_HEADER} header")
     zip_path = await build_account_export_file(db_session, current_user)
     import asyncio
     import os
@@ -281,6 +298,26 @@ async def list_account_audit(
 
     events = await list_audit(db_session, current_user.id, action=action, limit=limit)
     return [audit_payload(event) for event in events]
+
+
+@router.get("/account/egress")
+async def get_account_egress(
+    limit: int = 50,
+    current_user: User = Depends(get_current_user),
+    db_session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Owner-visible egress ledger (CE/R10): what left, to whom, why.
+
+    Aggregates the content-free ``model_egress`` audit rows written
+    BEFORE each model call (purpose/provider/model/remote/bytes/items/
+    exclusions/hashes -- never payload text), plus withheld/queued
+    counts and AIUsage operation totals for the legacy interpretation
+    path, which is usage-accounted but not packet-ledgered (named in
+    ``coverage`` so the gap is visible, not hidden).
+    """
+    from app.services.egress_ledger import egress_summary
+
+    return await egress_summary(db_session, current_user.id, limit=limit)
 
 
 @router.post("/account/audit/{event_id}/revoke")

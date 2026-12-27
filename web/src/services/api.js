@@ -339,11 +339,14 @@ export const subjectsAPI = {
   end: async (id, reason = null) => (
     await api.post(`/subjects/${id}/end`, { reason })
   ).data,
-  exportZip: async (id, stepUpPassword) => (await api.get(
+  exportZip: async (id, stepUpPassword, exportPassphrase) => (await api.get(
     `/subjects/${id}/export`,
     {
       responseType: 'blob',
-      headers: { 'X-LifeLog-Step-Up-Password': stepUpPassword },
+      headers: {
+        'X-LifeLog-Step-Up-Password': stepUpPassword,
+        ...(exportPassphrase ? { 'X-LifeLog-Export-Passphrase': exportPassphrase } : {}),
+      },
     },
   )).data,
   erase: async (id, stepUpPassword) => (await api.delete(
@@ -613,13 +616,16 @@ export const userContextAPI = {
 };
 
 export const accountAPI = {
-  // Full export requires step-up password confirmation (header only).
-  exportZip: async (stepUpPassword) => (await api.get('/account/export', {
+  // Full export: step-up password + encrypted by default (CE).
+  // The export passphrase encrypts the archive; it is never stored.
+  exportZip: async (stepUpPassword, exportPassphrase) => (await api.get('/account/export', {
     responseType: 'blob',
-    headers: stepUpPassword
-      ? { 'X-LifeLog-Step-Up-Password': stepUpPassword }
-      : undefined,
+    headers: {
+      ...(stepUpPassword ? { 'X-LifeLog-Step-Up-Password': stepUpPassword } : {}),
+      ...(exportPassphrase ? { 'X-LifeLog-Export-Passphrase': exportPassphrase } : {}),
+    },
   })).data,
+  egress: async () => (await api.get('/account/egress')).data,
 };
 
 export const experienceAPI = {

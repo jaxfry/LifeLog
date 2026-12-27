@@ -17,5 +17,6 @@
   "provenance_required": true,
   "sim": false,
   "fake_available": true,
-  "real_poller": true
+  "real_poller": true,
+  "secret_keys": []
 }

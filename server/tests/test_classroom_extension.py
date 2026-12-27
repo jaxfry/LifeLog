@@ -179,29 +179,19 @@ async def test_classroom_work_material_submission_and_result(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.unit
-async def test_classroom_refreshes_oauth_without_echoing_secrets(monkeypatch):
+async def test_classroom_never_mints_from_long_lived_secrets(monkeypatch):
+    # CE: refresh_token/client_secret never enter the sandbox and the
+    # poller must not mint its own token; broker-minted access_token
+    # or a loud reconnect error.
     poller = _load_extension_module("com.lifelog.classroom", "poller.py")
     monkeypatch.setattr(poller.httpx, "AsyncClient", _ClassroomClient)
     secrets = {"refresh_token": "refresh-secret", "client_secret": "client-secret"}
     context = _context(secrets=secrets)
     _ClassroomClient.posts = []
     _ClassroomClient.gets = []
-    _ClassroomClient.post_responses = [_response(200, {"access_token": "minted-token"}, method="POST")]
-    _ClassroomClient.get_responses = [_response(200, {"courses": []})]
-
-    page = await poller.poll(context.model_dump())
-    assert _ClassroomClient.posts[0] == (
-        "https://oauth2.googleapis.com/token",
-        {
-            "client_id": "google-client-id",
-            "client_secret": "client-secret",
-            "refresh_token": "refresh-secret",
-            "grant_type": "refresh_token",
-        },
-    )
-    assert _ClassroomClient.gets[0][2]["Authorization"] == "Bearer minted-token"
-    assert_no_secret_echo(page, context)
-
+    with pytest.raises(ValueError, match="reconnect"):
+        await poller.poll(context.model_dump())
+    assert _ClassroomClient.posts == []
 
 @pytest.mark.asyncio
 @pytest.mark.unit

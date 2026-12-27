@@ -46,6 +46,41 @@ def is_encrypted_export(content: bytes) -> bool:
     return content.startswith(MAGIC)
 
 
+def resolve_export_encryption(
+    encrypted: bool | None,
+    *,
+    confirm_plaintext: bool = False,
+    passphrase_present: bool = False,
+) -> bool:
+    """CE safe default (R06 blocker 2): exports are encrypted unless the
+    owner explicitly opts into plaintext twice over.
+
+    - ``encrypted=None`` (parameter omitted, the default path): encrypted.
+      A passphrase must be supplied; without one this refuses rather than
+      silently downgrading to a readable whole-life ZIP.
+    - ``encrypted=True``: encrypted (passphrase required).
+    - ``encrypted=False``: plaintext ONLY with ``confirm_plaintext=True``
+      (anti-lock-in escape hatch, never the accidental default).
+    Returns True when the artifact must be encrypted. Raises
+    EncryptedExportError with an actionable message otherwise.
+    """
+    if encrypted is False:
+        if confirm_plaintext:
+            return False
+        raise EncryptedExportError(
+            "Plaintext export requires explicit confirmation: pass "
+            "?encrypted=false&confirm_plaintext=true to download an "
+            "unencrypted archive, or supply an export passphrase for "
+            "the encrypted default")
+    if not passphrase_present:
+        raise EncryptedExportError(
+            "Exports are encrypted by default: supply a passphrase "
+            f"(>={MIN_PASSPHRASE_LENGTH} chars) in the "
+            "X-LifeLog-Export-Passphrase header, or explicitly opt "
+            "into plaintext with ?encrypted=false&confirm_plaintext=true")
+    return True
+
+
 def _derive_key(passphrase: str, salt: bytes, params: dict[str, int]) -> bytes:
     return hashlib.scrypt(
         passphrase.encode("utf-8"),
