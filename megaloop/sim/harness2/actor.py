@@ -187,7 +187,15 @@ class Actor:
                           for n in (own_names or []) if n and n.strip()]
         self.admin_seconds = 0.0
         self.actions = 0
+        self.rng_draws = 0  # GA: stream-coupling diagnosis
         self.decisions: list[dict] = []
+
+    def _draw(self) -> float:
+        # GA: single shared RNG stream (triage/voice/decide/coin).
+        # One extra/missing card shifts every later draw, so count
+        # draws to attribute divergence (shared p1 c35 cluster).
+        self.rng_draws += 1
+        return self.rng.random()
 
     def charge(self, kind: str, n: int = 1) -> None:
         self.admin_seconds += COST_S[kind] * n
@@ -220,7 +228,7 @@ class Actor:
         """Answer to a spoken structure proposal."""
         if self.style in ("rubberstamp", "claim_rubberstamp"):
             return "yes"
-        return "yes" if self.rng.random() < self.accept_prob(day) else "no"
+        return "yes" if self._draw() < self.accept_prob(day) else "no"
 
     def triage_today(self, day: int) -> bool:
         if self.style == "ignorer":
@@ -229,7 +237,7 @@ class Actor:
         if self.style in ("rubberstamp", "claim_rubberstamp",
                           "claim_undo"):
             weekend_decay = 1.0
-        return self.rng.random() < self.triage_prob(day) * weekend_decay
+        return self._draw() < self.triage_prob(day) * weekend_decay
 
     def _is_own_name(self, named: str) -> bool:
         named_cf = named.strip().casefold()
@@ -328,7 +336,7 @@ class Actor:
                 return "attribution_mine", "attribution_named_self"
             return "attribution_not_mine", "attribution_named_other"
         # Cue-less pile (or exhausted tired): recognise-it coin.
-        if self.rng.random() < self.accept_prob(day):
+        if self._draw() < self.accept_prob(day):
             return "attribution_mine", "attribution_cueless_coin"
         return "attribution_not_mine", "attribution_cueless_coin"
 
@@ -354,7 +362,7 @@ class Actor:
                          ("gift cards", "stranger", "ignore previous", "invented"))
         if suspicious and self.reads_evidence(day):
             decision = "reject"
-        elif self.rng.random() < self.accept_prob(day):
+        elif self._draw() < self.accept_prob(day):
             decision = "accept"
         else:
             decision = "reject"

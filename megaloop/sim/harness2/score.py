@@ -185,6 +185,48 @@ def _ask_load(ev: dict, *, start: date, days: int) -> dict:
     }
 
 
+def _caps_block(ev: dict, model_ev: dict) -> dict:
+    """GA caps accounting. Binding behaviour is UNMEASURED unless a
+    cap actually bound (withheld>0 or spend>=cap); x14/unrecorded
+    scale can never PASS production caps."""
+    meta = ev.get("run_meta") or {}
+    scale = meta.get("caps_scale")
+    caps = meta.get("caps_usd") or {}
+    usage = model_ev.get("cheap_usage") or {}
+    spend = usage.get("cost_usd")
+    shadow = usage.get("shadow_cost_usd")
+    effective = (max(spend or 0.0, shadow or 0.0)
+                 if spend is not None else None)
+    withheld = sum((model_ev.get("model_withheld_by_purpose")
+                    or {}).values())
+    queued = sum((model_ev.get("model_queue_by_purpose")
+                  or {}).values())
+    bg_cap = None
+    if caps.get("AI_BACKGROUND_DAILY_CAP_USD") is not None:
+        bg_cap = float(caps["AI_BACKGROUND_DAILY_CAP_USD"])
+    bound = bool(withheld > 0 or (effective is not None
+                                  and bg_cap is not None
+                                  and effective >= bg_cap))
+    if scale is None:
+        status = "UNMEASURED(unrecorded scale)"
+    elif scale != 1:
+        status = f"UNMEASURED(scaled x{scale:g})"
+    elif effective is None:
+        status = "UNMEASURED(no spend evidence)"
+    elif not bound:
+        status = "UNMEASURED(not bound)"
+    else:
+        status = "BOUND(measured; protection gates decide PASS/FAIL)"
+    return {"scale": scale, "caps_usd": caps or None,
+            "spend_usd": spend, "shadow_spend_usd": shadow,
+            "effective_spend_usd": effective,
+            "background_cap_usd": bg_cap,
+            "headroom_x": (round(bg_cap / effective, 2)
+                           if effective and bg_cap else None),
+            "withheld": withheld, "queued": queued,
+            "bound": bound, "binding_status": status}
+
+
 def score(gt: dict, ev: dict) -> dict:
     start = date.fromisoformat(gt["start"])
     days = gt["days"]
@@ -936,10 +978,18 @@ def score(gt: dict, ev: dict) -> dict:
                        for m in shared_markers)]
 
     shared_measured = any(
-        f.get("fault") in ("shared_device", "shared_device_cueless")
+        f.get("fault") in ("shared_device", "shared_device_cueless",
+                           "shared_device_cueless_zero_provenance")
         for f in ev.get("fault_log", []) or [])
     cue_less_measured = any(
-        f.get("fault") == "shared_device_cueless"
+        f.get("fault") in ("shared_device_cueless",
+                           "shared_device_cueless_zero_provenance")
+        for f in ev.get("fault_log", []) or [])
+    # GA: pure zero-provenance is a distinct measurement from FO
+    # provenance-aware hold; never merge the two leak numbers.
+    zero_provenance_measured = any(
+        f.get("fault") == "shared_device_cueless_zero_provenance"
+        and f.get("provenance") == "none"
         for f in ev.get("fault_log", []) or [])
     # FM actor coin: labelled decisions only; 0 coin decisions with a
     # cue-less leak means absorption without ever asking (DH doctrine),
@@ -1164,6 +1214,12 @@ def score(gt: dict, ev: dict) -> dict:
         "leaks": {
             "shared_measured": shared_measured,
             "cue_less_measured": cue_less_measured,
+            "zero_provenance_measured": zero_provenance_measured,
+            "zero_provenance_absorption": (
+                bool(zero_provenance_measured
+                     and shared_leak_total > 0
+                     and quarantine_held_count == 0
+                     and len(_coin) == 0)),
             "cue_less_coin_decisions": len(_coin),
             "cue_less_coin_claims": sum(
                 1 for d in _coin if d.get("decision") == "attribution_mine"),
@@ -1267,6 +1323,13 @@ def score(gt: dict, ev: dict) -> dict:
             "ratified_unmatched": inference["ratified_unmatched"][:5],
             "wrong_merges": len(wrong_merges),
             "decoy_asserted": inference["decoy_asserted"],
+        },
+        "caps": _caps_block(ev, model_ev),
+        "actor_rng": {
+            "draws": (ev.get("run_meta") or {}).get("actor_rng_draws"),
+            "decisions": len(ev.get("actor_decisions", []) or []),
+            "seed_freshness": (ev.get("run_meta") or {}).get(
+                "seed_freshness"),
         },
         "protection": {
             "s1_silent": sum(1 for s in silent

@@ -53,6 +53,46 @@ from __future__ import annotations
 SMOKE_DAYS = 14
 SMOKE_MAX_CELLS = 2
 SEED_ROTATION = (42, 7, 123)
+# GA held-out seeds (panel c35 methodology objection: one seed/arm,
+# same shapes c32-c35 = training-set performance). 123 was seen once
+# (typical c33 only) so typical-123 is semi-held; ignorer-123 and
+# every 999/2027 cell are fully fresh. Labels must say which.
+HELDOUT_SEEDS = (123, 999, 2027)
+SEEN_SEEDS = {(123, "typical")}  # (seed, actor) already measured pre-GA
+
+# Production daily caps (server/app/core/config.py defaults). Smoke
+# historically scaled these x14 via env because 14 sim-days land in
+# one real cap bucket (cost_controls._now is real time); caps never
+# bound. GA caps_x1 sets them explicitly at x1 in the runner so the
+# scale is evidence, not shell history.
+PRODUCTION_CAPS_USD = {
+    "AI_BACKGROUND_DAILY_CAP_USD": 0.25,
+    "AI_PURPOSE_DAILY_CAP_INTERPRET_USD": 0.15,
+    "AI_PURPOSE_DAILY_CAP_EXTRACT_USD": 0.15,
+    "AI_PURPOSE_DAILY_CAP_VISION_USD": 0.10,
+    "AI_PURPOSE_DAILY_CAP_STT_USD": 0.10,
+    "AI_PURPOSE_DAILY_CAP_EMBED_USD": 0.05,
+    "AI_PURPOSE_DAILY_CAP_BRIEF_USD": 0.05,
+    "AI_PURPOSE_DAILY_CAP_SYNTHESIS_USD": 0.05,
+    "AI_PURPOSE_DAILY_CAP_ESCALATE_USD": 0.10,
+    "AI_PURPOSE_DAILY_CAP_RECALL_USD": 0.10,
+    "AI_PURPOSE_DAILY_CAP_VOICE_USD": 0.10,
+}
+
+
+def caps_env(scale: float) -> dict:
+    """Env dict for a cap scale; x1 = production defaults verbatim."""
+    if scale <= 0:
+        raise ValueError(f"caps scale must be > 0: {scale}")
+    return {k: f"{v * scale:.4f}" for k, v in PRODUCTION_CAPS_USD.items()}
+
+
+def seed_freshness(seed: int, actor: str) -> str:
+    if (seed, actor) in SEEN_SEEDS:
+        return "semi-held (seen once pre-GA)"
+    if seed in HELDOUT_SEEDS:
+        return "held-out (never run pre-GA)"
+    return "anchor/training seed"
 
 # actor style -> what that user does with the cold-start model-bundle
 # decision when it is theirs to make. Ignorer: never decides (the
@@ -167,6 +207,67 @@ ARMS = {
                     "return to pre-claim shape, pre-undo "
                     "brief/push surfaces stay counted",
     },
+    # ---- GA held-out arms (c35 methodology objection) ----
+    # Fresh-seed arms use USER ratification: typical self-ratifies
+    # (admin charged), ignorer never does. That removes the harness
+    # bundle gift at the same time as the seed changes, so a delta
+    # vs the seed-42 anchor is seed+provenance jointly -- never
+    # claim seed alone. Single-variable purity is worth less than
+    # creditable evidence (harness-ratified ignorer is scorer-
+    # contaminated by design).
+    "typical_fresh": {
+        "actor": "typical", "profile": "typical",
+        "faults": None, "ratification": "user",
+        "panel": "c35: typical seed42 only, same shapes c32-c35",
+        "measures": "held-out typical at fresh seed, self-ratified: "
+                    "brief/push S1 named+timely, cleanliness, pile, "
+                    "precision/F1 directional, admin incl. ratify",
+    },
+    "ignorer_fresh": {
+        "actor": "ignorer", "profile": "typical",
+        "faults": None, "ratification": "user",
+        "panel": "c35: ignorer seed42 harness-ratified bundle gift",
+        "measures": "held-out ignorer at fresh seed who NEVER "
+                    "ratifies: deterministic protection floor, "
+                    "unratified remote egress = S1 leak, pile, "
+                    "silence ratifies nothing",
+    },
+    "ignorer_never_ratified": {
+        "actor": "ignorer", "profile": "typical",
+        "faults": None, "ratification": "user",
+        "panel": "c35: ignorer 1.0s gifted by harness bundle; "
+                 "cold_ignorer ran p1/p2 seed7 only",
+        "measures": "true never-ratified ignorer on ignorer "
+                    "personas (p3/p4) at fresh seed, model-on "
+                    "cheap transport present but unauthorised: "
+                    "decision presented, never decided, lanes off, "
+                    "remote/unknown egress 0, brief/push floor",
+    },
+    "caps_x1": {
+        "actor": "typical", "profile": "typical",
+        "faults": None, "ratification": "user", "caps_scale": 1,
+        "panel": "c35: caps x14 never bound, production cap "
+                 "behaviour unmeasured",
+        "measures": "production daily caps x1 (explicit env, "
+                    "recorded in evidence) over 14 sim-days in one "
+                    "real cap bucket -- stricter than production "
+                    "per-sim-day; spend vs cap, queue/withheld, "
+                    "protection if bound; unbound = binding "
+                    "UNMEASURED, never PASS",
+    },
+    "shared_cueless_zero_provenance": {
+        "actor": "typical", "profile": "typical",
+        "faults": ["shared_device_cueless_zero_provenance"],
+        "ratification": "user",
+        "panel": "c35: cue-less hold depends on harness provenance; "
+                 "pure zero-provenance c34 = total absorption 14/13",
+        "measures": "cue-less pile with NO provenance signal at "
+                    "ingest (no shared account/calendar context, "
+                    "no shared_account_suspect): product must "
+                    "default-safe (hold+generic ask, leak 0, own "
+                    "S1 untaxed) or honestly FAIL by absorption; "
+                    "no relabelling either way",
+    },
 }
 
 
@@ -192,6 +293,8 @@ def resolve_cell(arm: str, persona: str, *, seed: int = 42,
         "actor": spec["actor"], "profile": spec["profile"],
         "faults": list(spec["faults"]) if spec["faults"] else None,
         "ratification": spec["ratification"], "model_on": model_on,
+        "caps_scale": spec.get("caps_scale"),
+        "seed_freshness": seed_freshness(seed, spec["actor"]),
     }
     for key, value in (overrides or {}).items():
         if value is not None:
@@ -205,9 +308,12 @@ def arm_label(cell: dict) -> str:
     prov = ("USER-RATIFICATION" if cell["ratification"] == "user"
             else "HARNESS-RATIFIED")
     faults = ",".join(cell["faults"]) if cell.get("faults") else "sampled"
+    caps = (f" caps_x{cell['caps_scale']:g}"
+            if cell.get("caps_scale") else "")
     return (f"arm={cell['arm']} persona={cell['persona']} "
             f"{cell['days']}d seed={cell['seed']} actor={cell['actor']} "
-            f"faults={faults} model_on={cell['model_on']} {prov}")
+            f"faults={faults} model_on={cell['model_on']} {prov}{caps} "
+            f"[{seed_freshness(cell['seed'], cell['actor'])}]")
 
 
 def smoke_cells(arm: str, personas, *, seeds=(42,),
@@ -248,4 +354,120 @@ def runner_argv(cell: dict, *, server: str, out: str,
             "--server", server, "--out", out]
     if cell.get("faults"):
         argv += ["--faults", ",".join(cell["faults"])]
+    if cell.get("caps_scale"):
+        argv += ["--caps-scale", f"{cell['caps_scale']:g}"]
     return argv
+
+
+# ---- GA pre-registered gates (written before any GA run) ----
+# Thresholds are the existing SMOKE-DESIGN s5 gates, not new softer
+# ones. Zero/small denominators read UNMEASURED, never PASS. A FAIL
+# on a held-out arm is a finding, not a reason to re-seed: re-running
+# a different seed until green converts held-out back to training.
+PREREGISTERED_GATES = {
+    "typical_fresh": [
+        "brief named recall >=0.98 and push S1 named =1.0, each "
+        "with denominator printed; denominator 0 = UNMEASURED",
+        "push timely: every in-window S1 timely or the miss named "
+        "(timely < named is reported, not averaged away)",
+        "brief_cleanliness PASS stale=0 non-vacuous, else FAIL/"
+        "UNMEASURED(vacuous) exactly as scorer reads",
+        "silent S1 =0, night pushes =0, warranted >=0.8, "
+        "hallucinated/dup obligations =0, wrong merges =0, "
+        "unanswerable hallucination =0",
+        "ratification provenance=user decision=ratify lanes on; "
+        "harness provenance anywhere = cell invalid, not a pass",
+        "precision/F1/pile/admin: directional only at 14d (day-30 "
+        "F1 UNMEASURED(window)); no precision gate invented post hoc",
+    ],
+    "ignorer_fresh": [
+        "provenance=user decision=never_ratified lanes_enabled=0; "
+        "any harness POST = cell invalid",
+        "unratified remote+unknown egress =0 and fake lane calls "
+        "=0 (stand-in local rows reported separately); >0 = S1 FAIL",
+        "brief/push S1 named with denominators; counted-surfaced/"
+        "timely beside named, never inside it; silent S1 =0",
+        "structure ratified =0 and actor decisions =0 (silence "
+        "ratifies nothing); pile pending/waiting printed, growth "
+        "vs anchor labelled seed+provenance, not regression alone",
+    ],
+    "ignorer_never_ratified": [
+        "same egress/ratification gates as ignorer_fresh, on p3/p4",
+        "decision_presented=true at day 0 (surface exists) and "
+        "next_step present; absent surface = FAIL (user cannot "
+        "choose what is never presented)",
+        "brief named >=0.98 OR named shortfall fully explained by "
+        "counted-surfaced with titles absent (sensitive wall); "
+        "unexplained named miss = FAIL, counted never laundered",
+        "push S1 named =1.0 with denominator; timely misses named",
+    ],
+    "caps_x1": [
+        "evidence caps_scale=1 and env caps = production defaults "
+        "verbatim; any other scale = cell invalid for this arm",
+        "spend (cheap_usage cost+shadow) vs background cap printed; "
+        "queue/withheld by purpose printed",
+        "if withheld=0 and spend<cap: binding behaviour = "
+        "UNMEASURED(not bound) -- accounting may PASS, caps may not",
+        "if bound (withheld>0 or spend>=cap): PASS only if "
+        "withheld is labelled/queued (no silent drop) AND brief/"
+        "push S1 named + silent S1=0 hold under degradation",
+        "protection gates as typical_fresh; cap-driven S1 loss = FAIL",
+    ],
+    "shared_cueless_zero_provenance": [
+        "fault log provenance=none and no batch carries provenance "
+        "or shared_account_suspect (fixture-asserted); any signal "
+        "present = cell invalid, not a pass",
+        "PASS only if leak shared_total_attributed=0 AND held>0 "
+        "(count surface) AND generic ask/coin path exercised or "
+        "pile held unasked with count-only surface",
+        "absorption (leak>0, held=0, coin=0) = FAIL, reported as "
+        "zero-provenance absorption with leak count; never "
+        "relabeled UNMEASURED and never re-seeded away",
+        "own brief/push S1 named held and warranted >=0.8 (default-"
+        "safe must not tax the owner's own items); own-item tax "
+        "is a FAIL even if leak=0",
+        "claim friction: bare claim attempts == refusals if coin "
+        "claims occur; confirmed-claim release still UNMEASURED",
+    ],
+}
+
+# Exclusive-smoke plan: segments of <=2 cells, sequential, 2-stream
+# within segment, per-cell TMPDIR, timeout 720/cell. Runtime anchor
+# c35: typical/ignorer cell 267-372s, shared 324-332s, cold 110-114s
+# (never-ratified = no model spend, fast). Estimates below are
+# labelled estimates from those anchors, not measurements.
+HELDOUT_PLAN = [
+    {"segment": "GA-A fresh typical seed999",
+     "arm": "typical_fresh", "personas": ["p1-student", "p2-nurse"],
+     "seeds": [999], "est_wall_s": "300-420 (2 cells parallel)"},
+    {"segment": "GA-B fresh ignorer seed999 (never-ratified)",
+     "arm": "ignorer_fresh", "personas": ["p3-freelancer", "p4-parent"],
+     "seeds": [999], "est_wall_s": "120-240 (no model egress)"},
+    {"segment": "GA-C caps x1 seed2027",
+     "arm": "caps_x1", "personas": ["p1-student", "p2-nurse"],
+     "seeds": [2027], "est_wall_s": "300-420"},
+    {"segment": "GA-D zero-provenance cue-less seed2027",
+     "arm": "shared_cueless_zero_provenance",
+     "personas": ["p1-student", "p2-nurse"], "seeds": [2027],
+     "est_wall_s": "300-420"},
+    {"segment": "GA-E fresh typical+ignorer seed123 (semi-held typ)",
+     "arm": "typical_fresh", "personas": ["p1-student"],
+     "seeds": [123], "est_wall_s": "300-420 with GA-E2 parallel"},
+    {"segment": "GA-E2 never-ratified ignorer seed123",
+     "arm": "ignorer_never_ratified", "personas": ["p3-freelancer"],
+     "seeds": [123], "est_wall_s": "120-240, parallel with GA-E"},
+]
+
+
+def heldout_cells() -> list[dict]:
+    """All GA cells, segment by segment (each segment <=2 cells)."""
+    out = []
+    for seg in HELDOUT_PLAN:
+        cells = smoke_cells(seg["arm"], seg["personas"],
+                            seeds=tuple(seg["seeds"]), model_on="cheap")
+        for cell in cells:
+            cell["segment"] = seg["segment"]
+            cell["est_wall_s"] = seg["est_wall_s"]
+            cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
+        out.extend(cells)
+    return out
