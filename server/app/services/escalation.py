@@ -110,11 +110,17 @@ def _effective_confidence(item: ReviewItem, preview: dict) -> float | None:
     confidence, the same correction bulk-accept already made
     (inbox preview). Threshold unchanged; quantity corrected.
     Synthesized previews without an interpretation score keep the
-    legacy conclusion-confidence floor.
+    legacy conclusion-confidence floor. Integration-22: a preview
+    that proved the reading quantity is unknown (DE card shape --
+    no interpretation score, only a weak conclusion stamp / weak
+    attribution-cap column) says so explicitly, so the legacy floor
+    does not re-exclude it on a quantity that is not the reading.
     """
     interpretation = preview.get("interpretation_confidence")
     if interpretation is not None:
         return float(interpretation)
+    if preview.get("confidence_unknown"):
+        return None
     confidences = [float(c) for c in
                    (preview.get("confidence"), item.confidence) if c is not None]
     return min(confidences) if confidences else None
@@ -267,8 +273,16 @@ def escalation_entries(
             # Stakes as proposed, not as escalated: the digest sweep
             # flips consequential for priority, and that flip must not
             # launder a low-stakes item into lead-alert eligibility.
-            "consequential": bool(item.consequential) and not (
-                item.payload or {}).get("escalation_consequential"),
+            # Integration-22: an acceptance preview recomputes
+            # consequential from the linked row (matched stamp only)
+            # -- that as-proposed value wins over the card column,
+            # which older mints could stamp from an unmatched stamp
+            # or the sweep's own priority flip.
+            "consequential": (
+                bool(preview["consequential"])
+                if "consequential" in preview
+                else bool(item.consequential) and not (
+                    item.payload or {}).get("escalation_consequential")),
             # BY: interpretation confidence when known (see
             # _effective_confidence); lead eligibility reads this.
             "confidence": _effective_confidence(item, preview),
@@ -278,6 +292,11 @@ def escalation_entries(
             or (str(item.capture_id) if item.capture_id else None),
             "date_status": preview.get("date_status"),
             "flags": list(preview.get("flags") or []),
+            # Integration-22: carry the row's own matched stamp so
+            # lead allocation can order/displace by tier, as DE's
+            # direct entries already do.
+            **({"s1_metadata": preview["s1_metadata"]}
+               if preview.get("s1_metadata") else {}),
         })
     rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
             "due_within_48h": 3, "due_within_lead_window": 4}
@@ -436,16 +455,63 @@ async def provisional_entries_for_items(
                 (record.data or {}).get("due_date")
                 or (record.data or {}).get("due_local_date")
                 or preview["due_date"])
-            if preview["confidence"] is None:
-                preview["confidence"] = record.confidence
             # CZ2: same quantity correction as claim cards -- the
             # suggested row may carry interpretation confidence /
             # modality in its data while item+record confidence are
             # conclusion-shaped.
+            # Integration-22 (DE x DB): the sweep ensures an
+            # acceptance card before the ladder runs, and the card
+            # entry then replaces DE's direct suggested entry -- so
+            # the card preview must apply DE's reading quantity or
+            # the c21-shape row (no interpretation score, column
+            # confidence None / 0.55 attribution cap, consequential
+            # + conclusion confidence only in s1_metadata) still
+            # never leads in the real sweep flow. Same rules as
+            # _suggested_commitment_entries: a known interpretation
+            # governs (weak holds); a title+due-matched stamp
+            # >= 0.70 proves the gate (conclusion <= interpretation,
+            # so it is a lower bound on the reading); a strong
+            # column conclusion proves it too; anything weaker is
+            # unknown (digest hedged, no lead), never exclusion on
+            # the attribution-cap column. Consequential likewise
+            # reads only a matched stamp.
+            from app.services.amendments import obligation_title
+
             data = record.data or {}
+            interpretation = data.get("interpretation_confidence")
+            if interpretation is None and isinstance(
+                    data.get("extraction"), dict):
+                interpretation = data["extraction"].get(
+                    "interpretation_confidence")
+            meta = data.get("s1_metadata") or {}
+            meta_matches = bool(
+                isinstance(meta, dict)
+                and obligation_title(str(meta.get("title") or ""))
+                .casefold() == str(record.title or "").strip().casefold()
+                and str(meta.get("due_date") or "")[:10]
+                == str(preview["due_date"] or "")[:10])
+            preview["consequential"] = bool(
+                data.get("consequential")
+                or (meta_matches and meta.get("consequential")))
+            if meta_matches:
+                preview["s1_metadata"] = meta
+            if interpretation is not None:
+                reading = float(interpretation)
+            elif meta_matches and isinstance(
+                    meta.get("confidence"), (int, float)) \
+                    and float(meta["confidence"]) \
+                    >= PROVISIONAL_MIN_CONFIDENCE:
+                reading = float(meta["confidence"])
+            elif record.confidence is not None \
+                    and float(record.confidence) \
+                    >= PROVISIONAL_MIN_CONFIDENCE:
+                reading = float(record.confidence)
+            else:
+                reading = None
             preview["commitment_id"] = str(record.id)
-            preview["interpretation_confidence"] = data.get(
-                "interpretation_confidence")
+            preview["interpretation_confidence"] = reading
+            preview["confidence"] = reading
+            preview["confidence_unknown"] = reading is None
             preview["modality"] = data.get("modality")
             preview["polarity"] = data.get("polarity")
     entries = escalation_entries(

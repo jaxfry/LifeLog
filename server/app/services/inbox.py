@@ -2039,9 +2039,31 @@ async def ensure_suggested_commitment_cards(
                 data.get("extraction"), dict):
             interpretation = data["extraction"].get(
                 "interpretation_confidence")
-        confidence = (
-            float(interpretation) if interpretation is not None
-            else row.confidence)
+        # Integration-22 (DE x DB): mint the card with DE's reading
+        # quantity -- a title+due-matched s1_metadata conclusion
+        # stamp >= 0.70 proves the reading gate for c21-shape rows
+        # (no interpretation score, column None / 0.55 attribution
+        # cap); a weaker stamp or weak column is unknown, not a
+        # weak reading. Consequential likewise reads only a
+        # matched stamp, never another obligation's.
+        meta = data.get("s1_metadata") or {}
+        meta_matches = bool(
+            isinstance(meta, dict)
+            and obligation_title(str(meta.get("title") or ""))
+            .casefold() == title.casefold()
+            and str(meta.get("due_date") or "")[:10]
+            == str(due_date or "")[:10])
+        if interpretation is not None:
+            confidence = float(interpretation)
+        elif meta_matches and isinstance(
+                meta.get("confidence"), (int, float)) \
+                and float(meta["confidence"]) >= 0.70:
+            confidence = float(meta["confidence"])
+        elif row.confidence is not None \
+                and float(row.confidence) >= 0.70:
+            confidence = float(row.confidence)
+        else:
+            confidence = None
         card = ReviewItem(
             user_id=user_id, kind="commitment_acceptance",
             source_type="commitment", source_id=row.id,
@@ -2058,7 +2080,7 @@ async def ensure_suggested_commitment_cards(
             },
             consequential=bool(
                 data.get("consequential")
-                or (data.get("s1_metadata") or {}).get("consequential")),
+                or (meta_matches and meta.get("consequential"))),
             confidence=confidence, priority="normal",
             choices=[
                 {"id": "accept", "label": "Track this"},
