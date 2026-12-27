@@ -3432,9 +3432,15 @@ def proposal_quality_holds(
     # not lift it. Lane off (cold/unratified): no hold -- the judge
     # cannot run, and tier-0 holds above still apply; silence from
     # a disabled lane must not become a permanent ask ban.
+    # GC: still-uncertain after escalation asks the user once --
+    # the data (as egressable) cannot decide, which is exactly
+    # when an ask is legitimate; abstaining forever silently
+    # withdrew the facet from every surface (c36 over-drop).
+    # drop_review (second opinion pending) stays held.
     if judge_gate and structure.kind in JUDGE_GATED_KINDS \
             and structure.label_source != "user" \
-            and (pattern.get("judge") or {}).get("verdict") != "keep":
+            and (pattern.get("judge") or {}).get("verdict") \
+            not in {"keep", "uncertain"}:
         holds.append("awaiting_judge")
     return tuple(holds)
 

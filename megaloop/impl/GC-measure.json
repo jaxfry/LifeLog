@@ -1,0 +1,1118 @@
+[
+ {
+  "arm": "typical",
+  "persona": "p1-student",
+  "standing": 6,
+  "review_items": [],
+  "before": {
+   "prec": 0.212,
+   "total": 33,
+   "mean_f1": 0.536
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.25,
+    "cons_total": 28,
+    "proj_prec": 0.269,
+    "mean_f1": 0.578,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.714,
+     "routine": 0.444,
+     "place": 0.286
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 4,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.25,
+    "cons_total": 28,
+    "proj_prec": 0.269,
+    "mean_f1": 0.578,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.714,
+     "routine": 0.444,
+     "place": 0.286
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 4,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "C_glm_review": {
+    "cons_prec": 0.25,
+    "cons_total": 28,
+    "proj_prec": 0.269,
+    "mean_f1": 0.578,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.714,
+     "routine": 0.444,
+     "place": 0.286
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 4,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.25,
+    "cons_total": 28,
+    "proj_prec": 0.269,
+    "mean_f1": 0.578,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.714,
+     "routine": 0.444,
+     "place": 0.286
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 4,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 2152,
+    "output_tokens": 544,
+    "cost_usd": 0.00035196599999999994,
+    "wall_s": 4.2
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1476,
+    "output_tokens": 481,
+    "cost_usd": 0.00031213799999999994,
+    "wall_s": 4.4
+   }
+  }
+ },
+ {
+  "arm": "typical",
+  "persona": "p2-nurse",
+  "standing": 5,
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Hydro One",
+    "first_verdict": "uncertain"
+   }
+  ],
+  "before": {
+   "prec": 0.308,
+   "total": 13,
+   "mean_f1": 0.572
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.4,
+    "cons_total": 10,
+    "proj_prec": 0.4,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 2,
+     "merge_into": 1,
+     "uncertain": 1,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.444,
+    "cons_total": 9,
+    "proj_prec": 0.444,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 3,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    },
+    "review_verdicts": [
+     {
+      "label": "Hydro One",
+      "verdict": "drop"
+     }
+    ]
+   },
+   "C_glm_review": {
+    "cons_prec": 0.444,
+    "cons_total": 9,
+    "proj_prec": 0.444,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 3,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    },
+    "review_verdicts": [
+     {
+      "label": "Hydro One",
+      "verdict": "drop"
+     }
+    ]
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.444,
+    "cons_total": 9,
+    "proj_prec": 0.444,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 1,
+     "drop": 3,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1873,
+    "output_tokens": 548,
+    "cost_usd": 0.000353382,
+    "wall_s": 4.5
+   },
+   "B_ds_review": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1220,
+    "output_tokens": 105,
+    "cost_usd": 0.00024305999999999997,
+    "wall_s": 2.8
+   },
+   "C_glm_review": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "input_tokens": 1157,
+    "output_tokens": 109,
+    "cost_usd": 0.0019306799999999997,
+    "wall_s": 3.0
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1326,
+    "output_tokens": 415,
+    "cost_usd": 0.000272088,
+    "wall_s": 3.9
+   }
+  }
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p3-freelancer",
+  "standing": 31,
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "CRA Tax Instalment",
+    "first_verdict": "drop"
+   },
+   {
+    "kind": "project",
+    "label": "Maker Coworking Rent",
+    "first_verdict": "drop"
+   },
+   {
+    "kind": "routine",
+    "label": "Nova Team Meetings",
+    "first_verdict": "drop"
+   }
+  ],
+  "before": {
+   "prec": 0.2,
+   "total": 40,
+   "mean_f1": 0.328
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.304,
+    "cons_total": 23,
+    "proj_prec": 0.375,
+    "mean_f1": 0.45,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.75,
+     "routine": 0.5,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 14,
+     "drop": 14,
+     "merge_into": 3,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.304,
+    "cons_total": 23,
+    "proj_prec": 0.375,
+    "mean_f1": 0.45,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.75,
+     "routine": 0.5,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 14,
+     "drop": 13,
+     "merge_into": 4,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 1
+    },
+    "review_verdicts": [
+     {
+      "label": "CRA Tax Instalment",
+      "verdict": "drop"
+     },
+     {
+      "label": "Maker Coworking Rent",
+      "verdict": "drop"
+     },
+     {
+      "label": "Nova Team Meetings",
+      "verdict": "merge_into"
+     }
+    ]
+   },
+   "C_glm_review": {
+    "cons_prec": 0.304,
+    "cons_total": 23,
+    "proj_prec": 0.375,
+    "mean_f1": 0.45,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.75,
+     "routine": 0.5,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 14,
+     "drop": 13,
+     "merge_into": 4,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 1
+    },
+    "review_verdicts": [
+     {
+      "label": "CRA Tax Instalment",
+      "verdict": "drop"
+     },
+     {
+      "label": "Maker Coworking Rent",
+      "verdict": "drop"
+     },
+     {
+      "label": "Nova Team Meetings",
+      "verdict": "merge_into"
+     }
+    ]
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.292,
+    "cons_total": 24,
+    "proj_prec": 0.333,
+    "mean_f1": 0.43,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.75,
+     "routine": 0.4,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 15,
+     "drop": 13,
+     "merge_into": 3,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 7533,
+    "output_tokens": 1887,
+    "cost_usd": 0.001173762,
+    "wall_s": 7.9
+   },
+   "B_ds_review": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 4246,
+    "output_tokens": 235,
+    "cost_usd": 0.0007443839999999998,
+    "wall_s": 3.5
+   },
+   "C_glm_review": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "input_tokens": 4027,
+    "output_tokens": 321,
+    "cost_usd": 0.00675836,
+    "wall_s": 4.3
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 4406,
+    "output_tokens": 1833,
+    "cost_usd": 0.001132128,
+    "wall_s": 7.6
+   }
+  }
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p4-parent",
+  "standing": 24,
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Brightbuild Renovation Quote",
+    "first_verdict": "drop"
+   },
+   {
+    "kind": "project",
+    "label": "Soccer Practice Coaching",
+    "first_verdict": "uncertain"
+   },
+   {
+    "kind": "project",
+    "label": "Part-Time Bookkeeping",
+    "first_verdict": "uncertain"
+   }
+  ],
+  "before": {
+   "prec": 0.219,
+   "total": 32,
+   "mean_f1": 0.527
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.333,
+    "cons_total": 18,
+    "proj_prec": 0.417,
+    "mean_f1": 0.61,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.75,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 8,
+     "drop": 8,
+     "merge_into": 6,
+     "uncertain": 2,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.368,
+    "cons_total": 19,
+    "proj_prec": 0.462,
+    "mean_f1": 0.677,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.333,
+     "people": 0.5,
+     "routine": 0.75,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 9,
+     "drop": 7,
+     "merge_into": 6,
+     "uncertain": 2,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 1
+    },
+    "review_verdicts": [
+     {
+      "label": "Brightbuild Renovation Quote",
+      "verdict": "keep"
+     },
+     {
+      "label": "Soccer Practice Coaching",
+      "verdict": "uncertain"
+     },
+     {
+      "label": "Part-Time Bookkeeping",
+      "verdict": "uncertain"
+     }
+    ]
+   },
+   "C_glm_review": {
+    "cons_prec": 0.368,
+    "cons_total": 19,
+    "proj_prec": 0.462,
+    "mean_f1": 0.677,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.333,
+     "people": 0.5,
+     "routine": 0.75,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 9,
+     "drop": 7,
+     "merge_into": 6,
+     "uncertain": 2,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 1
+    },
+    "review_verdicts": [
+     {
+      "label": "Brightbuild Renovation Quote",
+      "verdict": "keep"
+     },
+     {
+      "label": "Soccer Practice Coaching",
+      "verdict": "uncertain"
+     },
+     {
+      "label": "Part-Time Bookkeeping",
+      "verdict": "uncertain"
+     }
+    ]
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.312,
+    "cons_total": 16,
+    "proj_prec": 0.364,
+    "mean_f1": 0.574,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.571,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 5,
+     "drop": 11,
+     "merge_into": 5,
+     "uncertain": 3,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 5933,
+    "output_tokens": 1518,
+    "cost_usd": 0.0009475619999999999,
+    "wall_s": 6.1
+   },
+   "B_ds_review": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 3503,
+    "output_tokens": 290,
+    "cost_usd": 0.0006994499999999999,
+    "wall_s": 2.9
+   },
+   "C_glm_review": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "input_tokens": 3334,
+    "output_tokens": 468,
+    "cost_usd": 0.006344899999999999,
+    "wall_s": 4.3
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 3506,
+    "output_tokens": 1454,
+    "cost_usd": 0.0009020279999999999,
+    "wall_s": 6.9
+   }
+  }
+ },
+ {
+  "arm": "shared",
+  "persona": "p1-student",
+  "standing": 4,
+  "review_items": [],
+  "before": {
+   "prec": 0.176,
+   "total": 17,
+   "mean_f1": 0.539
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.231,
+    "cons_total": 13,
+    "proj_prec": 0.231,
+    "mean_f1": 0.571,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.5,
+     "people": 0.571,
+     "routine": 0.286,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 4,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.231,
+    "cons_total": 13,
+    "proj_prec": 0.231,
+    "mean_f1": 0.571,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.5,
+     "people": 0.571,
+     "routine": 0.286,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 4,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "C_glm_review": {
+    "cons_prec": 0.231,
+    "cons_total": 13,
+    "proj_prec": 0.231,
+    "mean_f1": 0.571,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.5,
+     "people": 0.571,
+     "routine": 0.286,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 4,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.231,
+    "cons_total": 13,
+    "proj_prec": 0.231,
+    "mean_f1": 0.571,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.5,
+     "people": 0.571,
+     "routine": 0.286,
+     "place": 0.5
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 4,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1622,
+    "output_tokens": 494,
+    "cost_usd": 0.00032037599999999993,
+    "wall_s": 5.1
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1175,
+    "output_tokens": 393,
+    "cost_usd": 0.00025828799999999996,
+    "wall_s": 3.7
+   }
+  }
+ },
+ {
+  "arm": "shared",
+  "persona": "p2-nurse",
+  "standing": 5,
+  "review_items": [],
+  "before": {
+   "prec": 0.25,
+   "total": 24,
+   "mean_f1": 0.534
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.316,
+    "cons_total": 19,
+    "proj_prec": 0.333,
+    "mean_f1": 0.573,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.6,
+     "routine": 0.6,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 5,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.316,
+    "cons_total": 19,
+    "proj_prec": 0.333,
+    "mean_f1": 0.573,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.6,
+     "routine": 0.6,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 5,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "C_glm_review": {
+    "cons_prec": 0.316,
+    "cons_total": 19,
+    "proj_prec": 0.333,
+    "mean_f1": 0.573,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.6,
+     "routine": 0.6,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 5,
+     "merge_into": 0,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.3,
+    "cons_total": 20,
+    "proj_prec": 0.316,
+    "mean_f1": 0.573,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.6,
+     "routine": 0.6,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 0,
+     "drop": 4,
+     "merge_into": 0,
+     "uncertain": 1,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1748,
+    "output_tokens": 406,
+    "cost_usd": 0.000267954,
+    "wall_s": 4.3
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 1215,
+    "output_tokens": 423,
+    "cost_usd": 0.000276408,
+    "wall_s": 4.1
+   }
+  }
+ },
+ {
+  "arm": "cold",
+  "persona": "p1-student",
+  "standing": 27,
+  "review_items": [],
+  "before": {
+   "prec": 0.222,
+   "total": 27,
+   "mean_f1": 0.492
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.5,
+    "cons_total": 12,
+    "proj_prec": 0.5,
+    "mean_f1": 0.622,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.6,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 12,
+     "drop": 9,
+     "merge_into": 6,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.5,
+    "cons_total": 12,
+    "proj_prec": 0.5,
+    "mean_f1": 0.622,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.6,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 12,
+     "drop": 9,
+     "merge_into": 6,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "C_glm_review": {
+    "cons_prec": 0.5,
+    "cons_total": 12,
+    "proj_prec": 0.5,
+    "mean_f1": 0.622,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.6,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 12,
+     "drop": 9,
+     "merge_into": 6,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.545,
+    "cons_total": 11,
+    "proj_prec": 0.545,
+    "mean_f1": 0.636,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.667,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "counts": {
+     "keep": 11,
+     "drop": 15,
+     "merge_into": 1,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 6710,
+    "output_tokens": 1748,
+    "cost_usd": 0.00108804,
+    "wall_s": 7.1
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 3908,
+    "output_tokens": 1579,
+    "cost_usd": 0.000978234,
+    "wall_s": 7.5
+   }
+  }
+ },
+ {
+  "arm": "cold",
+  "persona": "p2-nurse",
+  "standing": 17,
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "St Mary Hospital",
+    "first_verdict": "uncertain"
+   }
+  ],
+  "before": {
+   "prec": 0.235,
+   "total": 17,
+   "mean_f1": 0.389
+  },
+  "arms": {
+   "A_baseline": {
+    "cons_prec": 0.5,
+    "cons_total": 8,
+    "proj_prec": 0.5,
+    "mean_f1": 0.54,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.4,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 6,
+     "drop": 7,
+     "merge_into": 3,
+     "uncertain": 1,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   },
+   "B_ds_review": {
+    "cons_prec": 0.5,
+    "cons_total": 8,
+    "proj_prec": 0.5,
+    "mean_f1": 0.54,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.4,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 6,
+     "drop": 7,
+     "merge_into": 3,
+     "uncertain": 1,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    },
+    "review_verdicts": [
+     {
+      "label": "St Mary Hospital",
+      "verdict": "uncertain"
+     }
+    ]
+   },
+   "C_glm_review": {
+    "cons_prec": 0.5,
+    "cons_total": 8,
+    "proj_prec": 0.5,
+    "mean_f1": 0.54,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.4,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 6,
+     "drop": 7,
+     "merge_into": 3,
+     "uncertain": 1,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    },
+    "review_verdicts": [
+     {
+      "label": "St Mary Hospital",
+      "verdict": "uncertain"
+     }
+    ]
+   },
+   "D_cited_stripped": {
+    "cons_prec": 0.667,
+    "cons_total": 6,
+    "proj_prec": 0.667,
+    "mean_f1": 0.573,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.667,
+     "routine": 0.4,
+     "place": 0.8
+    },
+    "counts": {
+     "keep": 5,
+     "drop": 6,
+     "merge_into": 6,
+     "uncertain": 0,
+     "no_verdict": 0,
+     "drop_deferred": 0,
+     "rescued": 0
+    }
+   }
+  },
+  "usages": {
+   "judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 4415,
+    "output_tokens": 1160,
+    "cost_usd": 0.000728208,
+    "wall_s": 5.2
+   },
+   "B_ds_review": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 2448,
+    "output_tokens": 121,
+    "cost_usd": 0.00043685999999999996,
+    "wall_s": 2.8
+   },
+   "C_glm_review": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "input_tokens": 2322,
+    "output_tokens": 150,
+    "cost_usd": 0.0035288999999999997,
+    "wall_s": 3.4
+   },
+   "D_stripped_judge": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "input_tokens": 2747,
+    "output_tokens": 1233,
+    "cost_usd": 0.0007670039999999998,
+    "wall_s": 5.7
+   }
+  }
+ }
+]
