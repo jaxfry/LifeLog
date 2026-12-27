@@ -724,3 +724,88 @@ async def phrase_admitted_brief(
         "rejected": rejected,
         "prompt_version": PHRASE_PROMPT_VERSION,
     }
+
+
+# ------------------------------------------- CC: cached brief-line serve path
+
+BRIEF_LINE_MAX_AGE_DAYS = 1
+
+
+def brief_line_hash(title: str, due_date: str | None) -> str:
+    """Cache key BU writes on ``commitment.data["brief_line"]``."""
+    return hashlib.sha256(
+        f"{title}|{due_date or ''}".encode()).hexdigest()
+
+
+def serve_brief_line(
+    data: dict[str, Any] | None,
+    *,
+    title: str,
+    due_date: str | None,
+    status: str | None,
+    today: date,
+    suppression_patterns: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a nightly-cached brief line at serve time (CC).
+
+    BU pre-generated lines into ``commitment.data["brief_line"]`` but no
+    serve path read them. A cached line is model output about a past
+    admitted set, so it is re-validated against *current* facts before
+    it may be shown; every failure falls back to the deterministic
+    template, never to silence and never to the stale line:
+
+    - only ``source="model"`` lines serve (a cached template is the
+      fallback already; serving it would fake model phrasing);
+    - title/due hash must match current title/due (rename/re-date
+      invalidates, exactly like the stakes cache);
+    - ``for_date`` must be today or yesterday (nightly pre-gen for the
+      morning brief; older is stale phrasing about a past day);
+    - current suppression patterns re-checked (a topic suppressed
+      after generation must not ride back in via cache);
+    - no novel numbers vs title+due, length cap, and a suggested
+      (unratified) item's line must stay hedged.
+    """
+    entry = {"title": title, "due_date": due_date,
+             "framing": "hedged" if status == "suggested" else None}
+    template = _template_line(entry)
+
+    def fallback(reason: str) -> dict[str, Any]:
+        return {"text": template, "source": "template", "reason": reason}
+
+    cache = (data or {}).get("brief_line")
+    if not isinstance(cache, dict):
+        return fallback("no_cache")
+    if cache.get("source") != "model":
+        return fallback("not_model")
+    text = " ".join(str(cache.get("text") or "").split())
+    if not text or len(text) > 200:
+        return fallback("bad_text")
+    if cache.get("hash") != brief_line_hash(title, due_date):
+        return fallback("stale_hash")
+    try:
+        for_date = date.fromisoformat(str(cache.get("for_date") or ""))
+    except ValueError:
+        return fallback("bad_for_date")
+    if not (0 <= (today - for_date).days <= BRIEF_LINE_MAX_AGE_DAYS):
+        return fallback("stale_for_date")
+    if matches_suppression(text, suppression_patterns or []):
+        return fallback("suppressed")
+    if matches_suppression(title, suppression_patterns or []):
+        return fallback("suppressed_title")
+    def _ints(values: set[str]) -> set[int]:
+        out: set[int] = set()
+        for value in values:
+            for part in re.split(r"[.:/-]", value):
+                if part.isdigit():
+                    out.add(int(part))
+        return out
+
+    allowed = _ints(_numbers(title) | _numbers(due_date or ""))
+    if not _ints(_numbers(text)) <= allowed:
+        return fallback("novel_number")
+    if status == "suggested" and "?" not in text \
+            and "unconfirmed" not in text.casefold():
+        return fallback("hedge_stripped")
+    return {"text": text, "source": "model", "reason": "validated",
+            "for_date": for_date.isoformat(),
+            "prompt_version": cache.get("prompt_version")}

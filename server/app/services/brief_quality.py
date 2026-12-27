@@ -591,7 +591,8 @@ def trim_brief(
         # Shrink commitment entries before dropping any: optional metadata
         # yields, title/due/source-ref stay.
         for entry in brief.get("open_commitments", []) + brief.get("needs_review", []):
-            for key in ("deadline_timezone", "status", "salience", "cadence"):
+            for key in ("deadline_timezone", "status", "salience", "cadence",
+                        "brief_line", "brief_line_source"):
                 entry.pop(key, None)
             if entry.get("due_date"):
                 entry.pop("due_at", None)
@@ -759,6 +760,11 @@ def render_compact(
                 "title": entry["title"],
                 "due": entry.get("due_date") or entry.get("due_at"),
                 "ref": entry.get("source_ref") or entry["id"],
+                # CC: validated cached model line only; template lines
+                # restate title+due and would burn speakable budget.
+                **({"line": entry["brief_line"]}
+                   if entry.get("brief_line_source") == "model"
+                   and entry.get("brief_line") else {}),
                 **({"protected": True} if entry.get("protected") else {}),
                 # Only exact rows without a local due_date need the
                 # zone to bucket; carrying it otherwise bloats budget.
@@ -882,6 +888,12 @@ def render_compact(
     # yields before any due-today/tomorrow/recent-overdue name, and
     # names drop whole (counted) before titles are mangled: a 12-char
     # title stub is neither speakable nor recognizable.
+    # Phrasing yields before names: a model line is nicer wording for
+    # a due line that title+due already state.
+    for entry in reversed(brief["open_commitments"]):
+        if _trim_size() <= limit:
+            break
+        entry.pop("line", None)
     while _trim_size() > limit and brief.get("needs_review"):
         brief["needs_review"].pop()
         counts["needs_review"] = counts.get("needs_review", 0) + 1

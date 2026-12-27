@@ -47,6 +47,83 @@ function errorText(error) {
   return error?.response?.data?.detail || error?.message || 'Something went wrong.';
 }
 
+// CC raw-boundary opt-in/status: deterministic local adapter for raw
+// provider records; quarantine/drift counts visible, never silent.
+function RawBoundaryPanel({ source }) {
+  const client = useQueryClient();
+  const [error, setError] = useState('');
+  const [ctxDraft, setCtxDraft] = useState({});
+  const boundary = useQuery({
+    queryKey: ['raw-boundary', source.id],
+    queryFn: () => sourcesAPI.rawBoundary(source.id),
+  });
+  const toggle = useMutation({
+    mutationFn: ({ enabled, boundary_ctx }) => sourcesAPI.setRawBoundary(
+      source.id, { enabled, ...(boundary_ctx ? { boundary_ctx } : {}) }),
+    onSuccess: () => {
+      setError('');
+      client.invalidateQueries({ queryKey: ['raw-boundary', source.id] });
+      client.invalidateQueries({ queryKey: ['sources'] });
+    },
+    onError: (e) => setError(errorText(e)),
+  });
+  if (boundary.isLoading || !boundary.data?.supported) return null;
+  const data = boundary.data;
+  const state = data.state || {};
+  const totals = state.totals || {};
+  return (
+    <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 space-y-2">
+      <p className="text-sm font-medium text-gray-700">
+        Raw record boundary: {data.enabled ? 'on' : 'off'}
+      </p>
+      <p className="text-xs text-gray-600">{data.note}</p>
+      {data.required_ctx?.length > 0 && !data.enabled && (
+        <div className="space-y-2">
+          <p className="text-xs text-gray-600">
+            State these facts (never guessed) before enabling:
+          </p>
+          {data.required_ctx.includes('source_timezone') && (
+            <label className="block text-xs text-gray-600">
+              Source timezone
+              <input className="input mt-1 w-full" placeholder="America/Vancouver"
+                value={ctxDraft.source_timezone ?? data.boundary_ctx?.source_timezone ?? ''}
+                onChange={(e) => setCtxDraft({ ...ctxDraft, source_timezone: e.target.value })} />
+            </label>
+          )}
+          {data.required_ctx.includes('banking_date_format') && (
+            <label className="block text-xs text-gray-600">
+              Banking date format
+              <select className="input mt-1 w-full"
+                value={ctxDraft.banking_date_format ?? data.boundary_ctx?.banking_date_format ?? ''}
+                onChange={(e) => setCtxDraft({ ...ctxDraft, banking_date_format: e.target.value })}>
+                <option value="">Choose…</option>
+                {['%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%d.%m.%Y', '%Y/%m/%d'].map(
+                  (f) => <option key={f} value={f}>{f}</option>)}
+              </select>
+            </label>
+          )}
+        </div>
+      )}
+      {data.enabled && (
+        <p className="text-xs text-gray-600">
+          Received {totals.received || 0} · events {totals.events || 0} ·
+          duplicates {totals.duplicates || 0} · quarantined{' '}
+          {state.quarantined || 0} · drift alarms {state.alarms || 0}
+        </p>
+      )}
+      <button type="button" className="btn-secondary text-sm"
+        disabled={toggle.isPending}
+        onClick={() => toggle.mutate(data.enabled
+          ? { enabled: false }
+          : { enabled: true, boundary_ctx: {
+              ...(data.boundary_ctx || {}), ...ctxDraft } })}>
+        {data.enabled ? 'Turn raw boundary off' : 'Turn raw boundary on'}
+      </button>
+      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+    </div>
+  );
+}
+
 function ProviderCard({ provider, installed, source, onChanged, act }) {
   const [error, setError] = useState('');
   const [needsOwnApp, setNeedsOwnApp] = useState(false);
@@ -220,6 +297,7 @@ function ProviderCard({ provider, installed, source, onChanged, act }) {
           </button>
         </div>
       )}
+      {source && <RawBoundaryPanel source={source} />}
       {source?.last_sync_error && (
         <p className="text-sm text-amber-800">
           The last read did not finish. LifeLog will try again on its
@@ -322,6 +400,7 @@ export default function Sources() {
                   <Unplug size={15} /> Disconnect
                 </button>
               </div>
+              <div className="mt-4"><RawBoundaryPanel source={source} /></div>
             </article>
           ))}
         </div>

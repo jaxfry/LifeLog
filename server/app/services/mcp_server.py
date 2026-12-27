@@ -833,6 +833,10 @@ async def compile_context_brief(
             data, item.title, due_date.isoformat() if due_date else None)
         if _stakes is not None:
             entry["stakes_tier"] = _stakes["tier"]
+        # CC: nightly brief-phrasing cache candidate; validated after
+        # admission, raw cache never ships.
+        if isinstance(data.get("brief_line"), dict):
+            entry["_brief_cache"] = data["brief_line"]
         # Urgency tags (origin contract): exact-time deadlines already past
         # today are overdue even though their calendar bucket is due_today.
         _urgency, _overdue, _due_today = _classify_commitment_urgency(
@@ -872,6 +876,31 @@ async def compile_context_brief(
     needs_review = needs_review[:8]
     for entry in open_commitments + needs_review:
         entry.pop("bucket", None)
+    # CC brief-phrasing serve path: only gate-admitted entries may show
+    # a cached model line, re-validated against current title/due/
+    # suppression/freshness; anything else is the deterministic
+    # template line (source stated, never faked as model phrasing).
+    # Non-English briefs keep localized template lines.
+    from app.services.stakes_gate import serve_brief_line
+
+    admitted_ids = {id(entry) for entry in open_commitments}
+    for entry in all_open_commitments + needs_review:
+        cache = entry.pop("_brief_cache", None)
+        if id(entry) not in admitted_ids:
+            continue
+        served = serve_brief_line(
+            {"brief_line": cache} if cache else None,
+            title=entry["title"], due_date=entry.get("due_date"),
+            status=entry.get("status"), today=today,
+            suppression_patterns=patterns)
+        if served["source"] == "model" and language != "en":
+            served = serve_brief_line(
+                None, title=entry["title"],
+                due_date=entry.get("due_date"),
+                status=entry.get("status"), today=today,
+                suppression_patterns=patterns)
+        entry["brief_line"] = served["text"]
+        entry["brief_line_source"] = served["source"]
 
     total_open_commitments = counts["open_commitments"]
 
@@ -1541,12 +1570,17 @@ async def compile_context_brief(
         due_txt = item.get("due_date") or (
             _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
         )
-        today_lines.append(
-            msg(language, "overdue_due", title=item["title"], due=due_txt)
-            if due_txt else msg(language, "overdue_plain", title=item["title"])
-        )
+        if item.get("brief_line_source") == "model":
+            today_lines.append(item["brief_line"])
+        else:
+            today_lines.append(
+                msg(language, "overdue_due", title=item["title"], due=due_txt)
+                if due_txt else msg(language, "overdue_plain", title=item["title"])
+            )
     for item in due_today_items:
-        if item.get("due_at"):
+        if item.get("brief_line_source") == "model" and not item.get("due_at"):
+            today_lines.append(item["brief_line"])
+        elif item.get("due_at"):
             today_lines.append(msg(
                 language, "due_today_at",
                 time=_format_local_time(item["due_at"], user_zone),
@@ -1620,7 +1654,10 @@ async def compile_context_brief(
                     _format_local_date(item["due_at"], item_zone) if item.get("due_at") else None
                 )
                 highlights.append(
-                    msg(language, "upcoming_due", title=item["title"], due=due_txt)
+                    item["brief_line"]
+                    if item.get("brief_line_source") == "model"
+                    else msg(language, "upcoming_due",
+                             title=item["title"], due=due_txt)
                     if due_txt else item["title"])
             extra_upcoming = upcoming_count - min(3, len(upcoming_items))
             if extra_upcoming > 0:
