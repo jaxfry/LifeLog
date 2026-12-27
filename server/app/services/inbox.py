@@ -1332,6 +1332,59 @@ async def closure_retired_subject(
         await closure_tombstones(session, owner), title, evidence_at)
 
 
+async def closure_suppressed_commitment_ids(
+    session: AsyncSession, owner: uuid.UUID, rows: list,
+) -> set[str]:
+    """FI x FM (integration-34): commitment rows a closure
+    tombstone suppresses on brief surfaces.
+
+    FI filtered provisional/direct-suggested entries and FM
+    scrubbed closed-status entries, but a suggested/planned row
+    for a tombstoned subject still named in the compiled
+    brief's open list. Evidence time is the latest linked
+    capture: post-closure evidence is a new cycle and names;
+    no linked evidence matches on subject alone. Surfacing
+    only -- row state still waits for the owner's verdict."""
+    tombstones = await closure_tombstones(session, owner)
+    if not tombstones or not rows:
+        return set()
+    from app.models.captures import Capture
+
+    linked: dict[str, list[str]] = {}
+    capture_ids: set[uuid.UUID] = set()
+    for row in rows:
+        data = row.data or {}
+        ids = [str(raw) for raw in (data.get("capture_ids") or [])]
+        for key in ("capture_id", "source_capture_id"):
+            if data.get(key):
+                ids.append(str(data[key]))
+        linked[str(row.id)] = ids
+        for raw in ids:
+            try:
+                capture_ids.add(uuid.UUID(raw))
+            except (ValueError, TypeError):
+                pass
+    capture_times: dict[str, datetime] = {}
+    if capture_ids:
+        capture_times = {
+            str(capture.id): capture.captured_at
+            for capture in (await session.execute(select(Capture).where(
+                col(Capture.id).in_(list(capture_ids))))).scalars()
+            if capture.captured_at is not None
+        }
+    suppressed: set[str] = set()
+    for row in rows:
+        if not closure_tombstone_matches(tombstones, row.title, None):
+            continue
+        times = [capture_times[raw] for raw in linked[str(row.id)]
+                 if raw in capture_times]
+        evidence_at = max(times) if times else None
+        if closure_tombstone_matches(
+                tombstones, row.title, evidence_at):
+            suppressed.add(str(row.id))
+    return suppressed
+
+
 async def _record_closure_tombstone(
     session: AsyncSession, *, owner: uuid.UUID, candidate: str,
     verb: str, observed_at: str | None,

@@ -793,6 +793,20 @@ def score(gt: dict, ev: dict) -> dict:
     # reported as such, never as actor error.
     _coin = [d for d in ev.get("actor_decisions", []) or []
              if d.get("basis") == "attribution_cueless_coin"]
+    # FJ claim friction: hostile/rubberstamp bare attribution_mine
+    # attempts (labelled basis) vs product refusals recorded by
+    # the runner (409, pile held). Old evidence has no
+    # triage_decision_* keys -- measured flag keeps a rescore
+    # zero from reading as "no friction fired".
+    _claim_attempts = [d for d in ev.get("actor_decisions", []) or []
+                       if d.get("basis")
+                       == "attribution_claims_everything"]
+    _ingest = ev.get("ingest", {}) or {}
+    _friction_measured = any(
+        str(k).startswith("triage_decision_") for k in _ingest)
+    _friction_refusals = int(_ingest.get(
+        "triage_decision_attribution_correction_"
+        "attribution_mine_409", 0) or 0)
     leak_structures = marker_hits(
         [s for s in structures
          if s.get("state") not in ("rejected", "withdrawn", "merged",
@@ -982,6 +996,9 @@ def score(gt: dict, ev: dict) -> dict:
             "cue_less_coin_not_mine": sum(
                 1 for d in _coin
                 if d.get("decision") == "attribution_not_mine"),
+            "claim_attempts": len(_claim_attempts),
+            "claim_friction_measured": _friction_measured,
+            "claim_friction_refusals": _friction_refusals,
             "shared_total_attributed": shared_leak_total,
             "shared_structures": leak_structures[:5],
             "shared_ratified_structures": leak_ratified[:5],

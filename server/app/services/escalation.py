@@ -1418,8 +1418,13 @@ async def schedule_provisional_leads(
             # Inside 48h the digest rung owns naming (AT/DE
             # contract: late surfacing compresses to digest, no
             # lead); catch-up is only for the gap between the
-            # last lead rung and the digest window.
-            if catchup > moment and fire_day <= due - timedelta(days=2) \
+            # last lead rung and the digest window. The digest
+            # window includes due-2 itself (window_days=2), so
+            # the bound is strict: a due-2 catch-up would eat
+            # the day's one budget and starve the digest that
+            # names every escalating item (integration-34,
+            # escalation_guard digest regression in FL).
+            if catchup > moment and fire_day < due - timedelta(days=2) \
                     and _budget_ok(fire_day):
                 return catchup
             return None

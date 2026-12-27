@@ -1079,3 +1079,55 @@ def test_fm_brief_cleanliness_formalized_dual_report():
                      _dj_ev(briefs=briefs_grace))
     assert s4["brief"]["stale_completed_mentions"] == 0
     assert s4["brief"]["brief_cleanliness"]["stale_opportunities"] == 0
+
+
+def test_int34_claim_friction_refusal_measured_not_actor_typed():
+    """FJ x harness (integration-34): hostile/rubberstamp actor
+    stays a bare tapper -- it never types the name for the
+    product. Bare attribution_mine on a named-other pile is
+    refused by claim friction (409, pile held); runner records
+    triage_decision_* outcomes and the scorer dual-reports
+    attempts vs refusals. Old evidence (no triage keys) is
+    UNMEASURED, never a zero."""
+    import random as _r
+    from harness2.actor import Actor
+    card = {"kind": "attribution_correction",
+            "title": "Held: items name Robin Ashford",
+            "summary": "Items name Robin Ashford.",
+            "payload": {"named_person": "Robin Ashford",
+                        "claim_friction": {"required": True,
+                                           "named_person":
+                                               "Robin Ashford"}}}
+    for style in ("hostile", "rubberstamp"):
+        actor = Actor(style, _r.Random(7), own_names=["sim-persona"])
+        decision = actor.decide(dict(card), 6)
+        assert decision == "attribution_mine"
+        assert actor.decisions[-1]["basis"] == \
+            "attribution_claims_everything"
+    ev = _dj_ev()
+    ev.update({
+        "fault_log": [{"fault": "shared_device"}],
+        "actor_decisions": [
+            {"basis": "attribution_claims_everything",
+             "decision": "attribution_mine"}] * 3,
+        "ingest": {
+            "triage_decision_attribution_correction_"
+            "attribution_mine_409": 3,
+            "triage_decision_source_obligation_accept_200": 5}})
+    leaks = score.score(_dj_gt(obligations=[]), ev)[
+        "arm_metrics"]["leaks"]
+    assert leaks["claim_attempts"] == 3
+    assert leaks["claim_friction_measured"] is True
+    assert leaks["claim_friction_refusals"] == 3
+    # Rescore of pre-FJ evidence: attempts known, refusals not.
+    ev_old = _dj_ev()
+    ev_old.update({
+        "fault_log": [{"fault": "shared_device"}],
+        "actor_decisions": [
+            {"basis": "attribution_claims_everything",
+             "decision": "attribution_mine"}]})
+    leaks_old = score.score(_dj_gt(obligations=[]), ev_old)[
+        "arm_metrics"]["leaks"]
+    assert leaks_old["claim_attempts"] == 1
+    assert leaks_old["claim_friction_measured"] is False
+    assert leaks_old["claim_friction_refusals"] == 0

@@ -873,6 +873,13 @@ async def compile_context_brief(
         area_ids=areas,
         include_selected_areas=whole_life,
     )
+    # FI x FM: closure-tombstoned subjects never name/count in
+    # the brief open list (entry filters covered provisional
+    # surfaces only); new-cycle evidence still names.
+    from app.services.inbox import closure_suppressed_commitment_ids
+
+    _closure_suppressed = await closure_suppressed_commitment_ids(
+        session, owner, commitment_rows)
 
     # Integration-17 identity dedupe: twins minted before CZ1 (or by
     # a racing path) name once in the brief; a held twin suppresses
@@ -960,6 +967,8 @@ async def compile_context_brief(
         # BX: quarantined/held attribution is tracked, never briefed
         # (flags or a quarantined linked capture, integration-14).
         if item.id in _quarantined_ids:
+            continue
+        if str(item.id) in _closure_suppressed:
             continue
         if (matches_suppression(item.title, patterns)
                 or matches_suppression(item.description, patterns)
@@ -1640,6 +1649,19 @@ async def compile_context_brief(
         session, user_id=owner, targets=anchors, area_ids=areas,
         include_selected_areas=whole_life,
     )
+    # FI x FM: a legacy obligation card for a closure-tombstoned
+    # subject still counts as a pending decision, but its title
+    # never rides the brief top-ask (cancelled work named as due
+    # is stale). The closure-verdict card itself (no obligation
+    # facts) stays nameable -- naming the ask is not asserting
+    # the obligation.
+    from app.services.inbox import (
+        closure_tombstone_matches,
+        closure_tombstones,
+        obligation_card_facts,
+    )
+
+    _tombstones = await closure_tombstones(session, owner)
     pending_inbox_count = 0
     _scoped_pending_rows: list[Any] = []
     inbox_top: dict[str, Any] | None = None
@@ -1735,8 +1757,19 @@ async def compile_context_brief(
                     text_names_label,
                 )
 
+                _facts = obligation_card_facts(row) \
+                    if _tombstones else None
                 if row.kind == "attribution_correction":
                     _top_title = HELD_GENERIC_PROMPT
+                elif _facts and closure_tombstone_matches(
+                        _tombstones, _facts[0], None) and (
+                        closure_tombstone_matches(
+                            _tombstones, _facts[0],
+                            await session.scalar(select(
+                                Capture.captured_at).where(
+                                Capture.id == row.capture_id))
+                            if row.capture_id else None)):
+                    _top_title = None
                 elif await attribution_wall_label(
                         session, owner, [str(row.title or "")]) \
                         or any(text_names_label(

@@ -71,10 +71,18 @@ async def compile_subject_brief(
         ).order_by(col(Commitment.due_at).asc().nulls_last(),
                    col(Commitment.created_at).desc())
         .limit(100))).scalars())
+    # FI x FM: closure-tombstoned subjects never name/count in
+    # the walled brief either (new-cycle evidence still names).
+    from app.services.inbox import closure_suppressed_commitment_ids
+
+    _closure_suppressed = await closure_suppressed_commitment_ids(
+        session, owner, commitments)
     open_commitments = []
     for row in commitments:
         from app.services.shared_device import commitment_link_quarantined
 
+        if str(row.id) in _closure_suppressed:
+            continue
         if await commitment_link_quarantined(
                 session, owner, row.data, row.mapping_key,
                 title=row.title):

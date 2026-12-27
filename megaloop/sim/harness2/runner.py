@@ -652,8 +652,17 @@ async def do_triage(run: Run, day: int) -> None:
             run.ingest_stats[
                 f"triage_unmapped_{item.get('kind')}"] += 1
             continue
-        await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
-                      json={"decision": decision, "value": {}})
+        # FJ: the actor stays a bare tapper (value={} -- no
+        # claim_confirmation typed for it). A hostile/rubberstamp
+        # attribution_mine on a named-other pile is refused by
+        # claim friction (409, card pending, pile held); that
+        # refusal IS the measurement, so record every triage
+        # outcome labelled instead of dropping the status.
+        r = await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
+                          json={"decision": decision, "value": {}})
+        run.ingest_stats[
+            f"triage_decision_{item.get('kind')}_{decision}_"
+            f"{r.status_code}"] += 1
 
 
 async def do_recall(run: Run, gt: dict, day: int) -> None:
