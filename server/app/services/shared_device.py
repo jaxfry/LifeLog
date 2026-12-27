@@ -884,19 +884,22 @@ async def held_due_signal(
         if row_flags & {"conditional", "conditional_obligation",
                         "negated", "negative"} or data.get("conditional"):
             continue
-        # Integration-20 (DC x CZ2): weak readings are not even
-        # counted, mirroring the escalation provisional gate.
-        # DD: gate on interpretation confidence only -- a held
-        # row's column confidence is its (weak-by-design)
-        # attribution confidence, and undecided attribution is
-        # exactly what the count hedge exists for.
+        # Integration-20 (DC x CZ2) + DK: measured weak readings are
+        # not even counted, via the one naming predicate's floor --
+        # interpretation only, never the attribution-cap column.
+        # Audience/quarantine walls above are unchanged (DH).
         interpretation = data.get("interpretation_confidence")
         if interpretation is None and isinstance(
                 data.get("extraction"), dict):
             interpretation = data["extraction"].get(
                 "interpretation_confidence")
-        if interpretation is not None \
-                and float(interpretation) < 0.70:
+        from app.services.naming_gate import hedged_nameable
+
+        if not hedged_nameable(
+                title=title,
+                interpretation_confidence=(
+                    float(interpretation)
+                    if interpretation is not None else None)):
             continue
         # DD: deadline-local due date, never the UTC date of due_at
         # (a Jan 7 23:59 Vancouver deadline is Jan 8 in UTC and read

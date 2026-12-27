@@ -496,7 +496,7 @@ async def test_inbox_decision_ratifies_structure(async_client, session, mock_use
 
 @pytest.mark.asyncio
 @pytest.mark.unit
-async def test_confidence_caps_and_single_source_ceiling():
+async def test_confidence_caps_no_single_source_clamp():
     p, components = score_confidence(
         "employment",
         {group: 10.0 for group in
@@ -504,7 +504,10 @@ async def test_confidence_caps_and_single_source_ceiling():
           "app_domain", "lexical", "claims")},
         source_kind_count=1,
     )
-    assert p == 0.84  # single source can never manufacture certainty
+    # DK: no 0.84 single-source clamp (named hold instead); the
+    # 0.95 honesty cap still bounds unratified certainty.
+    assert p == 0.95
+    assert "single_source_ceiling" not in components
     assert components["schedule"] == 2.2
     assert components["claims"] == 2.5
     p_multi, _ = score_confidence(

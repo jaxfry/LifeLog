@@ -139,9 +139,10 @@ async def test_gate_still_excludes_low_reading_conditional_negated(
     session, mock_user: User,
 ) -> None:
     await _profile(session, mock_user)
-    # Genuinely weak reading: interpretation itself under threshold.
+    # Genuinely weak reading: interpretation below coin-flip (DK;
+    # 0.65 now names hedged, the 0.70 cliff is gone).
     await _seed(session, mock_user, title="Maybe submit form",
-                due=date(2027, 1, 10), interpretation=0.65)
+                due=date(2027, 1, 10), interpretation=0.4)
     # Conditional / negated readings: interpretation no longer carries
     # the modality weight, so these are excluded explicitly.
     await _seed(session, mock_user, title="Submit grant report",

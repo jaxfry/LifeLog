@@ -1117,12 +1117,13 @@ def test_rt_unit_walls():
     # RT-01 treadmill: steady-state structure asks decay to <=2/30d.
     assert BUDGET_CAPS["steady"]["structure_30d"] <= 2
     assert BUDGET_CAPS["steady"]["structure_7d"] <= 1
-    # RT-04/09/10 correlated + inbound-only evidence ceiling.
-    p, _ = apply_evidence_ceilings(
+    # RT-04/09/10 + DK: inbound-only is a named hold, not a 0.69
+    # ceiling clamp; existence stays honest for ranking/calibration.
+    p, comp = apply_evidence_ceilings(
         0.99, kind="employment",
         provenance={"user_side_days": 0, "inbound_only_days": 30},
         source_kind_count=4)
-    assert p <= 0.69, "RT-09 inbound ceiling"
+    assert p == 0.99 and "inbound_only" in comp["evidence_holds"]
     # RT-04 label-vs-existence: thin margin never labels.
     assert not label_gate_passes(0.62, 0.55)
     # RT-06 sensitive categories screen deterministically, consent-off

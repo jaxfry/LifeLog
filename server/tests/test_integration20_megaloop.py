@@ -378,7 +378,7 @@ async def test_dc_held_due_scoped_grant_and_weak_rows(session, mock_user):
     await _profile(session, mock_user)
     due = date(2027, 1, 7)
     weak = _held_row(mock_user, "Weak held obligation", due,
-                     interpretation_confidence=0.5)
+                     interpretation_confidence=0.4)
     session.add_all([
         _held_row(mock_user, "Submit Physics lab report 1", due),
         weak,

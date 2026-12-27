@@ -849,12 +849,26 @@ async def _review_material_observations(
     reading: MemoryReading,
     capture: Capture,
 ) -> ReviewItem | None:
+    # DK: correction-card flagging reads the naming predicate's
+    # grounding + reading floor, not a copied 0.7 on interpretation.
+    # Modality deliberately not held here: an uncertain correction
+    # is exactly what a review card is for. Unknown reading flags;
+    # a measured weak / ungrounded one holds.
+    from app.services.naming_gate import hedged_nameable
+
     flagged = [
         (index, observation)
         for index, observation in enumerate(reading.observations)
         if observation.get("kind") in {"correction", "contradiction"}
         and observation.get("consequence") in {"medium", "high"}
-        and float(observation.get("interpretation_confidence") or 0.0) >= 0.7
+        and hedged_nameable(
+            title=str(observation.get("statement") or "correction"),
+            interpretation_confidence=observation.get(
+                "interpretation_confidence"),
+            grounded=(
+                False if observation.get("grounding_exact") is False
+                and not observation.get("quote") else None),
+        )
         and not observation.get("claim_relation_applied")
         and observation.get("claim_status") not in {"conflicting", "superseded"}
     ]

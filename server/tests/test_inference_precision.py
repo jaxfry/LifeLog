@@ -82,8 +82,11 @@ def _assert_precision_invariants(structures):
     for structure in active:
         assert structure.existence_confidence <= EXISTENCE_CAP, (
             structure.kind, structure.label, structure.existence_confidence)
-    # No place-shaped people, no single-initial orgs.
+    # No place-shaped people, no single-initial orgs among askable
+    # structures (DK: below-floor junk persists as held candidate).
     for structure in active:
+        if structure.state == "candidate":
+            continue
         if structure.kind == "person":
             assert not structure.label.casefold().endswith(
                 ("stop", "station", "terminal")), structure.label
@@ -354,10 +357,17 @@ async def test_legacy_duplicates_merged_and_junk_swept(session, mock_user):
     merged = [s for s in structures if s.state == "merged"]
     assert merged and all(s.superseded_by for s in merged)
     active = _active(structures)
-    # Junk keepers are swept withdrawn; the real duplicate collapses
-    # to one recalibrated row.
+    # DK: junk keepers are swept to tentative with named holds --
+    # never proposed/asked, never silently withdrawn/deleted; the
+    # real duplicate collapses to one recalibrated row.
+    junk = [s for s in structures
+            if s.label in {"Playlist", "Alder St Stop", "C"}
+            and s.state != "merged"]
+    assert junk and all(s.state == "candidate" for s in junk), [
+        (s.label, s.state) for s in junk]
     assert not [s for s in active
-                if s.label in {"Playlist", "Alder St Stop", "C"}]
+                if s.label in {"Playlist", "Alder St Stop", "C"}
+                and s.state == "proposed"]
     acme = [s for s in active if s.label == "Acme"]
     assert len(acme) == 1
     assert acme[0].existence_confidence <= EXISTENCE_CAP

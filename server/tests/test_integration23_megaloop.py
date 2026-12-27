@@ -101,7 +101,7 @@ async def test_df_lead_count_excludes_walls_scoped_and_brief(session, mock_user)
         _held_row(mock_user, "Submit Physics lab report 1", due),
         _held_row(mock_user, "Therapy Tuesdays booking", due),
         _held_row(mock_user, "Weak reading obligation", due,
-                  interpretation_confidence=0.5),
+                  interpretation_confidence=0.4),
         _held_row(mock_user, "Maybe submit conditional form", due,
                   modality="conditional"),
     ])

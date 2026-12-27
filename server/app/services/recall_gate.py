@@ -9,11 +9,17 @@ sentence sharing one term. This module gates *before* phrasing, shared by
 typed chat and voice ask:
 
 - A recall-shaped question is searched deterministically first. The model
-  is only asked to phrase an answer when retrieved evidence clears a
-  threshold: every anchor in the question (named person/place, date,
-  number) must appear in the evidence, and salient-term coverage must
-  clear half. Near-miss entities/dates therefore abstain instead of
-  borrowing a similar record.
+  is only asked to phrase an answer when retrieved evidence supports
+  it: every anchor in the question (named person/place, date, number)
+  must appear literally in the evidence. DK replaced the >0.5
+  salient-term coverage threshold (false-abstained paraphrases whose
+  attribute term was reworded: "purchased a pan for cooking" for
+  "what did I buy for the kitchen") with a shape rule: attribute
+  lookups ("what/when is my X") need every salient term -- a passport
+  photo is not a passport number -- while event recall ("what did I
+  ...", "where did I ...") needs at least half its terms supported,
+  direction-reversal vetoes intact. Near-miss entities/dates still
+  abstain instead of borrowing a similar record.
 - Below threshold the answer is the canonical abstention plus what was
   searched — byte-identical whether the record is absent, suppressed,
   in another scope, or inside a sealed subject partition, so the wording
@@ -280,6 +286,31 @@ def _term_supported(term: str, corpus_tokens: set[str], corpus_text: str,
     return False
 
 
+# Antonym/converse acts that state the opposite fact. Deliberately
+# tiny: this is a safety veto, not a synonym class to grow.
+_ANTONYMS = {
+    "buy": ("sell", "sold"), "bought": ("sell", "sold"),
+    "purchase": ("sell", "sold"), "purchased": ("sell", "sold"),
+    "sell": ("buy", "bought", "purchase", "purchased"),
+    "sold": ("buy", "bought", "purchase", "purchased"),
+}
+
+
+def _opposite_fact(term: str, corpus_text: str,
+                   corpus_tokens: set[str]) -> bool:
+    if any(_stem_match(antonym, token)
+           for antonym in _ANTONYMS.get(term, ())
+           for token in corpus_tokens):
+        # Owner-as-actor of the asked act settles it the right way.
+        if not re.search(rf"\bi\s+(?:{re.escape(term)})\w*\b", corpus_text):
+            return True
+    converse = _CONVERSES.get(term)
+    if converse and re.search(
+            rf"\bi\s+(?:{converse}\w*)\b", corpus_text):
+        return True
+    return False
+
+
 def sentence_coverage(question: str, sentence: str) -> float:
     """Fraction of the question's salient terms a sentence supports.
 
@@ -307,14 +338,30 @@ class GateDecision:
     searched_terms: tuple[str, ...]
 
 
-def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
-    """Threshold retrieved evidence against the question, pre-phrasing.
+# Attribute lookup: the answer is a property of a named thing
+# ("what is my passport number", "when is my dentist appointment").
+# Every salient term must be supported or the evidence is merely
+# on-topic. Event recall ("what did I buy...", "where did I park...")
+# is answered by a record of the event even when one term was
+# paraphrased away, so half support suffices there (DK).
+_ATTRIBUTE_LOOKUP_RE = re.compile(
+    r"^\s*(?:hey\s+|hi\s+|ok(?:ay)?\s+|please\s+|lifelog[,:]?\s+)*"
+    r"(?:what|when|where|who)\s+(?:is|was|are|were)\s+"
+    r"(?:my|our|the)\b",
+    re.IGNORECASE,
+)
 
-    Pass requires: at least one evidence text, every anchor supported,
-    and salient-term coverage strictly over half (all terms when the
-    question has only one or two — "passport number" is not answered by
-    a passport photo). Coverage is over the union of evidence, so an
-    answer assembled from two records still passes.
+
+def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
+    """Judge retrieved evidence against the question, pre-phrasing.
+
+    Pass requires: at least one evidence text, every anchor literally
+    supported, and term support by question shape (DK): attribute
+    lookups need all salient terms; event recall needs at least half
+    (and at least one). Support is over the union of evidence, so an
+    answer assembled from two records still passes; anchors and
+    direction-reversal vetoes are unchanged, as is the canonical
+    abstention wording.
     """
     terms = salient_terms(question)
     anchors = anchor_terms(question)
@@ -329,9 +376,23 @@ def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
         anchor for anchor in anchors
         if not _literal_supported(anchor, corpus_tokens, corpus_text))
     coverage = len(matched) / len(terms) if terms else 0.0
+    # Direction-reversed / opposite-fact evidence is not merely
+    # unsupported: "Maya promised me" must veto "what did I promise
+    # Maya", "I borrowed a drill" must veto "who did I lend my drill
+    # to", and "sold the pan" must veto "what did I buy" -- DK
+    # half-support would otherwise pass each on the topic term alone.
+    reversed_terms = tuple(
+        term for term in terms
+        if _direction_reversed(term, corpus_text, tuple(anchors))
+        or _opposite_fact(term, corpus_text, corpus_tokens))
+    if reversed_terms:
+        support_ok = False
+    elif _ATTRIBUTE_LOOKUP_RE.search(question or ""):
+        support_ok = bool(terms) and len(matched) == len(terms)
+    else:
+        support_ok = bool(matched) and coverage >= 0.5
     passed = bool(
-        terms and corpus_text and not missing_anchors
-        and coverage > 0.5
+        terms and corpus_text and not missing_anchors and support_ok
     )
     return GateDecision(
         passed=passed, coverage=coverage, matched_terms=matched,

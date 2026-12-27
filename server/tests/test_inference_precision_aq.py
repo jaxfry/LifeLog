@@ -102,7 +102,13 @@ def test_texture_only_phrases_are_not_projects():
     units += _repeat("Corner Bakery", "sim.banking", range(8), hour=12)
     units += _repeat("Transit Pass", "sim.transit", range(8), hour=7)
     labels = _project_labels(units)
-    assert not labels, labels.keys()
+    # DK: texture phrases persist as below-floor tentative candidates
+    # (recoverable/auditable), never proposed or asked -- deletion
+    # was the disease, not persistence.
+    assert labels, "candidates must not be silently deleted"
+    for candidate in labels.values():
+        assert candidate.pattern_extra["label_below_floor"], candidate.label
+        assert candidate.pattern_extra["label_quality"] < 0.35
 
 
 def test_single_source_clip_phrase_is_tentative_until_corroborated():
@@ -110,7 +116,7 @@ def test_single_source_clip_phrase_is_tentative_until_corroborated():
     labels = _project_labels(clip_only)
     assert "harbour walk" in labels  # persists, can be promoted
     quality = labels["harbour walk"].pattern_extra["label_quality"]
-    assert quality < 0.55, quality  # below label gate: never proposed
+    assert quality < 0.55, quality  # weak label: ranked low, hedged (DK)
 
     corroborated = clip_only + _repeat(
         "Harbour Walk planning", "activitywatch", range(1, 12, 2), hour=15)

@@ -234,7 +234,10 @@ async def test_descriptive_only_routine_is_never_surfaced(
     for structure in descriptive:
         assert structure.state == "candidate", (
             structure.label, structure.state, structure.existence_confidence)
-        assert structure.existence_confidence <= 0.69
+        # DK: no 0.69 clamp -- existence stays honest, the
+        # descriptive_only hold keeps it tentative/unasked.
+        assert "descriptive_only" in (
+            structure.pattern or {}).get("evidence_holds", [])
     pending = list((
         await session.execute(
             select(ReviewItem).where(
