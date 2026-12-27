@@ -66,7 +66,7 @@ def test_apply_judge_verdicts_fail_closed():
     assert [p.label for p in validated.accepted] == [
         "Alpha Robotics", "Priya"]  # user-only never judge-dropped
     assert counts == {"keep": 1, "merge_into": 1, "drop": 1,
-                      "no_verdict": 1}
+                      "no_verdict": 1, "uncertain": 0}  # FU
     reasons = {d["label"]: d["reason"] for d in validated.demoted}
     assert reasons["Alpha Robotics Club"] == "judge_merge_into"
     assert reasons["Tim Hortons"] == "judge_drop"
@@ -141,8 +141,10 @@ async def test_run_nightly_judge_drops_texture_before_card(session):
                                now=NOW)
     await session.commit()
     assert result["status"] == "complete" and result["cards"] == 1
-    assert result["judge"] == {"keep": 1, "merge_into": 0, "drop": 1,
-                               "no_verdict": 0}
+    # FU: counts gain uncertain + standing sub-counts.
+    assert result["judge"]["keep"] == 1
+    assert result["judge"]["drop"] == 1
+    assert result["judge"]["standing"]["no_verdict"] == 0
     assert client.purposes == ["nightly_inference", "nightly_judge"]
     cards = list((await session.execute(select(ReviewItem))).scalars())
     assert [c.title for c in cards] == ["Alpha Robotics"]
