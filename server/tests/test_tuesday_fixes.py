@@ -471,6 +471,14 @@ async def test_openrouter_native_audio_uses_supported_transcription_endpoint(
 
     session.add(mock_user)
     await session.flush()
+    # EH: remote audio needs every sensitive category consented.
+    from app.services.amendments import (
+        SENSITIVE_CATEGORIES,
+        set_sensitive_consent,
+    )
+    await set_sensitive_consent(
+        session, mock_user.id, {c: True for c in SENSITIVE_CATEGORIES})
+    await session.flush()
     audio = tmp_path / "native.m4a"
     audio.write_bytes(b"synthetic-audio")
     monkeypatch.setattr(

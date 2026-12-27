@@ -26,6 +26,9 @@ from app.services.egress_ledger import (
 )
 from app.services.egress_ledger import (
     is_remote_endpoint,
+    media_blocked_categories,
+    media_egress_reason,
+    media_withheld_reason,
     record_model_egress,
     record_model_withheld,
     sensitive_egress_decision,
@@ -101,6 +104,18 @@ class SensitiveEgressBlocked(
         _LedgerSensitiveEgressBlocked.__init__(self, categories)
 
 
+async def _load_consent(
+    session: AsyncSession | None,
+    owner_user_id: uuid.UUID | None,
+) -> dict[str, bool] | None:
+    """Consent before any egress; no owner/session = absent."""
+    if session is not None and owner_user_id is not None:
+        from app.services.amendments import sensitive_consent
+
+        return await sensitive_consent(session, owner_user_id)
+    return None
+
+
 async def _sensitive_decision(
     session: AsyncSession | None,
     owner_user_id: uuid.UUID | None,
@@ -111,30 +126,72 @@ async def _sensitive_decision(
     No owner/session = consent cannot be shown = absent. A
     default-on model never overrides this gate.
     """
-    consent = None
-    if session is not None and owner_user_id is not None:
-        from app.services.amendments import sensitive_consent
-
-        consent = await sensitive_consent(session, owner_user_id)
+    consent = await _load_consent(session, owner_user_id)
     return sensitive_egress_decision(texts, consent)
+
+
+# EH adversarial media shapes: every provider part spelling that
+# carries unscreenable bytes/a reference, not just image_url. A
+# part we do not recognise as text is treated as media (fail
+# closed) rather than waved through unscreened.
+_MEDIA_PART_TYPES = frozenset({
+    "image_url", "input_image", "image", "input_audio", "audio",
+    "input_file", "file", "document", "video", "input_video",
+})
+_MEDIA_PART_KEYS = frozenset({
+    "image_url", "input_audio", "audio", "file", "file_data",
+    "image", "document", "video", "source", "media_type",
+    "data_uri", "b64_json",
+})
+_DATA_URI_MEDIA = ("data:image/", "data:audio/", "data:video/",
+                   "data:application/pdf", "data:application/octet")
+
+
+def _part_media_kind(part: dict) -> str | None:
+    ptype = str(part.get("type") or "").casefold()
+    if ptype in _MEDIA_PART_TYPES or _MEDIA_PART_KEYS & part.keys():
+        if "audio" in ptype or "input_audio" in part:
+            return "audio"
+        if "image" in ptype or "image_url" in part:
+            return "image"
+        return "file"
+    text = part.get("text")
+    if isinstance(text, str) and any(
+            marker in text.casefold() for marker in _DATA_URI_MEDIA):
+        # Media smuggled as a base64 data URI inside a text part.
+        return "file"
+    if ptype and ptype != "text" and not isinstance(text, str):
+        return "file"
+    return None
 
 
 def _user_prompt_texts(
     user_prompt: UserPrompt,
 ) -> tuple[list[str], bool]:
     """(screenable texts, has unscreenable media) for a user prompt."""
+    texts, kind = _user_prompt_parts(user_prompt)
+    return texts, kind is not None
+
+
+def _user_prompt_parts(
+    user_prompt: UserPrompt,
+) -> tuple[list[str], str | None]:
+    """(screenable texts, media kind or None) for a user prompt."""
     if isinstance(user_prompt, str):
-        return [user_prompt], False
+        kind = ("file" if any(m in user_prompt.casefold()
+                              for m in _DATA_URI_MEDIA) else None)
+        return [user_prompt], kind
     texts: list[str] = []
-    has_media = False
+    kind: str | None = None
     for part in user_prompt:
         if not isinstance(part, dict):
+            # Unknown part shape: cannot screen it, fail closed.
+            kind = kind or "file"
             continue
         if isinstance(part.get("text"), str):
             texts.append(part["text"])
-        if part.get("type") == "image_url" or "image_url" in part:
-            has_media = True
-    return texts, has_media
+        kind = kind or _part_media_kind(part)
+    return texts, kind
 
 
 async def embedding_with_fallback(text: str, *, db_session: AsyncSession | None = None,
@@ -292,13 +349,16 @@ async def call_llm(
                                purpose=purpose, surface=surface)
     # DL: screen the user-side raw text at this choke point before
     # any provider attempt. System prompts are not screened (they
-    # name categories generically); media parts cannot be
-    # lexicon-screened and are ledgered unscreenable_media.
-    prompt_texts, has_media = _user_prompt_texts(user_prompt)
-    detected, blocked = await _sensitive_decision(
-        db_session, owner_user_id, prompt_texts)
-    screening = ("unscreenable_media" if has_media and not detected
-                 else "consent_checked")
+    # name categories generically). EH: media parts cannot be
+    # screened, so they are local-only unless EVERY sensitive
+    # category is consented -- never merely ledgered and sent.
+    prompt_texts, media_kind = _user_prompt_parts(user_prompt)
+    consent = await _load_consent(db_session, owner_user_id)
+    detected, blocked = sensitive_egress_decision(
+        prompt_texts, consent)
+    media_blocked = (media_blocked_categories(consent)
+                     if media_kind else ())
+    remote_blocked = tuple(dict.fromkeys((*blocked, *media_blocked)))
     withheld_ledgered = False
     last_error: Exception | None = None
 
@@ -341,18 +401,26 @@ async def call_llm(
         )
         remote = is_remote_endpoint(
             provider.get("api_base"), provider_name)
-        if remote and blocked:
+        if remote and remote_blocked:
             # Consent absent: skip remote, try a local provider
-            # (the fallback); ledger the withheld attempt once.
+            # (the fallback); ledger the withheld attempt once,
+            # with the owner-visible media reason when media held.
             if not withheld_ledgered:
                 withheld_ledgered = True
                 await record_model_withheld(
                     db_session, owner_user_id,
                     purpose="legacy_interpretation",
                     provider=provider_name, model=model, remote=True,
-                    sensitive_categories=blocked,
+                    sensitive_categories=remote_blocked,
                     fallback="local_provider_or_none",
-                    operation=(session_context or {}).get("operation"))
+                    operation=(session_context or {}).get("operation"),
+                    screening=("unscreenable_media_blocked"
+                               if media_kind and media_blocked
+                               else "consent_checked"),
+                    media_kind=media_kind if media_blocked else None,
+                    reason=(media_withheld_reason(
+                                media_kind, media_blocked)
+                            if media_kind and media_blocked else None))
             continue
         await record_model_egress(
             db_session, owner_user_id, purpose="legacy_interpretation",
@@ -367,8 +435,15 @@ async def call_llm(
                 sort_keys=True, default=str).encode(),
             evidence_items=1, message_count=2, role=role.value,
             operation=(session_context or {}).get("operation"),
-            sensitive_screening=screening,
-            sensitive_categories=detected)
+            sensitive_screening=(
+                "media_all_consent" if media_kind and remote
+                else "unscreenable_media_local" if media_kind
+                else "consent_checked"),
+            sensitive_categories=detected,
+            media_kind=media_kind,
+            egress_reason=(media_egress_reason(
+                               media_kind, remote=remote)
+                           if media_kind else None))
         request_started = time.monotonic()
         recorded = False
         try:
@@ -501,8 +576,8 @@ async def call_llm(
         # Failure records carry shadow cost where tokens are known; the
         # reservation itself is released so it cannot double-count.
         await release_reservation(db_session, reservation)
-    if blocked and last_error is None:
-        raise SensitiveEgressBlocked(blocked)
+    if remote_blocked and last_error is None:
+        raise SensitiveEgressBlocked(remote_blocked)
     raise ModelProvidersUnavailable(f"All LLM providers failed. Last error: {last_error}") from last_error
 
 
@@ -556,9 +631,36 @@ async def transcribe_audio(
     file_path: str, language: str | None = None, *, db_session: AsyncSession | None = None,
     owner_user_id: uuid.UUID | None = None, source_file_id: uuid.UUID | None = None,
 ) -> str:
-    """Transcribe audio through LiteLLM's provider-neutral transcription API."""
+    """Transcribe audio through LiteLLM's provider-neutral transcription API.
+
+    EH: audio cannot be screened before egress, so remote
+    transcription is local-only unless every sensitive category is
+    consented; otherwise the remote attempt is withheld+ledgered
+    and a local provider (if any) serves.
+    """
+    consent = await _load_consent(db_session, owner_user_id)
+    media_blocked = media_blocked_categories(consent)
+    withheld_ledgered = False
     last_error: Exception | None = None
     for provider in _provider_candidates(ModelRole.TRANSCRIPTION):
+        remote = is_remote_endpoint(
+            provider.get("api_base"), provider.get("provider_name"))
+        if remote and media_blocked:
+            if not withheld_ledgered:
+                withheld_ledgered = True
+                await record_model_withheld(
+                    db_session, owner_user_id,
+                    purpose="legacy_transcription",
+                    provider=provider.get("provider_name") or "unknown",
+                    model=provider["model"], remote=True,
+                    sensitive_categories=media_blocked,
+                    fallback="local_transcription_or_none",
+                    operation="transcription",
+                    screening="unscreenable_media_blocked",
+                    media_kind="audio",
+                    reason=media_withheld_reason(
+                        "audio", media_blocked))
+            continue
         if db_session is not None:
             await ensure_ai_budget(db_session, owner_user_id=owner_user_id,
                                    purpose=Purpose.STT)
@@ -575,14 +677,17 @@ async def transcribe_audio(
             db_session, owner_user_id, purpose="legacy_transcription",
             provider=provider.get("provider_name") or "unknown",
             model=provider["model"],
-            remote=is_remote_endpoint(
-                provider.get("api_base"), provider.get("provider_name")),
+            remote=remote,
             packet_hash=digest.hexdigest(), payload_bytes=audio_bytes,
             evidence_items=1, role=ModelRole.TRANSCRIPTION.value,
             operation="transcription",
-            # DL: audio cannot be lexicon-screened pre-egress; the
-            # ledger says so instead of claiming a screen.
-            sensitive_screening="unscreenable_media")
+            # EH: audio egresses only local or all-category
+            # consented; the row says which, never "screened".
+            sensitive_screening=(
+                "media_all_consent" if remote
+                else "unscreenable_media_local"),
+            media_kind="audio",
+            egress_reason=media_egress_reason("audio", remote=remote))
         try:
             with open(file_path, "rb") as audio_file:
                 if provider.get("provider_name") == "openrouter":
@@ -635,6 +740,8 @@ async def transcribe_audio(
                     data={"request_count": 1, "status": "failed", "error_type": type(exc).__name__,
                           "cost_known": False, "token_usage_available": False}))
             logger.warning("Transcription provider failed: %s", exc)
+    if media_blocked and last_error is None:
+        raise SensitiveEgressBlocked(media_blocked)
     raise RuntimeError(f"All transcription providers failed. Last error: {last_error}") from last_error
 
 

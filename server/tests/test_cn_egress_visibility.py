@@ -159,6 +159,16 @@ async def test_embedding_and_transcription_packet_ledger(
         [CANARY], db_session=session, owner_user_id=mock_user.id)
     assert vectors == [[0.1, 0.2, 0.3]]
 
+    # EH: remote audio needs every sensitive category consented
+    # (unscreenable media); grant all so this ledger test exercises
+    # the consented remote path.
+    from app.services.amendments import (
+        SENSITIVE_CATEGORIES,
+        set_sensitive_consent,
+    )
+    await set_sensitive_consent(
+        session, mock_user.id, {c: True for c in SENSITIVE_CATEGORIES})
+    await session.commit()
     audio = tmp_path / "note.wav"
     audio.write_bytes(CANARY.encode() * 10)
     monkeypatch.setattr(ai, "_PROVIDERS", [{
