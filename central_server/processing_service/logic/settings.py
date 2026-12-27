@@ -1,11 +1,34 @@
 import os
 import logging
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 # Configure logger
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def resolve_local_timezone(tz_name: Optional[str]) -> ZoneInfo:
+    """Resolve an IANA timezone name to a ZoneInfo, falling back to UTC if invalid."""
+    if not isinstance(tz_name, str) or not tz_name.strip():
+        logger.warning(f"Invalid timezone '{tz_name}', falling back to UTC.")
+        return ZoneInfo("UTC")
+    try:
+        return ZoneInfo(tz_name)
+    except Exception as e:
+        logger.warning(f"Failed to resolve timezone '{tz_name}': {e}, falling back to UTC.")
+        return ZoneInfo("UTC")
+
+
+def compute_local_day(dt: datetime, tz_name: Optional[str]) -> date:
+    """Compute the local calendar date for a datetime in the configured timezone."""
+    local_tz = resolve_local_timezone(tz_name)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(local_tz).date()
 
 # Define project root and .env path
 SERVICE_ROOT = Path(__file__).parent.parent

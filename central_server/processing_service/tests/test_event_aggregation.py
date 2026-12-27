@@ -15,6 +15,7 @@ class TestEventAggregator(unittest.TestCase):
         self.settings.AFK_APP_NAME = "afk"
         self.settings.ENRICHMENT_MIN_DURATION_S = 10
         self.settings.ENRICHMENT_PROMPT_TRUNCATE_LIMIT = 50
+        self.settings.LOCAL_TZ = "UTC"
         self.aggregator = EventAggregator(self.settings)
 
     def test_aggregate_events_from_data_empty_list(self):
@@ -109,6 +110,51 @@ class TestEventAggregator(unittest.TestCase):
         result_df_selected = result_df.select(["time_display", "duration_s", "app", "title", "url"])
         
         assert_frame_equal(result_df_selected, expected_df, check_dtypes=False)
+
+    def test_aggregate_events_converts_evening_utc_rollover_to_local_tz(self):
+        """Evening local events past 00:00 UTC must format time_display in LOCAL_TZ."""
+        # 2026-05-01 19:30:00 PDT == 2026-05-02 02:30:00 UTC
+        self.settings.LOCAL_TZ = "America/Vancouver"
+        self.settings.ENRICHMENT_MIN_DURATION_S = 0
+        aggregator = EventAggregator(self.settings)
+
+        evening_utc = datetime(2026, 5, 2, 2, 30, 0, tzinfo=timezone.utc)
+        events_data = [
+            ProcessingEventData(
+                start_time=evening_utc,
+                end_time=evening_utc + timedelta(minutes=15),
+                duration_s=900.0,
+                app="VSCode",
+                title="Evening coding",
+                url=None,
+                event_type="window",
+            )
+        ]
+
+        result_df = aggregator.aggregate_events_from_data(events_data)
+        self.assertEqual(result_df["time_display"][0], "19:30:00")
+
+    def test_aggregate_events_invalid_local_tz_falls_back_to_utc(self):
+        """Invalid LOCAL_TZ falls back to UTC consistently."""
+        self.settings.LOCAL_TZ = "Not/A_Real_Timezone"
+        self.settings.ENRICHMENT_MIN_DURATION_S = 0
+        aggregator = EventAggregator(self.settings)
+
+        evening_utc = datetime(2026, 5, 2, 2, 30, 0, tzinfo=timezone.utc)
+        events_data = [
+            ProcessingEventData(
+                start_time=evening_utc,
+                end_time=evening_utc + timedelta(minutes=5),
+                duration_s=300.0,
+                app="VSCode",
+                title="Fallback check",
+                url=None,
+                event_type="window",
+            )
+        ]
+
+        result_df = aggregator.aggregate_events_from_data(events_data)
+        self.assertEqual(result_df["time_display"][0], "02:30:00")
 
 if __name__ == '__main__':
     unittest.main()

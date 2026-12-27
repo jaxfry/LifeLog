@@ -23,8 +23,7 @@ CREATE TABLE events (
   end_time     TIMESTAMPTZ,
   payload_hash TEXT UNIQUE NOT NULL,
   details      JSONB,                    -- flexible payload
-  local_day    DATE GENERATED ALWAYS AS
-               ((start_time AT TIME ZONE 'America/Vancouver')::date) STORED
+  local_day    DATE NOT NULL             -- computed by application using LOCAL_TZ
 );
 
 CREATE INDEX events_start_time_idx ON events(start_time);
@@ -81,8 +80,7 @@ CREATE TABLE timeline_entries (
   title       TEXT NOT NULL,
   summary     TEXT,
   project_id  UUID REFERENCES projects(id) ON DELETE SET NULL,
-  local_day   DATE GENERATED ALWAYS AS
-              ((start_time AT TIME ZONE 'America/Vancouver')::date) STORED
+  local_day   DATE NOT NULL              -- computed by application using LOCAL_TZ
 );
 
 CREATE INDEX timeline_time_idx ON timeline_entries(start_time, end_time);

@@ -19,7 +19,11 @@ try:
         TimelineEntryOrm,
         EventKind,
     )
-    from .logic.settings import settings as service_settings
+    from .logic.settings import (
+        settings as service_settings,
+        resolve_local_timezone,
+        compute_local_day,
+    )
     from .logic.timeline import TimelineProcessorService
     from .logic.project_resolver import ProjectResolver
     from .models import ProcessingEventData
@@ -32,7 +36,11 @@ except ImportError:
         TimelineEntryOrm,
         EventKind,
     )
-    from central_server.processing_service.logic.settings import settings as service_settings
+    from central_server.processing_service.logic.settings import (
+        settings as service_settings,
+        resolve_local_timezone,
+        compute_local_day,
+    )
     from central_server.processing_service.logic.timeline import TimelineProcessorService
     from central_server.processing_service.logic.project_resolver import ProjectResolver
     from central_server.processing_service.models import ProcessingEventData
@@ -96,7 +104,7 @@ async def run_batch_processing(target_day: date, process_at_utc: datetime | None
 
     # If not running on-demand, check if it's the right time to run.
     if process_at_utc is None:
-        local_tz = ZoneInfo(service_settings.LOCAL_TZ)
+        local_tz = resolve_local_timezone(service_settings.LOCAL_TZ)
         now_local = datetime.now(local_tz)
 
         # scheduled_time is HH:MM, e.g., "03:00"
@@ -134,22 +142,22 @@ async def run_batch_processing(target_day: date, process_at_utc: datetime | None
         known_project_names = [row[0] for row in result.all()]
 
         # 3. Process the full day's events to generate timeline entries.
+        # Any LLMEnrichmentError propagates before deleting existing timeline entries.
         timeline_pydantic_entries = await timeline_processor.process_events_batch(
             source_events_data=events_for_processing,
             batch_local_day=target_day,
             known_project_names=known_project_names
         )
 
-        # 4. Make processing idempotent: Delete old timeline entries for this day.
+        if not timeline_pydantic_entries:
+            logger.info(f"Processing for {target_day} generated no new timeline entries. Preserving existing timeline.")
+            return
+
+        # 4. Atomically replace old timeline entries and store new ones in the same transaction.
         await db_session.execute(
             TimelineEntryOrm.__table__.delete().where(TimelineEntryOrm.local_day == target_day)
         )
         logger.info(f"Deleted old timeline entries for {target_day} to ensure idempotency.")
-
-        if not timeline_pydantic_entries:
-            logger.info(f"Processing for {target_day} generated no new timeline entries.")
-            await db_session.commit()
-            return
 
         # 5. Store new entries and link them to their source events.
         project_resolver = ProjectResolver(db_session)
@@ -184,6 +192,7 @@ async def run_batch_processing(target_day: date, process_at_utc: datetime | None
                 title=pydantic_entry.activity,
                 summary=pydantic_entry.notes,
                 project=project_orm, # This will be None if no valid project was found
+                local_day=compute_local_day(pydantic_entry.start, service_settings.LOCAL_TZ),
                 source_events=source_events_for_entry
             )
             db_session.add(db_entry)
@@ -212,11 +221,7 @@ async def main():
             return
     else:
         # Default to yesterday based on the service's local timezone
-        try:
-            local_tz = ZoneInfo(service_settings.LOCAL_TZ)
-        except Exception:
-            logger.error(f"Invalid timezone '{service_settings.LOCAL_TZ}' in settings. Falling back to UTC.")
-            local_tz = ZoneInfo("UTC")
+        local_tz = resolve_local_timezone(service_settings.LOCAL_TZ)
         target_day = (datetime.now(local_tz) - timedelta(days=1)).date()
 
     await run_batch_processing(target_day)

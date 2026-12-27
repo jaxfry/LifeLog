@@ -1,5 +1,6 @@
 # central_server/processing_service/db_session.py
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import sessionmaker, Session as SQLAlchemySession
 from contextlib import contextmanager
 from typing import Iterator, Generator, AsyncGenerator # Added for type hinting
@@ -29,10 +30,10 @@ engine = create_engine(
 )
 
 # Create an async engine instance
+# Use NullPool so connections are not retained across separate asyncio.run() event loops in worker.py.
 async_engine = create_async_engine(
     settings.SQLALCHEMY_DATABASE_URL.replace('postgresql://', 'postgresql+asyncpg://'),
-    pool_pre_ping=True,
-    pool_recycle=3600
+    poolclass=NullPool,
 )
 
 # Create a configured "Session" class
