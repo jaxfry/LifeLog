@@ -853,6 +853,33 @@ async def compile_context_brief(
     # oldest-first and asserting ended facets weeks later. Display
     # order stays recent-overdue, today, tomorrow. Anything not named
     # is overflow, counted per bucket — never a silent drop.
+    # BY: tracked work with a pending closure card (a source said
+    # done/cancelled; verdict outstanding) stops being named in the
+    # brief until the owner decides -- see brief_quality.is_closed_entry.
+    # Derived from the pending card itself, so rejecting it resumes
+    # naming with no stamp to clear. Owner-scoped; the commitment
+    # already passed this brief's visibility scope above.
+    if open_commitments or needs_review:
+        from app.models.context import ReviewItem as _ClosureItem
+
+        closure_rows = list((await session.execute(select(
+            _ClosureItem.payload,
+        ).where(
+            _ClosureItem.user_id == owner,
+            _ClosureItem.kind == "source_obligation",
+            _ClosureItem.status == "pending",
+            _ClosureItem.payload["cancellation"]["commitment_id"]
+            .as_string().is_not(None),
+        ))).scalars())
+        closure_ids = {
+            str((payload or {}).get("cancellation", {}).get("commitment_id"))
+            for payload in closure_rows
+        }
+        for entry in open_commitments + needs_review:
+            if entry.get("id") in closure_ids:
+                entry["closure_announced"] = True
+        needs_review = [
+            e for e in needs_review if not e.get("closure_announced")]
     needs_review.sort(key=lambda e: admission_sort_key(e, today))
     counts: dict[str, int] = {
         "open_commitments": len(open_commitments),
