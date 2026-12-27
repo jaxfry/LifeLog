@@ -107,6 +107,17 @@ class Settings(BaseSettings):
     MODEL_NIGHTLY_ENABLED: bool = False
     MODEL_NIGHTLY_CRON_HOUR: int = 3
     MODEL_NIGHTLY_CRON_MINUTE: int = 45
+    # BU scheduler/poller wiring: every model-egress lane is opt-in
+    # separately, default off (fail-closed). Enabling a lane with no
+    # configured key = stub abstains / queue audit, never invented
+    # output and never silent egress. The nightly cron above runs
+    # whichever of adjudication/stakes/brief-phrasing/ask-pipeline are
+    # enabled; capture extraction sweeps on its own interval.
+    MODEL_EXTRACTION_ENABLED: bool = False
+    MODEL_EXTRACTION_INTERVAL_MINUTES: int = Field(default=15, ge=1, le=1440)
+    MODEL_STAKES_ENABLED: bool = False
+    MODEL_BRIEF_PHRASING_ENABLED: bool = False
+    MODEL_ASK_PIPELINE_ENABLED: bool = False
     ASSISTANT_MAX_REQUESTS: int = 12
     ASSISTANT_MAX_TOOL_CALLS: int = 8
     ASSISTANT_MAX_OUTPUT_TOKENS: int = 2_048

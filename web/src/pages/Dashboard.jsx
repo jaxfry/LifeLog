@@ -8,6 +8,7 @@ import LifeStream from '../components/LifeStream';
 import DayStory from '../components/DayStory';
 import ReturnPoints from '../components/ReturnPoints';
 import LifeMapProposalCard from '../components/LifeMapProposalCard';
+import InterpretationBanner from '../components/InterpretationBanner';
 import { experienceAPI, personalAPI } from '../services/api';
 import { dueLabel } from '../utils/commitmentDates';
 import { formatDate } from '../utils/dateUtils';
@@ -113,6 +114,7 @@ export default function Dashboard({ workOnly = false }) {
   const hiddenTaskCount = workOnly ? 0 : Math.max(0, tasks.length - (suggested ? 1 : 0) - visibleTasks.length);
   const step = next?.step?.grounded ? next.step : null;
   const work = <section className="space-y-4">
+    <InterpretationBanner interpretation={workload.data?.interpretation} />
     <div className="flex justify-between items-center gap-3"><h2 className="section-title">{workOnly ? 'Open commitments' : 'Up next'}</h2>{!workOnly && <Link className="text-sm text-teal-800" to="/work">All work →</Link>}</div>
     {workload.data?.missed_reminders > 0 && <Link to="/inbox" className="block rounded-xl border border-rose-200 bg-rose-50 p-4 break-words">
       <p className="text-xs font-medium text-rose-900">Missed reminder</p>

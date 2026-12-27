@@ -149,25 +149,73 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                     "config": connection.config,
                     "secrets": secrets,
                     "checkpoint": current_checkpoint,
+                    # BU boundary state (dedup/quarantine samples) is
+                    # runtime-owned; never hand it to the poller sandbox.
                     "checkpoints": {
-                        stream: item.value for stream, item in checkpoints_by_stream.items()
+                        stream: item.value
+                        for stream, item in checkpoints_by_stream.items()
+                        if stream != "connector_boundary"
                     },
                 }
                 result = await run_poller(connection.extension_id, runtime_config)
                 received += len(result.records)
-                for envelope in result.records:
+                # BU: opt-in raw boundary (config.raw_boundary). Envelope
+                # payloads are raw provider records; BP ingest_raw
+                # adapts/quarantines/dedups with persisted state, and
+                # only fresh events enter the RawLog pipeline (as
+                # boundary_event payloads). Quarantine/duplicates are
+                # accounted in checkpoint state, never batch-killing.
+                from app.services.connector_boundary_wiring import (
+                    boundary_source_for,
+                    ingest_raw_for_connection,
+                    persist_boundary_state,
+                )
+
+                boundary = None
+                if boundary_source_for(connection) is not None:
+                    # persist=False: dedup state lands only after the
+                    # fresh events below durably ingest, so a crash
+                    # mid-page cannot dedup away unlanded events.
+                    boundary = await ingest_raw_for_connection(
+                        session, connection,
+                        [envelope.payload for envelope in result.records],
+                        persist=False)
+                    if boundary["alarm"] is not None:
+                        logger.warning(
+                            "Connector drift alarm for source %s: %s",
+                            connection.id, boundary["alarm"]["message"])
+                    envelopes = []
+                    for event in boundary["events"]:
+                        external_id = str(
+                            (event.get("data") or {}).get("external_id")
+                            or "")
+                        envelopes.append({
+                            "payload": {"boundary_event": event},
+                            "external_key": external_id or None,
+                        })
+                else:
+                    envelopes = [{
+                        "payload": envelope.payload,
+                        "client_timestamp": envelope.client_timestamp,
+                        "client_timezone": envelope.client_timezone,
+                        "external_key": envelope.external_key,
+                        "external_revision": envelope.external_revision,
+                        "source_updated_at": envelope.source_updated_at,
+                        "update_policy": envelope.update_policy,
+                    } for envelope in result.records]
+                for envelope in envelopes:
                     raw_log, was_created = await ingest_log(
                         session,
                         device_id=f"source:{connection.id}",
                         extension_id=connection.extension_id,
                         source_connection_id=connection.id,
-                        payload=envelope.payload,
-                        client_timestamp=envelope.client_timestamp,
-                        client_timezone=envelope.client_timezone,
-                        external_key=envelope.external_key,
-                        external_revision=envelope.external_revision,
-                        source_updated_at=envelope.source_updated_at,
-                        update_policy=envelope.update_policy,
+                        payload=envelope["payload"],
+                        client_timestamp=envelope.get("client_timestamp"),
+                        client_timezone=envelope.get("client_timezone"),
+                        external_key=envelope.get("external_key"),
+                        external_revision=envelope.get("external_revision"),
+                        source_updated_at=envelope.get("source_updated_at"),
+                        update_policy=envelope.get("update_policy", "append"),
                     )
                     await copy_context(
                         session,
@@ -181,6 +229,11 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                     if was_created:
                         created += 1
 
+                if boundary is not None:
+                    await persist_boundary_state(
+                        session, connection, boundary["_state"],
+                        boundary["_alarm_payload"])
+                    await session.commit()
                 if result.next_checkpoint is not None:
                     checkpoint = checkpoints_by_stream.get(result.checkpoint_stream)
                     checkpoint = checkpoint or SourceCheckpoint(

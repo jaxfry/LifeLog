@@ -882,25 +882,62 @@ async def interpretation_status(
     session: AsyncSession, owner_id: uuid.UUID,
     *, now: datetime | None = None,
 ) -> dict:
-    """Model-down queue + stale banner state for brief/meter surfaces."""
+    """Model-down queue + stale banner state for brief/meter surfaces.
+
+    BU: queue/success are tracked per purpose (nightly adjudication,
+    obligation extraction, stakes, brief phrasing, ask pipeline), so
+    one lane succeeding never clears another lane's paused queue.
+    Legacy rows without a purpose are the nightly lane. Top-level
+    pending/stale/banner keep their pre-BU meaning over all lanes.
+    """
     moment = now or _now()
     rows = list((await session.execute(select(AgentAuditEvent).where(
         AgentAuditEvent.owner_user_id == owner_id,
         col(AgentAuditEvent.action).in_(
             ["model_queue", "model_run_complete"]),
     ).order_by(col(AgentAuditEvent.created_at).desc()))).scalars())
-    last_success = next((r for r in rows
-                         if r.action == "model_run_complete"), None)
-    pending = [r for r in rows if r.action == "model_queue" and (
-        last_success is None or r.created_at > last_success.created_at)]
-    stale = bool(pending) and (
-        last_success is None
-        or moment - last_success.created_at > STALE_AFTER)
+
+    def purpose(row: AgentAuditEvent) -> str:
+        return str((row.detail or {}).get("purpose")
+                   or "nightly_inference")
+
+    purposes = sorted({purpose(r) for r in rows})
+    by_purpose: dict[str, dict] = {}
+    pending_total = 0
+    stale_any = False
+    last_success = None
+    for name in purposes:
+        lane = [r for r in rows if purpose(r) == name]
+        success = next((r for r in lane
+                        if r.action == "model_run_complete"), None)
+        if success is not None and (
+                last_success is None
+                or success.created_at > last_success.created_at):
+            last_success = success
+        pending = [r for r in lane if r.action == "model_queue" and (
+            success is None or r.created_at > success.created_at)]
+        stale = bool(pending) and (
+            success is None or moment - success.created_at > STALE_AFTER)
+        pending_total += len(pending)
+        stale_any = stale_any or stale
+        by_purpose[name] = {
+            "pending": len(pending), "stale": stale,
+            "last_success_at": (success.created_at.isoformat()
+                                if success else None),
+        }
     banner = None
-    if pending:
-        banner = (f"Interpretation paused, {len(pending)} pending"
-                  + ("; structure may be stale" if stale else ""))
-    return {"pending": len(pending), "stale": stale, "banner": banner,
+    if pending_total:
+        paused = ", ".join(
+            name.replace("_", " ") for name, lane in by_purpose.items()
+            if lane["pending"])
+        banner = (f"Interpretation paused ({paused}), "
+                  f"{pending_total} pending"
+                  + ("; structure may be stale" if stale_any else ""))
+    from app.services.model_wiring import model_enablement
+
+    return {"pending": pending_total, "stale": stale_any,
+            "banner": banner, "by_purpose": by_purpose,
+            "enablement": model_enablement(),
             "last_success_at": (last_success.created_at.isoformat()
                                 if last_success else None)}
 
