@@ -1859,12 +1859,18 @@ def _bulk_reasons(preview: dict) -> list[str]:
     """
     reasons = list(preview.get("blockers") or [])
     conflict = preview.get("pending_conflict") or {}
+    conflict_only = False
     if conflict.get("this_is_newest_source"):
+        conflict_only = reasons == ["pending_conflict"]
         reasons = [reason for reason in reasons if reason != "pending_conflict"]
     moved = preview.get("moved_deadline") or {}
     if moved.get("match") == "confident" and moved.get("date_changed"):
         reasons.append("moved_deadline_redate")
-    if not preview.get("confident") and not reasons:
+    # I15 CAxbulk: the stamp now fills payload due dates at charge
+    # time, so sibling conflicts surface for every sibling; the
+    # newest source's preview is confident=False solely for that
+    # conflict, which bulk is documented to take.
+    if not preview.get("confident") and not reasons and not conflict_only:
         reasons = ["not_confident"]
     return list(dict.fromkeys(reasons))
 

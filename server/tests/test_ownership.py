@@ -51,7 +51,9 @@ def _semantic(content: bytes) -> dict:
             (
                 c["title"], c["status"], c["due_at"],
                 json.dumps({k: v for k, v in (c["data"] or {}).items()
-                            if k not in {"capture_ids", "excluded_capture_ids"}},
+                            if k not in {"capture_ids", "excluded_capture_ids",
+                                         # CA derived stamp, re-derived on import
+                                         "s1_metadata"}},
                            sort_keys=True),
             )
             for c in commitments["commitments"]

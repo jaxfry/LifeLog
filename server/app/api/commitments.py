@@ -421,6 +421,13 @@ async def create_commitment(
         commitment, shape=body.shape, subject=body.subject,
         time_semantics=body.time_semantics,
     )
+    # I15 BZxCA: the owner entering planned work themselves is the
+    # explicit intent BZ's stale-overdue decay exempts -- without
+    # this, an owner-entered owed invoice 12d overdue (unknown tier)
+    # silently left the brief. Suggested rows stay unconfirmed.
+    if commitment.status in {"planned", "in_progress"}:
+        commitment.data = {**(commitment.data or {}),
+                           "user_confirmed": True}
     _validate_window(commitment)
     from app.services.amendments import stamp_commitment_s1_metadata
 

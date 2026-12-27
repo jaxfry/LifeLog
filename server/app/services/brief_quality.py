@@ -560,6 +560,15 @@ def trim_brief(
         if line:
             brief["overflow_line"] = line
 
+    # I15 CCxbrief-budget: phrasing yields before content. A
+    # brief_line restates title+due; recent captures/active threads
+    # are content. Without this, CC's per-entry line pushed the
+    # brief over budget and trim dropped captures first.
+    if _size(brief) > limit:
+        for entry in brief.get("open_commitments", []) + \
+                brief.get("needs_review", []):
+            entry.pop("brief_line", None)
+            entry.pop("brief_line_source", None)
     for section in _TRIM_ORDER:
         if section == "highlights":
             # Count lines (overflow, "+N more …", needs-review) are honesty

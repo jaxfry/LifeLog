@@ -1232,13 +1232,14 @@ def review_item_due_at(item) -> datetime | None:
 
 def _linked_commitment_ids(item) -> list[uuid.UUID]:
     payload = getattr(item, "payload", None) or {}
+    # I15 CAxidentity: only a true link counts. A moved_deadline /
+    # cancellation match is a candidate the owner has not decided --
+    # stamping from it filled commitment_id + obligation_title from
+    # the matched row, which made preview skip the possible-
+    # duplicate blocker and bulk-accept a renamed restatement.
     raw_values = [
         payload.get("commitment_id"),
         payload.get("existing_commitment_id"),
-        (payload.get("moved_deadline") or {}).get("commitment_id"),
-        (payload.get("cancellation") or {}).get("commitment_id"),
-        (payload.get("reinstatement") or {}).get("commitment_id"),
-        (payload.get("restated_completed") or {}).get("commitment_id"),
     ]
     if getattr(item, "source_type", None) == "commitment":
         raw_values.append(str(item.source_id))
