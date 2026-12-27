@@ -645,11 +645,25 @@ def trim_brief(
     # protected due lines when the skeleton itself cannot fit.
     while _size(brief) > limit and brief.get("needs_review"):
         record(brief["needs_review"].pop(), "needs_review")
-    # Unaccepted-due titles yield last-but-one (their count never yields);
-    # dropping every title falls back to compact, which keeps the count
-    # plus the most urgent title inside any sane budget.
-    while _size(brief) > limit and len(brief.get("unaccepted_due") or []) > 1:
-        record(brief["unaccepted_due"].pop(), "unaccepted_due")
+    # Unaccepted-due titles yield last-but-one (their count never yields).
+    # DR (ignorer p3, candidate 935a1f0): a due-soon provisional title
+    # is protected naming load exactly like a protected commitment --
+    # popping every title beyond the first counted "Update portfolio
+    # case study 1" away on its due-tomorrow and due-today mornings
+    # while ambient fields survived. Only not-due-soon provisional
+    # titles yield here; if due-soon titles still cannot fit, fall
+    # back to compact (None), which names them hedged inside the
+    # adaptive wake budget instead of counting them.
+    while _size(brief) > limit and brief.get("unaccepted_due"):
+        idx = next(
+            (i for i in range(len(brief["unaccepted_due"]) - 1, -1, -1)
+             if _entry_bucket(brief["unaccepted_due"][i], today)
+             not in {"overdue", "due_today", "due_tomorrow"}),
+            None,
+        )
+        if idx is None:
+            break
+        record(brief["unaccepted_due"].pop(idx), "unaccepted_due")
     if _size(brief) > limit:
         return None
     for entry in brief.get("open_commitments", []):
@@ -737,11 +751,11 @@ def render_compact(
     # due-tomorrow lines stayed at the 900-char cap and trim popped
     # tomorrow whole (overflow due_tomorrow 1-3) while recent-overdue
     # and later provisional lines stayed named. Tomorrow is protected
-    # load exactly like today: count it (and one provisional line,
-    # ~170 chars with its ref) toward raising the cap toward the
-    # 1200-char ceiling. Briefs that already fit 900 are unchanged,
-    # so the median only moves on mornings that were dropping due
-    # lines.
+    # load exactly like today: count it (and each due-soon provisional
+    # line, ~170 chars with its ref -- DR) toward raising the cap
+    # toward the 1200-char ceiling. Briefs that already fit 900 are
+    # unchanged, so the median only moves on mornings that were
+    # dropping due lines.
     protected_load = sum(
         1 for entry in due
         if entry.get("protected")
@@ -753,9 +767,19 @@ def render_compact(
     # obligations + today's events) raises the adaptive cap the same way,
     # but never past the ~300-token speakable ceiling: past that, counted
     # overflow beats a 430-token brief with mangled titles (c2 median).
+    # DR: every due-soon provisional line is protected load, not one
+    # line total -- two provisionals due tomorrow (ignorer p3 days
+    # 8-9) never raised the cap, so trim counted the second away.
+    # A not-due-soon provisional still counts as the one line AP
+    # budgeted for.
+    urgent_provisional = sum(
+        1 for entry in (unaccepted_due or [])
+        if _entry_bucket(entry, today)
+        in {"overdue", "due_today", "due_tomorrow"}
+    )
     heavy_today = (
         protected_load + len(calendar_today or [])
-        + (1 if unaccepted_due else 0)
+        + max(urgent_provisional, 1 if unaccepted_due else 0)
     )
     if adaptive and max_chars >= 900 and heavy_today > 4:
         effective_max = min(1200, max(max_chars, 900 + 130 * (heavy_today - 4)))
@@ -974,8 +998,23 @@ def render_compact(
         brief["calendar_today"].pop()
         counts["calendar_today"] = counts.get("calendar_today", 0) + 1
         sync_overflow()
-    while _trim_size() > limit and len(brief.get("unaccepted_due") or []) > 1:
-        brief["unaccepted_due"].pop()
+    # DR: only not-due-soon provisional titles yield at this stage.
+    # A due-soon provisional is protected naming load (hedged, silence
+    # ratifies nothing); popping every title beyond the first here --
+    # before inbox_review/timezone/scope/missed detail below yield --
+    # counted the second due-tomorrow item away on ignorer p3 days
+    # 8-9 while ambient metadata survived.
+    while _trim_size() > limit and brief.get("unaccepted_due"):
+        provisional = brief["unaccepted_due"]
+        idx = next(
+            (i for i in range(len(provisional) - 1, -1, -1)
+             if _entry_bucket(provisional[i], today)
+             not in {"overdue", "due_today", "due_tomorrow"}),
+            None,
+        )
+        if idx is None:
+            break
+        provisional.pop(idx)
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
     # Protected due lines win over redundant counts (~50 chars together;
@@ -1084,6 +1123,25 @@ def render_compact(
         brief["open_commitments"].pop(idx)
         counts["overdue"] = counts.get("overdue", 0) + 1
         sync_overflow()
+    # DR: ambient detail has yielded and only protected due-soon
+    # names remain at risk. On an adaptive wake brief, spend the
+    # gate headroom (<=1200 chars / ~300 tokens) to name them --
+    # committed tomorrow and hedged provisional alike -- before
+    # counting any of them away. The raise is sized to the actual
+    # deficit after trimming, so briefs that fit are unchanged and
+    # the median only moves on mornings that were dropping due
+    # names. An explicit (non-adaptive) cap is never raised.
+    if adaptive and max_chars >= 900 and _trim_size() > limit and (
+        any(_entry_bucket(e, today)
+            in {"overdue", "due_today", "due_tomorrow"}
+            for e in brief.get("unaccepted_due") or [])
+        or any(_entry_bucket(e, today) == "due_tomorrow"
+               for e in brief["open_commitments"])
+    ):
+        needed = _trim_size() + _budget_reserve(1200)
+        if needed > effective_max:
+            effective_max = min(1200, needed)
+            limit = effective_max - _budget_reserve(effective_max)
     while _trim_size() > limit and _pop_worst_open(("due_tomorrow",)):
         pass
     # Shortening is the last resort, and at speakable budgets it never
