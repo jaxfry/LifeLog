@@ -9,7 +9,9 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
+from app.models.accounting import AIUsage
 from app.models.auth import User
+from app.models.ownership import AgentAuditEvent
 from app.services import intelligence
 
 
@@ -37,6 +39,11 @@ async def _run(
         message=message,
     )
     return result, session
+
+
+def _added(session: MagicMock, kind: type) -> list:
+    return [c.args[0] for c in session.add.call_args_list
+            if isinstance(c.args[0], kind)]
 
 
 @pytest.mark.asyncio
@@ -72,7 +79,9 @@ async def test_budget_hides_tools_and_allows_a_cited_final_answer(
     assert result.response.endswith("[S1].")
     assert result.incomplete is False
     assert result.usage["tool_calls"] == 2
-    assert session.add.call_count == calls  # One usage row per model request.
+    # One usage row + one CN egress-ledger row per model request.
+    assert len(_added(session, AIUsage)) == calls
+    assert len(_added(session, AgentAuditEvent)) == calls
 
 
 @pytest.mark.asyncio
@@ -167,7 +176,9 @@ async def test_other_usage_limits_also_return_honest_partial_results(
     assert result.limitation == "usage_limit"
     assert result.usage["requests"] == 1
     assert execute.await_count == (1 if budget == "requests" else 0)
-    session.add.assert_called_once()
+    # One usage row + one CN egress-ledger row for the single request.
+    assert len(_added(session, AIUsage)) == 1
+    assert len(_added(session, AgentAuditEvent)) == 1
 
 
 @pytest.mark.asyncio
@@ -296,7 +307,8 @@ async def test_invalid_model_answer_returns_only_retrieved_evidence(
     assert "[S1]" in result.response
     assert "S99" not in result.response
     assert "project is finished" not in result.response
-    assert session.add.call_count == calls
+    assert len(_added(session, AIUsage)) == calls
+    assert len(_added(session, AgentAuditEvent)) == calls
 
 
 @pytest.mark.unit

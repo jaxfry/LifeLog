@@ -23,7 +23,8 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlmodel import col, select
 
 from app.models.accounting import AIUsage
@@ -150,10 +151,29 @@ async def record_model_egress(
         detail["message_count"] = int(message_count)
     if document_count is not None:
         detail["document_count"] = int(document_count)
-    session.add(AgentAuditEvent(
+    row = AgentAuditEvent(
         owner_user_id=owner_user_id, actor_type="system",
         action="model_egress", target_type=purpose[:80],
-        detail=detail))
+        detail=detail)
+    bind = getattr(session, "bind", None)
+    if isinstance(bind, AsyncEngine):
+        factory = async_sessionmaker(bind, class_=AsyncSession,
+                                     expire_on_commit=False)
+        try:
+            async with factory() as ledger_session:
+                ledger_session.add(row)
+                await ledger_session.commit()
+            return True
+        except OperationalError as exc:
+            # SQLite single-writer: the caller already holds an
+            # uncommitted write transaction (e.g. budget reservation),
+            # so the side session cannot write yet. Fall back to the
+            # caller's transaction -- ordering (row before egress)
+            # still holds; only the lock-holding window returns, on
+            # SQLite only. Any other ledger failure still blocks.
+            if "locked" not in str(exc).casefold():
+                raise
+    session.add(row)
     await session.flush()
     return True
 

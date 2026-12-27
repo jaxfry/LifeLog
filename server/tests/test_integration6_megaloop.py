@@ -87,10 +87,12 @@ def test_migration_chain_single_head_057_behind_x_056():
     downs = {down for _, down in revisions.values() if down}
     heads = sorted(set(revisions) - downs)
     # AY derived tagging is 059 (integration-11); CH device push
-    # token is 060 (integration-15), single head.
+    # token is 060 (integration-15); CX recovery codes are 061
+    # (integration-16), single head.
     assert revisions["059"] == ("059_derived_subject_tags.py", "058")
     assert revisions["060"] == ("060_device_push_token.py", "059")
-    assert heads == ["060"], f"expected single head 060, got {heads}"
+    assert revisions["061"] == ("061_recovery_codes.py", "060")
+    assert heads == ["061"], f"expected single head 061, got {heads}"
 
 
 @pytest.mark.asyncio
