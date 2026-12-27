@@ -238,6 +238,14 @@ async def get_client_brief(
     return JSONResponse(content=brief, headers={"Cache-Control": "private, no-store"})
 
 
+# EJ real-client conformance: protocol revisions this stateless
+# Streamable HTTP endpoint accepts in the MCP-Protocol-Version header.
+# initialize negotiates down to MCP_PROTOCOL_VERSION; a header naming
+# anything else is a client speaking a revision we do not implement.
+SUPPORTED_PROTOCOL_VERSIONS = frozenset(
+    {"2024-11-05", MCP_PROTOCOL_VERSION, "2025-06-18"})
+
+
 @router.get("/mcp")
 @limiter.limit("60/minute")
 async def mcp_metadata(
@@ -245,11 +253,25 @@ async def mcp_metadata(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> JSONResponse:
+    # Streamable HTTP: a client GET with Accept: text/event-stream is
+    # opening the server-push stream. This endpoint is stateless and
+    # offers no such stream; the spec answer is 405, which SDK clients
+    # treat as "no server-initiated messages" and proceed. Returning
+    # the JSON metadata below with 200 instead hands them a non-SSE
+    # body on a stream they are parsing as events (EJ baseline probe).
+    # Plain GETs (humans, health checks, grant inspection) keep the
+    # metadata document.
     grant = await authenticate_grant(session, _bearer_token(authorization))
     if grant is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid, expired, or revoked LifeLog token",
+        )
+    if "text/event-stream" in (request.headers.get("accept") or ""):
+        return JSONResponse(
+            content={"detail": "No server-push SSE stream; POST JSON-RPC to this endpoint."},
+            status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+            headers={"Allow": "POST", "Cache-Control": "private, no-store"},
         )
     return JSONResponse(
         content={
@@ -286,6 +308,27 @@ async def mcp_rpc_endpoint(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
+    # Spec: after initialize the client sends MCP-Protocol-Version on
+    # every request; an unsupported revision is a 400, not silent
+    # misinterpretation. Absent header = pre-header client, allowed
+    # (initialize already negotiated the version in-band).
+    declared_version = request.headers.get("mcp-protocol-version")
+    if declared_version and declared_version not in SUPPORTED_PROTOCOL_VERSIONS:
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": payload.get("id"),
+                "error": {
+                    "code": -32600,
+                    "message": (
+                        f"Unsupported MCP-Protocol-Version: {declared_version}. "
+                        f"This server speaks {MCP_PROTOCOL_VERSION}."
+                    ),
+                },
+            },
+            status_code=status.HTTP_400_BAD_REQUEST,
+            headers={"Cache-Control": "private, no-store"},
+        )
     grant = await authenticate_grant(session, _bearer_token(authorization))
     if grant is None:
         raise HTTPException(

@@ -115,6 +115,67 @@ new capture under a re-issued grant) → forget → revoke against an ephemeral
 database and prints a JSON verdict. Grants/secrets are never restored;
 connected apps must re-grant.
 
+## Wire Protocol & Payload Shapes (measured, EJ)
+
+The endpoint is **stateless Streamable HTTP** (protocol `2025-03-26`):
+`POST /api/v1/mcp` carries one JSON-RPC 2.0 message; notifications get
+`202` with no body. There is no session id and no server-push stream —
+`GET` with `Accept: text/event-stream` and `DELETE` both answer `405`
+(plain `GET` returns grant metadata JSON for humans/health checks).
+After `initialize`, clients should send `MCP-Protocol-Version`; a
+revision the server does not implement is a `400`, an absent header is
+tolerated for older clients. `initialize` negotiates down to
+`2025-03-26` rather than failing newer clients.
+
+Every `tools/call` result is
+`{content: [{type: "text", text: "<compact JSON>"}], structuredContent: {...}, isError: bool}`.
+The text block duplicates `structuredContent` for back-compat, so a
+client that feeds both to a model pays roughly double — prefer
+`structuredContent` when your host exposes it. Errors are
+`structuredContent: {error: "..."}` with `isError: true` (HTTP stays
+200; only auth/revocation is HTTP 401). Each tool declares an
+`outputSchema` naming its stable top-level keys; there are no
+`required` keys because error results must validate too.
+
+Stable `structuredContent` shapes (additive evolution; extra keys may
+appear):
+
+- `lifelog_context_brief`: `{moment, mode, scope, scope_coverage,
+  timezone, language, truncated, headline, highlights[], summary
+  {overdue_count, due_today_count, upcoming_count,
+  total_open_commitments, pending_inbox_count, ...}, calendar_today[],
+  user_context[], open_commitments[] {id, title, status, due_at,
+  due_date, deadline_timezone, source_ref, urgency, is_overdue,
+  is_due_today}, needs_review[], active_threads[], open_loops[],
+  recent_captures[], pending_inbox_count, counts, pull_tools[]}`
+  (compact mode is a smaller speakable subset).
+- `lifelog_search`: `{hits[] {source_type, source_id, title, content,
+  citation_line, occurred_at, score}, total_returned, scope_coverage}`.
+- `lifelog_inspect_evidence`: `{documents[] ...}` or fallback
+  `{capture {id, kind, captured_at, timezone, intent, text_content}}`.
+- `lifelog_commitments`: `{deadlines[] {id, title, status, due_at,
+  due_date, deadline_timezone, description, source_ref, date_status,
+  date_flags[], date_needs_review, original_due_phrase}, truncated,
+  total_matching, dateless_count, needs_review_count, scope_coverage}`.
+  Date-only deadlines keep `due_at: null` + exact `due_date`.
+- `lifelog_user_context`: `{declarations[], observations[]}`.
+- `lifelog_remember`: `{capture_id, status, area_id, captured_at, message}`.
+- `lifelog_propose_action`: `{review_item_id, ...}` (pending Inbox item).
+- `scope_coverage` (brief/search/commitments): `{scope, area_ids,
+  includes_global, includes_selected_areas, excludes[]}` — note
+  `includes_*` is a boolean for whole-life/global-only grants and an
+  explanatory string (`"linked_to_listed_areas_only"`) for area-scoped
+  grants; do not type it as boolean-only.
+
+**Real-client eval:** `server/scripts/mcp_agent_eval.py` seeds a
+synthetic life, then a pure client (no app imports) logs in, mints a
+scoped read grant, and runs graded agent tasks (brief recall,
+what's-due, search-then-inspect, walled search, write-denied,
+revoke-mid-session) over both HTTP and the stdio bridge, measuring
+task success, per-call latency, and payload tokens. See the script
+docstring for the three-command local run; results in
+`megaloop/impl/EJ.md`.
+
 ## Security & Trust Invariants
 
 - **Hashed tokens only:** LifeLog stores a SHA-256 hash and a 12-character non-secret display prefix.
