@@ -212,6 +212,11 @@ async def poll_source_connection(connection_id: uuid.UUID) -> dict[str, int]:
                         envelopes.append({
                             "payload": {"boundary_event": event},
                             "external_key": external_id or None,
+                            # CQ: stable revision makes the RawLog
+                            # ingest key identical across poller and
+                            # quarantine-replay landing, so an event
+                            # can never land twice via both paths.
+                            "external_revision": external_id or None,
                         })
                 else:
                     envelopes = [{

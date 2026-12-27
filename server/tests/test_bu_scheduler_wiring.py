@@ -196,7 +196,9 @@ async def test_connector_boundary_persisted_dedup_quarantine_alarm(session):
     summary = await boundary_state_summary(session, connection.id)
     assert summary["seen_keys"] == 1 and summary["quarantined"] == 1
     assert summary["totals"] == {
-        "received": 4, "events": 1, "duplicates": 2, "quarantined": 1}
+        "received": 4, "events": 1, "duplicates": 2, "quarantined": 1,
+        # CQ repair disposition counters.
+        "replayed": 0, "dismissed": 0, "quarantine_dropped": 0}
     # Drift batch: quarantine spike alarms, persists, audits.
     drift = await ingest_raw_for_connection(
         session, connection, [bad] * 5, now=NOW)

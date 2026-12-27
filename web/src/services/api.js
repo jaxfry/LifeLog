@@ -319,6 +319,26 @@ export const sourcesAPI = {
   oauthStatus: async (id) => (await api.get(`/sources/${id}/oauth/status`)).data,
   rawBoundary: async (id) => (await api.get(`/sources/${id}/raw-boundary`)).data,
   setRawBoundary: async (id, body) => (await api.put(`/sources/${id}/raw-boundary`, body)).data,
+  // CQ quarantine repair: redacted-shape inspect, local mapping
+  // proposal, owner ratification, exactly-once replay, drift status.
+  quarantine: async (id) => (
+    await api.get(`/sources/${id}/raw-boundary/quarantine`)).data,
+  proposeMapping: async (id, body) => (
+    await api.post(`/sources/${id}/raw-boundary/quarantine/propose`, body)).data,
+  ratifyMapping: async (id, proposalId) => (await api.post(
+    `/sources/${id}/raw-boundary/quarantine/proposals/${proposalId}/ratify`,
+    { confirm: true })).data,
+  rejectMapping: async (id, proposalId) => (await api.post(
+    `/sources/${id}/raw-boundary/quarantine/proposals/${proposalId}/reject`,
+    {})).data,
+  replayQuarantine: async (id, shapeFingerprint) => (await api.post(
+    `/sources/${id}/raw-boundary/quarantine/replay`,
+    shapeFingerprint ? { shape_fingerprint: shapeFingerprint } : {})).data,
+  dismissQuarantine: async (id, shapeFingerprint) => (await api.post(
+    `/sources/${id}/raw-boundary/quarantine/dismiss`,
+    { shape_fingerprint: shapeFingerprint })).data,
+  ackDrift: async (id) => (
+    await api.post(`/sources/${id}/raw-boundary/quarantine/drift/ack`, {})).data,
   oauthRevoke: async (id) => (await api.post(`/sources/${id}/oauth/revoke`)).data,
   // Bring-your-own OAuth client only (self-hosted Gmail/Spotify):
   // the id is public config, the secret goes to the secrets endpoint.

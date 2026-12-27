@@ -466,6 +466,192 @@ async def put_raw_boundary(
     return await _raw_boundary_payload(session, connection)
 
 
+# ------------------------------------------- CQ quarantine repair surface
+# Inspect redacted shape -> local deterministic mapping proposal ->
+# owner-ratified adapter -> exactly-once replay; drift alarm status.
+# No per-record model parsing, no egress, banking local-only; vault
+# records never appear in any response (see quarantine_repair).
+
+
+class QuarantineProposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shape_fingerprint: str = Field(min_length=1, max_length=4000)
+    kind: str = Field(min_length=1, max_length=64)
+
+
+class QuarantineRatifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+
+
+class QuarantineReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shape_fingerprint: str | None = Field(default=None, max_length=4000)
+
+
+class QuarantineDismissRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shape_fingerprint: str = Field(min_length=1, max_length=4000)
+
+
+def _repair_http_error(exc: Exception) -> HTTPException:
+    from app.services.quarantine_repair import RepairError
+
+    if isinstance(exc, RepairError):
+        return HTTPException(status_code=exc.status, detail=exc.detail)
+    raise exc
+
+
+@router.get("/sources/{connection_id}/raw-boundary/quarantine")
+async def get_quarantine_repair(
+    connection_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import quarantine_inspect
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        return await quarantine_inspect(session, connection)
+    except Exception as exc:
+        raise _repair_http_error(exc) from exc
+
+
+@router.post("/sources/{connection_id}/raw-boundary/quarantine/propose")
+async def propose_quarantine_mapping(
+    connection_id: uuid.UUID,
+    body: QuarantineProposeRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import propose_mapping
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        proposal = await propose_mapping(
+            session, connection,
+            fingerprint=body.shape_fingerprint, kind=body.kind)
+    except Exception as exc:
+        await session.rollback()
+        raise _repair_http_error(exc) from exc
+    await session.commit()
+    return proposal
+
+
+@router.post(
+    "/sources/{connection_id}/raw-boundary/quarantine"
+    "/proposals/{proposal_id}/ratify")
+async def ratify_quarantine_mapping(
+    connection_id: uuid.UUID,
+    proposal_id: str,
+    body: QuarantineRatifyRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import ratify_proposal
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await ratify_proposal(
+            session, connection,
+            proposal_id=proposal_id, confirm=body.confirm)
+    except Exception as exc:
+        # Ratification failure records last_error on the proposal;
+        # that disposition must persist, not roll back with the 422.
+        from app.services.quarantine_repair import RepairError
+
+        if isinstance(exc, RepairError) and exc.status == 422:
+            await session.commit()
+        else:
+            await session.rollback()
+        raise _repair_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
+@router.post(
+    "/sources/{connection_id}/raw-boundary/quarantine"
+    "/proposals/{proposal_id}/reject")
+async def reject_quarantine_mapping(
+    connection_id: uuid.UUID,
+    proposal_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import reject_proposal
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        proposal = await reject_proposal(
+            session, connection, proposal_id=proposal_id)
+    except Exception as exc:
+        await session.rollback()
+        raise _repair_http_error(exc) from exc
+    await session.commit()
+    return proposal
+
+
+@router.post("/sources/{connection_id}/raw-boundary/quarantine/replay")
+async def replay_quarantined_records(
+    connection_id: uuid.UUID,
+    body: QuarantineReplayRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import replay_quarantine
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        # Commits itself: events land before disposition state does.
+        return await replay_quarantine(
+            session, connection, fingerprint=body.shape_fingerprint)
+    except Exception as exc:
+        await session.rollback()
+        raise _repair_http_error(exc) from exc
+
+
+@router.post("/sources/{connection_id}/raw-boundary/quarantine/dismiss")
+async def dismiss_quarantined_shape(
+    connection_id: uuid.UUID,
+    body: QuarantineDismissRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import dismiss_quarantine
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await dismiss_quarantine(
+            session, connection, fingerprint=body.shape_fingerprint)
+    except Exception as exc:
+        await session.rollback()
+        raise _repair_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
+@router.post("/sources/{connection_id}/raw-boundary/quarantine/drift/ack")
+async def acknowledge_drift_alarm(
+    connection_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict:
+    from app.services.quarantine_repair import acknowledge_drift
+
+    connection = await _owned_connection(session, connection_id, user)
+    try:
+        result = await acknowledge_drift(session, connection)
+    except Exception as exc:
+        await session.rollback()
+        raise _repair_http_error(exc) from exc
+    await session.commit()
+    return result
+
+
 @router.put("/sources/{connection_id}/secrets/{key}", status_code=status.HTTP_204_NO_CONTENT)
 async def put_source_secret(
     connection_id: uuid.UUID,
@@ -849,8 +1035,14 @@ async def list_source_checkpoints(
     user: User = Depends(get_current_user),
 ) -> list[SourceCheckpoint]:
     await _owned_connection(session, connection_id, user)
+    # The connector_boundary stream holds dedup keys, redacted
+    # samples, and (CQ) the local quarantine vault; it is runtime
+    # state, never an API payload. Repair surfaces counts/shapes
+    # through the quarantine endpoints instead.
     return list(
-        (await session.execute(select(SourceCheckpoint).where(SourceCheckpoint.connection_id == connection_id)))
+        (await session.execute(select(SourceCheckpoint).where(
+            SourceCheckpoint.connection_id == connection_id,
+            SourceCheckpoint.stream != "connector_boundary")))
         .scalars()
         .all()
     )

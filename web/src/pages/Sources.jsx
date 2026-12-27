@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pause, Play, RefreshCw, Unplug } from 'lucide-react';
 import { extensionsAPI, sourcesAPI } from '../services/api';
 import { formatDate } from '../utils/dateUtils';
+import QuarantineRepairPanel from '../components/QuarantineRepairPanel';
 
 // Source connect (REAUDIT-c7 item 11): the OAuth broker, browser GET
 // callback, and pollers already existed; the page still asked for a
@@ -67,6 +68,22 @@ function RawBoundaryPanel({ source }) {
     },
     onError: (e) => setError(errorText(e)),
   });
+  // CQ quarantine repair: inspect/propose/ratify/replay + drift status.
+  const quarantine = useQuery({
+    queryKey: ['quarantine-repair', source.id],
+    queryFn: () => sourcesAPI.quarantine(source.id),
+    enabled: Boolean(boundary.data?.supported),
+  });
+  const repair = useMutation({
+    mutationFn: (action) => action(),
+    onSuccess: () => {
+      setError('');
+      client.invalidateQueries({ queryKey: ['quarantine-repair', source.id] });
+      client.invalidateQueries({ queryKey: ['raw-boundary', source.id] });
+      client.invalidateQueries({ queryKey: ['sources'] });
+    },
+    onError: (e) => setError(errorText(e)),
+  });
   if (boundary.isLoading || !boundary.data?.supported) return null;
   const data = boundary.data;
   const state = data.state || {};
@@ -119,6 +136,23 @@ function RawBoundaryPanel({ source }) {
               ...(data.boundary_ctx || {}), ...ctxDraft } })}>
         {data.enabled ? 'Turn raw boundary off' : 'Turn raw boundary on'}
       </button>
+      <QuarantineRepairPanel
+        data={quarantine.data}
+        busy={repair.isPending}
+        onPropose={(fingerprint, kind) => repair.mutate(
+          () => sourcesAPI.proposeMapping(source.id, {
+            shape_fingerprint: fingerprint, kind }))}
+        onRatify={(proposalId) => repair.mutate(
+          () => sourcesAPI.ratifyMapping(source.id, proposalId))}
+        onReject={(proposalId) => repair.mutate(
+          () => sourcesAPI.rejectMapping(source.id, proposalId))}
+        onReplay={(fingerprint) => repair.mutate(
+          () => sourcesAPI.replayQuarantine(source.id, fingerprint))}
+        onDismiss={(fingerprint) => repair.mutate(
+          () => sourcesAPI.dismissQuarantine(source.id, fingerprint))}
+        onAckDrift={() => repair.mutate(
+          () => sourcesAPI.ackDrift(source.id))}
+      />
       {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     </div>
   );
