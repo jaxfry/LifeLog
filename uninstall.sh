@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# LifeLog Daemon Uninstaller
-# Clean removal of LifeLog daemon and configuration
+# LifeLog Agent Uninstaller
+# Clean removal of LifeLog agent (and any legacy lifelog-daemon artifacts)
 
 set -euo pipefail
 
@@ -17,11 +17,16 @@ readonly DIM='\033[2m'
 readonly NC='\033[0m' # No Color
 
 # Configuration
-readonly LIFELOG_DIR="$HOME/.lifelog"
-readonly SERVICE_NAME="lifelog-daemon"
+readonly LIFELOG_DIR="${LIFELOG_DIR:-$HOME/.lifelog}"
+readonly SERVICE_NAME="lifelog-agent"
+readonly LEGACY_SERVICE_NAME="lifelog-daemon"
+readonly LAUNCHD_PLIST="$HOME/Library/LaunchAgents/com.lifelog.agent.plist"
+readonly LEGACY_LAUNCHD_PLIST="$HOME/Library/LaunchAgents/com.lifelog.daemon.plist"
+readonly SYSTEMD_SERVICE="$HOME/.config/systemd/user/${SERVICE_NAME}.service"
+readonly LEGACY_SYSTEMD_SERVICE="$HOME/.config/systemd/user/${LEGACY_SERVICE_NAME}.service"
 
 print_banner() {
-    clear
+    clear 2>/dev/null || true
     echo -e "${RED}${BOLD}"
     cat << 'EOF'
 ╭─────────────────────────────────────────────────────────────────╮
@@ -38,8 +43,8 @@ print_banner() {
 ╰─────────────────────────────────────────────────────────────────╯
 EOF
     echo -e "${NC}"
-    echo -e "${WHITE}${BOLD}LifeLog Daemon Uninstaller${NC}"
-    echo -e "${DIM}This will remove LifeLog daemon from your system${NC}"
+    echo -e "${WHITE}${BOLD}LifeLog Agent Uninstaller${NC}"
+    echo -e "${DIM}This will remove LifeLog agent and any legacy daemon files from your system${NC}"
     echo ""
 }
 
@@ -62,16 +67,16 @@ print_error() {
 prompt_yes_no() {
     local prompt="$1"
     local default="$2"
-    
+
     while true; do
         if [[ "$default" == "y" ]]; then
-            read -p "$prompt [Y/n]: " result
+            read -r -p "$prompt [Y/n]: " result || result=""
             result=${result:-y}
         else
-            read -p "$prompt [y/N]: " result
+            read -r -p "$prompt [y/N]: " result || result=""
             result=${result:-n}
         fi
-        
+
         case $result in
             [Yy]* ) return 0;;
             [Nn]* ) return 1;;
@@ -81,202 +86,211 @@ prompt_yes_no() {
 }
 
 detect_os() {
-    if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-        echo "linux"
-    elif [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "macos"
-    else
-        echo "unknown"
-    fi
+    case "$(uname -s)" in
+        Linux*)  echo "linux" ;;
+        Darwin*) echo "macos" ;;
+        *)       echo "unknown" ;;
+    esac
 }
 
-stop_daemon() {
-    print_step "Stopping LifeLog daemon..."
-    
+stop_agent() {
+    print_step "Stopping LifeLog agent..."
+
     local os_type
     os_type=$(detect_os)
-    
+
     case "$os_type" in
         "linux")
-            if systemctl --user is-active --quiet lifelog-daemon.service 2>/dev/null; then
-                systemctl --user stop lifelog-daemon.service 2>/dev/null || true
-                systemctl --user disable lifelog-daemon.service 2>/dev/null || true
-                print_success "Systemd service stopped and disabled"
+            if command -v systemctl &>/dev/null; then
+                for svc in "$SERVICE_NAME" "$LEGACY_SERVICE_NAME"; do
+                    if systemctl --user is-active --quiet "${svc}.service" 2>/dev/null \
+                        || systemctl --user is-enabled --quiet "${svc}.service" 2>/dev/null; then
+                        systemctl --user stop "${svc}.service" 2>/dev/null || true
+                        systemctl --user disable "${svc}.service" 2>/dev/null || true
+                        print_success "Systemd service stopped and disabled: ${svc}.service"
+                    fi
+                done
             fi
             ;;
         "macos")
-            local plist_file="$HOME/Library/LaunchAgents/com.lifelog.daemon.plist"
-            if [[ -f "$plist_file" ]]; then
-                launchctl unload "$plist_file" 2>/dev/null || true
-                print_success "Launch Agent unloaded"
-            fi
+            for plist_file in "$LAUNCHD_PLIST" "$LEGACY_LAUNCHD_PLIST"; do
+                if [[ -f "$plist_file" ]] && command -v launchctl &>/dev/null; then
+                    launchctl unload "$plist_file" 2>/dev/null || true
+                    print_success "Launch Agent unloaded: $(basename "$plist_file")"
+                fi
+            done
             ;;
     esac
-    
-    # Kill any running daemon processes
-    if pgrep -f "lifelog.*daemon" > /dev/null; then
-        pkill -f "lifelog.*daemon" || true
-        sleep 2
-        print_success "Daemon processes terminated"
-    fi
+
+    # Terminate any running agent or legacy daemon processes (excluding this shell and parent)
+    local pids
+    for pattern in "/\.lifelog/lifelog-agent" "local_daemon/daemon\.py" "lifelog.*daemon\.py"; do
+        pids=$(pgrep -f "$pattern" 2>/dev/null | grep -v -E "^($$|$PPID)$" || true)
+        if [[ -n "$pids" ]]; then
+            kill $pids 2>/dev/null || true
+            sleep 1
+            print_success "Terminated running process matching: $pattern"
+        fi
+    done
 }
 
 remove_services() {
     print_step "Removing service files..."
-    
-    local os_type
-    os_type=$(detect_os)
-    
-    case "$os_type" in
-        "linux")
-            local service_file="$HOME/.config/systemd/user/lifelog-daemon.service"
-            if [[ -f "$service_file" ]]; then
-                rm -f "$service_file"
-                systemctl --user daemon-reload 2>/dev/null || true
-                print_success "Systemd service file removed"
-            fi
-            ;;
-        "macos")
-            local plist_file="$HOME/Library/LaunchAgents/com.lifelog.daemon.plist"
-            if [[ -f "$plist_file" ]]; then
-                rm -f "$plist_file"
-                print_success "Launch Agent plist removed"
-            fi
-            ;;
-    esac
+
+    local removed_systemd=false
+    for service_file in "$SYSTEMD_SERVICE" "$LEGACY_SYSTEMD_SERVICE"; do
+        if [[ -f "$service_file" || -L "$service_file" ]]; then
+            rm -f "$service_file"
+            removed_systemd=true
+            print_success "Systemd service file removed: $service_file"
+        fi
+    done
+    if $removed_systemd && command -v systemctl &>/dev/null; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+
+    for plist_file in "$LAUNCHD_PLIST" "$LEGACY_LAUNCHD_PLIST"; do
+        if [[ -f "$plist_file" || -L "$plist_file" ]]; then
+            rm -f "$plist_file"
+            print_success "Launch Agent plist removed: $plist_file"
+        fi
+    done
 }
 
 remove_files() {
     print_step "Removing LifeLog files..."
-    
-    # Remove main directory
+
+    # Remove main directory (~/.lifelog)
     if [[ -d "$LIFELOG_DIR" ]]; then
         rm -rf "$LIFELOG_DIR"
         print_success "LifeLog directory removed: $LIFELOG_DIR"
     fi
-    
-    # Remove symlinks
-    if [[ -L "$HOME/.local/bin/lifelog-daemon" ]]; then
-        rm -f "$HOME/.local/bin/lifelog-daemon"
-        print_success "Symlink removed from ~/.local/bin"
-    fi
-    
-    # Remove from PATH alternatives
+
+    # Remove ~/.local/bin symlinks/launchers (current + legacy)
+    for bin_name in "$SERVICE_NAME" "$LEGACY_SERVICE_NAME"; do
+        local bin_path="$HOME/.local/bin/$bin_name"
+        if [[ -L "$bin_path" || -e "$bin_path" ]]; then
+            rm -f "$bin_path"
+            print_success "Removed binary/symlink: $bin_path"
+        fi
+    done
+
+    # Remove from PATH alternatives (current + legacy)
     local common_paths=("/usr/local/bin" "/opt/local/bin")
     for path in "${common_paths[@]}"; do
-        if [[ -L "$path/lifelog-daemon" ]]; then
-            sudo rm -f "$path/lifelog-daemon" 2>/dev/null || true
-        fi
+        for bin_name in "$SERVICE_NAME" "$LEGACY_SERVICE_NAME"; do
+            if [[ -L "$path/$bin_name" ]]; then
+                rm -f "$path/$bin_name" 2>/dev/null || sudo rm -f "$path/$bin_name" 2>/dev/null || true
+            fi
+        done
     done
 }
 
 show_summary() {
     local items_found=0
-    
+
     echo -e "${WHITE}${BOLD}Found LifeLog components:${NC}"
     echo ""
-    
+
     # Check directory
     if [[ -d "$LIFELOG_DIR" ]]; then
         echo -e "${YELLOW}📁 Installation directory: $LIFELOG_DIR${NC}"
-        if [[ -f "$LIFELOG_DIR/config.env" ]]; then
-            echo -e "${DIM}   └── Configuration file${NC}"
-        fi
-        if [[ -d "$LIFELOG_DIR/daemon" ]]; then
-            echo -e "${DIM}   └── Daemon files${NC}"
-        fi
-        if [[ -f "$LIFELOG_DIR/daemon.log" ]]; then
-            echo -e "${DIM}   └── Log files${NC}"
-        fi
+        [[ -f "$LIFELOG_DIR/config.env" ]] && echo -e "${DIM}   └── Configuration file${NC}"
+        [[ -d "$LIFELOG_DIR/agent" ]] && echo -e "${DIM}   └── Agent files${NC}"
+        [[ -d "$LIFELOG_DIR/daemon" ]] && echo -e "${DIM}   └── Legacy daemon files${NC}"
+        [[ -f "$LIFELOG_DIR/agent.log" || -f "$LIFELOG_DIR/daemon.log" ]] && echo -e "${DIM}   └── Log files${NC}"
         items_found=$((items_found + 1))
     fi
-    
-    # Check services
-    local os_type
-    os_type=$(detect_os)
-    
-    case "$os_type" in
-        "linux")
-            if [[ -f "$HOME/.config/systemd/user/lifelog-daemon.service" ]]; then
-                echo -e "${YELLOW}🔧 Systemd service${NC}"
-                items_found=$((items_found + 1))
-            fi
-            ;;
-        "macos")
-            if [[ -f "$HOME/Library/LaunchAgents/com.lifelog.daemon.plist" ]]; then
-                echo -e "${YELLOW}🔧 Launch Agent${NC}"
-                items_found=$((items_found + 1))
-            fi
-            ;;
-    esac
-    
+
+    # Check systemd services (current + legacy)
+    for service_file in "$SYSTEMD_SERVICE" "$LEGACY_SYSTEMD_SERVICE"; do
+        if [[ -f "$service_file" || -L "$service_file" ]]; then
+            echo -e "${YELLOW}🔧 Systemd service: $service_file${NC}"
+            items_found=$((items_found + 1))
+        fi
+    done
+
+    # Check launchd plists (current + legacy)
+    for plist_file in "$LAUNCHD_PLIST" "$LEGACY_LAUNCHD_PLIST"; do
+        if [[ -f "$plist_file" || -L "$plist_file" ]]; then
+            echo -e "${YELLOW}🔧 Launch Agent plist: $plist_file${NC}"
+            items_found=$((items_found + 1))
+        fi
+    done
+
     # Check running processes
-    if pgrep -f "lifelog.*daemon" > /dev/null; then
-        echo -e "${YELLOW}🏃 Running daemon process${NC}"
-        items_found=$((items_found + 1))
-    fi
-    
-    # Check symlinks
-    if [[ -L "$HOME/.local/bin/lifelog-daemon" ]]; then
-        echo -e "${YELLOW}🔗 Symlink in ~/.local/bin${NC}"
-        items_found=$((items_found + 1))
-    fi
-    
+    for pattern in "/\.lifelog/lifelog-agent" "local_daemon/daemon\.py" "lifelog.*daemon\.py"; do
+        if pgrep -f "$pattern" 2>/dev/null | grep -v -q -E "^($$|$PPID)$"; then
+            echo -e "${YELLOW}🏃 Running process ($pattern)${NC}"
+            items_found=$((items_found + 1))
+            break
+        fi
+    done
+
+    # Check symlinks in ~/.local/bin (current + legacy)
+    for bin_name in "$SERVICE_NAME" "$LEGACY_SERVICE_NAME"; do
+        local bin_path="$HOME/.local/bin/$bin_name"
+        if [[ -L "$bin_path" || -e "$bin_path" ]]; then
+            echo -e "${YELLOW}🔗 Launcher symlink: $bin_path${NC}"
+            items_found=$((items_found + 1))
+        fi
+    done
+
     echo ""
-    
+
     if [[ $items_found -eq 0 ]]; then
         echo -e "${GREEN}✓ No LifeLog components found${NC}"
         echo -e "${DIM}LifeLog appears to already be uninstalled.${NC}"
         return 1
     fi
-    
+
     return 0
 }
 
 main() {
     print_banner
-    
+
     # Check what's installed
     if ! show_summary; then
         exit 0
     fi
-    
+
     echo -e "${RED}${BOLD}⚠️  This will completely remove LifeLog from your system ⚠️${NC}"
     echo -e "${DIM}This action cannot be undone.${NC}"
     echo ""
-    
+
     # Confirmation
     if ! prompt_yes_no "Are you sure you want to uninstall LifeLog?" "n"; then
         echo -e "${YELLOW}Uninstallation cancelled.${NC}"
         exit 0
     fi
-    
+
     echo ""
     print_step "Starting uninstallation..."
-    
+
     # Uninstallation steps
-    stop_daemon
+    stop_agent
     remove_services
     remove_files
-    
+
     echo ""
     print_success "LifeLog has been completely removed from your system"
     echo ""
-    
+
     echo -e "${WHITE}${BOLD}What was removed:${NC}"
-    echo -e "${GREEN}✓${NC} All daemon files and directories"
-    echo -e "${GREEN}✓${NC} Configuration files"
-    echo -e "${GREEN}✓${NC} Log files and cache"
-    echo -e "${GREEN}✓${NC} System services (systemd/launchd)"
+    echo -e "${GREEN}✓${NC} All agent files and directories (~/.lifelog)"
+    echo -e "${GREEN}✓${NC} Configuration files, logs, and cache"
+    echo -e "${GREEN}✓${NC} System services (lifelog-agent and legacy lifelog-daemon)"
     echo -e "${GREEN}✓${NC} Launcher scripts and symlinks"
     echo ""
-    
+
     echo -e "${CYAN}${BOLD}Note:${NC} ${CYAN}ActivityWatch was not removed (if installed separately)${NC}"
     echo -e "${CYAN}Python packages installed by LifeLog remain installed${NC}"
     echo ""
-    
+
     echo -e "${WHITE}Thank you for using LifeLog! 👋${NC}"
 }
 
-# Run the uninstaller
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

@@ -45,7 +45,6 @@ async def create_timeline_entry(
         title=entry_in.title,
         summary=entry_in.summary,
         project_id=entry_in.project_id,
-        local_day=entry_in.start_time.date()
     )
     db.add(db_entry)
     await db.commit()
@@ -111,7 +110,6 @@ async def update_timeline_entry(
             )
     if entry_update.start_time is not None:
         entry.start_time = entry_update.start_time
-        entry.local_day = entry_update.start_time.date()
     if entry_update.end_time is not None:
         entry.end_time = entry_update.end_time
     if entry_update.title is not None:

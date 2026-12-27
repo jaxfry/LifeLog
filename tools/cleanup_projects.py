@@ -8,11 +8,11 @@ import logging
 import sys
 from pathlib import Path
 
-# Add the central_server path to import from there
-sys.path.append(str(Path(__file__).parent.parent / "central_server" / "processing_service"))
+# Add the repo root path to import from central_server
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from db_session import get_db_session
-from db_models import Project, TimelineEntryOrm as TimelineEntry
+from central_server.processing_service.db_session import get_db_session
+from central_server.db.models import Project, TimelineEntry
 from sqlalchemy import select, update, delete
 
 # Setup logging

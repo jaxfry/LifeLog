@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, ConfigDict, validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import Optional, List, Dict, Any
 from datetime import datetime, date
 import uuid
@@ -38,15 +38,17 @@ class Project(ProjectBase):
     embedding: Optional[List[float]] = None
     manual_creation: bool
 
-    @validator("embedding", pre=True)
+    @field_validator("embedding", mode="before")
+    @classmethod
     def parse_embedding(cls, v):
+        if v is None:
+            return None
+        if hasattr(v, "tolist"):
+            return v.tolist()
         if isinstance(v, str):
             try:
                 return json.loads(v)
             except json.JSONDecodeError:
-                # Handle cases where the string is not valid JSON
-                # This might involve cleaning the string or raising an error
-                # For now, we'll raise a ValueError
                 raise ValueError("Invalid string format for embedding")
         return v
 
@@ -160,8 +162,28 @@ class SystemStatus(BaseSchema):
     version: str
     database_connected: bool
     last_processed_time: Optional[datetime] = None
-    events_pending: int
-    rabbitmq_connected: bool
+    events_pending: int = 0
+    scheduler_running: bool = False
+    processing_in_progress: bool = False
+    running_days: List[str] = Field(default_factory=list)
+
+
+class ProcessNowResponse(BaseSchema):
+    """Schema for the response from triggering on-demand batch processing."""
+    status: str
+    message: str
+    target_date: date
+
+
+class IngestResponse(BaseSchema):
+    """Schema for the response from direct event ingestion."""
+    status: str
+    message: str
+    source_id: str
+    received_events: int
+    stored_events: int
+    duplicates_skipped: int
+    ingestion_timestamp: str
 
 # Pagination schemas
 class PaginationParams(BaseSchema):

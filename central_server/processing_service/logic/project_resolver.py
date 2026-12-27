@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 
-from central_server.processing_service.db_models import Project as ProjectOrm, ProjectSuggestion, SuggestionStatus, PGVECTOR_AVAILABLE
+from central_server.db.models import Project as ProjectOrm, ProjectSuggestion, SuggestionStatus, PGVECTOR_AVAILABLE
 from central_server.processing_service.logic.embeddings import get_embedding_service
 from central_server.processing_service.logic.settings import settings as service_settings
 from central_server.processing_service.models import TimelineEntry

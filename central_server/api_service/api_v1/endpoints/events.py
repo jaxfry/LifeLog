@@ -4,6 +4,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from central_server.api_service import schemas
 from central_server.api_service.core.database import get_db
@@ -13,7 +14,11 @@ from central_server.api_service.auth import require_auth
 router = APIRouter()
 
 async def get_event_by_id(db: AsyncSession, event_id: uuid.UUID) -> EventModel:
-    result = await db.execute(select(EventModel).where(EventModel.id == event_id))
+    result = await db.execute(
+        select(EventModel)
+        .options(selectinload(EventModel.digital_activity))
+        .where(EventModel.id == event_id)
+    )
     event = result.scalar_one_or_none()
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
@@ -42,7 +47,7 @@ async def read_events(
     db: AsyncSession = Depends(get_db),
     _: str = Depends(require_auth)  # Require authentication but don't need user info
 ):
-    query = select(EventModel)
+    query = select(EventModel).options(selectinload(EventModel.digital_activity))
     if start_time:
         query = query.where(EventModel.start_time >= start_time)
     if end_time:
