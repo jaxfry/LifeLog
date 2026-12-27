@@ -90,8 +90,9 @@ def model_enablement() -> dict[str, Any]:
     state["env_overrides"] = {
         lane: env_override(lane) for lane in LANE_FLAGS}
     state["mode"] = "owner_ratification"
-    state["model_configured"] = bool(
-        getattr(settings, "DEEPSEEK_API_KEY", None))
+    from app.services.model_lanes import key_configured
+
+    state["model_configured"] = key_configured()
     state["cron_hour"] = getattr(settings, "MODEL_NIGHTLY_CRON_HOUR", 3)
     state["cron_minute"] = getattr(settings, "MODEL_NIGHTLY_CRON_MINUTE", 45)
     return state
@@ -125,8 +126,9 @@ class PromptModelClient:
 
 
 def default_stakes_client() -> Any:
-    if getattr(settings, "DEEPSEEK_API_KEY", None):
-        return PromptModelClient(default_extraction_client())
+    client = default_extraction_client()
+    if client.provider != "stub":
+        return PromptModelClient(client)
     return StubStakesClient()
 
 
@@ -360,7 +362,10 @@ async def run_capture_extraction(
         session, owner_id, "capture_extraction",
         provider=model_client.provider, model=model_client.model,
         input_tokens=int(result.get("input_tokens") or 0),
-        output_tokens=int(result.get("output_tokens") or 0))
+        output_tokens=int(result.get("output_tokens") or 0),
+        cost_usd=result.get("cost_usd"),
+        latency_ms=result.get("latency_ms"),
+        served_model=result.get("served_model"))
     return {"status": "complete", "proposals": len(gated),
             "dispositions": counts, "suggested_created": created,
             "uncertain_cards": len(cards)}
@@ -614,7 +619,12 @@ async def run_brief_phrasing_for_owner(
 
     await record_lane_usage(
         session, owner_id, "brief_phrasing",
-        provider=stakes_client.provider, model=stakes_client.model)
+        provider=stakes_client.provider, model=stakes_client.model,
+        input_tokens=int(result.get("input_tokens") or 0),
+        output_tokens=int(result.get("output_tokens") or 0),
+        cost_usd=result.get("cost_usd"),
+        latency_ms=result.get("latency_ms"),
+        served_model=result.get("served_model"))
     await record_audit(
         session, owner_user_id=owner_id, actor_type="system",
         action="model_run_complete", target_type="brief_phrasing",
@@ -664,7 +674,12 @@ async def run_nightly_stakes_brief_for_owner(
                 await record_lane_usage(
                     session, owner_id, "nightly_stakes",
                     provider=client.provider, model=client.model,
-                    calls=int(stats.get("model_calls") or 1))
+                    input_tokens=int(stats.get("input_tokens") or 0),
+                    output_tokens=int(stats.get("output_tokens") or 0),
+                    calls=int(stats.get("model_calls") or 1),
+                    cost_usd=stats.get("cost_usd"),
+                    latency_ms=stats.get("latency_ms"),
+                    served_model=stats.get("served_model"))
                 await record_audit(
                     session, owner_user_id=owner_id, actor_type="system",
                     action="model_run_complete", target_type="stakes_gate",

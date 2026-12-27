@@ -278,7 +278,10 @@ async def resolve_production_labeller(session, owner_user_id):
             session, owner_user_id, "nightly_adjudication",
             provider=client.provider, model=client.model,
             input_tokens=int(getattr(response, "input_tokens", 0) or 0),
-            output_tokens=int(getattr(response, "output_tokens", 0) or 0))
+            output_tokens=int(getattr(response, "output_tokens", 0) or 0),
+            cost_usd=getattr(response, "cost_usd", None),
+            latency_ms=getattr(response, "latency_ms", None),
+            served_model=getattr(response, "served_model", None))
         return parse_labelling_response(response.raw_text)
 
     return labeller

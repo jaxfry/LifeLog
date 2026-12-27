@@ -74,6 +74,9 @@ os.environ.setdefault("DEBUG", "true")
 # Test-only bcrypt cost (prod default 12 in app.core.security); hashing
 # at cost 12 taxed every register/login test ~250ms for no coverage gain.
 os.environ.setdefault("LIFELOG_BCRYPT_ROUNDS", "4")
+# DU: a manager-shell helper path must never turn tests into live
+# Fireworks egress; DU tests configure a mock helper explicitly.
+os.environ.pop("FIREWORKS_HELPER_PATH", None)
 
 import uuid
 

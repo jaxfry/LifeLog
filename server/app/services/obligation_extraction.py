@@ -307,6 +307,9 @@ async def extract_obligations(
         "provider": response.provider, "model": response.model,
         "input_tokens": response.input_tokens,
         "output_tokens": response.output_tokens,
+        "cost_usd": getattr(response, "cost_usd", None),
+        "latency_ms": getattr(response, "latency_ms", None),
+        "served_model": getattr(response, "served_model", None),
         "proposals": [g.as_data() for g in gated],
         "gated": gated,
     }

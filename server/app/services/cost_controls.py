@@ -65,6 +65,9 @@ BudgetCapReached = DailyBudgetReached
 TIER_RATES: dict[str, tuple[float, float]] = {
     "local": (0.0, 0.0),
     "cheap": (0.10, 0.40),
+    # DU pinned Fireworks DeepSeek Flash rates ($0.15/$0.60 per 1M):
+    # pre-flight cap estimates for fireworks must not under-price.
+    "fireworks": (0.15, 0.60),
     "mid": (0.50, 2.00),
     "frontier": (2.00, 10.00),
     "embedding": (0.02, 0.0),
@@ -117,6 +120,8 @@ def tier_for_provider(provider: str | None, purpose: Purpose) -> str:
         return "embedding"
     if provider in {"local", "ollama", "whisperx", "tesseract"}:
         return "local"
+    if provider == "fireworks":
+        return "fireworks"
     return "cheap"
 
 

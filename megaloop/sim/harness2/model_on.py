@@ -17,13 +17,23 @@ honestly in every evidence/report artifact:
   call, caps, validator/card paths, ask load under model cards.
   It does NOT measure model quality -- the fake echoes the L2 seed,
   abstains on extraction, and scripts stakes/phrasing shapes.
-- ``cheap``: ratification call + real configured cheap model
-  (DeepSeek lanes; general provider for ask/synthesis). Requires
-  keys in the environment (never printed, never in evidence);
-  egress ledger + nested caps bind exactly as production. This is
-  the only mode whose quality numbers may be called cheap-model
-  numbers. Frontier agent-as-model packs (arm B, below) remain an
-  upper bound and must never be relabelled cheap.
+- ``cheap``: ratification call + real configured cheap model.
+  DU transport: the Fireworks Secure Vault helper
+  (``--fireworks-helper``) serving the pinned
+  ``accounts/fireworks/models/deepseek-v4p1-flash-1214``
+  ($0.15/$0.60 per 1M, no auto router in evidence), or legacy
+  DeepSeek-direct when only ``DEEPSEEK_API_KEY`` is present. The
+  Fireworks path clears every provider key pre-import -- the
+  helper subprocess is the only egress, and the raw key never
+  enters the harness/server environment. Ask/synthesis are
+  general-provider lanes: with no general provider configured
+  they abstain ``partial_no_key``, labelled, never silently
+  rerouted. Egress ledger + nested caps bind exactly as
+  production; measured cost/latency/served-model land in usage
+  rows and evidence. This is the only mode whose quality numbers
+  may be called cheap-model numbers. Frontier agent-as-model
+  packs (arm B, below) remain an upper bound and must never be
+  relabelled cheap.
 
 No mode invents a key, and fake/off clear every provider key from
 the environment before the server imports, so a stray key in the
@@ -36,6 +46,26 @@ import re
 from types import SimpleNamespace
 
 MODES = ("off", "fake", "cheap")
+
+# DU pinned Fireworks cheap model. Never "auto": a router-served
+# reply cannot be labelled pinned-cheap evidence (the product
+# client refuses served-model mismatch loudly).
+FIREWORKS_PINNED_MODEL = (
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214")
+FIREWORKS_RATES_USD_PER_1M = (0.15, 0.60)
+
+
+def cheap_transport(*, fireworks_helper: str | None,
+                    deepseek_key_present: bool) -> str | None:
+    """Which cheap transport a cell will actually use, or None.
+
+    An explicit helper path wins (operator decision, mirrors the
+    product factory); DeepSeek-direct is the legacy fallback."""
+    if fireworks_helper:
+        return "fireworks"
+    if deepseek_key_present:
+        return "deepseek"
+    return None
 
 # Provider key env vars cleared in off/fake modes (boot, pre-import).
 PROVIDER_KEY_ENVS = (
@@ -55,9 +85,11 @@ def mode_label(mode: str, *, provider: str | None = None,
                 "quality)")
     if mode == "cheap":
         who = f"{provider or 'deepseek'}/{model or 'configured'}"
-        return (f"MODEL-ON-RATIFIED/CHEAP-REAL ({who}; real egress, "
-                "ledger+caps bind; quality numbers are cheap-model "
-                "numbers)")
+        pin = ("; pinned, no auto router"
+               if provider == "fireworks" else "")
+        return (f"MODEL-ON-RATIFIED/CHEAP-REAL ({who}{pin}; real "
+                "egress, ledger+caps bind; quality numbers are "
+                "cheap-model numbers)")
     raise ValueError(f"unknown model-on mode: {mode}")
 
 

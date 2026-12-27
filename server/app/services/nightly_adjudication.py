@@ -58,7 +58,18 @@ def _now() -> datetime:
 
 
 def default_model_client() -> ModelClient:
-    """Real cheap model when configured; abstaining stub otherwise."""
+    """Real cheap model when configured; abstaining stub otherwise.
+
+    DU: a configured Fireworks helper (Secure Vault transport,
+    pinned model) takes precedence -- setting its path is an
+    explicit operator decision, and it needs no raw key in env."""
+    from app.services.fireworks_client import (
+        FireworksHelperModelClient,
+        fireworks_configured,
+    )
+
+    if fireworks_configured():
+        return FireworksHelperModelClient()
     if getattr(settings, "DEEPSEEK_API_KEY", None):
         return DeepSeekModelClient()
     return StubModelClient()
@@ -242,7 +253,10 @@ async def run_model_nightly_for_owner(
         session, owner_id, "nightly_adjudication",
         provider=model_client.provider, model=model_client.model,
         input_tokens=int(result.get("input_tokens") or 0),
-        output_tokens=int(result.get("output_tokens") or 0))
+        output_tokens=int(result.get("output_tokens") or 0),
+        cost_usd=result.get("cost_usd"),
+        latency_ms=result.get("latency_ms"),
+        served_model=result.get("served_model"))
     applied = await apply_merge_verdicts(
         session, owner_id, pairs, result.pop("merge_verdicts", []),
         model_snapshot=result.get("model_snapshot") or {}, now=moment)

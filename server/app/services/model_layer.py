@@ -408,6 +408,12 @@ class ModelResponse:
     model: str
     input_tokens: int = 0
     output_tokens: int = 0
+    # DU: measured-call metadata when the transport reports it
+    # (Fireworks helper). None = unreported; usage recording then
+    # shadow-prices exactly as before, never invents a cost.
+    cost_usd: float | None = None
+    latency_ms: int | None = None
+    served_model: str | None = None
 
 
 class ModelClient(Protocol):
@@ -934,13 +940,21 @@ async def run_nightly(
         "merge_verdicts": len(merge_validated.verdicts),
         "merge_rejected": len(merge_validated.rejected),
         "provider": response.provider, "model": response.model,
+        "served_model": response.served_model,
         "prompt_version": PROMPT_VERSION,
         "input_tokens": response.input_tokens,
         "output_tokens": response.output_tokens,
+        "cost_usd": response.cost_usd,
+        "latency_ms": response.latency_ms,
     }, now=moment)
     return {"status": "complete", "cards": cards, "deferred": deferred,
             "demoted": validated.demoted, "rejected": validated.rejected,
             "abstentions": validated.abstentions,
+            "input_tokens": response.input_tokens,
+            "output_tokens": response.output_tokens,
+            "cost_usd": response.cost_usd,
+            "latency_ms": response.latency_ms,
+            "served_model": response.served_model,
             "merge_verdicts": merge_validated.verdicts,
             "merge_rejected": merge_validated.rejected,
             "model_snapshot": {
@@ -949,7 +963,10 @@ async def run_nightly(
                 "prompt_hash": _hash(payload),
                 "packet_hash": packet.packet_hash,
                 "input_tokens": response.input_tokens,
-                "output_tokens": response.output_tokens}}
+                "output_tokens": response.output_tokens,
+                "cost_usd": response.cost_usd,
+                "latency_ms": response.latency_ms,
+                "served_model": response.served_model}}
 
 
 async def interpretation_status(

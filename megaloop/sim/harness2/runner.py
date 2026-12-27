@@ -70,8 +70,35 @@ class Run:
         self.fake_client = (model_on.FakeCheapClient()
                             if self.model_on == "fake" else None)
         self.model_on_calls: dict = {}
+        # DU cheap transport: explicit --fireworks-helper (or the
+        # FIREWORKS_HELPER_PATH env) selects the Secure Vault helper
+        # + pinned model; otherwise legacy DeepSeek-direct.
+        self.fireworks_helper = (
+            getattr(args, "fireworks_helper", None)
+            or os.environ.get("FIREWORKS_HELPER_PATH") or None)
+        self.fireworks_model = (
+            getattr(args, "fireworks_model", None)
+            or model_on.FIREWORKS_PINNED_MODEL)
+        self.cheap_transport = (
+            model_on.cheap_transport(
+                fireworks_helper=self.fireworks_helper,
+                deepseek_key_present=bool(
+                    os.environ.get("DEEPSEEK_API_KEY")))
+            if self.model_on == "cheap" else None)
         self.model_on_info: dict = {"mode": self.model_on,
                                     "label": model_on.mode_label(self.model_on)}
+        if self.model_on == "cheap":
+            self.model_on_info.update({
+                "transport": self.cheap_transport,
+                "provider": self.cheap_transport,
+                "model": (self.fireworks_model
+                          if self.cheap_transport == "fireworks"
+                          else None),
+                "label": model_on.mode_label(
+                    "cheap", provider=self.cheap_transport,
+                    model=(self.fireworks_model
+                           if self.cheap_transport == "fireworks"
+                           else None))})
 
     def fail(self, what: str, detail: str) -> None:
         self.errors.append({"sim_time": clock.iso_local(clock.sim_now()),
@@ -101,13 +128,32 @@ async def boot(run: Run) -> dict:
         SECRET_KEY="sim-secret-not-production", DEBUG="true",
         ALLOWED_HOSTS="localhost,127.0.0.1", VISION_MODEL="",
     )
-    if run.model_on != "cheap":
-        # DQ: off/fake clear every provider key pre-import so a stray
-        # key in the manager shell cannot egress from a synthetic run.
-        # Cheap mode preserves configured keys (never printed/logged);
-        # ledger + nested caps bind exactly as production.
+    if run.model_on == "cheap" and run.cheap_transport == "fireworks":
+        # DU: helper is the ONLY egress. Clear every provider key
+        # (incl. DeepSeek) pre-import; the raw Fireworks key stays
+        # in Secure Vault, reached only by the helper subprocess.
+        helper = Path(run.fireworks_helper).expanduser()
+        if not helper.is_file():
+            raise SystemExit(
+                f"--fireworks-helper not found: {helper} "
+                "(refusing a labelled-cheap cell with no transport)")
+        if "router" in run.fireworks_model.casefold() or \
+                run.fireworks_model.strip().casefold() == "auto":
+            raise SystemExit(
+                "fireworks auto/router model refused: cheap evidence "
+                "must name a pinned model")
         for key in model_on.PROVIDER_KEY_ENVS:
             env[key] = ""
+        env["FIREWORKS_HELPER_PATH"] = str(helper.resolve())
+        env["FIREWORKS_MODEL"] = run.fireworks_model
+    elif run.model_on != "cheap":
+        # DQ: off/fake clear every provider key pre-import so a stray
+        # key in the manager shell cannot egress from a synthetic run.
+        # Cheap/DeepSeek mode preserves configured keys (never
+        # printed/logged); ledger + nested caps bind as production.
+        for key in model_on.PROVIDER_KEY_ENVS:
+            env[key] = ""
+        env["FIREWORKS_HELPER_PATH"] = ""
     os.environ.update(env)
     sys.path.insert(0, str(server))
     import sqlalchemy.dialects.sqlite
@@ -155,12 +201,19 @@ async def boot(run: Run) -> dict:
     # Realistic quiet period: captures coalesce into one interpretation
     # scope instead of one job per capture (0 = quadratic drain cost,
     # profiled cycle 1). Scopes mature before brief/triage drains.
-    if run.model_on == "cheap" and not getattr(
-            settings, "DEEPSEEK_API_KEY", None):
+    if run.model_on == "cheap" and run.cheap_transport is None:
         raise SystemExit(
-            "--model-on cheap requires DEEPSEEK_API_KEY in the "
-            "environment (value never printed); refusing to run a "
-            "labelled-cheap cell with no cheap model")
+            "--model-on cheap requires --fireworks-helper <chat.py> "
+            "(Secure Vault helper, pinned model) or DEEPSEEK_API_KEY "
+            "in the environment (values never printed); refusing to "
+            "run a labelled-cheap cell with no cheap model")
+    if run.model_on == "cheap" and run.cheap_transport == "fireworks":
+        from app.services.fireworks_client import fireworks_configured
+
+        if not fireworks_configured():
+            raise SystemExit(
+                "fireworks helper configured but not found by the "
+                "server settings; refusing labelled-cheap cell")
     settings.INTELLIGENCE_QUIET_SECONDS = 7200
     try:
         settings.AI_DAILY_BUDGET_USD = None
@@ -411,9 +464,12 @@ async def cold_start_setup(run: Run) -> dict:
             "schedule": "daily 23:50 tick (production cron/interval "
                         "compressed; labelled, not hidden)"})
         if run.model_on == "cheap":
+            provider_block = status.get("provider") or {}
+            run.model_on_info["provider"] = provider_block.get("name")
+            run.model_on_info["model"] = provider_block.get("model")
             run.model_on_info["label"] = model_on.mode_label(
-                "cheap", provider="deepseek",
-                model=(status.get("provider") or {}).get("model"))
+                "cheap", provider=provider_block.get("name"),
+                model=provider_block.get("model"))
         setup["model_on"] = run.model_on_info
     return setup
 
@@ -754,6 +810,37 @@ async def run_persona(args) -> dict:
             structures = list((await s.execute(_select(_IS))).scalars())
             model_evidence["structures_label_source_llm"] = sum(
                 1 for st in structures if st.label_source == "llm")
+            if run.model_on == "cheap":
+                # DU measured spend: usage rows carry provider cost
+                # + latency + served model for helper calls.
+                from app.models.accounting import AIUsage as _AIUsage
+
+                usage_rows = list((await s.execute(
+                    _select(_AIUsage))).scalars())
+                cheap_rows = [r for r in usage_rows
+                              if r.provider in ("fireworks", "deepseek")]
+                model_evidence["cheap_usage"] = {
+                    "calls": len(cheap_rows),
+                    "input_tokens": sum(r.input_tokens or 0
+                                        for r in cheap_rows),
+                    "output_tokens": sum(r.output_tokens or 0
+                                         for r in cheap_rows),
+                    "cost_usd": round(sum(r.cost or 0.0
+                                          for r in cheap_rows), 6),
+                    "shadow_cost_usd": round(
+                        sum(r.shadow_cost or 0.0 for r in cheap_rows), 6),
+                    "latency_ms_total": sum(r.latency_ms or 0
+                                            for r in cheap_rows),
+                    "latency_ms_max": max(
+                        (r.latency_ms or 0 for r in cheap_rows),
+                        default=0),
+                    "served_models": sorted({
+                        str((r.data or {}).get("served_model"))
+                        for r in cheap_rows
+                        if (r.data or {}).get("served_model")}),
+                    "providers": sorted({r.provider
+                                         for r in cheap_rows}),
+                }
     evidence["model_on"] = model_evidence
 
     # scorer refuses mutated ground truth
@@ -859,6 +946,13 @@ def main() -> int:
                     help="DQ ratified-DI config: off=OFF-BY-DEFAULT, "
                          "fake=ratified+synthetic client (wiring only), "
                          "cheap=ratified+real configured cheap model")
+    ap.add_argument("--fireworks-helper", default=None,
+                    help="DU cheap transport: Secure Vault helper "
+                         "chat.py path (pinned model, no raw key in "
+                         "env); with --model-on cheap")
+    ap.add_argument("--fireworks-model",
+                    default=model_on.FIREWORKS_PINNED_MODEL,
+                    help="pinned Fireworks model (auto/router refused)")
     ap.add_argument("--no-ingest", action="store_true",
                     help="diagnostic: skip ingest batches (cost attribution)")
     args = ap.parse_args()
@@ -889,6 +983,9 @@ def main() -> int:
                "--profile", args.profile, "--actor", args.actor,
                "--model-on", args.model_on,
                "--server", args.server, "--out", str(out)]
+        if getattr(args, "fireworks_helper", None):
+            cmd += ["--fireworks-helper", args.fireworks_helper,
+                    "--fireworks-model", args.fireworks_model]
         if args.no_faults:
             cmd.append("--no-faults")
         if getattr(args, "faults", None):

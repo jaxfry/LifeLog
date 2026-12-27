@@ -111,7 +111,15 @@ def env_override(lane: str) -> bool | None:
 
 
 def key_configured() -> bool:
-    return bool(getattr(settings, "DEEPSEEK_API_KEY", None))
+    """Cheap-lane transport configured (no key material read).
+
+    DU: the Fireworks Secure Vault helper counts -- its path being
+    set and present is the configuration; the raw key never enters
+    this process. DeepSeek-direct remains the legacy alternative."""
+    from app.services.fireworks_client import fireworks_configured
+
+    return fireworks_configured() or bool(
+        getattr(settings, "DEEPSEEK_API_KEY", None))
 
 
 # Lanes whose model is the general provider stack (call_llm /
@@ -321,8 +329,9 @@ async def lane_budget_gate(
         await check_caps(
             session, owner_id, purpose=purpose,
             surface=Surface.BACKGROUND,
-            estimated_usd=estimate_call_usd(in_est, out_est,
-                                            purpose=purpose))
+            estimated_usd=estimate_call_usd(
+                in_est, out_est, purpose=purpose,
+                tier="fireworks" if provider == "fireworks" else "cheap"))
     except DailyBudgetReached as exc:
         from app.services.audit import record_audit
 
@@ -341,9 +350,16 @@ async def record_lane_usage(
         session: AsyncSession, owner_id: uuid.UUID, lane: str, *,
         provider: str | None, model: str | None,
         input_tokens: int = 0, output_tokens: int = 0,
-        calls: int = 1) -> None:
-    """Shadow-priced usage for a completed real-provider lane run, so
-    its spend counts against the nested caps (never a silent $0)."""
+        calls: int = 1, cost_usd: float | None = None,
+        latency_ms: int | None = None,
+        served_model: str | None = None) -> None:
+    """Usage for a completed real-provider lane run, so its spend
+    counts against the nested caps (never a silent $0).
+
+    DU: when the transport measured the call (Fireworks helper),
+    the provider-reported/computed cost and latency land on the row
+    and caps enforce on max(cost, shadow) as everywhere else.
+    Unmeasured runs keep the shadow-estimate behaviour."""
     if not _spends(provider):
         return
     from app.models.accounting import AIUsage
@@ -357,7 +373,10 @@ async def record_lane_usage(
         provider=provider or "unknown", model=model or "unknown",
         input_tokens=input_tokens or in_est * max(1, calls),
         output_tokens=output_tokens or out_est * max(1, calls),
-        cost=0.0,
+        cost=float(cost_usd) if cost_usd is not None else 0.0,
+        latency_ms=int(latency_ms) if latency_ms is not None else 0,
         data={"lane": lane, "calls": calls,
               "tokens_estimated": estimated,
-              "pricing": "shadow_estimate"}))
+              "served_model": served_model,
+              "pricing": ("measured" if cost_usd is not None
+                          else "shadow_estimate")}))

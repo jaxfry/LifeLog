@@ -122,6 +122,18 @@ class Settings(BaseSettings):
     DEEPSEEK_API_KEY: str | None = None
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
     DEEPSEEK_MODEL: str = "deepseek-flash"
+    # DU Fireworks cheap lanes via Secure Vault helper subprocess
+    # (services/fireworks_client.py). The helper path is the whole
+    # configuration: the raw key lives in the vault, never in this
+    # process/env. Setting it makes Fireworks the cheap-lane client
+    # (precedence over DeepSeek-direct: an explicit helper path is an
+    # operator decision). Model is pinned; auto/router is refused.
+    # Reasoning burns max_tokens, hence the 2000 floor in the client.
+    FIREWORKS_HELPER_PATH: str | None = None
+    FIREWORKS_MODEL: str = (
+        "accounts/fireworks/models/deepseek-v4p1-flash-1214")
+    FIREWORKS_MAX_TOKENS: int = 8192
+    FIREWORKS_TIMEOUT_SECONDS: float = 180.0
     # Model lanes (DI defaults-on): tri-state, env is an override,
     # not the only switch. None (unset, default) = auto: the lane is
     # ON for an owner who ratified the model-lane bundle in product

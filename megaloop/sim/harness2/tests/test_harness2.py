@@ -374,6 +374,23 @@ def test_dq_model_on_labels_are_honest():
     assert "CHEAP-REAL" in cheap and "deepseek/deepseek-flash" in cheap
 
 
+def test_du_fireworks_cheap_transport_and_label():
+    assert model_on.cheap_transport(
+        fireworks_helper="/x/chat.py",
+        deepseek_key_present=True) == "fireworks"
+    assert model_on.cheap_transport(
+        fireworks_helper=None, deepseek_key_present=True) == "deepseek"
+    assert model_on.cheap_transport(
+        fireworks_helper=None, deepseek_key_present=False) is None
+    label = model_on.mode_label(
+        "cheap", provider="fireworks",
+        model=model_on.FIREWORKS_PINNED_MODEL)
+    assert "CHEAP-REAL" in label and "pinned, no auto router" in label
+    assert model_on.FIREWORKS_PINNED_MODEL.endswith(
+        "deepseek-v4p1-flash-1214")
+    assert model_on.FIREWORKS_RATES_USD_PER_1M == (0.15, 0.60)
+
+
 def test_dq_fake_client_shapes():
     import asyncio
     import json as _json
