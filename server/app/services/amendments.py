@@ -611,9 +611,36 @@ async def budget_denial_reason(
             ReviewItem.kind == "attribution_correction",
             ReviewItem.status == "pending",
         ))).scalars())
-        if any((card.payload or {}).get("ask_deferred")
-               for card in waiting):
-            return "attribution_reserve"
+        deferred = [card for card in waiting
+                    if (card.payload or {}).get("ask_deferred")]
+        if deferred:
+            # Integration-19 (DB x DA/CV): only a pile that is still
+            # undecided reserves. If every capture in the deferred
+            # card's snapshot was since decided on another door
+            # (explicit ratification correction), the card is stale
+            # and must not block structure asks forever.
+            from app.models.captures import Capture
+
+            for card in deferred:
+                raw_ids = (card.payload or {}).get("capture_ids") or []
+                capture_ids = []
+                for raw in raw_ids:
+                    try:
+                        capture_ids.append(uuid.UUID(str(raw)))
+                    except (ValueError, TypeError):
+                        continue
+                if not capture_ids:
+                    return "attribution_reserve"
+                pile = list((await session.execute(select(Capture).where(
+                    Capture.user_id == owner_user_id,
+                    Capture.id.in_(capture_ids),  # type: ignore[attr-defined]
+                ).execution_options(
+                    populate_existing=True))).scalars())
+                if any(c.actor_kind == "unknown"
+                       and c.subject_id is None
+                       and c.attribution_source != "explicit"
+                       for c in pile):
+                    return "attribution_reserve"
     phase = budget_phase_for_age(
         await account_age_days(session, owner_user_id, now=moment)
     )

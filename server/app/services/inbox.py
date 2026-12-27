@@ -1956,7 +1956,15 @@ async def ensure_suggested_commitment_cards(
     ensured: list[ReviewItem] = []
     for row in rows:
         if str(row.id) in pending_for:
-            ensured.append(pending_for[str(row.id)])
+            card = pending_for[str(row.id)]
+            # Integration-19 (DB x BW/DA): re-charge the existing
+            # card on every ensure (sweep trigger). Outstanding
+            # charges reuse their ledger row, a deferred digest
+            # member surfaces once the window rolls instead of
+            # staying invisible, and a row quarantined after mint
+            # is re-hidden by the charge gate (held never names).
+            await charge_review_item_ask(session, card, now=now)
+            ensured.append(card)
             representatives.append(
                 (row.title, commitment_local_due_date(row)))
             continue
@@ -2765,7 +2773,13 @@ async def decide_review_item(
             await record_schedule_change(session, record, old_due, old_before)
             item.status = "accepted"
         elif decision == "reject":
-            if item.kind == "commitment_acceptance":
+            from app.services.commitments import commitment_held
+
+            # Integration-19 (DB x DA): rejecting an acceptance card
+            # minted before quarantine must not cancel held work;
+            # only the attribution decision decides a held row.
+            if item.kind == "commitment_acceptance" \
+                    and not commitment_held(record):
                 record.status = "cancelled"
             item.status = "rejected"
         else:

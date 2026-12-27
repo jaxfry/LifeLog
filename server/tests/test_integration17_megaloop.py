@@ -142,12 +142,16 @@ async def test_suggested_paraphrase_twins_name_and_push_once(
     digest = await session.get(
         Notification, uuid.UUID(result["notification_id"]))
     assert (digest.title or "").count("titration") == 1
-    # Display dedupe only: no retro-merge, no new mint, no ask charge.
+    # Display dedupe only: no retro-merge. Integration-19 (DB):
+    # the sweep now also mints ONE acceptance card for the
+    # representative twin, charged once through the BW digest;
+    # silence still ratifies nothing.
     rows = await _commitments(session, mock_user)
     assert len(rows) == 2
     assert all(r.status == "suggested" for r in rows)
-    assert not list((await session.execute(
+    ledger = list((await session.execute(
         select(AskLedgerEntry))).scalars())
+    assert len({e.batch_id for e in ledger}) == 1, ledger
 
 
 @pytest.mark.asyncio

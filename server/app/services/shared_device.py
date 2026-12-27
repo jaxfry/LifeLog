@@ -710,11 +710,27 @@ async def ensure_attribution_review_cards(
         label = str(proposal.get("guessed_label") or "").strip() or None
         key = label.casefold() if label else "__shared__"
         piles.setdefault(key, (label, []))[1].append(capture)
-    if not piles:
-        return []
     existing = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == user_id,
         ReviewItem.kind == "attribution_correction"))).scalars())
+    # Integration-19 (DB x DA/CV): a pending card whose pile no
+    # longer exists (every capture decided on another door) is
+    # stale. Retire it so its deferred state cannot hold the DB
+    # structure reserve or linger as an undecidable ask.
+    for card in existing:
+        if card.status == "pending" and (
+                card.payload or {}).get("group_key") not in piles:
+            card.status = "dismissed"
+            card.payload = {
+                k: v for k, v in (card.payload or {}).items()
+                if k != "ask_deferred"}
+            card.payload = {**card.payload,
+                            "resolved_by": "pile_resolved_elsewhere"}
+            card.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.add(card)
+    if not piles:
+        await session.flush()
+        return []
     from app.services.amendments import charge_review_item_ask
 
     cards = []
