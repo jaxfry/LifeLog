@@ -139,10 +139,16 @@ async def seed_and_verify(url: str, phase: str, ids: dict) -> None:
             check(f"{phase} new device server_default []",
                   json.loads(new_dev) == [], new_dev)
             ver = await conn.fetchval("SELECT version_num FROM alembic_version")
-            # Head moved to 060 (CH device push token) at
-            # integration-15; the 058/059 assertions above still run
-            # against the 060 head.
-            check(f"{phase} alembic head is 060", ver == "060", ver)
+            # Head moved to 061 (CX recovery codes) at
+            # integration-16; the 058/059/060 assertions above still
+            # run against the 061 head.
+            check(f"{phase} alembic head is 061", ver == "061", ver)
+            rc_cols = {r["column_name"] for r in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns WHERE"
+                " table_name='recovery_codes'")}
+            check(f"{phase} 061 recovery_codes table present",
+                  {"id", "user_id", "code_hash", "used_at"} <= rc_cols,
+                  str(sorted(rc_cols)))
             push_cols = {r["column_name"] for r in await conn.fetch(
                 "SELECT column_name FROM information_schema.columns WHERE"
                 " table_name='devices'")}
@@ -162,6 +168,10 @@ async def seed_and_verify(url: str, phase: str, ids: dict) -> None:
             cols = {r["column_name"] for r in await conn.fetch(
                 "SELECT column_name FROM information_schema.columns WHERE"
                 " table_name IN ('users','devices','refresh_tokens')")}
+            rc_table = await conn.fetchval(
+                "SELECT to_regclass('recovery_codes')::text")
+            check("downgrade drops 061 recovery_codes table",
+                  rc_table is None, str(rc_table))
             check("downgrade drops 058 columns",
                   not ({"token_version", "allowed_extension_ids",
                         "revoked_reason", "push_token"} & cols))

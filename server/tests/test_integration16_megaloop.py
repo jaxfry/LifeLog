@@ -30,7 +30,6 @@ merged cleanly (or nearly) but could silently weaken each other:
 Synthetic only; nothing touches network/Apple/providers.
 """
 
-import uuid
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 

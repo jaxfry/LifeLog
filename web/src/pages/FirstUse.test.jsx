@@ -51,6 +51,7 @@ vi.mock('../services/api', () => ({
     createWork: vi.fn(),
   },
   aiChatAPI: { checkHealth: vi.fn(), sendMessage: vi.fn(), setMemoryMode: vi.fn() },
+  voiceAPI: { ask: vi.fn() },  // CU VoiceAsk mounts on the Ask surface
   lifeAreasAPI: { list: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
   ratificationAPI: { list: vi.fn(), decide: vi.fn() },
