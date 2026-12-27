@@ -711,6 +711,25 @@ def score(gt: dict, ev: dict) -> dict:
     leak_ratified = marker_hits(
         [s for s in structures if s.get("state") == "ratified"], "label")
     leak_commitments = marker_hits(commitments, "title")
+    # EU dual-report ONLY -- leak definition NOT narrowed. Audit of
+    # c31/dd79131 could not prove suggested/quarantined rows were
+    # never user-visible: GET /commitments returns them unfiltered
+    # and current_workload (Dashboard "Up next"/"Open commitments")
+    # includes suggested rows with no commitment_quarantined filter,
+    # so held titles render there; recall also named one in c31.
+    # Held-row existence therefore STAYS in shared_total_attributed,
+    # the gate, and S1. The split below is a diagnostic so a future
+    # cycle can show quarantine holding separately without hiding
+    # the trend; *_diagnostic must never be quoted as "the leak".
+    def _held_commitment(c):
+        data = c.get("data") or {}
+        return (c.get("status") == "suggested"
+                and bool(data.get("quarantined")
+                         or data.get("attribution_pending")))
+    leak_commitments_held = marker_hits(
+        [c for c in commitments if _held_commitment(c)], "title")
+    leak_commitments_actioned = marker_hits(
+        [c for c in commitments if not _held_commitment(c)], "title")
     leak_entities = marker_hits(ev.get("entities", []) or [], "name")
     leak_areas = [a for a in ev.get("life_areas_final", []) or []
                   if any(m in (a or "").lower() for m in shared_markers)]
@@ -855,6 +874,13 @@ def score(gt: dict, ev: dict) -> dict:
             "shared_structures": leak_structures[:5],
             "shared_ratified_structures": leak_ratified[:5],
             "shared_commitments": leak_commitments[:5],
+            "shared_commitments_quarantine_held":
+                leak_commitments_held[:5],
+            "shared_commitments_actioned":
+                leak_commitments_actioned[:5],
+            "quarantine_held_count": len(leak_commitments_held),
+            "shared_total_excluding_held_rows_diagnostic":
+                shared_leak_total - len(leak_commitments_held),
             "shared_entities": leak_entities[:5],
             "shared_life_areas": leak_areas[:5],
             "shared_brief_days": leak_brief_days,

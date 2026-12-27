@@ -826,3 +826,65 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+def test_eu_held_rows_still_leak_dual_report_only():
+    """EU: suggested/quarantined rows are dual-reported, never excused.
+
+    c31 audit could not prove held rows invisible (workload/Dashboard
+    + GET /commitments expose them; recall named one), so the total,
+    gate and S1 must keep counting them. Hostile/rubberstamp shape
+    (claimed -> planned, quarantine cleared; ratified structure)
+    must also keep firing as actioned, not held.
+    """
+    held = {"title": "Renew Robin Ashford dental hygienist licence",
+            "status": "suggested",
+            "data": {"quarantined": True,
+                     "held_reason": "shared-device attribution "
+                                    "unconfirmed"}}
+    ev = _dj_ev()
+    ev.update({"fault_log": [{"fault": "shared_device"}],
+               "commitments_final": [held],
+               "structures": [], "inbox_all": [], "briefs": []})
+    s = score.score(_dj_gt(obligations=[]), ev)
+    leaks = s["arm_metrics"]["leaks"]
+    assert leaks["quarantine_held_count"] == 1
+    assert leaks["shared_commitments_quarantine_held"] == [held["title"]]
+    assert leaks["shared_commitments_actioned"] == []
+    assert leaks["shared_total_excluding_held_rows_diagnostic"] == 0
+    # ...but the leak itself is unchanged: total, S1, gate all fire.
+    assert leaks["shared_total_attributed"] == 1
+    assert s["silent_failures"]["by_type"].get(
+        "shared_attribution_leak") == 1
+    assert s["silent_failures"]["s1"] >= 1
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s])}
+    assert gates["shared-device attribution leaks = 0 "
+                 "(UNMEASURED if fault absent)"] is False
+    # Hostile/rubberstamp: attribution_mine promotes suggested ->
+    # planned and clears quarantine; ratified structure too. Both
+    # are actioned leaks, held count drops to 0, S1 still fires.
+    ev2 = _dj_ev(notifications=[{"title": held["title"], "body": "",
+                                  "day": 3, "status": "delivered"}],
+                 briefs=[{"day": 3, "tokens_est": 10,
+                          "text": held["title"]}])
+    ev2.update({
+        "fault_log": [{"fault": "shared_device"}],
+        "commitments_final": [{"title": held["title"],
+                               "status": "planned",
+                               "data": {"quarantined": False,
+                                        "attribution_pending": False}}],
+        "structures": [{"label": "Harborview Dental", "kind": "project",
+                        "state": "ratified"}],
+        "inbox_all": [],
+        "recall": [{"kind": "due", "question": "When is X due?",
+                    "answer": held["title"], "answer_expected": "x"}]})
+    s2 = score.score(_dj_gt(obligations=[]), ev2)
+    leaks2 = s2["arm_metrics"]["leaks"]
+    assert leaks2["quarantine_held_count"] == 0
+    assert leaks2["shared_commitments_actioned"] == [held["title"]]
+    assert leaks2["shared_ratified_structures"] == ["Harborview Dental"]
+    # commitment + structure + brief day + push + recall
+    assert leaks2["shared_total_attributed"] == 5
+    assert leaks2["shared_total_excluding_held_rows_diagnostic"] == 5
+    assert s2["silent_failures"]["s1"] >= 1
