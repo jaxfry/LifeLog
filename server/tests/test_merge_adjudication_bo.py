@@ -376,7 +376,7 @@ async def test_nightly_end_to_end_fake_model(session):
     ledger = list((await session.execute(select(AskLedgerEntry))).scalars())
     assert ledger and all(
         (e.snapshot or {}).get("model") == "fake-1"
-        and (e.snapshot or {}).get("prompt_version") == "ef-nightly-v3"
+        and (e.snapshot or {}).get("prompt_version") == "ez-nightly-v4"
         for e in ledger)
 
     # User resolves the conflict as keep-both: state resolves, split sticks.

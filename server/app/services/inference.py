@@ -3532,8 +3532,34 @@ async def surface_proposals(
         for structure in waiting:
             session.add(structure)
         await session.flush()
+    # FF: a marked weaker twin of a live keeper abstains from its
+    # own structure ask. The keeper's card already asks the facet
+    # question and the merge card asks the identity question; the
+    # weaker twin carding too was c32's triple-ask (Anime Lounge
+    # ratified + proposed twin + merge card). Scoped refinement of
+    # DK audit S10: merge_candidate stays counter-evidence when no
+    # live keeper exists, and if the keeper is rejected/withdrawn
+    # the twin surfaces on the next run -- silence decides nothing.
+    live_rows = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_user_id,
+            col(InferredStructure.state).in_(
+                ["proposed", "dormant", "ratified"]),
+        ))).scalars())
+    live_ids = {str(row.id) for row in live_rows}
+    live_identity_keys: set[str] = set()
+    for row in live_rows:
+        live_identity_keys |= _structure_identity_keys(row)
     for structure in waiting:
         holds = proposal_quality_holds(structure)
+        mark = (structure.pattern or {}).get("merge_candidate") or {}
+        keeper_id = str(mark.get("with_structure_id") or "")
+        keeper_key = str(mark.get("with_identity_key") or "")
+        if (keeper_id and keeper_id != str(structure.id)
+                and keeper_id in live_ids) or (
+                keeper_key and keeper_key in live_identity_keys
+                and keeper_key not in _structure_identity_keys(structure)):
+            holds = (*holds, "duplicate_of_live_structure")
         if holds:
             # Held, not deleted: reason persisted for audit/recovery.
             structure.pattern = {
@@ -3995,6 +4021,75 @@ async def _reconcile_duplicate_structures(
             return "same_label"
         return None
 
+    # FF: exact duplicate assertions in candidate state collapse
+    # deterministically. Candidate = never carded, never user-decided,
+    # so this is assertion dedupe, not an identity merge: (1) same
+    # detector+kind+normalized label where the label is descriptive
+    # (schedule/place string) or mechanical routine/place/household
+    # -- c32 minted the identical "Mon/Tue/Wed/Thu 7:00-8:00 - Place
+    # F1EF - street" candidate twice per persona; (2) a candidate
+    # person_circle whose members are a subset of a live circle --
+    # the grouping assertion is already made by the keeper. Named
+    # same-label projects/people are untouched (distinct same-name
+    # things exist; those stay merge-adjudication pairs).
+    def _members(row: InferredStructure) -> set[str]:
+        return {
+            str(person).casefold()
+            for person in (row.pattern or {}).get("people") or []
+        }
+
+    for weaker in structures:
+        if weaker.state != "candidate" or \
+                weaker.label_source == "user":
+            continue
+        keeper = None
+        for other in structures:
+            if other is weaker or other.state not in {
+                    "candidate", "proposed", "dormant", "ratified"}:
+                continue
+            if _strength(other) < _strength(weaker):
+                continue
+            if weaker.detector == "person_circle" and \
+                    other.detector == "person_circle" and \
+                    other.state in {"proposed", "ratified"} and \
+                    _members(weaker) and \
+                    _members(weaker) <= _members(other):
+                keeper = other
+                break
+            if other.detector != weaker.detector or \
+                    other.kind != weaker.kind:
+                continue
+            if not _normalized_label(weaker.label) or \
+                    _normalized_label(weaker.label) != \
+                    _normalized_label(other.label):
+                continue
+            descriptive = bool(
+                (weaker.pattern or {}).get("descriptive_only")
+                or (other.pattern or {}).get("descriptive_only"))
+            mechanical_place_routine = (
+                weaker.kind in {"routine", "place", "household"}
+                and weaker.label_source == "mechanical"
+                and other.label_source == "mechanical")
+            if descriptive or mechanical_place_routine:
+                keeper = other
+                break
+        if keeper is not None:
+            weaker.state = "merged"
+            weaker.superseded_by = keeper.id
+            weaker.pattern = {
+                **(weaker.pattern or {}),
+                "merged_into": str(keeper.id),
+                "duplicate_merged": True,
+                "proposal_gate": {
+                    "verdict": "abstain",
+                    "reason": "duplicate_candidate_assertion",
+                    "keeper_id": str(keeper.id),
+                },
+            }
+            weaker.updated_at = _now()
+            session.add(weaker)
+            await _invalidate_unratified_claim(session, weaker)
+            merged += 1
     live = [
         s for s in structures
         if s.state in {"candidate", "proposed", "withdrawn"}
@@ -5525,18 +5620,54 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
         # members stay distinct whatever label_source named it.
         await _repair_circle_projection(session, structure, members)
     elif structure.entity_id is None:
-        entity = Entity(
-            owner_user_id=structure.owner_user_id,
-            entity_type=KIND_ENTITY_TYPES.get(structure.kind, "concept"),
-            name=structure.label,
-            canonical_key=_canonical_key(structure.label) or None,
-            data={"source": "inferred_ratified", "structure_id": str(structure.id),
-                  "kind": structure.kind},
-            confidence=structure.existence_confidence,
-        )
-        session.add(entity)
-        await session.flush()
-        structure.entity_id = entity.id
+        # FF: reuse an existing projection entity only on exact
+        # identity-key overlap (same rule as _project_life_area) --
+        # ratifying the same structure identity twice minted twin
+        # entities that then needed an entity_merge ask. Same name
+        # without exact identity still mints separately; distinct
+        # same-name things are never silently merged.
+        entity = None
+        my_keys = _structure_identity_keys(structure)
+        if my_keys:
+            peers = list((await session.execute(select(Entity).where(
+                Entity.owner_user_id == structure.owner_user_id,
+                col(Entity.is_superseded).is_(False),
+            ))).scalars())
+            for peer in peers:
+                peer_structure_id = str(
+                    (peer.data or {}).get("structure_id") or "")
+                if not peer_structure_id or \
+                        peer_structure_id == str(structure.id):
+                    continue
+                try:
+                    peer_structure = await session.get(
+                        InferredStructure, uuid.UUID(peer_structure_id))
+                except (ValueError, TypeError):
+                    continue
+                if peer_structure is not None and \
+                        peer_structure.owner_user_id == \
+                        structure.owner_user_id and \
+                        my_keys & _structure_identity_keys(peer_structure):
+                    entity = peer
+                    break
+        if entity is not None:
+            structure.entity_id = entity.id
+            session.add(structure)
+            await session.flush()
+        else:
+            entity = Entity(
+                owner_user_id=structure.owner_user_id,
+                entity_type=KIND_ENTITY_TYPES.get(structure.kind, "concept"),
+                name=structure.label,
+                canonical_key=_canonical_key(structure.label) or None,
+                data={"source": "inferred_ratified",
+                      "structure_id": str(structure.id),
+                      "kind": structure.kind},
+                confidence=structure.existence_confidence,
+            )
+            session.add(entity)
+            await session.flush()
+            structure.entity_id = entity.id
     else:
         entity = await session.get(Entity, structure.entity_id)
         if entity is not None:

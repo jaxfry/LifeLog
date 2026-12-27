@@ -4944,12 +4944,15 @@ async def _upsert_merge_item(
     confidence: float,
     matched: str,
 ) -> ReviewItem | None:
-    # EY cluster convergence: a pending merge card already asks
-    # about one of these entities, or names the same label pair
-    # as a structure_merge (c32 Coding Club entity twin beside
-    # its structure pair). Account on the owning card; the pair
-    # re-opens once that card is decided. Exact-pair re-suggest
-    # of this same entity pair still upserts below.
+    # EY cluster convergence x FF one-outstanding-merge-ask: a
+    # pending merge card (any kind) already asks about one of
+    # these entities, or names the same label pair as a
+    # structure_merge (c32 Coding Club entity twin beside its
+    # structure pair). Account on the owning card (EY
+    # cluster_pairs, pair re-opens once decided) and record the
+    # abstention in the gate log (FF); mint nothing. Exact-pair
+    # re-suggest of this same entity pair still upserts below.
+    # Merging stays user-only either way.
     from app.services.merge_adjudication import (
         _card_label_pair,
         _card_side_ids,
@@ -4957,9 +4960,11 @@ async def _upsert_merge_item(
         stamp_cluster_pair,
     )
 
+    def _norm_label(name: object) -> str:
+        return " ".join(str(name or "").casefold().split())
+
     label_pair = frozenset({
-        str(merged.name or "").strip().casefold(),
-        str(survivor.name or "").strip().casefold()})
+        _norm_label(merged.name), _norm_label(survivor.name)})
     for card in await pending_merge_cards(session, user_id):
         if _card_side_ids(card) == {str(survivor.id), str(merged.id)}:
             continue  # this pair's own card: upsert path
@@ -4978,6 +4983,13 @@ async def _upsert_merge_item(
                     "reason": matched, "similarity": confidence})
             session.add(card)
             await session.flush()
+            log_gate_outcome(
+                "proposal_surface", "abstained",
+                blockers=["record_already_has_merge_ask"],
+                item_kind="entity_merge", via="suggest_entity_merges",
+                subject_type="entity_pair",
+                subject_id=":".join(sorted(
+                    (str(survivor.id), str(merged.id)))))
             return None
     pair_key = ":".join(sorted((str(survivor.id), str(merged.id))))
     pair_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lifelog:entity-merge:{user_id}:{pair_key}")

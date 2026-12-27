@@ -108,8 +108,10 @@ def _card_label_pair(card: ReviewItem) -> frozenset | None:
     right = payload.get("right_label") or payload.get("survivor_name")
     if not left or not right:
         return None
-    return frozenset({str(left).strip().casefold(),
-                      str(right).strip().casefold()})
+    # Whitespace-normalized (FF label matching) so "Coding  Club"
+    # and "Coding Club" are the same label pair on every path.
+    return frozenset({" ".join(str(left).casefold().split()),
+                      " ".join(str(right).casefold().split())})
 
 
 async def pending_merge_cards(
@@ -293,10 +295,19 @@ def _structure_pair_reason(
 async def structure_candidate_pairs(
         session: AsyncSession, owner_id: uuid.UUID,
         *, limit: int = 25) -> list[tuple[str, MergePair, tuple]]:
+    # FF: only structures that passed the quality gate to a live
+    # assertion (proposed/dormant/ratified) earn a merge ask.
+    # Candidate rows are tentative holds (descriptive-only,
+    # label-below-floor, weak attribution) and withdrawn rows are
+    # below-floor history; pairing them minted c32 cards like
+    # 'Are "Place F1EF" and "Mon/Tue... Place F1EF" the same?' --
+    # a merge decision about junk neither side was ever asked to
+    # ratify. If the candidate later earns proposed, the pair
+    # re-forms then; nothing is merged or ratified by abstaining.
     rows = list((await session.execute(select(InferredStructure).where(
         InferredStructure.owner_user_id == owner_id,
         col(InferredStructure.state).in_(
-            ["candidate", "proposed", "dormant", "ratified", "withdrawn"]),
+            ["proposed", "dormant", "ratified"]),
     ))).scalars())
     known = await known_different_keys(session, owner_id)
     # EY: sides already in a pending merge card are asked; do not
@@ -651,6 +662,33 @@ async def apply_merge_verdicts(
                   for key, pair, records in pairs}
     counts = {"merge_cards": 0, "conflict_cards": 0, "different": 0,
               "abstained": 0, "skipped": 0}
+    # FF: one outstanding merge/conflict ask per record. c32 carded
+    # transitive triangles whole (Hartman x3, Willow Creek x4): each
+    # extra card asks the user to re-decide a record already awaiting
+    # a merge decision, and accepting one moots the others. Strongest
+    # pair (similarity desc) cards first; the rest abstain recorded
+    # and re-form next run if the first decision leaves them live.
+    # This is per-record ask dedupe, not a numeric cap: disjoint
+    # pairs all card, and "different" verdicts always apply.
+    pending_cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        col(ReviewItem.kind).in_(
+            ["structure_merge", "commitment_merge", "entity_merge",
+             "identity_conflict"]),
+        ReviewItem.status == "pending",
+    ))).scalars())
+    busy_records: set[str] = set()
+    for card in pending_cards:
+        payload = card.payload or {}
+        for key_name in ("left_id", "right_id", "survivor_id", "merged_id"):
+            if payload.get(key_name):
+                busy_records.add(str(payload[key_name]))
+
+    def _similarity(verdict: MergeVerdict) -> float:
+        found = by_pair_id.get(verdict.pair_id)
+        return found[1].similarity if found else 0.0
+
+    verdicts = sorted(verdicts, key=_similarity, reverse=True)
     for verdict in verdicts:
         found = by_pair_id.get(verdict.pair_id)
         if found is None:
@@ -689,6 +727,32 @@ async def apply_merge_verdicts(
                         record.updated_at = _now()
                         session.add(record)
             counts["different"] += 1
+            continue
+        if verdict.verdict in {"same", "conflict"} and (
+                str(left.id) in busy_records
+                or str(right.id) in busy_records):
+            counts["abstained"] += 1
+            for record in (left, right):
+                if isinstance(record, InferredStructure):
+                    record.pattern = {
+                        **(record.pattern or {}),
+                        "merge_adjudication_abstention": {
+                            "reason": "record_already_has_merge_ask",
+                            "pair_key": key,
+                            "verdict": verdict.verdict,
+                        },
+                    }
+                    record.updated_at = _now()
+                    session.add(record)
+            from app.services.gate_log import log_gate_outcome
+
+            log_gate_outcome(
+                "proposal_surface", "abstained",
+                blockers=["record_already_has_merge_ask"],
+                item_kind=MERGE_CARD_KINDS.get(
+                    verdict.pair_kind, "structure_merge"),
+                via="merge_adjudication", subject_type="structure_pair",
+                subject_id=key)
             continue
         uncertain_sides = [
             side for side in (pair.left, pair.right)
@@ -730,6 +794,8 @@ async def apply_merge_verdicts(
                          {"id": "defer", "label": "Not now"}],
                 model_snapshot=model_snapshot, verdict=verdict, now=now)
             counts["conflict_cards"] += int(item is not None)
+            if item is not None:
+                busy_records.update({str(left.id), str(right.id)})
             continue
         # same: a merge proposal the user decides, never auto-applied.
         kind = MERGE_CARD_KINDS.get(verdict.pair_kind, "structure_merge")
@@ -754,6 +820,8 @@ async def apply_merge_verdicts(
                      {"id": "defer", "label": "Not now"}],
             model_snapshot=model_snapshot, verdict=verdict, now=now)
         counts["merge_cards"] += int(item is not None)
+        if item is not None:
+            busy_records.update({str(left.id), str(right.id)})
     await session.flush()
     return counts
 
