@@ -302,8 +302,9 @@ def test_plan_density_displacement_one_for_one():
     assert [d["id"] for d in plan.displaced] == ["low-lead"]
     assert plan.plans[0]["displaced_notification_id"] == "low-lead"
 
-    # Only mains / explicit / equal-class leads: no displacement,
-    # honest deferral instead of a cap bust.
+    # Only mains / explicit / equal-class leads: no displacement.
+    # FX: the named digest coalesces onto an allocated main
+    # instead of deferring (one interruption, both named).
     existing[2] = ExistingPush(
         "explicit-lead", "lead", fire_day, candidate_id="x",
         tier="C", consequential=False, explicit=True)
@@ -315,7 +316,9 @@ def test_plan_density_displacement_one_for_one():
             confidence=0.67, member_ids=("overtime",))],
         wake=time(7, 0), daily_cap=1, weekly_cap=5,
         existing_pushes=existing)
-    assert plan.plans == [] and plan.displaced == []
+    assert plan.displaced == []
+    assert len(plan.plans) == 1 and plan.plans[0]["coalesced"] is True
+    assert plan.allocated[fire_day] == 3
 
 
 def test_plan_count_only_coalesces_never_busts():

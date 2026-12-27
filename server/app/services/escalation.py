@@ -1823,13 +1823,18 @@ async def _displace_lower_warranted_lead(
 
     FS one-for-one allocation under density: a named consequential
     provisional may take the slot of a pending lead that is
-    lower-warranted (tier C/none, or not consequential as stamped)
-    instead of adding an interruption on a day ratified mains
-    already fill past the proactive cap. Net interruptions that
-    day are unchanged -- honest accounting, not a cap bust.
+    proven lower-warranted (stamped tier C/none) instead of
+    adding an interruption on a day ratified mains already fill
+    past the proactive cap. Net interruptions that day are
+    unchanged -- honest accounting, not a cap bust.
+    FX (c35 cold timely 4/6): unstamped is not proven-low. Cold
+    ratified leads carry tier null / consequential false (no
+    model stamp in the never-ratified lane); treating that as
+    lower-warranted displaced the S1 timely rung itself
+    (daycare-1/overtime-1 leads Jan 7/8, due-day only after).
     Never displaced: delivered/dismissed pushes, explicit owner
-    reminders, mains/due alerts (the due-day floor stays), tier-A
-    leads, and consequential tier-B/unknown leads (equal class).
+    reminders, mains/due alerts (the due-day floor stays), and
+    any lead not stamped tier C/none.
     A displaced ratified lead keeps its main + brief; a displaced
     provisional lead keeps digest/brief and may re-take a freed
     slot. The marker + audit row are the accounting record.
@@ -1860,9 +1865,7 @@ async def _displace_lower_warranted_lead(
         tier = metadata.get("tier")
         tier = tier if tier in tier_rank else None
         consequential = bool(metadata.get("consequential"))
-        if tier == "A":
-            continue
-        if tier not in {"C", "none"} and consequential:
+        if tier not in {"C", "none"}:
             continue
         if await _push_is_explicit(session, row):
             continue
@@ -2016,6 +2019,109 @@ async def _reconcile_sensitive_count_append(
     return str(host.id)
 
 
+def _strip_digest_coalesce(row: Notification) -> bool:
+    payload = dict(row.payload or {})
+    marker = payload.pop("digest_coalesce", None)
+    if not marker:
+        return False
+    line = str(marker.get("line") or "")
+    title = row.title or ""
+    if line and f"; {line}" in title:
+        title = title.replace(f"; {line}", "", 1)
+    elif line and line in title:
+        title = title.replace(line, "", 1).strip(" ;")
+    row.title = title
+    row.payload = payload
+    return True
+
+
+async def _reconcile_digest_coalesce(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    zone: ZoneInfo,
+    today: date,
+    line: str | None,
+    review_item_ids: list[str] | None = None,
+    allow_new: bool = False,
+) -> str | None:
+    """FX: named digest rides an allocated push under density.
+
+    A consequential broadcast digest that is daily-full with no
+    proven-low (tier C/none) victim coalesces onto an
+    already-allocated pending push firing today: the hedged
+    named line appends to the host title, so one interruption
+    names both deadlines and no timely lead is displaced or
+    starved (c35 cold timely 4/6). Broadcast-safe entries only --
+    sensitive entries stay count-only via the FS append and
+    never enter this line. One marker on one host at most;
+    re-sweeps update in place, a minted digest / decided pile /
+    cap-0 strips it before the host fires stale.
+    """
+    from app.services.audit import record_audit
+
+    rows = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_user_id,
+        Notification.kind.in_(list(_SENSITIVE_APPEND_KINDS)),
+        Notification.status == "pending",
+    ).order_by(
+        col(Notification.scheduled_for), col(Notification.id),
+    ))).scalars())
+
+    def _day(row: Notification) -> date | None:
+        moment = row.scheduled_for or row.created_at
+        return moment.replace(tzinfo=UTC).astimezone(zone).date() \
+            if moment else None
+
+    marked = [r for r in rows
+              if (r.payload or {}).get("digest_coalesce")]
+    host: Notification | None = None
+    if line and allow_new:
+        host = next((r for r in marked if _day(r) == today), None)
+        if host is None:
+            for row in rows:
+                if _day(row) != today:
+                    continue
+                if await _push_is_explicit(session, row):
+                    continue
+                host = row
+                break
+    changed = False
+    for row in marked:
+        if row is host:
+            continue
+        if _strip_digest_coalesce(row):
+            session.add(row)
+            changed = True
+    if host is None:
+        if changed:
+            await session.flush()
+        return None
+    marker = (host.payload or {}).get("digest_coalesce") or {}
+    if marker.get("line") != line:
+        _strip_digest_coalesce(host)
+        host.title = f"{host.title}; {line}" if host.title else line
+        host.payload = {**(host.payload or {}),
+                        "digest_coalesce": {
+                            "line": line,
+                            "review_item_ids": review_item_ids or [],
+                        }}
+        session.add(host)
+        await session.flush()
+        await record_audit(
+            session, owner_user_id=owner_user_id,
+            actor_type="proactive", action="proactive_appended",
+            target_type="notification", target_id=host.id,
+            detail={"kind": "digest_coalesce",
+                    "review_item_ids": review_item_ids or [],
+                    "priority": "P1",
+                    "trigger": "consequential_digest_density"},
+        )
+    elif changed:
+        await session.flush()
+    return str(host.id)
+
+
 async def sweep_inbox_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -2152,6 +2258,12 @@ async def sweep_inbox_escalations(
             today=resolve_personal_day(
                 moment, _anchor_tz, _anchor).label,
             line=None)
+        await _reconcile_digest_coalesce(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=resolve_personal_day(
+                moment, _anchor_tz, _anchor).label,
+            line=None)
         return result
 
     # Priority rises in the Inbox itself, whatever the notification policy.
@@ -2183,6 +2295,12 @@ async def sweep_inbox_escalations(
         # FS: attention off strips any coalesced count line; the
         # silence wall is never weakened by an earlier append.
         await _reconcile_sensitive_count_append(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=resolve_personal_day(
+                moment, _anchor_tz, _anchor).label,
+            line=None)
+        await _reconcile_digest_coalesce(
             session, owner_user_id,
             zone=await owner_timezone(session, owner_user_id),
             today=resolve_personal_day(
@@ -2429,6 +2547,36 @@ async def sweep_inbox_escalations(
                     _digest_allocation["displaced_notification_id"] = \
                         str(_victim.id)
             if not preempted:
+                # FX named-digest coalesce: daily-full with no
+                # proven-low victim -- the hedged named line
+                # rides an allocated pending push firing today
+                # instead of displacing an unstamped timely lead
+                # (c35 cold) or starving. Cap 0 strips, never
+                # coalesces. Sensitive entries never enter the
+                # named line (count append below, separate).
+                if settings.proactive_daily_cap <= 0:
+                    await _reconcile_digest_coalesce(
+                        session, owner_user_id,
+                        zone=await owner_timezone(
+                            session, owner_user_id),
+                        today=local_today, line=None)
+                elif broadcast_entries and (
+                        standalone_fire_day is None
+                        or standalone_fire_day == local_today) and any(
+                        _displacement_entry(e)
+                        for e in broadcast_entries):
+                    _coalesced = await _reconcile_digest_coalesce(
+                        session, owner_user_id,
+                        zone=await owner_timezone(
+                            session, owner_user_id),
+                        today=local_today,
+                        line=_digest_title(broadcast_entries),
+                        review_item_ids=[
+                            e["review_item_id"]
+                            for e in broadcast_entries],
+                        allow_new=True)
+                    if _coalesced:
+                        result["digest_coalesced_onto"] = _coalesced
                 # FS union count allocation: the digest slot is
                 # cap-blocked, but the sensitive count may ride an
                 # already-allocated pending push firing today --
@@ -2592,6 +2740,10 @@ async def sweep_inbox_escalations(
             session, owner_user_id,
             zone=await owner_timezone(session, owner_user_id),
             today=local_today, line=None)
+        await _reconcile_digest_coalesce(
+            session, owner_user_id,
+            zone=await owner_timezone(session, owner_user_id),
+            today=local_today, line=None)
         await record_audit(
             session, owner_user_id=owner_user_id, actor_type="proactive",
             action="proactive_appended", target_type="notification",
@@ -2637,6 +2789,9 @@ async def sweep_inbox_escalations(
     # FS: digest carries the sensitive count itself -- strip any
     # coalesced append so the count never pushes twice.
     await _reconcile_sensitive_count_append(
+        session, owner_user_id, zone=zone, today=local_today,
+        line=None)
+    await _reconcile_digest_coalesce(
         session, owner_user_id, zone=zone, today=local_today,
         line=None)
     await record_audit(

@@ -1113,7 +1113,8 @@ def render_compact(
     counts = {
         key: value for key, value in (overflow or {}).items()
         if key in {"overdue", "due_today", "due_tomorrow", "needs_review",
-                   "calendar_today", "sensitive_due_count"} and value
+                   "calendar_today", "sensitive_due_count",
+                   "held_due_count"} and value
     }
     _caller_unaccepted = int((overflow or {}).get("unaccepted_due") or 0)
     _sensitive_due = int(counts.get("sensitive_due_count") or 0)
@@ -1204,6 +1205,10 @@ def render_compact(
             "message": held_due.get("message"),
         }
         _unaccepted_parts += int(held_due["count"])
+        # FX source split (see mcp_server): label the held subset.
+        counts["held_due_count"] = max(
+            int(counts.get("held_due_count") or 0),
+            int(held_due["count"]))
     # FS reconciliation: the production caller already folded
     # shown-cap + held + sensitive into overflow.unaccepted_due;
     # a direct caller may pass only the parts (or only the total).

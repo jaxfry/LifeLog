@@ -1184,12 +1184,15 @@ def plan_pushes(
                     and not push.explicit
                     and push.candidate_id != candidate.id
                     and push.day == fire_day
-                    and push.tier != "A"
-                    and (push.kind == "lead"
-                         or (push.kind == "digest"
-                             and push.tier in {"C", "none"}))
-                    and (push.tier in {"C", "none"}
-                         or not push.consequential)
+                    and push.kind in {"lead", "digest"}
+                    # FX (c35 cold timely 4/6): victim must be
+                    # proven lower-warranted -- stamped tier
+                    # C/none. An unstamped lead (tier null,
+                    # consequential false: the never-ratified
+                    # cold shape, no model stamp) is unknown,
+                    # not low; FS displaced the S1 timely rung
+                    # itself (daycare-1/overtime-1 Jan 7/8).
+                    and push.tier in {"C", "none"}
                 ]
                 victims.sort(key=lambda push: (
                     -_TIER_RANK.get(push.tier, 1),
@@ -1293,7 +1296,14 @@ def plan_pushes(
                 # already-allocated pending push firing that day
                 # (no new interruption, allocated unchanged) so
                 # the scheduler sweeps and the count line appends.
-                if candidate.count_only and len(fires) == 1 \
+                # FX: a named consequential digest with no
+                # proven-low victim coalesces the same way
+                # instead of eating an unstamped timely lead or
+                # starving -- one interruption, both named.
+                if (candidate.count_only
+                        or (_fs_displace
+                            and candidate.shape == "digest")) \
+                        and len(fires) == 1 \
                         and daily_cap > 0 and any(
                             push.id not in displaced_ids
                             and push.status == "pending"

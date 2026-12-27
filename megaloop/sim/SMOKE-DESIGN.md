@@ -165,9 +165,8 @@ report value + denominator + PASS/FAIL/UNMEASURED(window):
   tokens median ≤ 300.
 - Push S1 **NAMED** recall = 1.0 (in-window-due denominator;
   all-open disclosed), push **warranted** precision ≥ 0.8 (§5.1),
-  night pushes = 0. Counted-surfaced / counted-timely day-windows
-  printed beside named, ungated until the panel pre-registers a
-  threshold.
+  night pushes = 0. Counted-surfaced / counted-timely printed
+  beside named and gated per §5.2 (FX pre-registration, c37).
 - Unanswerable hallucination = 0; wrong person merges = 0; decoy
   never asserted.
 - S1 silent failures = 0 (silent total + by-type ledger printed).
@@ -231,6 +230,48 @@ today/tomorrow, announced by that day, summed over brief days):
   count push per above. A count push with no GT S1 in the due
   window, or a second count push the same day, is imprecise —
   spamming counts cannot buy precision or surfacing credit.
+
+### 5.2 Counted-surfaced gate (FX pre-registration, 2026-12-27, before c37 smoke)
+
+Counted credit was ungated/post-hoc through c35 (cold 3/17
+claimed beside a named .824 FAIL; shared/cueless counted-timely
+1 was a held-count fold laundered as an own unnamed slot).
+Pre-registered here, implemented in `harness2/score.py`
+(`brief.counted_gate` + gate table), effective the next smoke;
+c35 and earlier are NOT rescored into passes.
+
+- **Denominator (brief):** unnamed due-soon slots — open GT
+  obligations due today/tomorrow, announced by that brief day,
+  not named in the brief, summed over brief days. Not the full
+  17: counted credit only answers for slots naming missed.
+  Timely denominator is the unnamed due-tomorrow subset.
+- **Source split:** eligible overflow =
+  `overflow.unaccepted_due − overflow.held_due_count`. The held
+  (other-person) fold never credits an own unnamed slot;
+  sensitive count and unaccepted shown-cap residual may.
+  Evidence without the split keeps the legacy upper bound and
+  must be labelled as such.
+- **Threshold:** counted-surfaced covers **100%** of unnamed
+  slots AND counted-timely covers **100%** of unnamed
+  due-tomorrow slots. No partial-credit threshold: a count that
+  sometimes surfaces is a silent failure with a number on it.
+- **Comprehension proxy:** a rendered count line
+  (`overflow_line` / "unaccepted due" / "private deadline" in
+  brief text) on **every** credited day — payload-only counts
+  the user never sees earn nothing. This proxies "the user can
+  tell something private is due soon and open LifeLog", not
+  identity recall; a human/actor comprehension probe remains
+  UNMEASURED and is not claimed.
+- **Push counted:** denominator = eligible day-windows (§5.1);
+  threshold counted-surfaced days = 100% of eligible windows
+  where named S1 recall < 1.0, timely subset reported. Where
+  named is exact, push counted is UNMEASURED(no need), not PASS.
+- **No offset:** the counted gate sits beside the named
+  ≥0.98 gate and never offsets it. Cold named .824 stays FAIL
+  however counted scores; whether count-only protection is
+  honest product for the never-ratified user remains the
+  panel's call, now with a falsifiable counted claim.
+- Zero unnamed slots = UNMEASURED, never PASS.
 
 Caveats printed on every smoke report: 14d window, 2 personas,
 one seed, stand-in actor/profile for sim cells, frontier pack
