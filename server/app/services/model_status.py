@@ -219,9 +219,11 @@ async def model_status(
                          "leave, and the cost caps that bind, are shown "
                          "on this page before you decide."
                          + ("" if key_configured else
-                            " A DEEPSEEK_API_KEY in the server "
-                            "environment is also needed; until then "
-                            "ratified lanes abstain and send nothing."))
+                            " A cheap-model transport in the server "
+                            "environment is also needed "
+                            "(FIREWORKS_HELPER_PATH or DEEPSEEK_API_KEY); "
+                            "until then ratified lanes abstain and "
+                            "send nothing."))
         else:
             next_step = ("Every lane is switched off or held off by a "
                          "server-environment override (shown per lane "
@@ -234,8 +236,9 @@ async def model_status(
                     "configured for these lanes, so they abstain and "
                     "send nothing. Deterministic fallbacks are "
                     "carrying the product.")
-        next_step = ("Configure a model key in the server environment "
-                     "(DEEPSEEK_API_KEY for the DeepSeek lanes; a "
+        next_step = ("Configure a model transport in the server "
+                     "environment (FIREWORKS_HELPER_PATH or "
+                     "DEEPSEEK_API_KEY for the cheap lanes; a "
                      "general provider for ask/synthesis) and restart. "
                      "Until then this is configured intent, not a "
                      "running model.")
@@ -280,6 +283,9 @@ async def model_status(
 
     from app.services.cost_controls import caps_snapshot
 
+    from app.services.fireworks_client import fireworks_configured
+
+    fireworks = fireworks_configured()
     base_url = str(getattr(settings, "DEEPSEEK_BASE_URL", "") or "")
     host = urlparse(base_url).hostname
     return {
@@ -294,7 +300,16 @@ async def model_status(
         # Caps shown at ratification time and binding every lane run
         # (checked before egress; see model_lanes.lane_budget_gate).
         "cost_caps": caps_snapshot(),
-        "provider": {
+        "provider": ({
+            # DU: helper transport; raw key stays in Secure Vault,
+            # only the helper-path env name is shown.
+            "name": "fireworks",
+            "model": getattr(settings, "FIREWORKS_MODEL", None),
+            "egress_host": "api.fireworks.ai",
+            "remote": True,
+            "key_env": "FIREWORKS_HELPER_PATH",
+            "key_configured": key_configured,
+        } if fireworks else {
             "name": "deepseek",
             "model": getattr(settings, "DEEPSEEK_MODEL", None),
             # Host only: a base URL may carry credentials in some
@@ -303,7 +318,7 @@ async def model_status(
             "remote": True,
             "key_env": "DEEPSEEK_API_KEY",
             "key_configured": key_configured,
-        },
+        }),
         "lanes": lanes,
         "egress": {
             "window_days": EGRESS_WINDOW_DAYS,

@@ -71,6 +71,9 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 # Tests never run in production mode; provide a test SECRET_KEY
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production")
 os.environ.setdefault("DEBUG", "true")
+# DU: a manager-shell helper path must never turn tests into live
+# Fireworks egress; DU tests configure a mock helper explicitly.
+os.environ.pop("FIREWORKS_HELPER_PATH", None)
 
 import uuid
 

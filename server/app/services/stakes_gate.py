@@ -434,6 +434,11 @@ async def classify_stakes_candidates(
     stats["classified"] = _validate_stakes(response.raw_text, pending)
     stats["provider"] = response.provider
     stats["model"] = response.model
+    stats["input_tokens"] = int(response.input_tokens or 0)
+    stats["output_tokens"] = int(response.output_tokens or 0)
+    stats["cost_usd"] = getattr(response, "cost_usd", None)
+    stats["latency_ms"] = getattr(response, "latency_ms", None)
+    stats["served_model"] = getattr(response, "served_model", None)
     stats["prompt_hash"] = hashlib.sha256(prompt.encode()).hexdigest()
     stats["prompt_bytes"] = len(prompt.encode())
     stats["batch"] = len(pending)
@@ -1606,6 +1611,7 @@ async def phrase_admitted_brief(
     # empty" (a completed run) from "model unavailable / unusable
     # reply" (queue; template fallback must not clear the banner).
     model_status = "not_called"
+    measured: dict[str, Any] = {}
     if admitted:
         prompt = (
             "Phrase each admitted brief entry in one short line. Use "
@@ -1616,6 +1622,12 @@ async def phrase_admitted_brief(
         )
         try:
             response = await client.complete(prompt)
+            measured = {
+                "input_tokens": int(response.input_tokens or 0),
+                "output_tokens": int(response.output_tokens or 0),
+                "cost_usd": getattr(response, "cost_usd", None),
+                "latency_ms": getattr(response, "latency_ms", None),
+                "served_model": getattr(response, "served_model", None)}
             data = json.loads(response.raw_text)
             raw_lines = data.get("lines") if isinstance(data, dict) else None
         except (ModelUnavailable, ValueError, TypeError):
@@ -1663,6 +1675,7 @@ async def phrase_admitted_brief(
         "model_status": model_status,
         "rejected": rejected,
         "prompt_version": PHRASE_PROMPT_VERSION,
+        **measured,
     }
 
 

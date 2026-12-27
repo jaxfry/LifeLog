@@ -1,0 +1,195 @@
+"""DU: Fireworks cheap-model client via the Secure Vault helper.
+
+The raw Fireworks key never enters this process, its environment, or
+any ledger row. The only transport is the operator-configured helper
+subprocess (``FIREWORKS_HELPER_PATH``), which holds the credential
+through Muse's Secure Vault surrogate and prints one JSON object:
+``served_model`` / ``model`` / ``content`` / ``usage`` (tokens +
+provider-reported ``cost``).
+
+Contract, enforced here so no caller can weaken it:
+
+- Pinned model only. ``auto`` / any router name is refused at
+  construction, and a reply whose served model is missing or does
+  not match the pin raises :class:`ModelUnavailable` -- evidence may
+  never claim the pinned cheap model when a router served something
+  else (or nothing identifiable).
+- Reasoning burns ``max_tokens`` on this model, so the floor is
+  2000; a smaller configured value is raised to the floor, never
+  honoured into an empty-content reply.
+- Failure abstains loudly: helper missing, nonzero exit, timeout,
+  unparseable stdout, empty content, or served-model mismatch all
+  raise ``ModelUnavailable`` with a content-free reason. Callers
+  already queue/banner on that type; nothing here invents output,
+  retries silently, or falls back to another provider.
+- Cost is the provider-reported ``usage.cost`` when present, else
+  computed at the pinned rates ($0.15 in / $0.60 out per 1M) and
+  labelled computed. Latency is wall time around the subprocess.
+
+This client is only the transport. Ratification, packet walls,
+sensitive-consent screening, egress-ledger-before-call, and nested
+cost caps all live in the lane callers and bind exactly as they do
+for the DeepSeek-direct client -- ``remote = True`` keeps every
+remote-egress wall in force.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from app.core.config import settings
+from app.services.model_layer import (
+    EvidencePacket,
+    ModelResponse,
+    ModelUnavailable,
+    build_prompt,
+)
+
+PINNED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+INPUT_USD_PER_1M = 0.15
+OUTPUT_USD_PER_1M = 0.60
+MIN_MAX_TOKENS = 2000
+DEFAULT_MAX_TOKENS = 8192
+
+
+def _is_router(model: str) -> bool:
+    lowered = model.strip().casefold()
+    return lowered in {"auto", "router"} or "router" in lowered
+
+
+def served_matches_pin(served: str | None, pinned: str) -> bool:
+    """Fireworks reports the short name (``deepseek-v4p1-flash-1214``)
+    for a pinned ``accounts/fireworks/models/...`` request. Accept
+    exact or basename equality; anything else is not the pin."""
+    if not served:
+        return False
+    served = served.strip()
+    return served == pinned or served == pinned.rsplit("/", 1)[-1]
+
+
+def fireworks_configured() -> bool:
+    """Operator configured the helper and it exists. No key material
+    is read here -- existence of the helper path is the whole check,
+    so status surfaces can call this without touching a secret."""
+    helper = getattr(settings, "FIREWORKS_HELPER_PATH", None)
+    return bool(helper) and Path(str(helper)).is_file()
+
+
+@dataclass
+class FireworksConfig:
+    helper_path: str
+    model: str = PINNED_MODEL
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout_seconds: float = 180.0
+
+    @classmethod
+    def from_settings(cls) -> "FireworksConfig":
+        return cls(
+            helper_path=str(
+                getattr(settings, "FIREWORKS_HELPER_PATH", "") or ""),
+            model=str(getattr(settings, "FIREWORKS_MODEL", None)
+                      or PINNED_MODEL),
+            max_tokens=int(getattr(settings, "FIREWORKS_MAX_TOKENS", None)
+                           or DEFAULT_MAX_TOKENS),
+            timeout_seconds=float(
+                getattr(settings, "FIREWORKS_TIMEOUT_SECONDS", None)
+                or 180.0),
+        )
+
+
+class FireworksHelperModelClient:
+    """ModelClient protocol over the helper subprocess."""
+
+    provider = "fireworks"
+    remote = True
+
+    def __init__(self, config: FireworksConfig | None = None) -> None:
+        self.config = config or FireworksConfig.from_settings()
+        if _is_router(self.config.model):
+            raise ModelUnavailable(
+                "fireworks auto/router model refused: evidence must "
+                f"name a pinned model, got {self.config.model!r}")
+        self.model = self.config.model
+        self.max_tokens = max(MIN_MAX_TOKENS, int(self.config.max_tokens))
+        # Content-free per-call metadata for evidence aggregation.
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(self, packet: EvidencePacket,
+                       prompt: str | None = None) -> ModelResponse:
+        helper = Path(self.config.helper_path)
+        if not self.config.helper_path or not helper.is_file():
+            raise ModelUnavailable(
+                "fireworks helper not configured/found "
+                "(FIREWORKS_HELPER_PATH); abstaining, no egress")
+        text = prompt if prompt is not None else build_prompt(packet)
+        started = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, str(helper), self.model, text,
+                str(self.max_tokens),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=self.config.timeout_seconds)
+        except TimeoutError as exc:
+            raise ModelUnavailable(
+                f"fireworks helper timed out after "
+                f"{self.config.timeout_seconds:.0f}s; abstaining") from exc
+        except OSError as exc:
+            raise ModelUnavailable(
+                f"fireworks helper could not start: {exc}") from exc
+        latency_ms = int(round((time.monotonic() - started) * 1000))
+        if proc.returncode != 0:
+            # stderr tail only: provider/helper errors, never the
+            # prompt (argv) and never key material (helper holds it).
+            tail = stderr.decode("utf-8", "replace").strip()[-300:]
+            raise ModelUnavailable(
+                f"fireworks helper exited {proc.returncode}: {tail}")
+        try:
+            data = json.loads(stdout.decode("utf-8", "replace"))
+        except ValueError as exc:
+            raise ModelUnavailable(
+                "fireworks helper stdout is not JSON; abstaining") from exc
+        if not isinstance(data, dict):
+            raise ModelUnavailable(
+                "fireworks helper stdout is not a JSON object; abstaining")
+        served = data.get("served_model") or data.get("model")
+        if _is_router(str(served or "")) or not served_matches_pin(
+                str(served) if served else None, self.model):
+            raise ModelUnavailable(
+                f"fireworks served model {served!r} does not match "
+                f"pinned {self.model!r}; refusing to label this "
+                "pinned-cheap evidence")
+        content = data.get("content")
+        usage = data.get("usage") if isinstance(
+            data.get("usage"), dict) else {}
+        input_tokens = int(usage.get("prompt_tokens") or 0)
+        output_tokens = int(usage.get("completion_tokens") or 0)
+        reported = usage.get("cost")
+        if isinstance(reported, (int, float)) and reported >= 0:
+            cost_usd, cost_source = float(reported), "provider_reported"
+        else:
+            cost_usd = (input_tokens * INPUT_USD_PER_1M
+                        + output_tokens * OUTPUT_USD_PER_1M) / 1_000_000
+            cost_source = "computed_pinned_rate"
+        self.calls.append({
+            "served_model": str(served), "input_tokens": input_tokens,
+            "output_tokens": output_tokens, "cost_usd": cost_usd,
+            "cost_source": cost_source, "latency_ms": latency_ms})
+        if not isinstance(content, str) or not content.strip():
+            raise ModelUnavailable(
+                "fireworks reply had empty content (reasoning may "
+                f"have burned max_tokens={self.max_tokens}); "
+                f"usage in={input_tokens} out={output_tokens} "
+                f"cost_usd={cost_usd:.6f}; abstaining loudly")
+        return ModelResponse(
+            raw_text=content, provider=self.provider, model=self.model,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            cost_usd=cost_usd, latency_ms=latency_ms,
+            served_model=str(served))
