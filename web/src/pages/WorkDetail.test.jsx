@@ -58,7 +58,7 @@ describe('Shared work without School setup', () => {
     const user = userEvent.setup(); view();
     await screen.findByRole('heading', { name: 'Scholarship profile' });
     expect(screen.getByText(/time not stated/)).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: 'I finished the work' }));
+    await user.click(screen.getByRole('button', { name: 'Done' }));
     await screen.findByText('Preparation is finished. Delivery or submission is still outstanding.');
     expect(personalAPI.outcome.mock.calls[0]).toEqual(['task', 'finished']);
     await user.click(screen.getByRole('button', { name: 'I submitted it' }));
@@ -82,7 +82,7 @@ describe('Shared work without School setup', () => {
     await screen.findByRole('status');
     await user.click(screen.getByRole('button', { name: 'Finish for now' }));
     await screen.findByRole('button', { name: 'Start work' });
-    expect(personalAPI.startFocus.mock.calls[0][0]).toMatchObject({ commitment_id: 'task', planned_minutes: 15 });
+    expect(personalAPI.startFocus.mock.calls[0][0]).toEqual({ commitment_id: 'task', planned_minutes: null });
     expect(personalAPI.finishFocus.mock.calls[0]).toEqual(['session', { status: 'completed' }]);
     expect(personalAPI.outcome).not.toHaveBeenCalled();
   });

@@ -45,7 +45,6 @@ export default function ConnectedClientsTab() {
   const [selectedAreas, setSelectedAreas] = useState([]);
   const [selectedSubjects, setSelectedSubjects] = useState([]);
   const [capabilities, setCapabilities] = useState(['read']);
-  const [expiresInDays, setExpiresInDays] = useState('30');
   const [stepUpPassword, setStepUpPassword] = useState('');
   const [issued, setIssued] = useState(null);
   const [copiedKey, setCopiedKey] = useState('');
@@ -137,7 +136,8 @@ export default function ConnectedClientsTab() {
       client_type: 'mcp',
       ...scope,
       capabilities,
-      expires_in_days: Number(expiresInDays),
+      // Proposed, not picked: 30 days, then it stops on its own.
+      expires_in_days: 30,
       ...(needsStepUp ? { stepUpPassword } : {}),
     });
   };
@@ -214,22 +214,21 @@ export default function ConnectedClientsTab() {
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 bg-white border border-teal-200 rounded-xl px-3 py-2.5">
-            <code className="text-xs font-mono text-stone-900 break-all flex-1">{issued.token}</code>
-            <button
-              type="button"
-              onClick={() => copyText('token', issued.token)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-teal-800 text-white px-3 py-1.5 text-xs font-medium hover:bg-teal-900"
-            >
-              {copiedKey === 'token' ? <Check size={14} /> : <Copy size={14} />}
-              {copiedKey === 'token' ? 'Copied' : 'Copy key'}
-            </button>
-          </div>
-
           <details className="rounded-xl border border-teal-200/80 bg-white px-4 py-3 text-xs text-stone-700">
             <summary className="cursor-pointer font-medium text-teal-900">
-              Developer &amp; MCP setup details
+              Advanced: access key &amp; setup (only if the app asks for one)
             </summary>
+            <div className="flex flex-wrap items-center gap-2 bg-white border border-teal-200 rounded-xl px-3 py-2.5 mt-3">
+              <code className="text-xs font-mono text-stone-900 break-all flex-1">{issued.token}</code>
+              <button
+                type="button"
+                onClick={() => copyText('token', issued.token)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-800 text-white px-3 py-1.5 text-xs font-medium hover:bg-teal-900"
+              >
+                {copiedKey === 'token' ? <Check size={14} /> : <Copy size={14} />}
+                {copiedKey === 'token' ? 'Copied' : 'Copy key'}
+              </button>
+            </div>
             <div className="grid md:grid-cols-2 gap-4 mt-3">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -269,36 +268,22 @@ export default function ConnectedClientsTab() {
           <Plus size={16} /> Connect a new app or device
         </h3>
 
-        <div className="grid md:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-medium text-stone-700 mb-1" htmlFor="mcp-client-name">
-              App or device name
-            </label>
-            <input
-              id="mcp-client-name"
-              type="text"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Solace, Claude, Cursor"
-              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-stone-700 mb-1" htmlFor="mcp-client-expiry">
-              Access duration
-            </label>
-            <select
-              id="mcp-client-expiry"
-              value={expiresInDays}
-              onChange={(e) => setExpiresInDays(e.target.value)}
-              className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
-            >
-              <option value="7">7 days</option>
-              <option value="30">30 days</option>
-              <option value="90">90 days (maximum)</option>
-            </select>
-          </div>
+        <div>
+          <label className="block text-xs font-medium text-stone-700 mb-1" htmlFor="mcp-client-name">
+            App or device name
+          </label>
+          <input
+            id="mcp-client-name"
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. Solace, Claude, Cursor"
+            className="w-full max-w-md rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
+          />
+          <p className="text-[11px] text-stone-500 mt-2">
+            Access lasts 30 days, then stops on its own. You can cut it
+            off any time below — no need to pick a duration.
+          </p>
         </div>
 
         <fieldset className="space-y-2">

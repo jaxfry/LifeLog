@@ -64,7 +64,7 @@ export default function Dashboard({ workOnly = false }) {
   const [startNote, setStartNote] = useState('');
   const actOnNext = useMutation({
     mutationFn: ({ id, action }) => action === 'start'
-      ? personalAPI.startFocus({ commitment_id: id, planned_minutes: 15 })
+      ? personalAPI.startFocus({ commitment_id: id, planned_minutes: null })
       : action === 'worked'
         ? personalAPI.progress(id, { note: 'Worked on it' })
         : personalAPI.outcome(id, 'finished'),

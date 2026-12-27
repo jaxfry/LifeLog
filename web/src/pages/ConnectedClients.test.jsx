@@ -97,8 +97,10 @@ describe('Connected Apps permissions UI', () => {
     await userEvent.click(screen.getByLabelText(/Suggest tasks & reminders/i));
     await userEvent.click(screen.getByRole('button', { name: /Allow access/i }));
 
+    // Token + JSON are advanced-only: behind a closed disclosure.
+    await userEvent.click(await screen.findByText(/Advanced: access key/i));
     await screen.findByText('llg_abcdef12secretvalue');
-    expect(screen.getByText(/Developer & MCP setup details/i)).toBeTruthy();
+    expect(screen.queryByLabelText(/Access duration/i)).toBeNull();
     expect(clientGrantsAPI.create).toHaveBeenCalledWith({
       name: 'Solace',
       client_type: 'mcp',

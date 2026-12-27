@@ -317,9 +317,28 @@ const Settings = () => {
           {activeTab === 'attention' && (
             <div>
               <h2 className="text-xl font-semibold text-stone-900 mb-2">Turning notes into tasks</h2>
-              <label className="text-sm font-medium text-stone-700" htmlFor="note-action-policy">When a note clearly mentions something you need to do</label>
-              <select id="note-action-policy" className="input-field max-w-2xl mt-2 mb-3" value={actionPolicy.data?.mode || 'automatic'} disabled={actionPolicy.isLoading || actionMutation.isPending} onChange={(event) => actionMutation.mutate(event.target.value)}><option value="automatic">Track clear tasks automatically</option><option value="review">Ask me to confirm in Inbox first</option><option value="off">Keep notes as memories only</option></select>
-              <p className="text-sm text-stone-500 mb-6">Clear tasks appear in Things to do while rough ideas stay in your memories. LifeLog never sends messages or acts externally without you.</p>
+              <p className="text-sm text-stone-600 max-w-2xl">
+                {(actionPolicy.data?.mode || 'automatic') === 'review'
+                  ? 'When a note clearly mentions something you need to do, LifeLog asks you to confirm it in your Inbox first.'
+                  : (actionPolicy.data?.mode || 'automatic') === 'off'
+                    ? 'Notes stay memories only — LifeLog never turns them into tasks.'
+                    : 'When a note clearly mentions something you need to do, it appears in Things to do on its own; rough ideas stay memories.'}
+                {' '}LifeLog never sends messages or acts externally without you.
+              </p>
+              <details className="mb-6 mt-2">
+                <summary className="cursor-pointer text-sm text-stone-500 hover:text-stone-800">Change this</summary>
+                <div className="flex flex-wrap gap-2 mt-3">
+                  {[
+                    { value: 'automatic', label: 'Track clear tasks automatically' },
+                    { value: 'review', label: 'Ask me first' },
+                    { value: 'off', label: 'Memories only' },
+                  ].filter((opt) => opt.value !== (actionPolicy.data?.mode || 'automatic')).map((opt) => (
+                    <button key={opt.value} type="button" className="btn-secondary text-sm"
+                      disabled={actionPolicy.isLoading || actionMutation.isPending}
+                      onClick={() => actionMutation.mutate(opt.value)}>{opt.label}</button>
+                  ))}
+                </div>
+              </details>
               {actionMutation.error && <p role="alert" className="text-rose-700">Could not save this setting. Please try again.</p>}
               <div className="mb-7">
                 <h3 className="text-sm font-medium text-stone-700">When reminders land</h3>
@@ -372,30 +391,30 @@ const Settings = () => {
                 </div>
               ) : (
                 <div className="space-y-4 max-w-2xl">
-                  <label className="block text-sm font-medium text-stone-700" htmlFor="attention-level">
-                    Proactive updates
-                  </label>
-                  <select
-                    id="attention-level"
-                    className="input-field"
-                    value={attention?.level || 'interrupt_for_consequences'}
-                    onChange={(e) => attentionMutation.mutate({
-                      level: e.target.value,
-                      digest_hour: attention?.digest_hour ?? 18,
-                    })}
-                    disabled={attentionMutation.isPending}
-                  >
-                    <option value="off">Off — keep updates completely quiet</option>
-                    <option value="digest">Daily summary — gather quiet updates once a day</option>
-                    <option value="interrupt_for_consequences">Only for important changes</option>
-                  </select>
-                  <p className="text-sm text-stone-500">
+                  <p className="text-sm text-stone-600">
                     {attention?.level === 'off'
-                      ? 'Everything stays searchable, but LifeLog and ambient devices will stay quiet.'
+                      ? 'Updates stay completely quiet. Everything is searchable, but LifeLog and ambient devices will not nudge you.'
                       : attention?.level === 'digest'
                       ? 'Noteworthy updates are gathered into one calm daily summary instead of interrupting you.'
                       : 'Only important, confirmed changes can nudge you. Everything else stays calm and searchable.'}
                   </p>
+                  <details>
+                    <summary className="cursor-pointer text-sm text-stone-500 hover:text-stone-800">Change this</summary>
+                    <div className="flex flex-wrap gap-2 mt-3">
+                      {[
+                        { value: 'off', label: 'Keep it quiet' },
+                        { value: 'digest', label: 'One daily summary' },
+                        { value: 'interrupt_for_consequences', label: 'Only important changes' },
+                      ].filter((opt) => opt.value !== (attention?.level || 'interrupt_for_consequences')).map((opt) => (
+                        <button key={opt.value} type="button" className="btn-secondary text-sm"
+                          disabled={attentionMutation.isPending}
+                          onClick={() => attentionMutation.mutate({
+                            level: opt.value,
+                            digest_hour: attention?.digest_hour ?? 18,
+                          })}>{opt.label}</button>
+                      ))}
+                    </div>
+                  </details>
                   <p className="text-xs text-stone-400">
                     {attention?.explicit_reminders}
                   </p>

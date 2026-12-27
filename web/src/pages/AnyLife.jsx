@@ -142,7 +142,7 @@ function PersonalDaySection({ data, invalidate, labels }) {
       </p>}
       <p className="text-xs text-teal-900">
         This is only a proposal — briefs and reminders keep the current
-        boundary until you ratify it.
+        boundary until you confirm it.
       </p>
       <div className="flex flex-wrap gap-2">
         <button type="button" className="btn-primary" disabled={ratify.isPending}
@@ -193,11 +193,11 @@ function ShapesSection({ data, invalidate, labels, language }) {
       invalidate();
     },
   });
-  return <section className="memory-card space-y-3" aria-label="Commitment shapes">
-    <h2 className="section-title">{labels?.shapes || 'Commitments that are not just due dates'}</h2>
+  return <section className="memory-card space-y-3" aria-label="Things that repeat, wait, or are owed to you">
+    <h2 className="section-title">{labels?.shapes || 'Things that repeat, wait, or are owed to you'}</h2>
     {data.shaped.length === 0
       ? <p className="text-sm text-stone-600">
-          None yet. Recurring rhythms, thresholds, windows and money owed
+          None yet. Things that repeat, have a window, or are money owed
           to you can live here instead of being squeezed into a due date.
           {data.plain_due_count > 0
             ? ` (${data.plain_due_count} ordinary due-date item(s) are on Things to do.)`
@@ -214,7 +214,7 @@ function ShapesSection({ data, invalidate, labels, language }) {
               </p>)}
             {item.shape?.inferred && (
               <p className="text-xs text-stone-500">
-                Shape inferred from your capture; you ratified it.
+                LifeLog worked this out from your capture; you confirmed it.
               </p>)}
           </li>)}
         </ul>}
@@ -226,9 +226,9 @@ function ShapesSection({ data, invalidate, labels, language }) {
       Couldn’t scan captures. Nothing was created.</p>}
     {proposals !== null && (proposals.length === 0
       ? <p role="status" className="text-sm text-stone-600">
-          Nothing explicit found. I only propose a shape when your own
-          words state it (“every 3 hours”, “owes me $450”, …).</p>
-      : <ul className="space-y-2" aria-label="Shape proposals">
+          Nothing explicit found. I only suggest one of these when your
+          own words state it (“every 3 hours”, “owes me $450”, …).</p>
+      : <ul className="space-y-2" aria-label="Suggestions from your captures">
           {proposals.map((proposal) => <li key={proposal.proposal_key}
             className="rounded-xl bg-amber-50 border border-amber-200 p-3 space-y-1">
             <p className="text-sm font-medium text-stone-900">{proposal.title}</p>
@@ -245,7 +245,7 @@ function ShapesSection({ data, invalidate, labels, language }) {
           </li>)}
         </ul>)}
     {accept.isError && <p role="alert" className="text-sm text-rose-700">
-      That proposal no longer matches the capture, so nothing was created.
+      That suggestion no longer matches the capture, so nothing was created.
       Scan again.</p>}
   </section>;
 }
@@ -273,13 +273,13 @@ function OpenLoopsSection({ loops, invalidate, labels }) {
       invalidate();
     },
   });
-  return <section className="memory-card space-y-3" aria-label="Open loops">
-    <h2 className="section-title">{labels?.open_loops || 'Open loops'}</h2>
+  return <section className="memory-card space-y-3" aria-label="Waiting on someone">
+    <h2 className="section-title">{labels?.open_loops || 'Waiting on someone (or they on you)'}</h2>
     {loops.length === 0
       ? <p className="text-sm text-stone-600">
-          Nothing is hanging open. When a thread goes quiet past its usual
-          rhythm, or you promise something in writing, it can appear here —
-          as a proposal first, never as a fact.</p>
+          Nobody is waiting on anybody. When a thread goes quiet past its
+          usual rhythm, or you promise something in writing, it can appear
+          here — as a suggestion first, never as a fact.</p>
       : <ul className="space-y-2">
           {loops.map((loop) => <li key={loop.id}
             className="rounded-xl border border-stone-200 p-3 space-y-1">
@@ -311,7 +311,7 @@ function OpenLoopsSection({ loops, invalidate, labels }) {
               {loop.state === 'proposed' && (
                 <button type="button" className="btn-primary" disabled={act.isPending}
                   onClick={() => act.mutate({ id: loop.id, action: 'ratify' })}>
-                  Yes, that’s open</button>)}
+                  Yes, that’s still open</button>)}
               <button type="button" className="btn-secondary" disabled={act.isPending}
                 onClick={() => act.mutate({ id: loop.id, action: 'done' })}>Done</button>
               <button type="button" className="quiet-button" disabled={act.isPending}
@@ -322,14 +322,14 @@ function OpenLoopsSection({ loops, invalidate, labels }) {
                 Draft a follow-up</button>
               <button type="button" className="quiet-button" disabled={act.isPending}
                 onClick={() => act.mutate({ id: loop.id, action: 'drop' })}>
-                Not a loop</button>
+                Not waiting on anyone</button>
             </div>
           </li>)}
         </ul>}
     {draftNote && <p role="status" className="text-sm text-stone-600">{draftNote}</p>}
     {(act.isError || approve.isError) && (
       <p role="alert" className="text-sm text-rose-700">
-        That didn’t save. The loop is unchanged.</p>)}
+        That didn’t save. Nothing was changed.</p>)}
   </section>;
 }
 
@@ -384,8 +384,8 @@ function AttributionSection({ queue, invalidate, labels }) {
 
 function VoiceAndWallsSection({ voice, walls, labels }) {
   return <>
-    <section className="memory-card space-y-3" aria-label="Voice ratification">
-      <h2 className="section-title">{labels?.voice || 'Voice ratification'}</h2>
+    <section className="memory-card space-y-3" aria-label="Questions by voice">
+      <h2 className="section-title">{labels?.voice || 'Questions by voice'}</h2>
       {voice.any_active_ratify_grant
         ? <p className="text-sm text-stone-700">
             A voice client may ask you at most {voice.max_questions_per_day}{' '}
@@ -396,8 +396,8 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
               : ' No voice answers yet.'}
           </p>
         : <p className="text-sm text-stone-700">
-            No voice client currently has permission to ask ratification
-            questions. Grant “ratify” to a clock or voice client under{' '}
+            No clock or voice device currently has permission to ask you
+            questions. You can allow one under{' '}
             <Link className="underline" to="/settings?tab=clients">
               Connected Apps</Link> if you want one question at wake.</p>}
       <ul className="text-sm text-stone-600 space-y-1">
@@ -429,8 +429,8 @@ function VoiceAndWallsSection({ voice, walls, labels }) {
           recorded permission. When LifeLog is unsure whose something
           is, it keeps it out rather than guessing.</p>
         <p className="text-xs text-stone-600">
-          Add a person, record their permission, limit an app to just
-          them, or close their records under{' '}
+          Record someone’s permission, limit an app to just them, or
+          close their records under{' '}
           <Link className="underline" to="/settings?tab=clients">
             Connected Apps</Link>.</p>
         <details className="text-xs text-stone-500">
@@ -495,10 +495,10 @@ export default function AnyLife() {
   const data = surface.data;
   return <div className="max-w-4xl mx-auto space-y-6">
     <header className="space-y-2">
-      <p className="eyebrow">Any life, not just school-shaped</p>
-      <h1 className="page-title">{data.labels?.page_title || 'Your day, your loops'}</h1>
+      <p className="eyebrow">Your day, as LifeLog understands it</p>
+      <h1 className="page-title">{data.labels?.page_title || 'Your day'}</h1>
       <p className="text-sm text-stone-600">
-        LifeLog infers the shape of your life and proposes; you ratify or
+        LifeLog works out how your life runs and suggests; you confirm or
         correct in one tap. Silence is fine — unconfirmed things stay
         tentative and change nothing.
       </p>
