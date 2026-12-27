@@ -1353,12 +1353,18 @@ async def _retire_closure_claim_twins(
     from app.services.commitments import commitment_identity_tokens
 
     wanted = commitment_identity_tokens(record.title)
+    # FG x EX: the closure announcement may already have retired
+    # this twin (closure_retired stamp) before the closure card
+    # surfaces. Include those rows so both provenances land on
+    # the one dismissed card; still-pending twins retire here.
     rows = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner,
         ReviewItem.kind == "claim_confirmation",
-        ReviewItem.status == "pending",
         ReviewItem.id != closure_item.id,
     ))).scalars())
+    rows = [row for row in rows if row.status == "pending"
+            or (row.status == "dismissed"
+                and (row.payload or {}).get("closure_retired"))]
     retired: set[str] = set()
     for row in rows:
         if row.source_id != closure_claim_id:
@@ -1373,8 +1379,9 @@ async def _retire_closure_claim_twins(
                     and not (claim.subject_id is None
                              and record.subject_id is None):
                 continue  # another partition's same-title work
-        row.status = "dismissed"
-        row.decided_at = _now()
+        if row.status == "pending":
+            row.status = "dismissed"
+            row.decided_at = _now()
         row.updated_at = _now()
         row.payload = {
             **(row.payload or {}),

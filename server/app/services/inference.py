@@ -3996,6 +3996,19 @@ async def _reconcile_duplicate_structures(
                 continue
             if not subject_match(twin.label, keeper.label):
                 continue
+            # EY x FG: same label, different routine signature /
+            # place / schedule is a distinct structure the owner
+            # adjudicates (merge_candidate below), never a silent
+            # merge. FG convergence applies only with no
+            # conflicting identity discriminator on either row.
+            _discriminators = ("routine_signature", "place",
+                               "location", "schedule")
+            _kp, _tp = keeper.pattern or {}, twin.pattern or {}
+            if any(_kp.get(k) and _tp.get(k)
+                   and str(_kp[k]).casefold()
+                   != str(_tp[k]).casefold()
+                   for k in _discriminators):
+                continue
             if twin.last_evidence_at and (
                     keeper.last_evidence_at is None
                     or twin.last_evidence_at > keeper.last_evidence_at):
