@@ -1356,21 +1356,36 @@ def render_compact(
         # titles to pay for bytes that never ship.
         markers = sum(
             1 for entry in brief["open_commitments"] if entry.get("protected"))
-        # FY: attribution items are reconciled against the budget at
-        # the end (excess becomes a labelled unlisted remainder);
-        # they must never pop a due name during trim. Reserve only
-        # the minimal footprint (one listed row + unlisted marker,
-        # ~170 chars) so ambient detail yields for attribution
-        # honesty, not for the whole capped list.
+        # FY/GJ: attribution items are reconciled against the
+        # budget at the end (excess becomes a labelled unlisted
+        # remainder, then yields whole at a tiny explicit cap);
+        # they must never pop a due name, calendar line, or inbox
+        # top during trim. FY's 170-char reserve did exactly that:
+        # the first trim pop created an item, the reserve jumped
+        # into _trim_size, and the cascade counted due-today names
+        # away to pay for their own attribution (full suite at
+        # 8100a1f: heavy-morning 6/8 named, small cap 579>500).
+        # Discount the whole footprint here; the end reconciliation
+        # below is where attribution pays.
         import json as _json
 
         _items_total = (
             len(_json.dumps(items, ensure_ascii=False, default=str))
             + len(', "overflow_items": ')
         ) if items and brief.get("overflow_items") else 0
-        items_size = max(0, _items_total - 170)
+        items_size = _items_total
+        # GJ: calendar refs are trim-time attribution state (FY
+        # added ev id so a popped event stays attributable); a
+        # surviving named event does not ship its ref, so its
+        # ~45 bytes must not trim other calendar lines (5 refs
+        # counted 2 of 5 events away at 8100a1f). Stripped below
+        # beside the protected markers.
+        calendar_refs = sum(
+            len(f', "ref": "{entry["ref"]}"')
+            for entry in brief.get("calendar_today") or []
+            if entry.get("ref"))
         return _size(brief) - markers * len(', "protected": true') \
-            - items_size
+            - items_size - calendar_refs
 
     # Obligations-first trim (c2): ambient detail — needs-review lines,
     # missed-reminder detail, the awaiting-sync sentence, calendar
@@ -1649,6 +1664,8 @@ def render_compact(
     for entry in brief["open_commitments"]:
         entry.pop("protected", None)
         entry.pop("deadline_timezone", None)
+    for entry in brief.get("calendar_today") or []:
+        entry.pop("ref", None)
     if counts and not brief.get("truncated"):
         # Origin-shape honesty flag, present only when true (absence =
         # nothing counted away). It yields to protected lines at tiny
@@ -1679,17 +1696,24 @@ def render_compact(
         if _size(brief) + _budget_reserve(effective_max) > effective_max:
             brief.pop("epistemics", None)
     # FY budget reconciliation: attribution yields as a labelled
-    # unlisted remainder before the brief busts its cap, but at
-    # least one listed row always survives -- a sole counted item
-    # (aged "+1 more overdue") must stay attributable at any budget
-    # that carried its count.
+    # unlisted remainder before the brief busts its cap. One
+    # listed row survives whenever the budget can carry it (aged
+    # "+1 more overdue" stays attributable); GJ: at a tiny
+    # explicit cap that cannot, attribution yields whole -- the
+    # caller's cap is a contract and the overflow count/line
+    # (never trimmed) still carries the signal. FY broke out of
+    # this loop with one listed row left and shipped 579 bytes
+    # against a 500 cap.
     if items:
         brief["overflow_items"] = items
         while _size(brief) + _budget_reserve(effective_max) \
                 > effective_max:
             listed = [i for i in items
                       if "unlisted" not in i and "count_only" not in i]
-            if len(listed) <= 1:
+            if not listed:
+                # Only markers left and still over: they yield.
+                items.clear()
+                brief.pop("overflow_items", None)
                 break
             dropped = listed[-1]
             items.remove(dropped)
