@@ -836,8 +836,26 @@ async def merge_entities(
         raise ValueError("entities must have the same entity_type")
     if survivor.owner_user_id != merged.owner_user_id:
         raise ValueError("entities must have the same owner")
-    if decided_by_user_id is not None and survivor.owner_user_id != decided_by_user_id:
+    if decided_by_user_id is not None \
+            and survivor.owner_user_id is not None \
+            and survivor.owner_user_id != decided_by_user_id:
         raise ValueError("user does not own both entities")
+    # DO wrong-merge wall: person/circle identity merges require an
+    # explicit user merge decision or exact identity (same canonical
+    # key / same external identity). Similarity and co-membership
+    # may propose a merge card; they never merge here.
+    if survivor.entity_type in {"person", "person_circle"}:
+        exact = bool(
+            (survivor.canonical_key
+             and survivor.canonical_key == merged.canonical_key)
+            or (survivor.identity_namespace
+                and survivor.identity_namespace == merged.identity_namespace
+                and survivor.external_identity
+                and survivor.external_identity == merged.external_identity))
+        if not exact and decided_by_user_id is None:
+            raise ValueError(
+                "person/circle merge requires an explicit user merge "
+                "decision or exact identity")
 
     survivor_links = (
         await session.execute(
