@@ -67,7 +67,7 @@ async def test_inbox_uncapped_ranked_top_n_plus_waiting(
     assert response.status_code == 200, response.text
     rows = response.json()
     assert [r["title"] for r in rows] == [
-        "Are these yours? 1 held item addressed to Maya Chen",
+        "Held — addressed to Maya Chen: are these yours? (1 item)",
         "Merge person 0?",
         "Merge person 1?",
     ]

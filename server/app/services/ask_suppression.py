@@ -293,7 +293,14 @@ async def live_decided_reasons(
                         "resolved", "rejected"}):
                 reason = "already_resolved"
 
-        if reason is None and item.source_type == "memory_claim":
+        if reason is None and item.source_type == "memory_claim" \
+                and item.kind not in {"source_obligation",
+                                      "commitment_acceptance"}:
+            # FD: an accepted claim is the *precondition* for a
+            # source_obligation ask (track this?), not its decision;
+            # EE suppression ate those cards from the inbox (12
+            # full-suite reds since int29). Claim-decided mootness
+            # applies to claim_confirmation/memory_proposal asks.
             claim = claims.get(item.source_id)
             if claim is not None:
                 if claim.reconciliation_status in _CLAIM_DECIDED:

@@ -1353,10 +1353,17 @@ async def compile_context_brief(
             # else (or unattributed) is not the owner's recent activity.
             # It stays searchable and correctable, never briefed as theirs.
             # ET: subject-unknown/other without a partition is held
-            # too, even when the actor reads owner.
+            # too, even when the actor reads owner. FD narrowing:
+            # an owner-actor capture whose subject the owner
+            # explicitly declared (anylife baby note) is the owner's
+            # own recent activity and briefs with its subject --
+            # mirroring commitment_quarantined. Guessed/held
+            # attribution (not explicit) stays walled.
             from app.services.shared_device import capture_quarantined
 
-            if cap.subject_id is None and capture_quarantined(cap):
+            if cap.subject_id is None and capture_quarantined(cap) \
+                    and not (cap.actor_kind == "owner"
+                             and cap.attribution_source == "explicit"):
                 continue
             # EG: a declared-context capture already surfaces in
             # user_context; listing it again as a recent capture

@@ -267,7 +267,7 @@ async def test_dc_structure_card_stays_visible_beside_attribution(session, mock_
     # After the attribution decision the structure ask is still
     # visible and recorded exactly once.
     attribution = [c for c in cards if c.status == "pending"][0]
-    await decide_review_item(session, attribution, "accept")
+    await decide_review_item(session, attribution, "attribution_mine")  # EM explicit choice
     await session.commit()
     entry, reason = await charge_review_item_ask(
         session, structure_card, now=BASE + timedelta(days=8))

@@ -165,7 +165,7 @@ async def test_dd_sequential_piles_each_stamped_counted(session, mock_user):
     summary = ask_load_summary(await _ledger(session, mock_user))
     assert summary["cards"] == 4 and summary["member_rows"] == 4, summary
 
-    await decide_review_item(session, first, "accept")
+    await decide_review_item(session, first, "attribution_mine")  # EM explicit choice
     await session.commit()
     await _held_capture(
         session, mock_user, title="Finish Calculus problem set 3",

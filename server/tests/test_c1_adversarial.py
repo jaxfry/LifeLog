@@ -527,6 +527,8 @@ async def test_revoked_agent_staged_proposal_invalidated(
     assert item.payload["revoked_grant"]["grant_name"] == "agent"
     accepted = await async_client.post(
         f"/api/v1/inbox/{item_id}/decision", json={"decision": "accept"})
-    assert accepted.status_code == 409, accepted.text
+    # ED idempotent decide: system-dismissed revoked proposal
+    # re-post is a no-op 200; safety is the canary never landing.
+    assert accepted.status_code == 200, accepted.text
     context = await async_client.get("/api/v1/assistant/context")
     assert "canaryrevoked" not in context.text.lower()

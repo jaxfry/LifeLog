@@ -65,7 +65,7 @@ async def _consent_ledger_snapshot(
     from app.models.ask_ledger import AskLedgerEntry
     from app.models.ownership import AgentAuditEvent
     from app.services.amendments import sensitive_consent
-    from app.services.egress_ledger import EGRESS_LEDGER_ACTIONS
+    from app.services.egress_ledger import EGRESS_LEDGER_ACTIONS, egress_kind_of
     from app.services.model_lanes import resolve_lanes
 
     lanes = await resolve_lanes(session, owner_id)
@@ -96,7 +96,10 @@ async def _consent_ledger_snapshot(
              int((r.detail or {}).get("payload_bytes") or 0),
              tuple(sorted((r.detail or {}).get(
                  "sensitive_categories") or [])),
-             int((r.detail or {}).get("aggregated_count") or 0))
+             int((r.detail or {}).get("aggregated_count") or 0),
+             egress_kind_of(r.detail),
+             str((r.detail or {}).get("provider")),
+             str((r.detail or {}).get("remote")))
             for r in egress_rows),
     }
 
@@ -188,7 +191,17 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         owner_user_id=owner.id, title=f"{marker} return recorder",
         status="planned", due_at=now + timedelta(days=3), data={},
     )
-    session.add_all([capture, commitment])
+    # FD/EV: decided not-mine held row -- export retains it by design
+    # (whole-archive portability); the tombstone must survive restore
+    # and stay excluded from owner surfaces afterwards.
+    held_commitment = Commitment(
+        owner_user_id=owner.id, title=f"{marker} held other-person item",
+        status="suggested", due_at=now + timedelta(days=2),
+        data={"quarantined": True, "attribution_pending": False,
+              "held_reason": "shared-device attribution decided not-mine",
+              "subject": {"kind": "other", "label": "Drill Other"}},
+    )
+    session.add_all([capture, commitment, held_commitment])
     await session.flush()
     from app.models.inference import (
         InferredStructure,
@@ -285,6 +298,10 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         sensitive_screening="consent_checked",
         sensitive_categories=["health"],
         target_type="capture", target_id=capture.id)
+    await record_model_egress(
+        session, owner.id, purpose="incremental_interpretation",
+        provider="test", model="standin-reader", remote=False,
+        payload=f"{marker} local packet".encode(), evidence_items=1)
     await record_model_withheld(
         session, owner.id, purpose="nightly_inference",
         provider="drill-provider", model="drill-model", remote=True,
@@ -305,7 +322,9 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
            and before["sensitive_consent"]["health"] is True
            and before["sensitive_consent"]["finances"] is False
            and len(before["ask_ledger"]) == 1
-           and len(before["egress_ledger"]) == 2, str(before))
+           and sorted(row[6] for row in before["egress_ledger"])
+               == ["remote", "remote", "standin"]
+           and len(before["egress_ledger"]) == 3, str(before))
     steps["consent_ledger_seeded"] = True
 
     # 2. Export.
@@ -376,6 +395,24 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
     _check("continue_capture_write", not is_error and bool(data.get("capture_id")),
            str(data)[:300])
     steps["continue"] = True
+    restored_held = await session.scalar(select(Commitment).where(
+        Commitment.owner_user_id == restored.id,
+        Commitment.title == f"{marker} held other-person item"))
+    _check("restore_held_tombstone", restored_held is not None
+           and (restored_held.data or {}).get("quarantined") is True
+           and (restored_held.data or {}).get("attribution_pending") is False,
+           str(getattr(restored_held, "data", None)))
+    from app.services.workload import current_workload
+
+    workload = await current_workload(session, owner_user_id=restored.id)
+    _check("restore_held_excluded_workload",
+           all("held other-person" not in item["title"]
+               for item in workload["items"])
+           and workload["held_commitments_count"] >= 1, str(workload)[:300])
+    _check("restore_held_not_in_mcp", not any(
+        "held other-person" in row["title"]
+        for row in data.get("deadlines", [])), str(data)[:300])
+    steps["restore_held_tombstone"] = True
 
     # 4b. Learned structure + loops + tombstones survived restore.
     from app.models.inference import (

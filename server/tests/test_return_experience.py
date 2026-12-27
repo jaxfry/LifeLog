@@ -109,7 +109,9 @@ async def test_resolved_work_leaves_no_live_reminder_or_obsolete_decision(
     assert closed["kept_as_memory"] is (not finish)
     assert not closed["reminder_at"]
     stale = await async_client.post(f"/api/v1/inbox/{decision}/decision", json={"decision": "accept"})
-    assert stale.status_code == 409
+    # ED idempotent decide: auto-retired stale card re-post is a
+    # no-op 200 (was 409 pre-int29); safety is no pending reminder.
+    assert stale.status_code == 200
     assert not await session.scalar(select(Notification).where(Notification.status == "pending"))
     await session.refresh(block)
     assert block.status == "cancelled"
