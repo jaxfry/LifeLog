@@ -634,7 +634,13 @@ def validate_proposal_card(card: dict, *, consequential: bool) -> list[str]:
     if consequential:
         if choice_ids & {"ratify", "yes", "no", "accept", "reject"}:
             errors.append("consequential card renders a Yes/No verdict")
-        if "cluster_only" not in choice_ids:
+        # DZ: a multi-person grouping card must NOT offer
+        # cluster_only -- that choice ratified the circle as one
+        # recurring-context identity carrying every member.
+        multi_person_grouping = (
+            card.get("identity_merge") is False
+            and len(card.get("members") or []) > 1)
+        if "cluster_only" not in choice_ids and not multi_person_grouping:
             errors.append("consequential choices missing cluster_only")
     return errors
 

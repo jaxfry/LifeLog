@@ -1156,6 +1156,18 @@ async def decide_model_card(
         str(payload.get("structure_kind") or "other"),
         str(payload.get("structure_kind") or "other"))
     label = str(payload.get("label") or item.title)
+    # DZ: a model card naming several people ("people" ->
+    # person) ratifies as a distinct-member circle, never as one
+    # person identity carrying every name.
+    from app.services.structure_labelling import label_enumerated_people
+
+    enumerated = label_enumerated_people(label)
+    multi_person = len(enumerated) > 1 and kind in {
+        "person", "person_circle", "recurring_context", "household"}
+    if multi_person:
+        kind = "person_circle"
+        if not label.casefold().startswith(("circle:", "group:")):
+            label = f"Circle: {label}"
     rows = list((await session.execute(select(InferredStructure).where(
         InferredStructure.owner_user_id == item.user_id,
         InferredStructure.kind == kind,
@@ -1191,4 +1203,11 @@ async def decide_model_card(
     structure.updated_at = _now()
     session.add(structure)
     await session.flush()
+    if multi_person:
+        # Project the grouping entity + member links; members stay
+        # distinct, nobody is minted or merged from a handle.
+        from app.services.inference import repair_ratified_circles
+
+        await repair_ratified_circles(session, item.user_id)
+        await session.flush()
     return {"applied": "accept", "structure_id": str(structure.id)}

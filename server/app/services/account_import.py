@@ -1139,6 +1139,12 @@ async def import_account_export(
                 restored_row.superseded_by = parent
                 session.add(restored_row)
 
+    # DZ: an archive ratified before the wrong-merge wall may carry
+    # a multi-person label as one identity; heal on restore.
+    from app.services.inference import repair_ratified_circles
+
+    await repair_ratified_circles(session, user.id)
+
     restored_evidence = 0
     for row in inferred_payload.get("evidence") or []:
         structure_id = structure_ids.get(str(row.get("structure_id")))

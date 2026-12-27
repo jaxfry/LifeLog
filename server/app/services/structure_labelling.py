@@ -39,6 +39,62 @@ ALLOWED_KINDS = frozenset({
 MAX_LABEL_CHARS = 80
 LABELLING_TIMEOUT_SECONDS = 10.0
 
+# DZ: a label that enumerates several people ("lurker42, maya dev,
+# priya n" -- the c27 LLM label, Circle: framing stripped) is a
+# grouping, never one person's name, whatever produced the label.
+# Segments that are titles/org suffixes/generic structure words are
+# not people ("Maya Dev, PhD", "Coding Club, Maya Dev"), and a
+# two-segment single-token pair is one inverted name ("Dev, Maya").
+_NON_NAME_TOKENS = frozenset({
+    "the", "a", "an", "and", "club", "project", "school", "team",
+    "group", "circle", "home", "house", "office", "phd", "md", "jr",
+    "sr", "ii", "iii", "iv", "esq", "inc", "llc", "ltd", "co",
+    "company", "university", "college", "hospital", "centre",
+    "center", "street", "st", "road", "avenue", "ave",
+})
+
+
+def label_enumerated_people(label: str) -> list[str]:
+    """Distinct people a label enumerates, or [] if it names <=1.
+
+    Pure label-shape check: comma/semicolon segments (last segment
+    may join with "and"/"&"), each 1-3 name-like tokens. Used by the
+    ratification wall so a multi-person label can never ratify as a
+    single person identity regardless of label_source.
+    """
+    import re
+
+    text = " ".join(str(label or "").split()).strip(" .")
+    text = re.sub(r"^(circle|group)\s*:\s*", "", text, flags=re.I)
+    if not any(sep in text for sep in (",", ";")) and \
+            not re.search(r"\s+(?:and|&)\s+", text, flags=re.I):
+        return []
+    segments: list[str] = []
+    for part in re.split(r"[,;]", text):
+        segments.extend(
+            s.strip(" .") for s in re.split(
+                r"\s+(?:and|&)\s+", part, flags=re.I) if s.strip(" ."))
+    if len(segments) < 2:
+        return []
+    people: list[str] = []
+    for segment in segments:
+        tokens = segment.split()
+        if not 1 <= len(tokens) <= 3:
+            return []
+        cleaned = [t.strip(".'-").casefold() for t in tokens]
+        if any(not t or not any(ch.isalpha() for ch in t)
+               or not re.fullmatch(r"[\w@.'-]+", t, flags=re.UNICODE)
+               for t in cleaned):
+            return []
+        if all(t in _NON_NAME_TOKENS for t in cleaned):
+            return []
+        people.append(" ".join(cleaned))
+    if len(set(people)) < 2:
+        return []
+    if len(people) == 2 and all(len(p.split()) == 1 for p in people):
+        return []  # "Dev, Maya": one inverted name, not two people
+    return people
+
 
 @dataclass(frozen=True)
 class LabellingRequest:
@@ -115,7 +171,26 @@ def apply_labelling_result(
         return False
     if not (0.0 <= float(result.label_confidence) <= 1.0):
         return False
+    # DZ wrong-merge wall on the label path: an LLM label that
+    # enumerates several people is a grouping. It can never become
+    # one person's name (reject, deterministic label stands), and on
+    # a circle it keeps its grouping framing with no single-identity
+    # runner-up for the card to offer (c27: "lurker42, maya dev,
+    # priya n" ratified as one identity-shaped label).
+    enumerated = label_enumerated_people(label)
     pattern = dict(structure.pattern or {})
+    circle_evidence = (
+        structure.kind == "person_circle"
+        or structure.detector == "person_circle"
+        or len([p for p in pattern.get("people") or [] if str(p).strip()]) > 1)
+    if structure.kind == "person" and len(enumerated) > 1 \
+            and not circle_evidence:
+        return False
+    if circle_evidence:
+        if len(enumerated) > 1 and not label.casefold().startswith(
+                ("circle:", "group:")):
+            label = f"Circle: {label}"
+        pattern.pop("runner_up_kind", None)
     pattern["model_labelling"] = {
         "kind": result.kind,
         "label_confidence": round(float(result.label_confidence), 4),
@@ -125,7 +200,7 @@ def apply_labelling_result(
     # score, so a weak-label hold can actually lift.
     pattern["label_quality"] = round(float(result.label_confidence), 4)
     pattern.pop("proposal_holds", None)
-    if result.kind != structure.kind:
+    if result.kind != structure.kind and not circle_evidence:
         pattern["runner_up_kind"] = result.kind
     structure.pattern = pattern
     structure.label = label
