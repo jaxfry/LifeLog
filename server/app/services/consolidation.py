@@ -20,6 +20,74 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+# DW deferred-queue bounds: a known abstention (no transport, cap,
+# sensitive withheld, transport down, unusable reply) defers its
+# scope with backoff and queues ONCE per owner/reason/24h. The smoke
+# failure was the opposite: every scope raised, logged ERROR with a
+# traceback, and retried an hour later (110/126 typical, 106/57
+# ignorer). Unexpected bugs still log ERROR, also with backoff.
+_ABSTAIN_BACKOFF_HOURS = {
+    "model_unconfigured": 6.0,
+    "budget_cap": 6.0,
+    "sensitive_withheld": 24.0,
+}
+_MAX_BACKOFF_HOURS = 24.0
+
+
+def _abstain_reason(exc: Exception) -> str | None:
+    """Classify a known abstention, or None for a real bug."""
+    from app.services.cost_controls import DailyBudgetReached
+    from app.services.egress_ledger import SensitiveEgressBlocked
+    from app.services.memory_synthesis import SynthesisModelUnavailable
+    from app.services.model_layer import ModelUnavailable
+    from app.services.model_router import ModelConfigurationError
+
+    if isinstance(exc, SynthesisModelUnavailable):
+        return exc.reason
+    if isinstance(exc, SensitiveEgressBlocked):
+        return "sensitive_withheld"
+    if isinstance(exc, DailyBudgetReached):
+        return "budget_cap"
+    if isinstance(exc, (ModelUnavailable, ModelConfigurationError)):
+        return "model_unavailable"
+    if isinstance(exc, RuntimeError) and "budget reached" in str(exc):
+        return "budget_cap"
+    return None
+
+
+async def _attempt_count(session: AsyncSession, scope: DirtyScope) -> int:
+    from sqlmodel import func
+
+    from app.models.intelligence import DerivationAttempt, DerivationRun
+
+    count = await session.scalar(
+        select(func.count(DerivationAttempt.id))
+        .join(DerivationRun,
+              DerivationRun.id == DerivationAttempt.derivation_run_id)
+        .where(DerivationRun.target_type == "dirty_scope",
+               DerivationRun.target_id == scope.id,
+               DerivationRun.purpose == "longitudinal_consolidation"))
+    return int(count or 0)
+
+
+async def _defer_scope(
+        session: AsyncSession, scope: DirtyScope, *,
+        reason: str) -> float:
+    """Pending + bounded backoff; returns the backoff hours."""
+    fixed = _ABSTAIN_BACKOFF_HOURS.get(reason)
+    if fixed is not None:
+        hours = fixed
+    else:
+        attempts = await _attempt_count(session, scope)
+        hours = min(_MAX_BACKOFF_HOURS,
+                    float(2 ** max(0, attempts - 1)))
+    scope.status = "pending"
+    scope.quiet_until = _now() + timedelta(hours=hours)
+    scope.updated_at = _now()
+    session.add(scope)
+    return hours
+
+
 async def consolidate_dirty_scopes(
     session: AsyncSession, *, limit: int = 20,
     allow_llm_synthesis: bool | None = None,
@@ -32,6 +100,10 @@ async def consolidate_dirty_scopes(
     or env force-on synthesize; everyone else's scopes stay pending
     and nothing egresses for them. Explicit True/False is the legacy
     operator/test override for every owner in the sweep.
+
+    DW: known abstentions defer with backoff, one WARNING and one
+    queue row per owner/reason per sweep-window -- no ERROR storm,
+    no unbounded retry. A clean model completion clears the queue.
     """
     from app.core.config import settings
     from app.core.lifecycle_lock import lock_memory
@@ -65,6 +137,10 @@ async def consolidate_dirty_scopes(
     completed = 0
     processed = 0
     owner_enabled: dict[uuid.UUID, bool] = {}
+    warned: set[tuple[uuid.UUID, str]] = set()
+    suppressed_warnings = 0
+    owners_model_completed: set[uuid.UUID] = set()
+    owners_abstained: set[uuid.UUID] = set()
     for scope in scopes:
         if processed >= limit:
             break
@@ -87,7 +163,7 @@ async def consolidate_dirty_scopes(
         scope.updated_at = now
         session.add(scope)
         try:
-            summary = await _consolidate_scope(session, scope)
+            summary, model_ran = await _consolidate_scope(session, scope)
             if scope.status == "cancelled":
                 continue
             if summary is None:
@@ -99,23 +175,67 @@ async def consolidate_dirty_scopes(
             scope.updated_at = _now()
             session.add(scope)
             completed += 1
-        except Exception:
-            logger.exception("Longitudinal synthesis deferred for scope %s", scope.id)
+            if model_ran:
+                owners_model_completed.add(scope.owner_user_id)
+        except Exception as exc:
+            reason = _abstain_reason(exc)
+            if reason is None:
+                logger.exception(
+                    "Longitudinal synthesis failed for scope %s",
+                    scope.id)
+                reason = "synthesis_failed"
             if not session.is_active:
                 await session.rollback()
                 await session.refresh(scope)
             if scope.status == "cancelled":
                 continue
-            scope.status = "pending"
-            scope.quiet_until = _now() + timedelta(hours=1)
-            scope.updated_at = _now()
-            session.add(scope)
+            owners_abstained.add(scope.owner_user_id)
+            hours = await _defer_scope(session, scope, reason=reason)
+            key = (scope.owner_user_id, reason)
+            if key in warned:
+                suppressed_warnings += 1
+            else:
+                warned.add(key)
+                if reason != "synthesis_failed":
+                    logger.warning(
+                        "Longitudinal synthesis abstained (%s) for "
+                        "owner %s: %s; scopes deferred %.0fh, queued "
+                        "once", reason, scope.owner_user_id, exc,
+                        hours)
+                from app.services.model_lanes import (
+                    record_model_queue_once,
+                )
+
+                await record_model_queue_once(
+                    session, scope.owner_user_id,
+                    purpose="longitudinal_synthesis", reason=reason,
+                    target_type="memory_synthesis")
             await session.commit()
+    if suppressed_warnings:
+        logger.warning(
+            "Longitudinal synthesis: %d further deferred scope(s) "
+            "this sweep (same abstention, warnings suppressed)",
+            suppressed_warnings)
+    # A model completion with no abstention this sweep clears the
+    # queued/paused label; a mixed sweep keeps it (work remains).
+    for owner_id in owners_model_completed - owners_abstained:
+        from app.services.audit import record_audit
+
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_run_complete",
+            target_type="memory_synthesis",
+            detail={"purpose": "longitudinal_synthesis"})
     await session.flush()
     return completed
 
 
-async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> MemorySummary | None:
+async def _consolidate_scope(
+        session: AsyncSession, scope: DirtyScope,
+) -> tuple[MemorySummary | None, bool]:
+    """(summary, model_ran). model_ran only when synthesis actually
+    called a model -- a deterministic summary must not clear the
+    queued/paused label or claim a model success (DW)."""
     from app.core.lifecycle_lock import lock_memory
     from app.services.context import disclosure_clause, target_visible
     from app.services.memory_dependencies import depend
@@ -199,7 +319,23 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
         )
     ).scalar_one_or_none()
     if existing is not None and not existing.is_superseded and not existing.invalidated_at:
-        return existing
+        return existing, False
+    quoted = [item for item in observations if item["quote"]]
+    if quoted:
+        # DW: abstain before creating a derivation attempt when no
+        # transport exists -- unconfigured retries must not mint
+        # attempt rows sweep after sweep.
+        from app.services.memory_synthesis import (
+            SynthesisModelUnavailable,
+            synthesis_model_configured,
+        )
+
+        if not synthesis_model_configured():
+            raise SynthesisModelUnavailable(
+                "model_unconfigured",
+                "memory synthesis abstains: no Fireworks helper "
+                "and no summarization deployment configured; "
+                "nothing egressed")
     run, attempt, should_run = await start_derivation(
         session,
         owner_user_id=scope.owner_user_id,
@@ -221,7 +357,6 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
     from app.services.memory_synthesis import synthesize_memory
 
     try:
-        quoted = [item for item in observations if item["quote"]]
         insights = await synthesize_memory(session, owner=scope.owner_user_id, run_id=run.id,
                                           observations=quoted) if quoted else []
     except Exception as exc:
@@ -235,7 +370,7 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
     await session.refresh(run)
     await session.refresh(scope)
     if run.status == "cancelled" or scope.status == "cancelled":
-        return None
+        return None, bool(quoted)
     # Exact dependencies permit withdrawal during I/O. Check access again before
     # publishing a new projection or replacing an old one.
     for claim in claims:
@@ -309,7 +444,7 @@ async def _consolidate_scope(session: AsyncSession, scope: DirtyScope) -> Memory
             attempt,
             output_refs={"memory_summary_id": str(summary.id), "claim_count": len(observations)},
         )
-    return summary
+    return summary, bool(quoted)
 
 
 def _summary_text(scope: DirtyScope, observations: list[dict]) -> str:

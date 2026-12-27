@@ -151,10 +151,11 @@ async def test_helper_config_is_the_cheap_transport(
     for lane in ("nightly_adjudication", "capture_extraction",
                  "nightly_stakes", "brief_phrasing"):
         assert lanes[lane]["model_configured"], lane
-    # General-provider lanes stay honestly unconfigured.
-    assert not lanes["ask_pipeline"]["model_configured"]
-    assert not lanes["memory_synthesis"]["model_configured"]
-    assert status["overall"] == "partial_no_key"
+    # DW: the helper serves ask/synthesis too (pinned, same walls),
+    # so no lane is left partial_no_key in this configuration.
+    assert lanes["ask_pipeline"]["model_configured"]
+    assert lanes["memory_synthesis"]["model_configured"]
+    assert status["overall"] != "partial_no_key"
 
 
 @pytest.mark.asyncio

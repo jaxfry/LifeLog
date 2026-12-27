@@ -245,9 +245,14 @@ async def run_ask_generation_for_owner(
     summary = await _evidence_summary(session, owner_id, patterns)
     answered_checker = checker or make_llm_answered_checker(
         session, owner_user_id=owner_id)
-    if checker is None:
+    from app.services.fireworks_client import fireworks_configured
+
+    if checker is None and not fireworks_configured():
         # Production checker egresses: ledger before the first actual
         # call, content-free (counts + candidate-id hash only).
+        # DW: the Fireworks checker ledgers its own egress row
+        # (purpose ask_pipeline, pinned model) -- wrapping it here
+        # would double-count one call as two egresses.
         # Integration-13: ledgering up front claimed egress even when
         # suppression/lemons gates dropped every candidate before the
         # checker ran -- the ledger must only record real egress.
@@ -293,12 +298,19 @@ async def run_ask_generation_for_owner(
     unavailable = any(
         d["reason"] == "answered_check_unavailable"
         for d in result.dropped)
+    # DW honest label: name the abstention class (unconfigured /
+    # cap / withheld / unavailable) and queue ONCE per owner/reason
+    # per 24h -- nightly re-queueing the same partial_no_key state
+    # inflated pending counts without new information.
+    queue_reason = (result.checker_error
+                    or "answered_check_unavailable")
     if unavailable:
-        await record_audit(
-            session, owner_user_id=owner_id, actor_type="system",
-            action="model_queue", target_type="ask_pipeline",
-            detail={"purpose": "ask_pipeline",
-                    "reason": "answered_check_unavailable"})
+        from app.services.model_lanes import record_model_queue_once
+
+        await record_model_queue_once(
+            session, owner_id, purpose="ask_pipeline",
+            reason=queue_reason, target_type="ask_pipeline",
+            now=moment)
     by_id = {c.id: c for c in candidates}
     created = deferred = 0
     for ask in result.selected:
@@ -361,6 +373,7 @@ async def run_ask_generation_for_owner(
                     "created": created, "deferred": deferred,
                     "metrics": result.metrics})
     return {"status": "queued" if unavailable else "complete",
+            "reason": queue_reason if unavailable else None,
             "generated": len(candidates),
             "abstained": abstained, "selected": len(result.selected),
             "created": created, "deferred": deferred,
