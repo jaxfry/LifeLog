@@ -20,11 +20,11 @@ from app.models.ingest import Event, RawLog
 from app.models.planning import PlanningProfile
 from app.models.school import CourseMeetingPattern
 from app.models.subjects import Subject
+from app.services import school as school_service
 from app.services.ratification import (
     decide_ratification,
     list_ratification_proposals,
 )
-from app.services import school as school_service
 from app.services.roster import propose_roster
 from app.services.school_activation import ratify_school, school_status
 from app.services.school_support import SchoolCaptureObserver

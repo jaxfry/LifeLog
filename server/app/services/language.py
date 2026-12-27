@@ -232,7 +232,7 @@ _CATALOG: dict[str, dict[str, Any]] = {
         "reason_unresolved_phrase": "date impossible à déterminer ({phrase})",
         "card_your_day": "Votre journée",
         "card_shapes": "Ce qui se répète, attend, ou vous est dû",
-        "card_open_loops": "En attente de quelqu’un (ou l’inverse)",
+        "card_open_loops": "En attente de quelqu'un (ou l'inverse)",
         "card_attribution": "De qui est-ce, et à propos de qui ?",
         "card_voice": "Questions par la voix",
         "card_people": "Les personnes concernées",
