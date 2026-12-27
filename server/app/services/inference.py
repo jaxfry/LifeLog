@@ -1527,8 +1527,18 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
         days = _distinct_days(group)
         if days < 3 or len(group) < 3:
             continue
-        if len(group) > 0.6 * max(1, len(units)):
-            continue  # glue phrase, not a project
+        if len(group) > 0.6 * max(1, len(units)) and len(units) >= 12 \
+                and not entry["proper_words"]:
+            # Glue phrase, not a project. FY (aged A7 p2): in a
+            # sparse clip-only life every facet co-occurs in the
+            # same few merged units (5 units, 4 facets), so the
+            # >60% guard killed every phrase -- the live anchor
+            # was never structured in four candidates while people
+            # cards formed fine. Glue is only measurable with a
+            # real denominator, and a proper-named phrase recurring
+            # on >=3 days is identity evidence, not ambient texture;
+            # overlap suppression + candidate caps bound the pile.
+            continue
         words = set(phrase.split())
         if words & SCHOOL_WORDS:
             continue  # org-role detector owns school institutions
@@ -1600,8 +1610,8 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
         days = _distinct_days(group)
         if len(group) < 4 or days < 3:
             continue
-        if len(group) > 0.6 * max(1, len(units)):
-            continue  # glue token, not a project
+        if len(group) > 0.6 * max(1, len(units)) and len(units) >= 12:
+            continue  # glue token, not a project (FY sparse guard)
         if token not in path_tokens and token not in proper_tokens:
             continue  # lowercase texture token: not an identity
         if any(token in phrase.split() for _s, _d, phrase, _g, _q, _e
@@ -4660,7 +4670,13 @@ async def run_inference(
             suppressed_sensitive += 1
             if structure is not None and structure.state not in {
                 "ratified", "ended", "merged", "split",
-            }:
+            } and not (
+                # FY: a user-ratified structure gone dormant is
+                # never unratified by a screen -- silence keeps it
+                # dormant (FG principle, dormant-state gap).
+                structure.state == "dormant"
+                and (structure.pattern or {}).get("was_ratified")
+            ):
                 structure.state = "withdrawn"
                 if structure.label_source != "user":
                     structure.label = mechanical_place_label(
@@ -4894,6 +4910,9 @@ async def run_inference(
             structure.pattern = pattern
             structure.state = _proposed_or_candidate(
                 existence, pattern, structure)
+        elif structure.state == "dormant" and pattern.get("was_ratified"):
+            # FY: score decay never unratifies (see sweep guard).
+            structure.pattern = pattern
         else:
             structure.state = _below_floor_state(existence, pattern)
             structure.pattern = pattern
@@ -4966,6 +4985,13 @@ async def run_inference(
     ]
     for structure in existing_rows:
         if structure.state in {"ratified", "ended", "merged", "split"}:
+            continue
+        if structure.state == "dormant" and (
+                structure.pattern or {}).get("was_ratified"):
+            # FY: dormant was-ratified rows are user verdicts in
+            # abeyance, not unratified history -- the legacy/
+            # sensitive sweep must not withdraw or relabel them
+            # (aged A1: chess dormant d75, withdrawn d90).
             continue
         await _invalidate_unratified_claim(session, structure)
         pattern = structure.pattern or {}
@@ -5258,20 +5284,39 @@ async def run_inference(
                     and len(next(iter(label_tokens))) >= 6):
                 continue
             latest: datetime | None = None
+            mention_days: set = set()
             for when, tokens, texts in _evidence:
                 if when > _horizon or not label_tokens <= tokens:
-                    continue
-                if structure.last_evidence_at \
-                        and when <= structure.last_evidence_at:
-                    continue
-                if latest is not None and when <= latest:
                     continue
                 if any(
                         (closure := closure_candidate(text)) is not None
                         and subject_match(closure[1], structure.label)
                         for text in texts if text):
                     continue
-                latest = when
+                mention_days.add(when.date())
+                if when > (structure.last_evidence_at
+                           or datetime.min) and (
+                        latest is None or when > latest):
+                    latest = when
+            # FY cadence derivation (aged A1): a model-minted
+            # ratified row carries no cadence pattern, so decay
+            # used the flat 45d threshold and a weekly routine
+            # stayed present-tense to d60+ (reference = latest
+            # evidence in sparse lives). Derive cadence from the
+            # same mention days maintenance already scans --
+            # distinct days + mean gap, pattern_for's definition --
+            # only when no detector pattern exists.
+            _pattern = dict(structure.pattern or {})
+            if len(mention_days) >= 4 and not _pattern.get(
+                    "cadence_days"):
+                _days = sorted(mention_days)
+                _span = max(1, (_days[-1] - _days[0]).days)
+                _pattern["cadence_days"] = round(
+                    _span / max(1, len(_days) - 1), 3)
+                _pattern["distinct_days"] = len(_days)
+                _pattern["cadence_derived_from"] = "evidence_maintenance"
+                structure.pattern = _pattern
+                session.add(structure)
             if latest is None:
                 continue
             structure.last_evidence_at = latest

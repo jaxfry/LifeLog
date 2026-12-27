@@ -470,6 +470,108 @@ def display_sort_key(entry: dict[str, Any], today: date) -> tuple:
     )
 
 
+# FY overflow attribution (aged c32-c35, fourth candidate): a counted
+# item with no name/ref is unattributable -- p1 "+1 more overdue"
+# counted every brief d15-91 and no evidence shape could say which
+# row it was, whether it was the cancelled item, or how to dismiss
+# it. Every overflow count now carries overflow_items: one
+# {ref, bucket, due, status} per counted row (ref = commitment /
+# review-item id, openable and dismissible through the owner API),
+# never a title -- naming ancient overdue daily is the lemons
+# failure admission exists to stop, and the compact shape is a
+# broadcast/grant surface. Held/sensitive counts stay count-only by
+# privacy design and are labelled as such (owner-side inbox is the
+# openable surface), never silently anonymous. The list is capped;
+# beyond the cap an explicit unlisted marker carries the remainder
+# so a truncated attribution list never reads as complete.
+OVERFLOW_ITEMS_CAP = 20
+
+
+def overflow_item(
+    entry: dict[str, Any], bucket: str,
+) -> dict[str, Any]:
+    """Attribution record for one counted-not-named entry."""
+    ref = (
+        entry.get("id") or entry.get("review_item_id")
+        or entry.get("commitment_id") or entry.get("ref")
+        or entry.get("source_ref")
+    )
+    item: dict[str, Any] = {"bucket": bucket}
+    if ref:
+        item["ref"] = str(ref)
+    due = entry.get("due_date") or entry.get("due") \
+        or entry.get("due_at") or entry.get("scheduled_for")
+    if due:
+        item["due"] = str(due)[:10]
+    # Slim shape: planned is the default tracked status; only a
+    # non-default status (suggested/in_progress) rides the item.
+    if entry.get("status") and str(entry["status"]) != "planned":
+        item["status"] = str(entry["status"])
+    return item
+
+
+def append_overflow_item(
+    items: list[dict[str, Any]], entry: dict[str, Any], bucket: str,
+) -> None:
+    """Append one attribution record, cap-honest (see above)."""
+    listed = sum(1 for i in items if "unlisted" not in i
+                 and "count_only" not in i)
+    if listed < OVERFLOW_ITEMS_CAP:
+        items.append(overflow_item(entry, bucket))
+        return
+    for item in items:
+        if item.get("bucket") == bucket and "unlisted" in item:
+            item["unlisted"] = int(item["unlisted"]) + 1
+            return
+    items.append({
+        "bucket": bucket, "unlisted": 1,
+        "reason": "cap",
+    })
+
+
+def count_only_overflow_item(bucket: str, count: int, reason: str) -> dict:
+    """Privacy-walled count (held/sensitive): labelled, never named."""
+    return {"bucket": bucket, "count_only": int(count), "reason": reason}
+
+
+def admit_obligations_attributed(
+    entries: list[dict[str, Any]],
+    today: date,
+    *,
+    ancient_cap: int = 0,
+    cap: int = BRIEF_NAMED_CAP,
+) -> tuple[list[dict[str, Any]], dict[str, int], list[dict[str, Any]]]:
+    """admit_obligations plus per-row overflow attribution (FY)."""
+    entries = [e for e in entries if not is_closed_entry(e)]
+    ordered = sorted(entries, key=lambda e: admission_sort_key(e, today))
+    urgent = sum(
+        1 for e in ordered
+        if named_in_brief(e, today)
+        and obligation_group(e, today)
+        in {"due_today", "due_tomorrow", "overdue_recent"}
+    )
+    named_cap = max(8, min(urgent, cap)) if urgent > 8 else cap
+    shown: list[dict[str, Any]] = []
+    overflow: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+    ancient_named = 0
+    for entry in ordered:
+        group = obligation_group(entry, today)
+        bucket = entry.get("bucket") or _entry_bucket(entry, today)
+        if not named_in_brief(entry, today) \
+                or (group == "overdue_ancient"
+                    and ancient_named >= ancient_cap) \
+                or len(shown) >= named_cap:
+            overflow[bucket] = overflow.get(bucket, 0) + 1
+            append_overflow_item(items, entry, bucket)
+            continue
+        if group == "overdue_ancient":
+            ancient_named += 1
+        shown.append(entry)
+    shown.sort(key=lambda e: display_sort_key(e, today))
+    return shown, overflow, items
+
+
 def admit_obligations(
     entries: list[dict[str, Any]],
     today: date,
@@ -485,35 +587,11 @@ def admit_obligations(
     Closed entries (status gate) are neither named nor counted -- a
     completed thing is not owed, and "+2 more due today" must not
     count it. Tier-overflow entries are counted, never silent.
+    Brief callers use admit_obligations_attributed so every count
+    is attributable to a row (FY).
     """
-    entries = [e for e in entries if not is_closed_entry(e)]
-    ordered = sorted(entries, key=lambda e: admission_sort_key(e, today))
-    urgent = sum(
-        1 for e in ordered
-        if named_in_brief(e, today)
-        and obligation_group(e, today)
-        in {"due_today", "due_tomorrow", "overdue_recent"}
-    )
-    named_cap = max(8, min(urgent, cap)) if urgent > 8 else cap
-    shown: list[dict[str, Any]] = []
-    overflow: dict[str, int] = {}
-    ancient_named = 0
-    for entry in ordered:
-        group = obligation_group(entry, today)
-        bucket = entry.get("bucket") or _entry_bucket(entry, today)
-        if not named_in_brief(entry, today):
-            overflow[bucket] = overflow.get(bucket, 0) + 1
-            continue
-        if group == "overdue_ancient" and ancient_named >= ancient_cap:
-            overflow[bucket] = overflow.get(bucket, 0) + 1
-            continue
-        if len(shown) >= named_cap:
-            overflow[bucket] = overflow.get(bucket, 0) + 1
-            continue
-        if group == "overdue_ancient":
-            ancient_named += 1
-        shown.append(entry)
-    shown.sort(key=lambda e: display_sort_key(e, today))
+    shown, overflow, _items = admit_obligations_attributed(
+        entries, today, ancient_cap=ancient_cap, cap=cap)
     return shown, overflow
 
 
@@ -718,9 +796,14 @@ def trim_brief(
         if isinstance(brief.get(_section), list):
             brief[_section] = scrub_closed_entries(brief[_section])
 
+    items: list[dict[str, Any]] = list(brief.get("overflow_items") or [])
+
     def record(entry: dict[str, Any], bucket: str | None = None) -> None:
         key = bucket or _entry_bucket(entry, today)
         overflow[key] = overflow.get(key, 0) + 1
+        # FY: a trim-counted line stays attributable to its row.
+        append_overflow_item(items, entry, key)
+        brief["overflow_items"] = items
         brief["truncated"] = True
         brief["overflow"] = overflow
         line = overflow_line(overflow, brief.get("language"))
@@ -787,11 +870,37 @@ def trim_brief(
             continue
         while _size(brief) > limit and brief.get(section):
             brief[section].pop()
+    # FY: attribution list shrinks to one listed row + labelled
+    # unlisted remainder before calendar/obligations yield -- the
+    # full skeleton must not shape-switch to compact just to carry
+    # twenty refs (brief_completeness many-due-today).
+    if _size(brief) > limit and brief.get("overflow_items"):
+        listed = [i for i in brief["overflow_items"]
+                  if "unlisted" not in i and "count_only" not in i]
+        if len(listed) > 1:
+            kept = [listed[0]] + [
+                i for i in brief["overflow_items"]
+                if "count_only" in i]
+            by_bucket: dict[str, int] = {}
+            for item in listed[1:]:
+                by_bucket[item.get("bucket")] = \
+                    by_bucket.get(item.get("bucket"), 0) + 1
+            for item in brief["overflow_items"]:
+                if "unlisted" in item:
+                    by_bucket[item.get("bucket")] = \
+                        by_bucket.get(item.get("bucket"), 0) \
+                        + int(item["unlisted"])
+            kept += [{
+                "bucket": bucket, "unlisted": n,
+                "reason": "budget",
+            } for bucket, n in by_bucket.items()]
+            brief["overflow_items"] = kept
+            items[:] = kept
+            brief["truncated"] = True
     # Today's calendar yields before obligations, but dropped events are
     # counted in overflow and mark the brief truncated, never silent.
     while _size(brief) > limit and brief.get("calendar_today"):
-        brief["calendar_today"].pop()
-        record({}, "calendar_today")
+        record(brief["calendar_today"].pop(), "calendar_today")
         brief["truncated"] = True
     if _size(brief) > limit and brief.get("activity_recent"):
         brief["activity_recent"] = None
@@ -903,6 +1012,7 @@ def render_compact(
     scope_coverage: dict[str, Any] | None = None,
     held_due: dict[str, Any] | None = None,
     inbox_review: dict[str, Any] | None = None,
+    overflow_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -963,11 +1073,13 @@ def render_compact(
         # let admission (which never counts closed) own exactness.
         pass
     ancient_overflow = 0
+    _ancient_items: list[dict[str, Any]] = []
     if today is not None:
         kept: list[dict[str, Any]] = []
         for entry in due:
             if obligation_group(entry, today) == "overdue_ancient":
                 ancient_overflow += 1
+                append_overflow_item(_ancient_items, entry, "overdue")
             else:
                 kept.append(entry)
         due = kept
@@ -1126,6 +1238,16 @@ def render_compact(
     if review_total > len(needs_review):
         counts["needs_review"] = counts.get("needs_review", 0) + review_total - len(needs_review)
 
+    # FY attribution: caller items for buckets this shape counts,
+    # plus ancient rows counted here. Trim pops below append theirs.
+    _counted_buckets = {
+        "overdue", "due_today", "due_tomorrow", "needs_review",
+        "calendar_today", "unaccepted_due", "sensitive_due_count"}
+    items: list[dict[str, Any]] = [
+        dict(i) for i in (overflow_items or [])
+        if i.get("bucket") in _counted_buckets
+    ] + _ancient_items
+
     def sync_overflow() -> None:
         if counts:
             brief["overflow"] = counts
@@ -1134,6 +1256,8 @@ def render_compact(
                 brief["overflow_line"] = line
             else:
                 brief.pop("overflow_line", None)
+        if items:
+            brief["overflow_items"] = items
 
     missed = missed_reminders or []
     # missed_count is the real total (SQL count by the caller), never the
@@ -1204,6 +1328,11 @@ def render_compact(
             "message": held_due.get("message"),
         }
         _unaccepted_parts += int(held_due["count"])
+        # FY: held rows are privacy-walled count-only on this
+        # surface; label the count instead of leaving it anonymous.
+        # Owner-side inbox held pile is the openable surface.
+        items.append(count_only_overflow_item(
+            "unaccepted_due", int(held_due["count"]), "held_wall"))
     # FS reconciliation: the production caller already folded
     # shown-cap + held + sensitive into overflow.unaccepted_due;
     # a direct caller may pass only the parts (or only the total).
@@ -1222,7 +1351,21 @@ def render_compact(
         # titles to pay for bytes that never ship.
         markers = sum(
             1 for entry in brief["open_commitments"] if entry.get("protected"))
-        return _size(brief) - markers * len(', "protected": true')
+        # FY: attribution items are reconciled against the budget at
+        # the end (excess becomes a labelled unlisted remainder);
+        # they must never pop a due name during trim. Reserve only
+        # the minimal footprint (one listed row + unlisted marker,
+        # ~170 chars) so ambient detail yields for attribution
+        # honesty, not for the whole capped list.
+        import json as _json
+
+        _items_total = (
+            len(_json.dumps(items, ensure_ascii=False, default=str))
+            + len(', "overflow_items": ')
+        ) if items and brief.get("overflow_items") else 0
+        items_size = max(0, _items_total - 170)
+        return _size(brief) - markers * len(', "protected": true') \
+            - items_size
 
     # Obligations-first trim (c2): ambient detail — needs-review lines,
     # missed-reminder detail, the awaiting-sync sentence, calendar
@@ -1237,7 +1380,8 @@ def render_compact(
             break
         entry.pop("line", None)
     while _trim_size() > limit and brief.get("needs_review"):
-        brief["needs_review"].pop()
+        append_overflow_item(
+            items, brief["needs_review"].pop(), "needs_review")
         counts["needs_review"] = counts.get("needs_review", 0) + 1
         sync_overflow()
     if _trim_size() > limit:
@@ -1258,7 +1402,8 @@ def render_compact(
         brief["open_commitments"].pop()
     # Calendar detail yields before protected obligations; counted.
     while _trim_size() > limit and brief.get("calendar_today"):
-        brief["calendar_today"].pop()
+        append_overflow_item(
+            items, brief["calendar_today"].pop(), "calendar_today")
         counts["calendar_today"] = counts.get("calendar_today", 0) + 1
         sync_overflow()
     # DR: only not-due-soon provisional titles yield at this stage.
@@ -1282,7 +1427,8 @@ def render_compact(
         )
         if idx is None:
             break
-        provisional.pop(idx)
+        append_overflow_item(
+            items, provisional.pop(idx), "unaccepted_due")
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
     # Protected due lines win over redundant counts (~50 chars together;
@@ -1351,6 +1497,7 @@ def render_compact(
                 if entry_group == group:
                     brief["open_commitments"].pop(idx)
                     bucket = _entry_bucket(entry, today)
+                    append_overflow_item(items, entry, bucket)
                     counts[bucket] = counts.get(bucket, 0) + 1
                     sync_overflow()
                     return True
@@ -1378,7 +1525,8 @@ def render_compact(
         )
         if idx is None:
             break
-        provisional.pop(idx)
+        append_overflow_item(
+            items, provisional.pop(idx), "unaccepted_due")
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
     # Oldest recent-overdue first: display order is due-ascending, so
@@ -1391,7 +1539,8 @@ def render_compact(
         )
         if idx is None:
             break
-        brief["open_commitments"].pop(idx)
+        append_overflow_item(
+            items, brief["open_commitments"].pop(idx), "overdue")
         counts["overdue"] = counts.get("overdue", 0) + 1
         sync_overflow()
     # DR: ambient detail has yielded and only protected due-soon
@@ -1433,7 +1582,8 @@ def render_compact(
         idx = min(
             overdue_idx,
             key=lambda i: str(provisional[i].get("due") or "9999"))
-        provisional.pop(idx)
+        append_overflow_item(
+            items, provisional.pop(idx), "unaccepted_due")
         counts["overdue"] = counts.get("overdue", 0) + 1
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
@@ -1477,12 +1627,14 @@ def render_compact(
         pass
     while _trim_size() > limit and brief["open_commitments"]:
         entry = brief["open_commitments"].pop()
+        append_overflow_item(items, entry, _entry_bucket(entry, today))
         counts[_entry_bucket(entry, today)] = counts.get(_entry_bucket(entry, today), 0) + 1
         sync_overflow()
     while _trim_size() > limit and brief.get("missed_reminders"):
         brief["missed_reminders"].pop()
     while _trim_size() > limit and brief.get("unaccepted_due"):
-        brief["unaccepted_due"].pop()
+        append_overflow_item(
+            items, brief["unaccepted_due"].pop(), "unaccepted_due")
         counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
         sync_overflow()
     if _trim_size() > limit:
@@ -1521,4 +1673,29 @@ def render_compact(
         brief["epistemics"] = epistemics
         if _size(brief) + _budget_reserve(effective_max) > effective_max:
             brief.pop("epistemics", None)
+    # FY budget reconciliation: attribution yields as a labelled
+    # unlisted remainder before the brief busts its cap, but at
+    # least one listed row always survives -- a sole counted item
+    # (aged "+1 more overdue") must stay attributable at any budget
+    # that carried its count.
+    if items:
+        brief["overflow_items"] = items
+        while _size(brief) + _budget_reserve(effective_max) \
+                > effective_max:
+            listed = [i for i in items
+                      if "unlisted" not in i and "count_only" not in i]
+            if len(listed) <= 1:
+                break
+            dropped = listed[-1]
+            items.remove(dropped)
+            for item in items:
+                if item.get("bucket") == dropped.get("bucket") \
+                        and "unlisted" in item:
+                    item["unlisted"] = int(item["unlisted"]) + 1
+                    break
+            else:
+                items.append({
+                    "bucket": dropped.get("bucket"), "unlisted": 1,
+                    "reason": "budget",
+                })
     return _with_budget(brief, effective_max)
