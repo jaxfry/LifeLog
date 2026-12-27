@@ -123,10 +123,12 @@ async def _ledger_cards(session, user):
 @pytest.mark.integration
 async def test_bw_cold_cap_defers_second_pile_largest_first(
         session, mock_user):
-    """Two piles, cold structure cap 1/day: largest pile surfaces
-    charged once, Robin pile stays pending-but-invisible
-    (ask_deferred), ledger = 1 card, inbox shows only the charged
-    card, re-ensure double-charges nothing and releases nothing."""
+    """Two piles, cold max-1-outstanding attribution (DD; was the
+    structure 1/day cap pre-DD): largest pile surfaces charged
+    once, Robin pile stays pending-but-invisible (ask_deferred
+    attribution_outstanding_cap), ledger = 1 card, inbox shows only
+    the charged card, re-ensure double-charges nothing and
+    releases nothing."""
     await _profile(session, mock_user)
     due = date(2027, 1, 8)
     await _quarantined_capture(
@@ -146,7 +148,7 @@ async def test_bw_cold_cap_defers_second_pile_largest_first(
     maya, robin = by_label["Maya Chen"], by_label["Robin Ashford"]
     assert not (maya.payload or {}).get("ask_deferred"), maya.payload
     deferred = (robin.payload or {}).get("ask_deferred") or {}
-    assert deferred.get("reason") == "structure_daily_cap", robin.payload
+    assert deferred.get("reason") == "attribution_outstanding_cap", robin.payload
     assert await _ledger_cards(session, mock_user) == 1
 
     # Inbox visibility honours the deferral (BW surfacing gate).
