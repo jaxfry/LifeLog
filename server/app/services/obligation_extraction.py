@@ -44,8 +44,8 @@ from app.services.model_layer import (
     complete_packet,
 )
 
-PROMPT_VERSION = "bn-extraction-v1"
-BATCH_PROMPT_VERSION = "bn-extraction-batch-v1"
+PROMPT_VERSION = "bn-extraction-v2"
+BATCH_PROMPT_VERSION = "bn-extraction-batch-v2"
 BATCH_MAX_CAPTURES = 8
 UNCERTAIN_KIND = "obligation_extraction_uncertain"
 
@@ -152,7 +152,10 @@ def build_extraction_prompt(packet_text: str, *, captured_on: str) -> str:
         "request = status uncertain, uncertain true, candidates listed, "
         "flag_reason stated, never silently pick; undated = active with "
         "flag_reason undated. Exclude other people's work, optional/"
-        "conditional offers, questions, completed items, cc-only mail. "
+        "conditional offers, questions, completed items, cc-only mail, "
+        "and recurring calendar events/routines unless a specific due "
+        "item is stated. Copy distinguishing numbers and names into "
+        "the title exactly as the evidence gives them. "
         "Quote the verbatim date phrase in date_phrase and give "
         "normalized_date_phrase only as a spelling/OCR expansion adding "
         "no information. Do not calculate dates beyond listing candidate "
@@ -197,6 +200,8 @@ _REDACTION_TOKEN = re.compile(
 _OBSCURED_REASON = re.compile(
     r"obscured|redacted|garbled|\[phone\]|illegible|unreadable",
     re.IGNORECASE)
+# Longest source span one redaction placeholder may stand for.
+_REDACTION_MAX_GAP = 64
 
 
 def _grounded(needle: str, haystack: str) -> bool:
@@ -210,15 +215,100 @@ def _grounded(needle: str, haystack: str) -> bool:
     segments = [seg for seg in segments if len(seg) >= 3]
     # Every surviving segment must appear, in order, and at least one
     # must carry real content -- "[phone]" alone grounds nothing.
+    # EK: consecutive segments must also be *close* in the source --
+    # a placeholder replaced one redacted field, so a segment found
+    # a whole reminder later is stitching, not quoting (the Saturday
+    # of the next reminder does not ground this one's date).
     if not segments or not any(len(seg) >= 8 for seg in segments):
         return False
     pos = 0
-    for seg in segments:
-        found = hay.find(seg, pos)
+    for index, seg in enumerate(segments):
+        if index == 0:
+            found = hay.find(seg, pos)
+        else:
+            window = hay[pos:pos + _REDACTION_MAX_GAP + len(seg)]
+            found_in_window = window.find(seg)
+            found = pos + found_in_window if found_in_window >= 0 else -1
         if found < 0:
             return False
         pos = found + len(seg)
     return True
+
+
+_TITLE_STOPWORDS = {
+    "a", "an", "the", "for", "to", "of", "on", "by", "with", "at",
+    "in", "and", "or", "is", "are", "be",
+}
+
+
+def _word_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", _REDACTION_TOKEN.sub(
+        " ", text.casefold()))
+
+
+def _title_evidenced_by_quote(title: str, quote: str) -> bool:
+    """EK: the title must be evidenced by its own quote.
+
+    EC grounded the quote; nothing checked the title, so an invented
+    title riding a real (or generic boilerplate) quote committed.
+    Every distinguishing number in the title must appear in the
+    quote, and a majority of its content words must -- morphology
+    paraphrase counts (coach/coaching), invention does not. A title
+    word hidden behind a redaction placeholder is unevidenced and
+    cards: the owner, not the gate, settles what it was.
+    """
+    quote_tokens = _word_tokens(quote)
+    quote_set = set(quote_tokens)
+    content = [tok for tok in _word_tokens(title)
+               if tok not in _TITLE_STOPWORDS
+               and (len(tok) >= 2 or tok.isdigit())]
+    if not content:
+        return False
+
+    def evidenced(tok: str) -> bool:
+        if tok.isdigit():
+            return tok in quote_set or any(
+                tok in re.findall(r"\d+", qt) for qt in quote_set)
+        if tok in quote_set:
+            return True
+        return any(
+            min(len(tok), len(qt)) >= 4
+            and (qt.startswith(tok) or tok.startswith(qt))
+            for qt in quote_set)
+
+    if any(tok.isdigit() and not evidenced(tok) for tok in content):
+        return False
+    return sum(evidenced(tok) for tok in content) * 2 > len(content)
+
+
+def _complete_title_numeral(title: str, quote: str) -> str | None:
+    """EK: restore a distinguishing instance number the reader dropped.
+
+    c29: quote "Pay daycare invoice 1 is due ..." with title "Pay
+    daycare invoice" defeated identity matching (numbers must agree)
+    and minted a duplicate of the tracked twin. When the title's
+    exact token sequence appears in the quote immediately followed
+    by a short number and "is" (or end of quote), the number is the
+    evidence's, not an invention -- complete the title from it.
+    """
+    title_tokens = _word_tokens(title)
+    if len(title_tokens) < 2 or title_tokens[-1].isdigit():
+        return None
+    quote_tokens = _word_tokens(quote)
+    span = len(title_tokens)
+    for start in range(len(quote_tokens) - span):
+        if quote_tokens[start:start + span] != title_tokens:
+            continue
+        number = quote_tokens[start + span]
+        after = quote_tokens[start + span + 1:start + span + 2]
+        if number.isdigit() and len(number) <= 2 and (
+                not after or after == ["is"]):
+            return f"{title.rstrip()} {number}"
+    return None
+
+
+_RECURRING_ROUTINE = re.compile(r"\brecurring\b", re.IGNORECASE)
+_DUE_LANGUAGE = re.compile(r"\bdue\b|\bdeadline\b", re.IGNORECASE)
 
 
 def gate_proposals(
@@ -258,40 +348,70 @@ def gate_proposals(
                 flag_reason=reason or "someone else's obligation"))
             continue
 
+        # EK: complete a dropped distinguishing number from the
+        # quote before any identity/title check sees the title.
+        completed = _complete_title_numeral(
+            proposal.title, proposal.quote)
+        if completed is not None:
+            proposal.title = completed
+            flags.append("title_completed_from_quote")
+
         downgrade: str | None = None
-        if (proposal.uncertain or proposal.status == "uncertain") and not (
-                # EC: uncertainty manufactured by our own egress
-                # redaction ("due [phone] (Thursday)") is not reader
-                # doubt about the obligation. When the deterministic
-                # resolver resolves the surviving phrase to exactly
-                # the reader's single candidate and the quote grounds
-                # (redaction-tolerant), the gate -- not the model --
-                # settles the date, same as a clean active reading.
-                # Commit still lands as *suggested*; owner ratifies.
-                reason and _OBSCURED_REASON.search(reason)
-                and resolution is not None
-                and resolution.status == "resolved"
-                and resolution.due_date
-                and candidates == [resolution.due_date]
-                and proposal.confidence in {"certain", "likely"}
-                and _grounded(proposal.quote, source_text)):
+        obscured_resolved = bool(
+            # EC: uncertainty manufactured by our own egress
+            # redaction ("due [phone] (Thursday)") is not reader
+            # doubt about the obligation. When the deterministic
+            # resolver resolves the surviving phrase to exactly
+            # the reader's single candidate and the quote grounds
+            # (redaction-tolerant), the gate -- not the model --
+            # settles the date, same as a clean active reading.
+            # Commit still lands as *suggested*; owner ratifies.
+            (proposal.uncertain or proposal.status == "uncertain")
+            and reason and _OBSCURED_REASON.search(reason)
+            and resolution is not None
+            and resolution.status == "resolved"
+            and resolution.due_date
+            and candidates == [resolution.due_date]
+            and proposal.confidence in {"certain", "likely"}
+            and _grounded(proposal.quote, source_text))
+        if (proposal.uncertain or proposal.status == "uncertain") \
+                and not obscured_resolved:
             downgrade = reason or "reader flagged uncertain"
-        elif proposal.uncertain or proposal.status == "uncertain":
+        elif obscured_resolved:
             flags.append("redaction_uncertainty_resolved_by_gate")
-        elif not _grounded(proposal.quote, source_text):
+        # EK: every remaining check binds the obscured path too --
+        # EC's elif chain let it skip quote/title scrutiny entirely,
+        # which is how invented titles and routines committed.
+        if downgrade is None and not _grounded(
+                proposal.quote, source_text):
             downgrade = "evidence quote not grounded in source"
             flags.append("ungrounded_quote")
-        elif proposal.date_phrase and not _grounded(
-                proposal.date_phrase, source_text):
+        if downgrade is None and proposal.date_phrase \
+                and not obscured_resolved and not _grounded(
+                    proposal.date_phrase, source_text):
             downgrade = "verbatim date phrase not in source"
             flags.append("ungrounded_date_phrase")
-        elif len(candidates) > 1 and resolution is not None \
+        if downgrade is None and not _title_evidenced_by_quote(
+                proposal.title, proposal.quote):
+            downgrade = "title not evidenced by its quote"
+            flags.append("title_not_evidenced_by_quote")
+        if downgrade is None and _RECURRING_ROUTINE.search(
+                proposal.quote) and not _DUE_LANGUAGE.search(
+                    proposal.quote):
+            # A recurring calendar event is a routine (nightly
+            # structure lane owns it), not an obligation, unless the
+            # quote states a specific due item.
+            downgrade = "recurring routine, no due item stated"
+            flags.append("recurring_routine_not_obligation")
+        if downgrade is None and len(candidates) > 1 \
+                and resolution is not None \
                 and resolution.status == "resolved" \
                 and set(candidates) != {resolution.due_date}:
             # Model itself listed rival readings: that is uncertainty,
             # even if the phrase alone resolves cleanly.
             downgrade = "multiple date candidates"
-        elif resolution is not None and resolution.status != "resolved":
+        if downgrade is None and resolution is not None \
+                and resolution.status != "resolved":
             # BH hybrid: ambiguous/conflict/unknown/past (incl. the
             # Dec-18 recently-past roll) downgrade to a card.
             downgrade = reason or f"date {resolution.status}: " \
@@ -391,7 +511,10 @@ def build_extraction_batch_prompt(blocks: list[dict]) -> str:
         "candidates listed, flag_reason stated, never silently pick; "
         "undated = active with flag_reason undated. Exclude other "
         "people's work, optional/conditional offers, questions, "
-        "completed items, cc-only mail. Quote the verbatim date "
+        "completed items, cc-only mail, and recurring calendar "
+        "events/routines unless a specific due item is stated. Copy "
+        "distinguishing numbers and names into the title exactly as "
+        "the evidence gives them. Quote the verbatim date "
         "phrase in date_phrase and give normalized_date_phrase only "
         "as a spelling/OCR expansion adding no information. Do not "
         "calculate dates beyond listing candidate readings; LifeLog's "
