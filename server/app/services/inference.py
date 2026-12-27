@@ -3989,8 +3989,12 @@ async def _reconcile_duplicate_structures(
         for twin in structures:
             if twin is keeper or twin.kind != keeper.kind:
                 continue
-            if twin.state not in {"candidate", "proposed", "dormant",
-                                  "withdrawn"}:
+            # EY/AQ x FG: only already-retired twins (dormant/
+            # withdrawn, off the ask surface) merge into the
+            # ratified keeper for clock transfer. Live proposed/
+            # candidate twins are the owner's merge decision
+            # (merge_candidate marking below), never silent.
+            if twin.state not in {"dormant", "withdrawn"}:
                 continue
             if (twin.pattern or {}).get("was_ratified"):
                 continue
@@ -4184,7 +4188,13 @@ async def _reconcile_duplicate_structures(
     ratified = [s for s in structures if s.state == "ratified"]
     marked = 0
     pairs = [(a, b) for i, a in enumerate(live) for b in live[i + 1:]]
-    pairs += [(a, b) for a in live for b in ratified]
+    # AQ x EY: ratified-keeper marking is for exact-label twins
+    # only; containment variants stay unmarked proposed facets
+    # (merge adjudication still pairs them for the owner).
+    pairs += [(a, b) for a in live for b in ratified
+              if _normalized_label(a.label)
+              and _normalized_label(a.label)
+              == _normalized_label(b.label)]
     for a, b in pairs:
         reason = _near_duplicate_reason(a, b)
         if reason is None:
@@ -4214,7 +4224,16 @@ async def _reconcile_duplicate_structures(
                 "keeper_state": keeper.state,
             },
         }
-        if keeper.state == "ratified" and weaker.state == "proposed":
+        # AQ x EY: demotion is for the exact-label twin of a
+        # ratified row (re-proposed same subject). A containment
+        # variant ("Community Garden" beside ratified "Community
+        # Garden Committee") may be a distinct facet: it stays
+        # proposed+marked, and FF's surface hold keeps it from
+        # carding beside the keeper/merge ask.
+        if keeper.state == "ratified" and weaker.state == "proposed" \
+                and _normalized_label(weaker.label) \
+                and _normalized_label(weaker.label) \
+                == _normalized_label(keeper.label):
             weaker.state = "candidate"
         weaker.updated_at = _now()
         session.add(weaker)
