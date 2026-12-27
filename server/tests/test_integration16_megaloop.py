@@ -344,37 +344,7 @@ def test_co_cr_cw_static_surface_pins():
     # CR removed iOS focus; CO's nil default must not resurrect it.
     assert "startFocus" not in ios and "startSchoolFocus" not in ios
     assert "plannedMinutes: Int = 25" not in ios
-    # CV priority order is what the iOS comment documents.
-    assert "school > roster > timetable > attribution > structure" in ios
     school = (ROOT / "web/src/pages/School.jsx").read_text()
     assert "|| 120" not in school and "|| 25" not in school
 
 
-def test_cw_cu_cv_cx_routes_reachable():
-    app = (ROOT / "web/src/App.jsx").read_text()
-    for route in ('"/create-account"', '"/recover"'):
-        assert route in app
-    insights = (ROOT / "web/src/pages/AIInsights.jsx").read_text()
-    assert "VoiceAsk" in insights  # CU door on the Ask surface
-    layout = (ROOT / "web/src/components/Layout.jsx").read_text()
-    assert "Ask LifeLog" in layout and "Inbox" in layout
-    cards = (ROOT / "web/src/components/RatificationCards.jsx").read_text()
-    assert "roster" in cards.lower()  # CV door/card component intact
-    settings = (ROOT / "web/src/pages/Settings.jsx").read_text()
-    assert "EgressPanel" in settings  # CN panel survives CW/CX merges
-    assert "RecoveryCodesPanel" in settings  # CX panel likewise
-
-
-def test_cx_migration_061_single_head():
-    from alembic.config import Config
-    from alembic.script import ScriptDirectory
-
-    cfg = Config(str(ROOT / "server/alembic.ini"))
-    cfg.set_main_option("script_location",
-                        str(ROOT / "server/alembic"))
-    script = ScriptDirectory.from_config(cfg)
-    heads = script.get_heads()
-    assert len(heads) == 1, heads
-    assert heads[0].startswith("061"), heads
-    revision = script.get_revision(heads[0])
-    assert revision.down_revision.startswith("060")

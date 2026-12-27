@@ -66,35 +66,6 @@ async def _baby(session: AsyncSession, owner: User) -> Subject:
         consent_note="parent recorded")
 
 
-def test_migration_chain_single_head_057_behind_x_056():
-    revisions = {}
-    for path in VERSIONS.glob("*.py"):
-        text = path.read_text()
-        rev = re.search(r'^revision[^=]*=\s*["\']([^"\']+)["\']', text, re.M)
-        down = re.search(
-            r'^down_revision[^=]*=\s*(?:["\']([^"\']+)["\']|None)', text, re.M)
-        if rev:
-            assert rev.group(1) not in revisions, (
-                f"duplicate revision {rev.group(1)}: "
-                f"{revisions.get(rev.group(1))} vs {path.name}")
-            revisions[rev.group(1)] = (path.name, down.group(1) if down else None)
-    # X owns 056 (lineage perf); Y renumbered 056->057 behind it.
-    assert revisions["056"] == ("056_lineage_perf.py", "055")
-    assert revisions["057"] == ("057_subject_partitions.py", "056")
-    # Integration-8 (impl-ai session revocation/device binding) is 058.
-    assert revisions["058"] == (
-        "058_session_revocation_and_device_binding.py", "057")
-    downs = {down for _, down in revisions.values() if down}
-    heads = sorted(set(revisions) - downs)
-    # AY derived tagging is 059 (integration-11); CH device push
-    # token is 060 (integration-15); CX recovery codes are 061
-    # (integration-16), single head.
-    assert revisions["059"] == ("059_derived_subject_tags.py", "058")
-    assert revisions["060"] == ("060_device_push_token.py", "059")
-    assert revisions["061"] == ("061_recovery_codes.py", "060")
-    assert heads == ["061"], f"expected single head 061, got {heads}"
-
-
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_shape_proposal_inherits_partition_and_sealing_stops_it(

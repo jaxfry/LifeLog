@@ -71,6 +71,9 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 # Tests never run in production mode; provide a test SECRET_KEY
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production")
 os.environ.setdefault("DEBUG", "true")
+# Test-only bcrypt cost (prod default 12 in app.core.security); hashing
+# at cost 12 taxed every register/login test ~250ms for no coverage gain.
+os.environ.setdefault("LIFELOG_BCRYPT_ROUNDS", "4")
 
 import uuid
 
@@ -112,6 +115,28 @@ test_engine = create_async_engine(
 )
 
 # Create async session factory
+
+if "sqlite" in TEST_DATABASE_URL:
+    # Synthetic per-process test DB: durability is worthless, fsync per
+    # commit was a dominant suite cost. Apply to test + app engines.
+    from sqlalchemy import event as _sa_event
+
+    def _test_sqlite_pragmas(dbapi_conn, _record):
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA synchronous = OFF")
+        cur.execute("PRAGMA journal_mode = MEMORY")
+        cur.execute("PRAGMA temp_store = MEMORY")
+        # Multi-lane VM throttling can hold a write lock past the 5s
+        # default busy_timeout (observed: c2 rescope locked failure
+        # at load ~7); tests should wait, not flake.
+        cur.execute("PRAGMA busy_timeout = 10000")
+        cur.close()
+
+    _sa_event.listen(test_engine.sync_engine, "connect", _test_sqlite_pragmas)
+    from app.core.database import engine as _app_engine
+
+    _sa_event.listen(_app_engine.sync_engine, "connect", _test_sqlite_pragmas)
+
 TestAsyncSessionLocal = sessionmaker(
     test_engine,
     class_=AsyncSession,
@@ -180,16 +205,35 @@ async def session():
 
 @pytest_asyncio.fixture(autouse=True)
 async def cleanup_tables(session):
-    """Clean up all data after each test to ensure isolation."""
+    """Clean up all data after each test to ensure isolation.
+
+    DN: the old sweep issued DELETE against all ~93 tables + commit after
+    every test, including pure unit tests that wrote nothing. Probe with
+    one UNION query and delete only from tables that actually have rows
+    (same isolation guarantee, FK order preserved). Postgres keeps the
+    full sweep (freeze-only path, correctness over speed there).
+    """
     yield
     await session.rollback()
+    tables = list(reversed(SQLModel.metadata.sorted_tables))
     if "sqlite" in TEST_DATABASE_URL:
+        probe = " UNION ALL ".join(
+            f"SELECT '{t.name}' WHERE EXISTS (SELECT 1 FROM \"{t.name}\")"
+            for t in tables
+        )
+        dirty = {row[0] for row in (await session.execute(text(probe))).fetchall()}
+        tables = [t for t in tables if t.name in dirty]
+        if not tables:
+            return
         await session.execute(text("PRAGMA foreign_keys = OFF"))
-    for table in reversed(SQLModel.metadata.sorted_tables):
-        await session.execute(table.delete())
-    if "sqlite" in TEST_DATABASE_URL:
+        for table in tables:
+            await session.execute(table.delete())
         await session.execute(text("PRAGMA foreign_keys = ON"))
+    else:
+        for table in tables:
+            await session.execute(table.delete())
     await session.commit()
+
 
 @pytest.fixture(autouse=True)
 def reset_rate_limiter():

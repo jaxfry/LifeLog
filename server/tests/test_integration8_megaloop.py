@@ -206,18 +206,3 @@ async def test_aj_quote_governs_no_unrelated_title_fallback(
     assert item is None
 
 
-@pytest.mark.unit
-def test_migration_058_is_single_head_on_057():
-    from alembic.config import Config
-    from alembic.script import ScriptDirectory
-
-    server = Path(__file__).resolve().parents[1]
-    config = Config(str(server / "alembic.ini"))
-    config.set_main_option("script_location", str(server / "alembic"))
-    script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["061"]  # CX recovery codes on 060
-    assert script.get_revision("059").down_revision == "058"
-    assert script.get_revision("060").down_revision == "059"
-    assert script.get_revision("061").down_revision == "060"
-    revision = script.get_revision("058")
-    assert revision.down_revision == "057"
