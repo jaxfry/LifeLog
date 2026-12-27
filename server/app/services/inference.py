@@ -5394,6 +5394,17 @@ async def _project_life_area(
         ReviewItem.source_id == source_id))).scalars().first()
     if existing_card is not None:
         return
+    # EC: adjudication may already have carded this unordered pair
+    # (c28 p2 double-carded "Sunshine Daycare"); one decision card.
+    pair_ids = {str(structure.id), str(other.id)}
+    siblings = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == structure.owner_user_id,
+        col(ReviewItem.kind).in_(
+            ["structure_merge", "identity_conflict"])))).scalars())
+    if any({str((c.payload or {}).get("left_id")),
+            str((c.payload or {}).get("right_id"))} == pair_ids
+           for c in siblings):
+        return
     item = ReviewItem(
         user_id=structure.owner_user_id, kind="structure_merge",
         source_type="life_area_duplicate", source_id=source_id,
