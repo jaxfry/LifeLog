@@ -391,7 +391,13 @@ async def _admitted_brief_entries(
         entries.append({
             "id": str(row.id), "title": row.title, "due_date": due,
             "status": row.status,
-            "tier": (stakes or {}).get("tier"),
+            # BZ: entry_tier reads stakes_tier; the old "tier" key made
+            # the cached BQ tier invisible to brief admission here.
+            "stakes_tier": (stakes or {}).get("tier"),
+            "explicit_reminder_requested": bool(
+                (row.data or {}).get("explicit_reminder_requested")),
+            "reminder_at": (row.data or {}).get("reminder_at"),
+            "user_confirmed": bool((row.data or {}).get("user_confirmed")),
             "state": ("tentative" if row.status == "suggested"
                       else "current"),
         })

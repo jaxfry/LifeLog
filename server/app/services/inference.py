@@ -107,6 +107,15 @@ LABEL_QUALITY_CEILING = 0.69
 # but is never proposed/asked on clip-title echo alone (c5: "Bring",
 # "Ella", "Designers Den" ratified). Below LABEL_GATE_MIN by design.
 SINGLE_SOURCE_LABEL_CAP = 0.5
+# Lane BZ (sim c7 parent project 0.29 -> 0): texture cannot *originate*
+# a project identity, but a texture channel can *corroborate* an anchor
+# already carried by a non-texture source when the anchor recurs
+# sustainedly. AQ counted texture as non-corroborating outright, so a
+# contractor named in work titles for weeks and paid through banking
+# stayed single-source tentative forever (deterministic ceiling: the
+# model that could promote it is default-off). Weak channel, so the
+# recurrence bar is above the detector minimum.
+TEXTURE_CORROBORATION_MIN_DAYS = 4
 # Source kinds that are consumption/transaction texture, never project
 # identity evidence on their own (playlist titles, payees, trips).
 TEXTURE_SOURCE_MARKERS = (
@@ -126,6 +135,29 @@ WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
 # Outstanding-depth cap only (§1.3); the rolling ask budget governs refills.
 INBOX_PROPOSAL_CAP = 3
 STALE_DAYS = 45
+# BZ lemons: staleness is cadence-relative, not a flat 45d. A facet
+# evidenced every few days that goes silent for three missed cycles
+# (floor 14d, so a holiday does not end it) is dormant/ended-likely;
+# a monthly facet keeps the full 45d. Flat 45d asserted ended weekly
+# facets as present-tense for six weeks (schedule-blind state gate).
+STALE_MIN_DAYS = 14
+STALE_MISSED_CYCLES = 3
+
+
+def _stale_threshold_days(pattern: dict | None) -> int:
+    """Days of silence before a structure reads dormant/ended-likely."""
+    pattern = pattern or {}
+    try:
+        cadence = float(pattern.get("cadence_days") or 0)
+        distinct = int(pattern.get("distinct_days") or 0)
+    except (TypeError, ValueError):
+        return STALE_DAYS
+    if cadence <= 0 or distinct < 4:
+        return STALE_DAYS
+    return max(
+        STALE_MIN_DAYS,
+        min(STALE_DAYS, int(STALE_MISSED_CYCLES * cadence + 0.999)),
+    )
 
 GROUP_CAPS = {
     "schedule": 2.2,
@@ -575,7 +607,7 @@ def _is_texture_kind(source_kind: str) -> bool:
 
 
 def _single_source_cap(
-    anchor_kinds: set[str], *, path_backed: bool,
+    anchor_kinds: set[str], *, path_backed: bool, anchor_days: int = 0,
 ) -> float | None:
     """Cap for a project anchor with <=1 corroborating source kind.
 
@@ -586,13 +618,26 @@ def _single_source_cap(
     kind corroborates. File-path backing is user-side work signal and
     exempts. Unknown provenance (no anchor kinds) is not capped:
     absence of provenance data is not evidence of single-source.
+
+    BZ: a texture kind (banking payee, media title) corroborates --
+    never originates -- when a non-texture kind already carries the
+    anchor and it recurs on >= TEXTURE_CORROBORATION_MIN_DAYS days.
+    Texture-only anchors stay capped here and are killed earlier by
+    the texture-only rule; one non-texture kind with no texture
+    partner (clip-title echo) stays tentative.
     """
     if not anchor_kinds or path_backed:
         return None
     corroborating = {k for k in anchor_kinds if not _is_texture_kind(k)}
-    if len(corroborating) <= 1:
-        return SINGLE_SOURCE_LABEL_CAP
-    return None
+    if len(corroborating) >= 2:
+        return None
+    texture = anchor_kinds - corroborating
+    if (
+        corroborating and texture
+        and anchor_days >= TEXTURE_CORROBORATION_MIN_DAYS
+    ):
+        return None
+    return SINGLE_SOURCE_LABEL_CAP
 
 
 def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
@@ -657,6 +702,7 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
                         for unit in phrase_units
                         for word in phrase.split()
                     ),
+                    anchor_days=days,
                 )
                 if cap is not None and score > cap:
                     score = cap
@@ -747,7 +793,10 @@ def label_quality(candidate: Candidate) -> tuple[float, list[str]]:
                 reasons.append("distinctive_token_anchor")
             score = max(score, min(declared, 0.8))
         cap = _single_source_cap(
-            anchor_kinds, path_backed=path_share > 0)
+            anchor_kinds, path_backed=path_share > 0,
+            anchor_days=_distinct_days([
+                u for u in units if token in u.token_source_kinds
+            ]))
         if cap is not None and score > cap:
             score = cap
             reasons.append("single_source_anchor_tentative")
@@ -974,7 +1023,25 @@ def dedupe_candidates(candidates: list[Candidate]) -> list[Candidate]:
                 "person", "person_circle", "org_role", "place",
             }:
                 threshold = 0.5 if candidate.detector == "routine" else 0.6
-                if jaccard >= threshold:
+                # BZ: units are merged time windows, so unit overlap is
+                # schedule co-occurrence, not identity. A small project
+                # whose sessions sit inside a big org-project's windows
+                # (contractor work during work hours) is not its twin.
+                # Overlap marks a pair only with an identity signal --
+                # a shared anchor/semantic word -- or when neither side
+                # has a semantic identity at all (pure schedule
+                # clusters drifting). Distinct anchors both surface;
+                # wrong-merge stays 0 because nothing merges here.
+                def _identity_words(c: Candidate) -> set[str]:
+                    words = _anchor_words(c)
+                    phrase = str(
+                        c.pattern_extra.get("semantic_phrase") or "")
+                    return words | set(phrase.split())
+
+                mine, theirs = _identity_words(candidate), _identity_words(other)
+                if jaccard >= threshold and (
+                    mine & theirs or not (mine or theirs)
+                ):
                     mark(candidate, other, "unit_jaccard", jaccard)
                     break
                 # Same semantic phrase, different time bucket: maybe
@@ -1552,25 +1619,36 @@ def detect_projects(units: list[UnitFeatures]) -> list[Candidate]:
 
     scored.sort(key=lambda item: (-item[0], item[2]))
     candidates = []
-    used: list[set[uuid.UUID]] = []
-    used_title_days: list[set[str]] = []
+    used: list[tuple[set[str], set[uuid.UUID]]] = []
+    used_title_days: list[tuple[set[str], set[str]]] = []
     for _score, _days, phrase, group, quality, entry in scored[:32]:
         ids = {u.target_id for u in group}
-        if any(len(ids & prior) / max(1, len(ids | prior)) >= 0.7
-               for prior in used):
+        words = set(phrase.split())
+        # BZ: overlap suppression needs an identity signal (a shared
+        # word). Units are merged windows: a distinct-anchor project
+        # worked on inside another project's sessions co-occurs
+        # without being its echo, and dropping it here made it
+        # unrecoverable downstream (never even a candidate).
+        if any(
+            words & prior_words
+            and len(ids & prior) / max(1, len(ids | prior)) >= 0.7
+            for prior_words, prior in used
+        ):
             continue
         # Two phrases naming one project co-occur in the same titles
         # ("coding club robot arm build"): keep the stronger, drop the
-        # echo instead of proposing the same facet twice.
+        # echo instead of proposing the same facet twice. Same BZ
+        # identity-signal rule: shared word required.
         title_days = set(entry["title_days"]) if entry else set()
         if title_days and any(
-            len(title_days & prior) / max(1, min(len(title_days), len(prior)))
+            words & prior_words
+            and len(title_days & prior) / max(1, min(len(title_days), len(prior)))
             >= 0.8 and len(title_days & prior) >= 2
-            for prior in used_title_days
+            for prior_words, prior in used_title_days
         ):
             continue
-        used.append(ids)
-        used_title_days.append(title_days)
+        used.append((words, ids))
+        used_title_days.append((words, title_days))
         candidates.append(Candidate(
             detector="project",
             kind="project",
@@ -4108,7 +4186,9 @@ async def run_inference(
         })
         last_evidence = max(u.end for u in candidate.units)
         stale_days = (reference - last_evidence).days
-        staleness = min(1.5, max(0, stale_days - STALE_DAYS) / 60.0)
+        stale_threshold = _stale_threshold_days(pattern)
+        staleness = min(
+            1.5, max(0, stale_days - stale_threshold) / 60.0)
         # Derived claims are not an independent source (H ceilings):
         # they add group strength but cannot lift single-source caps.
         unit_source_kind_count = len(source_kinds - {"claims"})
@@ -4212,7 +4292,7 @@ async def run_inference(
         ended = ended_overrides.get(structure.id)
         if ended:
             structure.valid_until = datetime.fromisoformat(ended)
-        elif stale_days > STALE_DAYS and (
+        elif stale_days > stale_threshold and (
             structure.state in {"candidate", "proposed"}
             or (structure.state == "dormant" and not structure.entity_id)
         ):
@@ -4234,7 +4314,7 @@ async def run_inference(
                 confirmed_at
                 and reference - confirmed_at < timedelta(
                     days=DORMANT_ASK_COOLDOWN_DAYS))
-            if (structure.state == "ratified" and stale_days > STALE_DAYS
+            if (structure.state == "ratified" and stale_days > stale_threshold
                     and not recently_confirmed):
                 structure.state = "dormant"
                 pattern["was_ratified"] = True
@@ -4242,7 +4322,7 @@ async def run_inference(
                 structure.pattern = pattern
         elif structure.state == "rejected":
             pass  # permanent; suppression above already handled re-runs
-        elif structure.state == "dormant" and stale_days <= STALE_DAYS:
+        elif structure.state == "dormant" and stale_days <= stale_threshold:
             # Evidence returned: a ratified structure revives as ratified,
             # never demoted to a fresh proposal the user must re-answer.
             # Only explicit ratification counts (was_ratified); the old
@@ -4258,8 +4338,8 @@ async def run_inference(
                     "proposed" if existence >= threshold else "candidate"
                 )
             structure.valid_until = None
-        elif stale_days > STALE_DAYS and structure.state in {
-            "candidate", "proposed", "withdrawn",
+        elif stale_days > stale_threshold and structure.state in {
+            "candidate", "proposed", "withdrawn", "dormant",
         }:
             # Ended-likely history: kept, valid_until set, not proposed as
             # present-tense. A new anchor forms its own candidate.
@@ -4431,9 +4511,10 @@ async def run_inference(
     for structure in list(existing.values()):
         if structure.state != "ratified" or not structure.last_evidence_at:
             continue
-        if (reference - structure.last_evidence_at).days <= STALE_DAYS:
-            continue
         pattern = dict(structure.pattern or {})
+        if (reference - structure.last_evidence_at).days <= \
+                _stale_threshold_days(pattern):
+            continue
         confirmed_at = _pattern_time(pattern, "dormant_confirmed_at")
         if confirmed_at and reference - confirmed_at < timedelta(
                 days=DORMANT_ASK_COOLDOWN_DAYS):

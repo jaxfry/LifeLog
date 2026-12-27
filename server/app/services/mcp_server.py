@@ -833,6 +833,14 @@ async def compile_context_brief(
             data, item.title, due_date.isoformat() if due_date else None)
         if _stakes is not None:
             entry["stakes_tier"] = _stakes["tier"]
+        # BZ: explicit owner intent exempts stale-overdue naming decay
+        # in named_in_brief; carry it on the entry or the gate is blind.
+        if data.get("explicit_reminder_requested"):
+            entry["explicit_reminder_requested"] = True
+        if data.get("reminder_at"):
+            entry["reminder_at"] = data["reminder_at"]
+        if data.get("user_confirmed"):
+            entry["user_confirmed"] = True
         # Urgency tags (origin contract): exact-time deadlines already past
         # today are overdue even though their calendar bucket is due_today.
         _urgency, _overdue, _due_today = _classify_commitment_urgency(
