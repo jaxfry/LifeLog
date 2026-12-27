@@ -472,10 +472,24 @@ async def _new_capture(
     # -- held by default behind one generic ask, unless the owner
     # already claimed/trusted that context. No shared provenance
     # keeps DH exactly, so own typical/named-shared items (which
-    # carry none) are untaxed.
+    # carry none) are untaxed. GD (panel c36 fatal): that last
+    # sentence was the hole -- zero provenance absorbed whole
+    # again (leak 13/13, held 0/0). Absence of provenance is not
+    # ownership: external consequential content on a
+    # shared-unknown channel (no provenance, no paired device,
+    # no owner-connected source) is held by default behind one
+    # generic ask, count-only elsewhere, unless the channel is
+    # owner-established by repeated owner-named evidence.
+    # Own-device / connected-source / provenanced-own-account /
+    # owner-authored / owner-named items keep DH untaxed, and
+    # non-consequential shared-unknown texture is weak-tagged
+    # only. Deterministic -- no model call, cold egress intact.
     from app.services.shared_device import (
         CUELESS_SHARED_CONTEXT,
+        UNPROVENANCED_EXTERNAL,
+        capture_channel,
         capture_source_provenance,
+        channel_owner_established,
         detect_shared_sources,
         load_owner_labels,
         provenance_shared_context,
@@ -486,6 +500,7 @@ async def _new_capture(
         tag_attribution_weak,
         textual_cues,
         track_owner_obligation,
+        unprovenanced_external_hold,
     )
 
     # CB: username + confirmed real-name aliases greet the owner.
@@ -550,6 +565,37 @@ async def _new_capture(
                           "account/device context with no name "
                           "attached"],
                 reason=CUELESS_SHARED_CONTEXT)
+        elif unprovenanced_external_hold(capture, cues):
+            # GD held-by-default: generic ask minted below via
+            # ensure_attribution_review_cards; obligation held-
+            # tracked, count-only on non-owner surfaces, never
+            # briefed/pushed as the owner's. A channel repeatedly
+            # naming the owner is established as theirs and stays
+            # DH-owner (weak-tagged below).
+            recent = list((await session.execute(select(Capture).where(
+                Capture.user_id == user.id).order_by(
+                Capture.captured_at.desc()).limit(200))).scalars())
+            if channel_owner_established(
+                    recent, source_key(capture),
+                    owner_labels=owner_labels):
+                tag_attribution_weak(
+                    capture, reason=UNPROVENANCED_EXTERNAL,
+                    about_label=cues["about"][0][0]
+                    if cues["about"] else None)
+                session.add(capture)
+                await session.flush()
+            else:
+                evidence = ["arrived with no source information "
+                            "-- no account, device or connected "
+                            "source asserted whose it is"]
+                if cues["about"]:
+                    evidence.append(
+                        f"about a named person "
+                        f"({cues['about'][0][0]})")
+                proposal = quarantine_proposal(
+                    capture, guessed_label=None,
+                    evidence=evidence,
+                    reason=UNPROVENANCED_EXTERNAL)
         elif external and not cues["owner_named"]:
             shared = False
             if source_key(capture):
@@ -558,11 +604,13 @@ async def _new_capture(
                     Capture.captured_at.desc()).limit(200))).scalars())
                 shared = source_key(capture) in detect_shared_sources(
                     recent, owner_labels=owner_labels)
-            if shared or cues["about"]:
+            if shared or cues["about"] \
+                    or capture_channel(capture) == "shared_unknown":
                 tag_attribution_weak(
                     capture,
                     reason="shared_source" if shared
-                    else "about_named_person",
+                    else "about_named_person" if cues["about"]
+                    else UNPROVENANCED_EXTERNAL,
                     about_label=cues["about"][0][0]
                     if cues["about"] else None)
                 session.add(capture)

@@ -195,17 +195,22 @@ async def _capture(session: AsyncSession, cid: str) -> Capture:
 @pytest.mark.asyncio
 async def test_ingest_about_and_cueless_shared_stay_owner(
         async_client: AsyncClient, session: AsyncSession, mock_user: User):
-    # About-cue: owner's obligation about Maya, tagged weak only.
+    # GD supersedes DH on a shared-unknown channel: an
+    # about-named consequential clip with zero provenance holds
+    # (absence of provenance is not ownership, panel c36).
+    # About on an asserted channel stays DH-owner (GD tests).
     about = await _clip(async_client, "Call Maya Chen",
                         f"Call Maya Chen about forms due {_due(3)}.")
     capture = await _capture(session, about)
-    assert (capture.actor_kind, capture.subject_kind) == ("owner", "self")
-    assert capture.context_hints["attribution_weak"][
-        "about_label"].startswith("Maya Chen")
-    assert "attribution_proposal" not in capture.context_hints
+    assert capture.actor_kind == "unknown"
+    assert capture.context_hints["attribution_proposal"][
+        "reason"] == "unprovenanced_external"
+    assert capture.context_hints["attribution_proposal"][
+        "guessed_label"] is None
 
     # Mailbox naming >=2 belonging actors (owner + Robin greeting):
-    # Robin's item holds, the cue-less item is still the owner's.
+    # Robin's item holds; the cue-less zero-provenance item now
+    # holds too (GD) instead of absorbing as the owner's.
     robin = await _clip(
         async_client, "Renew licence",
         f"Hi Robin Ashford,\n\nRenew licence due {_due(3)}. "
@@ -217,11 +222,9 @@ async def test_ingest_about_and_cueless_shared_stay_owner(
     cueless = await _clip(async_client, "Retreat deposit",
                           f"Reminder: pay retreat deposit due {_due(3)}.")
     capture = await _capture(session, cueless)
-    assert (capture.actor_kind, capture.subject_kind) == ("owner", "self")
-    assert capture.context_hints["attribution_weak"]["reason"] == \
-        "shared_source"
-    assert capture.context_hints["attribution_weak"][
-        "seeds_personal_structure"] is False
+    assert capture.actor_kind == "unknown"
+    assert capture.context_hints["attribution_proposal"][
+        "reason"] == "unprovenanced_external"
 
 
 @pytest.mark.asyncio
