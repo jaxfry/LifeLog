@@ -73,6 +73,10 @@ async def compile_subject_brief(
         .limit(100))).scalars())
     open_commitments = []
     for row in commitments:
+        from app.services.shared_device import commitment_quarantined
+
+        if commitment_quarantined(row.data):
+            continue
         if grant.window_start and row.created_at < grant.window_start:
             continue
         if grant.window_end and row.created_at >= grant.window_end:
@@ -101,6 +105,10 @@ async def compile_subject_brief(
     recent = []
     for row in captures:
         if (row.privacy or {}).get("excluded"):
+            continue
+        # BX: unknown-actor quarantine never rides a brief, even when
+        # subject_kind still reads self (AZ x AY shape).
+        if row.actor_kind == "unknown":
             continue
         if grant.window_start and row.captured_at < grant.window_start:
             continue

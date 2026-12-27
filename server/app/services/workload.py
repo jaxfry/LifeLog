@@ -128,8 +128,22 @@ async def calendar_events_for_day(
             include_selected_areas=include_selected_areas and area_id is None,
         )
     }
+    # BX: a shared calendar's named-other events never brief as the
+    # owner's (legacy events carry unknown actor by default, so the
+    # textual cue -- not the actor field -- is the quarantine signal).
+    from app.models.auth import User
+    from app.services.shared_device import textual_cues
+
+    owner_label = await session.scalar(
+        select(User.username).where(User.id == owner_user_id))
     events: list[dict] = []
     for ev in rows:
+        if getattr(ev, "actor_kind", "unknown") != "owner":
+            cue_text = "\n".join(str(v) for v in (ev.data or {}).values()
+                                  if isinstance(v, str))
+            if textual_cues(cue_text, owner_labels=[owner_label],
+                            external=True)["other"]:
+                continue
         data = ev.data or {}
         if (
             data.get("cancelled")

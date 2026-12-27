@@ -325,8 +325,8 @@ def test_row23_controls():
     assert not _needs_attribution_check(_Capture("owner", "self", "device", 0.99))
 
 
-@pytest.mark.xfail(strict=True, reason="row23: owner/self with NO attribution source or confidence is trusted silently — shared-device text ('Robin here') with legacy defaults never queues a check; ambiguity should route to unknown/check, never default-self")
 def test_row23_unattributed_default_self():
+    # BX fixed row 23: no source/confidence queues a check (was xfail).
     assert _needs_attribution_check(_Capture("owner", "self", None, None))
 
 

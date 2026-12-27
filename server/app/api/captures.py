@@ -404,6 +404,32 @@ async def _new_capture(
         if partition.kind != "self":
             subject_kind = "other"
             subject_label = partition.display_name
+    # BX default-self hole: attribution source+confidence are always
+    # recorded; account alone never attributes. External channels
+    # (clip/source connection) start inferred-weak, direct owner
+    # authoring is its own source, and a textual cue naming another
+    # person -- or a source already known to name multiple actors --
+    # quarantines as an unknown proposal instead of absorbing.
+    from app.services.shared_device import (
+        detect_shared_sources,
+        quarantine_proposal,
+        source_key,
+        textual_cues,
+        track_owner_obligation,
+    )
+
+    explicit_attribution = actor_kind is not None or subject_kind is not None
+    external = bool(source_connection_id) or hints.get("source") == "clip" \
+        or bool(hints.get("source_app"))
+    if explicit_attribution:
+        attr_source, attr_confidence = "explicit", attribution_confidence or 1.0
+    elif external:
+        attr_source = "clip" if hints.get("source") == "clip" else "source"
+        attr_confidence = attribution_confidence or 0.65
+    elif device_id is not None:
+        attr_source, attr_confidence = "device", attribution_confidence or 0.85
+    else:
+        attr_source, attr_confidence = "owner_authored", attribution_confidence or 1.0
     capture = Capture(
         user_id=user.id,
         subject_id=subject_id,
@@ -421,14 +447,36 @@ async def _new_capture(
         actor_label=actor_label,
         subject_kind=subject_kind or "self",
         subject_label=subject_label,
-        attribution_confidence=attribution_confidence,
-        attribution_source=(
-            "explicit" if actor_kind is not None or subject_kind is not None
-            else "default"
-        ),
+        attribution_confidence=attr_confidence,
+        attribution_source=attr_source,
     )
     session.add(capture)
     await session.flush()
+    if not explicit_attribution and subject_id is None:
+        cue_text = "\n".join(filter(None, [intent, text_content]))
+        cues = textual_cues(cue_text, owner_labels=[user.username],
+                            external=external)
+        proposal = None
+        if cues["other"] and not (cues["owner_named"] and not external):
+            proposal = quarantine_proposal(
+                capture, guessed_label=cues["other"][0][0],
+                evidence=[e for _, e in cues["other"]],
+                reason="textual_cue")
+        elif external and source_key(capture) and not cues["owner_named"]:
+            recent = list((await session.execute(select(Capture).where(
+                Capture.user_id == user.id).order_by(
+                Capture.captured_at.desc()).limit(200))).scalars())
+            if source_key(capture) in detect_shared_sources(
+                    recent, owner_labels=[user.username]):
+                proposal = quarantine_proposal(
+                    capture, guessed_label=None,
+                    evidence=["multiple named actors use this source"],
+                    reason="shared_source")
+        if proposal is not None:
+            session.add(capture)
+            await session.flush()
+            # Held-tracked, brief/push-excluded until batched correction.
+            await track_owner_obligation(session, capture, user.username)
     from app.services.memory_dependencies import invalidate_day
     from app.services.summarizer import _capture_logical_date
 

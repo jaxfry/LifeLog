@@ -1471,6 +1471,11 @@ async def review_source_obligation_claim(
         capture = await session.get(Capture, resolved_capture_id)
         if capture is not None and capture.user_id != owner:
             capture = None
+    # BX: a quarantined (unknown-actor) capture mints no obligation
+    # card -- the attribution queue owns it, its obligation is already
+    # held-tracked, and brief/push must not name it as the owner's.
+    if capture is not None and capture.actor_kind == "unknown":
+        return None
     if not action.get("due_expression") and capture is not None \
             and (capture.intent or "").strip().casefold() == "calendar" \
             and capture.text_content:

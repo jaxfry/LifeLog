@@ -780,6 +780,10 @@ async def ensure_note_reading_job(
     from app.core.config import settings
     from app.services.context import capture_processable, lineage_permits
 
+    # BX: unknown-actor quarantine is preserved, never interpreted as
+    # the owner's until batched correction (which requeues reading).
+    if getattr(capture, "actor_kind", "owner") == "unknown":
+        return None
     if not capture_processable(capture) or (capture.user_id is not None and not await lineage_permits(
         session, capture.user_id, "capture", capture.id, None, processing=True,
     )):
@@ -994,6 +998,8 @@ async def read_note(session: AsyncSession, capture: Capture) -> MemoryReading:
     authorship, _parser = capture_text_provenance(capture)
     await lock_memory(session, capture.user_id)
     await session.refresh(capture)
+    if getattr(capture, "actor_kind", "owner") == "unknown":
+        raise NoteReadingUnavailable("Capture attribution is quarantined")
     if not capture_processable(capture) or (capture.user_id is not None and not await lineage_permits(
         session, capture.user_id, "capture", capture.id, None, processing=True,
     )):

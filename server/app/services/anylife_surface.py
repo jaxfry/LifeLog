@@ -148,12 +148,11 @@ async def _open_loops(session: AsyncSession, user_id: uuid.UUID) -> list[dict[st
 
 
 def _needs_attribution_check(capture: Capture) -> bool:
-    if capture.actor_kind != "owner" or capture.subject_kind == "unknown":
-        return True
-    if capture.attribution_source == "inferred":
-        return True
-    return (capture.attribution_confidence is not None
-            and capture.attribution_confidence < 0.6)
+    # BX/BS row 23: owner/self with no attribution source or confidence
+    # (legacy "default") queues a check -- never silently trusted.
+    from app.services.shared_device import needs_attribution_check
+
+    return needs_attribution_check(capture)
 
 
 async def _subjects_and_queue(
@@ -197,6 +196,8 @@ async def _subjects_and_queue(
                 "subject_label": capture.subject_label,
                 "attribution_source": capture.attribution_source,
                 "attribution_confidence": capture.attribution_confidence,
+                "proposal": (capture.context_hints or {}).get(
+                    "attribution_proposal"),
             })
     for commitment in commitments:
         subject = (commitment.data or {}).get("subject") or {}

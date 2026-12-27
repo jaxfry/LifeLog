@@ -727,6 +727,11 @@ async def compile_context_brief(
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
     for item in commitment_rows:
+        # BX: quarantined/held attribution is tracked, never briefed.
+        from app.services.shared_device import commitment_quarantined
+
+        if commitment_quarantined(item.data):
+            continue
         if (matches_suppression(item.title, patterns)
                 or matches_suppression(item.description, patterns)
                 or matches_suppression(
@@ -2267,7 +2272,8 @@ async def _dispatch_tool(
             subject_id=write_subject_id,
             subject_kind=write_subject_kind,
             subject_label=write_subject_label,
-            attribution_source="explicit" if write_subject_id else "default",
+            attribution_source="explicit" if write_subject_id else "mcp_client",
+            attribution_confidence=1.0 if write_subject_id else 0.8,
             kind="note",
             text_content=text[:20000],
             status="ready",
