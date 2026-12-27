@@ -200,6 +200,9 @@ async def _owned_capture(session: AsyncSession, capture_id: uuid.UUID, user: Use
 RESERVED_CONTEXT_HINTS = frozenset({
     "source", "grant_id", "client_name", "captured_via", "clock_skew",
     "source_event_id", "source_log_id",
+    # DT: server-owned attribution tag; a client must not forge it
+    # (suppress/cap inference) or strip a server-stamped one.
+    "attribution_weak",
 })
 
 
