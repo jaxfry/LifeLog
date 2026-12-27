@@ -104,7 +104,38 @@ async def generate_ask_candidates(
             col(InferredStructure.state).in_(["candidate", "proposed"]),
         ).order_by(col(InferredStructure.existence_confidence).desc())
     )).scalars())[:30]
+    # EC quality gate (c28: 35 ask cards, most echoing a structure
+    # card or naming junk): an ask is a *second* assertion surface,
+    # so it must never duplicate the inferred_structure card, never
+    # name a below-floor/descriptive label ("Place F1EF", "Bus Ride"
+    # at label_confidence 0.1, a timetable string), and never ask
+    # twice about the same label+kind (duplicate candidate rows).
+    # This is a quality gate, not a cap: every candidate that passes
+    # is generated, ranked uncapped downstream.
+    carded_structure_ids = {
+        str((item.payload or {}).get("structure_id"))
+        for item in list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.status == "pending"))).scalars())
+        if (item.payload or {}).get("structure_id")
+    }
+    seen_label_kind: set[tuple[str, str]] = set()
     for row in structures:
+        holds = set((row.pattern or {}).get("evidence_holds") or [])
+        if (holds & {"label_below_floor", "descriptive_only"}
+                or float(row.label_confidence or 0.0) < 0.5):
+            abstain("structure_label_below_floor")
+            continue
+        if str(row.id) in carded_structure_ids:
+            abstain("structure_already_carded")
+            continue
+        label_key = (" ".join(str(row.label).casefold().split()),
+                     str(row.kind).casefold())
+        if label_key in seen_label_kind:
+            abstain("structure_duplicate_label")
+            continue
+        seen_label_kind.add(label_key)
         p = float(row.existence_confidence or 0.0)
         if not (0.0 < p < 1.0):
             abstain("structure_p_not_a_probability")
@@ -224,6 +255,63 @@ async def _evidence_summary(
     return "\n".join(lines)
 
 
+async def _withdraw_stale_asks(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        now: datetime | None = None) -> int:
+    """EC: an ask whose structure was ratified/rejected/merged, or
+    which now has its own inferred_structure card, is answered by
+    that decision/card -- withdraw it instead of leaving a second
+    pending assertion (c28 p1: 17 stale asks pending at day 14).
+    Withdrawal is a system dismissal, never a user decision: no
+    ReviewDecision, no rejection constraint, silence ratifies
+    nothing and rejects nothing."""
+    moment = now or _now()
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.kind == "ask_pipeline",
+        ReviewItem.status == "pending"))).scalars())
+    if not pending:
+        return 0
+    structures = list((await session.execute(select(InferredStructure).where(
+        InferredStructure.owner_user_id == owner_id))).scalars())
+    by_id = {str(r.id): r for r in structures}
+    by_label = {" ".join(str(r.label).casefold().split()): r
+                for r in structures}
+    carded_ids = {
+        str((item.payload or {}).get("structure_id"))
+        for item in list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.status == "pending"))).scalars())
+        if (item.payload or {}).get("structure_id")
+    }
+    withdrawn = 0
+    for item in pending:
+        candidate_id = str((item.payload or {}).get("candidate_id") or "")
+        row = None
+        if candidate_id.startswith("structure:"):
+            row = by_id.get(candidate_id.split(":", 1)[1])
+        if row is None and " is a real " in item.title:
+            label = item.title.split(" is a real ", 1)[0]
+            row = by_label.get(" ".join(label.casefold().split()))
+        if row is None:
+            continue
+        if row.state in ("candidate", "proposed") \
+                and str(row.id) not in carded_ids:
+            continue  # still a live, uncarded question
+        item.status = "dismissed"
+        item.decided_at = moment
+        item.payload = {**(item.payload or {}), "withdrawn": {
+            "reason": "structure_decided_or_carded",
+            "structure_state": row.state, "at": moment.isoformat(),
+            "by": "system_not_user"}}
+        session.add(item)
+        withdrawn += 1
+    if withdrawn:
+        await session.flush()
+    return withdrawn
+
+
 async def run_ask_generation_for_owner(
         session: AsyncSession, owner_id: uuid.UUID, *,
         checker: Any | None = None,
@@ -239,6 +327,7 @@ async def run_ask_generation_for_owner(
     from app.services.ask_pipeline import make_llm_answered_checker
     from app.services.brief_quality import load_suppression_patterns
 
+    withdrawn = await _withdraw_stale_asks(session, owner_id, now=moment)
     candidates, abstained = await generate_ask_candidates(
         session, owner_id, now=moment)
     patterns = await load_suppression_patterns(session, owner_id)
@@ -329,6 +418,7 @@ async def run_ask_generation_for_owner(
             title=candidate.claim, summary=ask.text,
             consequential=False, priority="normal",
             payload={
+                "candidate_id": candidate.id,
                 "ask_text": ask.text, "options": list(ask.options),
                 "value": ask.value,
                 "metadata": {
@@ -373,6 +463,7 @@ async def run_ask_generation_for_owner(
                     "created": created, "deferred": deferred,
                     "metrics": result.metrics})
     return {"status": "queued" if unavailable else "complete",
+            "withdrawn_stale": withdrawn,
             "reason": queue_reason if unavailable else None,
             "generated": len(candidates),
             "abstained": abstained, "selected": len(result.selected),

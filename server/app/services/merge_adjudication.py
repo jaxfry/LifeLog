@@ -232,9 +232,16 @@ async def structure_candidate_pairs(
             if found is None:
                 continue
             reason, similarity = found
-            kind = {"person": "person", "routine": "routine",
-                    "place": "place", "project": "project",
-                    "person_circle": "circle"}.get(a.detector, "structure")
+            # EC: pair identity must not depend on row order -- c28
+            # carded "Coding Club" vs "Coding Club" twice, once as
+            # routine: and once as project:, because kind came from
+            # whichever detector happened to be `a`. Cross-detector
+            # pairs are canonically "structure" (also matching the
+            # life-area duplicate card's pair_key).
+            kind = ({"person": "person", "routine": "routine",
+                     "place": "place", "project": "project",
+                     "person_circle": "circle"}.get(a.detector, "structure")
+                    if a.detector == b.detector else "structure")
             key = pair_key(kind, a.id, b.id)
             if key in known:
                 continue
@@ -398,6 +405,20 @@ async def _card(
         ReviewItem.source_id == source_id))).scalars().first()
     if existing is not None:
         return None  # already asked or decided; never re-ask
+    # EC: one card per unordered pair across every minting path --
+    # c28 p2 got both the adjudication card and the life-area
+    # duplicate card for the same "Sunshine Daycare" pair.
+    pair_ids = {str(payload.get("left_id")), str(payload.get("right_id"))}
+    if len(pair_ids) == 2 and "None" not in pair_ids:
+        siblings = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            col(ReviewItem.kind).in_(
+                ["structure_merge", "commitment_merge", "entity_merge",
+                 "identity_conflict"])))).scalars())
+        if any({str((c.payload or {}).get("left_id")),
+                str((c.payload or {}).get("right_id"))} == pair_ids
+               for c in siblings):
+            return None
     item = ReviewItem(
         user_id=owner_id, kind=kind, source_type="merge_adjudication",
         source_id=source_id, title=title, summary=summary,

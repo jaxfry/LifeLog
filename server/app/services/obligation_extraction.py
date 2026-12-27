@@ -186,9 +186,39 @@ def parse_extraction(raw_text: str) -> list[ExtractionProposal]:
     return out
 
 
+# Egress redaction placeholders the reader legitimately quotes back
+# (c28: dates redacted as "[phone]" made every verbatim quote
+# "ungrounded" against the unredacted source, manufacturing an
+# uncertain card per obligation). Grounding checks the segments
+# around placeholders; a placeholder itself is never evidence.
+_REDACTION_TOKEN = re.compile(
+    r"\[(?:phone|email|name|address|url|ssn|card|account|redacted|"
+    r"phone_number|email_address)\]", re.IGNORECASE)
+_OBSCURED_REASON = re.compile(
+    r"obscured|redacted|garbled|\[phone\]|illegible|unreadable",
+    re.IGNORECASE)
+
+
 def _grounded(needle: str, haystack: str) -> bool:
     squash = lambda s: " ".join(s.casefold().split())  # noqa: E731
-    return bool(needle.strip()) and squash(needle) in squash(haystack)
+    if not needle.strip():
+        return False
+    hay = squash(haystack)
+    if squash(needle) in hay:
+        return True
+    segments = [squash(seg) for seg in _REDACTION_TOKEN.split(needle)]
+    segments = [seg for seg in segments if len(seg) >= 3]
+    # Every surviving segment must appear, in order, and at least one
+    # must carry real content -- "[phone]" alone grounds nothing.
+    if not segments or not any(len(seg) >= 8 for seg in segments):
+        return False
+    pos = 0
+    for seg in segments:
+        found = hay.find(seg, pos)
+        if found < 0:
+            return False
+        pos = found + len(seg)
+    return True
 
 
 def gate_proposals(
@@ -229,8 +259,25 @@ def gate_proposals(
             continue
 
         downgrade: str | None = None
-        if proposal.uncertain or proposal.status == "uncertain":
+        if (proposal.uncertain or proposal.status == "uncertain") and not (
+                # EC: uncertainty manufactured by our own egress
+                # redaction ("due [phone] (Thursday)") is not reader
+                # doubt about the obligation. When the deterministic
+                # resolver resolves the surviving phrase to exactly
+                # the reader's single candidate and the quote grounds
+                # (redaction-tolerant), the gate -- not the model --
+                # settles the date, same as a clean active reading.
+                # Commit still lands as *suggested*; owner ratifies.
+                reason and _OBSCURED_REASON.search(reason)
+                and resolution is not None
+                and resolution.status == "resolved"
+                and resolution.due_date
+                and candidates == [resolution.due_date]
+                and proposal.confidence in {"certain", "likely"}
+                and _grounded(proposal.quote, source_text)):
             downgrade = reason or "reader flagged uncertain"
+        elif proposal.uncertain or proposal.status == "uncertain":
+            flags.append("redaction_uncertainty_resolved_by_gate")
         elif not _grounded(proposal.quote, source_text):
             downgrade = "evidence quote not grounded in source"
             flags.append("ungrounded_quote")
@@ -415,20 +462,60 @@ async def surface_uncertain_cards(
     through the ordinary manual/correction path.
     """
     cards: list[ReviewItem] = []
+    # EC: one decision per obligation identity, not per capture --
+    # c28 carded the same deadline twice when two sources carried it,
+    # and carded deadlines the deterministic lane already tracked.
+    from sqlmodel import col, select
+
+    from app.models.files import Commitment
+    from app.services.commitments import (
+        commitment_local_due_date,
+        obligation_identity_match,
+    )
+
+    tracked = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_id,
+        col(Commitment.status).in_(
+            ["suggested", "planned", "in_progress"])))).scalars())
     for item in gated:
         if item.disposition != "card_uncertain":
             continue
         data = item.as_data()
+        candidates = sorted(data["date_candidates"])
+        if any(
+            obligation_identity_match(
+                twin.title, commitment_local_due_date(twin),
+                data["title"], cand)
+            for twin in tracked for cand in candidates or [None]
+        ):
+            continue  # already tracked; a check card is pure junk
+        norm_title = " ".join(
+            re.sub(r"[^a-z0-9]+", " ", data["title"].casefold()).split())
         source_id = uuid.uuid5(
             uuid.NAMESPACE_URL,
-            f"bn-uncertain:{owner_id}:{capture_id}:{data['title']}:"
-            f"{data['date_phrase']}:{','.join(data['date_candidates'])}")
+            f"bn-uncertain:{owner_id}:{norm_title}:"
+            f"{','.join(candidates)}")
         existing = (await session.execute(
             ReviewItem.__table__.select().where(
                 ReviewItem.user_id == owner_id,
                 ReviewItem.source_type == "obligation_extraction",
                 ReviewItem.source_id == source_id))).first()
         if existing is not None:
+            continue
+        # Legacy capture-keyed cards (pre-EC source_id) for the same
+        # obligation identity also count as already asked/decided.
+        prior = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.kind == UNCERTAIN_KIND))).scalars())
+        if any(
+            " ".join(re.sub(
+                r"[^a-z0-9]+", " ",
+                str((c.payload or {}).get("title") or "").casefold()
+            ).split()) == norm_title
+            and sorted((c.payload or {}).get("date_candidates") or [])
+            == candidates
+            for c in prior
+        ):
             continue
         candidates = ", ".join(data["date_candidates"]) or "no date read"
         card = ReviewItem(
