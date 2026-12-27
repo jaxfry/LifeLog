@@ -123,16 +123,35 @@ async def _apply_owner_plan(
     daily_cap: int | None,
     weekly_cap: int | None,
 ) -> dict[str, Any]:
-    from app.models.files import Commitment
+    # Integration-23 (DF x CM): a pending standalone held push must
+    # reconcile on the scheduler cadence even when the plan carries
+    # no candidate for it -- an owner who started deciding (or
+    # decided the pile) after the 09:00 slot was scheduled would
+    # otherwise still get the stale lead push, because the plan
+    # suppresses the lead candidate and no sweep ever ran to cancel
+    # it. One sweep reconciles/converts/refreshes the slot under
+    # its own caps/attention walls; it cannot mint a second
+    # standalone while the slot exists.
+    from app.models.files import Commitment, Notification
     from app.models.ownership import AgentAuditEvent
     from app.services.audit import record_audit
     from app.services.commitments import ensure_due_reminder
-    from app.services.escalation import sweep_inbox_escalations
+    from app.services.escalation import NOTIFICATION_KIND, sweep_inbox_escalations
     from app.services.stakes_gate import (
         PushPlan,
         apply_push_displacements,
         plan_owner_pushes,
     )
+
+    pending_standalone = any(
+        (row.payload or {}).get("standalone_held_due")
+        for row in list((await session.execute(select(Notification).where(
+            Notification.owner_user_id == owner_id,
+            Notification.kind == NOTIFICATION_KIND,
+            Notification.status == "pending",
+        ))).scalars()))
+    if pending_standalone:
+        await sweep_inbox_escalations(session, owner_id, now=now)
 
     wake = await _owner_wake(session, owner_id)
     plan = await plan_owner_pushes(

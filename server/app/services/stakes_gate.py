@@ -1383,15 +1383,19 @@ async def plan_owner_pushes(
                 session, owner_id),
             horizon_days=HELD_LEAD_HORIZON_DAYS)
         if held_due and held_due.get("undecided_count", 0) > 0 and not (
-                held_due.get("window") == "due_soon"
+                held_due.get("undecided_window",
+                             held_due.get("window")) == "due_soon"
                 and await attribution_decided_recently(
                     session, owner_id, now=moment)):
             digest_id = f"digest:{owner_id}:{today.isoformat()}"
             held_digest = True
             candidates.append(PushCandidate(
                 id=digest_id,
-                title=held_due["message"],
-                due=date.fromisoformat(held_due["earliest_due"]),
+                title=held_due.get(
+                    "undecided_message", held_due["message"]),
+                due=date.fromisoformat(
+                    held_due.get("undecided_earliest_due")
+                    or held_due["earliest_due"]),
                 kind="digest", fire_date=today, fire_time=time(9, 0),
             ))
     existing = await existing_push_allocations(

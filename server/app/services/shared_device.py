@@ -959,6 +959,33 @@ async def held_due_signal(
     }
     if horizon_days > 1:
         signal["earliest_due"] = earliest.isoformat()
+        # Integration-23 (DF x DE/DD): the standalone rung is
+        # warranted by the undecided bucket only, so it needs its
+        # own window/message/earliest. A post-reject overdue row
+        # must not lend urgency, framing, or count to an undecided
+        # due-soon standalone (post-reject never stands alone, and
+        # the lead slot / recently-deciding suppression key on the
+        # undecided window); the overall count/message above still
+        # serve brief/append, where post-reject rows keep counting.
+        undecided = [due for _t, due, u in kept if u]
+        if undecided:
+            u_earliest = min(undecided)
+            if u_earliest < today:
+                u_window, u_when = "overdue", "overdue"
+            elif u_earliest == today:
+                u_window, u_when = "today", "due today"
+            elif u_earliest == today + timedelta(days=1):
+                u_window, u_when = "tomorrow", "due tomorrow"
+            else:
+                u_window, u_when = "due_soon", "due soon"
+            u_count = len(undecided) if u_window == "due_soon" else sum(
+                1 for due in undecided
+                if due <= today + timedelta(days=1))
+            signal["undecided_window"] = u_window
+            signal["undecided_earliest_due"] = u_earliest.isoformat()
+            signal["undecided_message"] = (
+                f"{u_count} held item{'s' if u_count != 1 else ''} "
+                f"{u_when} -- decide attribution")
     return signal
 
 

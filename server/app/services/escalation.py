@@ -1630,8 +1630,13 @@ async def sweep_inbox_escalations(
     # is the precision cost of scheduling the 09:00 slot ahead.
     held_undecided = bool(
         held_due and held_due.get("undecided_count", 0) > 0)
+    # Integration-23: lead suppression keys on the undecided
+    # bucket -- a post-reject overdue row must not make an
+    # undecided due-soon pile read as urgent.
     held_recently_deciding = bool(
-        held_undecided and held_due.get("window") == "due_soon"
+        held_undecided
+        and held_due.get("undecided_window", held_due.get("window"))
+        == "due_soon"
         and await attribution_decided_recently(
             session, owner_user_id, now=moment))
     if not held_undecided or held_recently_deciding:
@@ -1644,7 +1649,9 @@ async def sweep_inbox_escalations(
             if not payload.get("standalone_held_due"):
                 continue
             if held_recently_deciding and (
-                    (payload.get("held_due") or {}).get("window")
+                    ((payload.get("held_due") or {}).get(
+                        "undecided_window")
+                     or (payload.get("held_due") or {}).get("window"))
                     != "due_soon"):
                 continue
             row.status = "cancelled"
@@ -1708,22 +1715,44 @@ async def sweep_inbox_escalations(
     # today-or-later is the slot (updated, never doubled, even at
     # cap > 1), and one already delivered/dismissed firing today
     # is today's verdict.
-    if existing is None and not entries and held_undecided:
+    # Integration-23: the pending-standalone slot is also adopted
+    # when a named entry appears on/after the creation day -- the
+    # count appends to the named digest in that slot (append wins)
+    # instead of the standalone spending the day's cap and the
+    # named digest being suppressed or doubled. Delivered/dismissed
+    # standalones are the firing day's verdict only for the
+    # standalone rung; a named entry still gets its own digest.
+    if held_undecided and (
+            existing is None
+            or (entries and existing.status == "pending"
+                and not (existing.payload or {}).get(
+                    "standalone_held_due"))):
         _zone = await owner_timezone(session, owner_user_id)
         for row in list((await session.execute(select(Notification).where(
             Notification.owner_user_id == owner_user_id,
             Notification.kind == NOTIFICATION_KIND,
             Notification.status.in_(  # type: ignore[attr-defined]
-                ["pending", "delivered", "dismissed"]),
+                ["pending"] if entries
+                else ["pending", "delivered", "dismissed"]),
             Notification.scheduled_for.is_not(None),  # type: ignore[attr-defined]
         ).order_by(col(Notification.scheduled_for)))).scalars()):
             if not (row.payload or {}).get("standalone_held_due"):
                 continue
             fire_day = row.scheduled_for.replace(tzinfo=UTC) \
                 .astimezone(_zone).date()
-            if fire_day >= local_today:
+            if fire_day < local_today:
+                continue
+            if existing is None:
                 existing = row
                 break
+            # A named digest already owns today: the deferred
+            # standalone would double the count append, so it
+            # yields (append wins, one push).
+            row.status = "cancelled"
+            row.payload = {**(row.payload or {}),
+                           "held_standalone_cancelled": "named_digest"}
+            session.add(row)
+        await session.flush()
     held_standalone = bool(
         not entries and held_undecided and existing is None)
     if held_standalone and held_recently_deciding:
@@ -1750,7 +1779,8 @@ async def sweep_inbox_escalations(
             moment, zone=_zone,
             quiet_hours=_profile.quiet_hours if _profile else {},
             earliest_due=date.fromisoformat(
-                held_due["earliest_due"]))
+                held_due.get("undecided_earliest_due")
+                or held_due["earliest_due"]))
         standalone_fire_day = standalone_fire.replace(tzinfo=UTC) \
             .astimezone(_zone).date()
 
@@ -1886,8 +1916,9 @@ async def sweep_inbox_escalations(
         # owner decides attribution.
         payload["standalone_held_due"] = True
         body = (
-            f"{held_due['message']}. Held until you say whose they "
-            "are; nothing is tracked yet. Open LifeLog to decide.")
+            f"{held_due.get('undecided_message', held_due['message'])}. "
+            "Held until you say whose they are; nothing is tracked "
+            "yet. Open LifeLog to decide.")
     # AR+AT: title names the top deadline, its due date, and the hedge
     # (AT's _digest_title supersets AR's inline title).
     # DD append-only: held-only appends to the existing digest,
@@ -1898,11 +1929,11 @@ async def sweep_inbox_escalations(
         if (existing.payload or {}).get("standalone_held_due"):
             # DF: re-sweep of the firing-day standalone slot --
             # refresh the count/window in place, still count-only.
-            title = held_due["message"]
+            title = held_due.get(
+                "undecided_message", held_due["message"])
             body = (
-                f"{held_due['message']}. Held until you say whose "
-                "they are; nothing is tracked yet. Open LifeLog "
-                "to decide.")
+                f"{title}. Held until you say whose they are; "
+                "nothing is tracked yet. Open LifeLog to decide.")
             payload = {**payload, "standalone_held_due": True,
                        "items": []}
         else:
@@ -1914,7 +1945,8 @@ async def sweep_inbox_escalations(
             payload = {**(existing.payload or {}), **payload,
                        "items": (existing.payload or {}).get("items") or []}
     else:
-        title = _digest_title(entries) if entries else held_due["message"]
+        title = _digest_title(entries) if entries else held_due.get(
+            "undecided_message", held_due["message"])
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
