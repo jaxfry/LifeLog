@@ -154,6 +154,7 @@ async def propose_roster_endpoint(
     """
     from app.models.captures import Capture
     from app.services.roster import propose_roster
+    from app.services.shared_device import load_owner_labels
 
     response.headers.update(NO_STORE)
     text = (body.text or "").strip()
@@ -171,7 +172,7 @@ async def propose_roster_endpoint(
         raise HTTPException(status_code=422,
                             detail="Send roster text or a roster photo capture.")
     return await propose_roster(session, user.id, text,
-                                owner_labels=[user.username],
+                                owner_labels=await load_owner_labels(session, user),
                                 source_capture_id=body.capture_id)
 
 
@@ -230,7 +231,10 @@ async def propose_attribution_endpoint(
         raise HTTPException(
             status_code=409,
             detail="You already corrected this one; that correction sticks.")
-    signals = {**body.signals, "owner_label": user.username}
+    from app.services.shared_device import load_owner_labels
+
+    signals = {**body.signals, "owner_label": user.username,
+               "owner_labels": await load_owner_labels(session, user)}
     proposal = propose_attribution(capture, signals)
     session.add(capture)
     # Integration-14: quarantine retracts already-surfaced linked
@@ -288,7 +292,84 @@ async def shared_sources_endpoint(
     captures become unknown/quarantine proposals, obligations held.
     Correction stays the one batched decision above.
     """
-    from app.services.shared_device import sweep_shared_sources
+    from app.services.shared_device import (
+        load_owner_labels,
+        sweep_shared_sources,
+    )
 
     response.headers.update(NO_STORE)
-    return await sweep_shared_sources(session, user.id, user.username)
+    return await sweep_shared_sources(
+        session, user.id,
+        owner_labels=await load_owner_labels(session, user))
+
+
+class OwnerLabelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=200)
+    remove: bool = False
+
+
+@router.get("/anylife/attribution/owner-labels")
+@limiter.limit("60/minute")
+async def owner_labels_endpoint(
+    request: Request, response: Response,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Username + confirmed real-name aliases used for greeting cues."""
+    from app.services.shared_device import load_owner_labels
+
+    response.headers.update(NO_STORE)
+    return {"owner_labels": await load_owner_labels(session, user)}
+
+
+@router.post("/anylife/attribution/owner-labels")
+@limiter.limit("30/minute")
+async def update_owner_label_endpoint(
+    request: Request, response: Response, body: OwnerLabelRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Confirm/remove an owner name alias (CB).
+
+    Adding releases every quarantined capture guessed to be that name
+    (held obligations promoted, cards restored) in one decision.
+    Removing never retro-quarantines explicit corrections; future
+    mail greeting that name quarantines again -- correctable, not
+    permanent, in both directions.
+    """
+    from sqlalchemy import select as sa_select
+
+    from app.models.captures import Capture
+    from app.services.shared_device import (
+        batch_correct,
+        forget_owner_label,
+        load_owner_labels,
+        remember_owner_label,
+    )
+
+    response.headers.update(NO_STORE)
+    label = body.label.strip()
+    if label.casefold() == user.username.casefold():
+        raise HTTPException(
+            status_code=422,
+            detail="That is already your username label.")
+    released = 0
+    if body.remove:
+        changed = await forget_owner_label(session, user.id, label)
+        await session.commit()
+    else:
+        changed = await remember_owner_label(session, user.id, label)
+        await session.commit()
+        pile = list((await session.execute(sa_select(Capture).where(
+            Capture.user_id == user.id,
+            Capture.actor_kind == "unknown"))).scalars())
+        matching = [c.id for c in pile if str(((c.context_hints or {}).get(
+            "attribution_proposal") or {}).get(
+            "guessed_label") or "").strip().casefold() == label.casefold()]
+        if matching:
+            result = await batch_correct(
+                session, user.id, matching, actor_kind="owner")
+            released = result["corrected"]
+    return {"owner_labels": await load_owner_labels(session, user),
+            "changed": changed, "released": released}

@@ -232,6 +232,12 @@ class Settings(BaseSettings):
     SESSION_MAX_MINUTES: int = 180
     SESSION_AFK_GAP_MINUTES: int = 10
     SESSIONIZER_INTERVAL_MINUTES: int = 30
+    # CB shared-source sweep: quarantine-only, explicit corrections
+    # never overridden, held work tracked -- safe unattended, so it
+    # ships ON at a conservative half-hour cadence. Disabling it
+    # reopens the cue-less-before-detection brief window.
+    SHARED_SOURCE_SWEEP_ENABLED: bool = True
+    SHARED_SOURCE_SWEEP_INTERVAL_MINUTES: int = Field(default=30, ge=5, le=1440)
     SUMMARY_CRON_HOUR: int = 1
     SUMMARY_CRON_MINUTE: int = 0
     # Structure inference (impl J): nightly detector pass + dirty-scope

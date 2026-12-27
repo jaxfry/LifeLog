@@ -878,7 +878,12 @@ def _partition_of_row(row) -> tuple[uuid.UUID | None, str]:
     if getattr(row, "subject_id", None) is not None:
         return row.subject_id, "other"
     kind = getattr(row, "subject_kind", None)
-    return None, kind if kind in {"self", "unknown"} else "self"
+    # CB: "other" with no partition id is a named other person, not
+    # the owner -- it must fail closed as unknown, never read as self
+    # (a capture corrected to Robin must not keep its claims self).
+    if kind is None:
+        return None, "self"  # legacy unpartitioned row
+    return None, kind if kind in {"self", "unknown"} else "unknown"
 
 
 def combine_partitions(
@@ -1018,6 +1023,14 @@ async def backfill_derived_subject_tags(
     return counts
 
 
+def _derived_explicitly_confirmed(row) -> bool:
+    """Owner explicitly confirmed this derived row (CB): backfill /
+    sweep re-tagging must never override that decision."""
+    data = getattr(row, "data", None) or {}
+    return bool(data.get("user_confirmed") or data.get("confirmed_via")
+                or data.get("explicit_owner_confirmation"))
+
+
 async def retag_derived_for_source(
     session: AsyncSession, *, owner_user_id: uuid.UUID,
     source_type: str, source_id: uuid.UUID,
@@ -1029,7 +1042,8 @@ async def retag_derived_for_source(
         MemoryReading.owner_user_id == owner_user_id))).scalars())
     for reading in readings:
         refs = await _reading_lineage_refs(session, reading)
-        if (source_type, source_id) in refs:
+        if (source_type, source_id) in refs \
+                and not _derived_explicitly_confirmed(reading):
             await tag_derived_row(session, reading, refs)
             session.add(reading)
             retagged += 1
@@ -1037,7 +1051,8 @@ async def retag_derived_for_source(
         MemoryClaim.owner_user_id == owner_user_id))).scalars())
     for claim in claims:
         refs = await _claim_lineage_refs(session, claim)
-        if (source_type, source_id) in refs:
+        if (source_type, source_id) in refs \
+                and not _derived_explicitly_confirmed(claim):
             await tag_derived_row(session, claim, refs)
             session.add(claim)
             retagged += 1
@@ -1051,10 +1066,58 @@ async def retag_derived_for_source(
         OpenLoop.owner_user_id == owner_user_id))).scalars())
     for loop in loops:
         refs = _loop_lineage_refs(loop)
-        if (source_type, source_id) in refs:
+        if (source_type, source_id) in refs \
+                and not _derived_explicitly_confirmed(loop):
             await tag_derived_row(session, loop, refs)
             session.add(loop)
             retagged += 1
+    if retagged:
+        await session.flush()
+    return retagged
+
+
+async def retag_self_derived_with_quarantined_lineage(
+    session: AsyncSession, owner_user_id: uuid.UUID,
+) -> int:
+    """CB pre-BX backfill: derived rows tagged self under default-self
+    whose lineage now resolves quarantined/other/mixed re-tag unknown
+    (fail closed), including their claim search projections. Rows
+    with no lineage refs are left alone (AY legacy-self), and an
+    explicit owner confirmation of the row itself always stands.
+    Caller commits."""
+    retagged = 0
+    specs = (
+        (MemoryClaim, _claim_lineage_refs, True),
+        (MemoryReading, _reading_lineage_refs, True),
+        (OpenLoop, None, False),
+    )
+    for model, refs_fn, is_async in specs:
+        rows = list((await session.execute(select(model).where(
+            model.owner_user_id == owner_user_id,
+            model.subject_kind == "self",
+            model.subject_id.is_(None)))).scalars())  # type: ignore[attr-defined]
+        for row in rows:
+            if _derived_explicitly_confirmed(row):
+                continue
+            refs = await refs_fn(session, row) if is_async \
+                else _loop_lineage_refs(row)
+            if not refs:
+                continue
+            partition = await resolve_partition_for_refs(
+                session, owner_user_id, refs)
+            if partition == (None, "self"):
+                continue
+            apply_partition_tag(row, partition)
+            session.add(row)
+            retagged += 1
+            if model is MemoryClaim:
+                docs = list((await session.execute(
+                    select(SearchDocument).where(
+                        SearchDocument.source_type == "memory_claim",
+                        SearchDocument.source_id == row.id))).scalars())
+                for doc in docs:
+                    doc.subject_id, doc.subject_kind = partition
+                    session.add(doc)
     if retagged:
         await session.flush()
     return retagged

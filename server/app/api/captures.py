@@ -412,11 +412,17 @@ async def _new_capture(
     # quarantines as an unknown proposal instead of absorbing.
     from app.services.shared_device import (
         detect_shared_sources,
+        load_owner_labels,
         quarantine_proposal,
+        source_established,
         source_key,
+        sweep_shared_sources,
         textual_cues,
         track_owner_obligation,
     )
+
+    # CB: username + confirmed real-name aliases greet the owner.
+    owner_labels = await load_owner_labels(session, user)
 
     explicit_attribution = actor_kind is not None or subject_kind is not None
     external = bool(source_connection_id) or hints.get("source") == "clip" \
@@ -454,7 +460,7 @@ async def _new_capture(
     await session.flush()
     if not explicit_attribution and subject_id is None:
         cue_text = "\n".join(filter(None, [intent, text_content]))
-        cues = textual_cues(cue_text, owner_labels=[user.username],
+        cues = textual_cues(cue_text, owner_labels=owner_labels,
                             external=external)
         proposal = None
         if cues["other"] and not (cues["owner_named"] and not external):
@@ -467,16 +473,40 @@ async def _new_capture(
                 Capture.user_id == user.id).order_by(
                 Capture.captured_at.desc()).limit(200))).scalars())
             if source_key(capture) in detect_shared_sources(
-                    recent, owner_labels=[user.username]):
+                    recent, owner_labels=owner_labels):
                 proposal = quarantine_proposal(
                     capture, guessed_label=None,
                     evidence=["multiple named actors use this source"],
                     reason="shared_source")
+            elif source_connection_id is not None \
+                    and not source_established(
+                        [c for c in recent if c.id != capture.id],
+                        source_key(capture), owner_labels=owner_labels):
+                # CB cue-less before detection: an automatically
+                # ingested source not yet established as the owner's
+                # cannot attribute by account alone. Held provisional
+                # (tracked, never briefed/pushed); released once the
+                # source establishes, or by one batched correction.
+                # Owner-initiated clips are an owner action and pass;
+                # cue/detection sweeps still quarantine them.
+                proposal = quarantine_proposal(
+                    capture, guessed_label=None,
+                    evidence=["this source is not yet established "
+                              "as yours"],
+                    reason="unestablished_source")
         if proposal is not None:
             session.add(capture)
             await session.flush()
             # Held-tracked, brief/push-excluded until batched correction.
             await track_owner_obligation(session, capture, user.username)
+            if proposal.get("reason") == "textual_cue" and external:
+                # CB: this cue may be the moment the source is first
+                # known shared -- sweep now so earlier cue-less items
+                # from it quarantine retroactively instead of waiting
+                # for the scheduled sweep to brief-name them meanwhile.
+                await sweep_shared_sources(
+                    session, user.id, owner_labels=owner_labels,
+                    commit=False)
     from app.services.memory_dependencies import invalidate_day
     from app.services.summarizer import _capture_logical_date
 
@@ -1037,6 +1067,11 @@ async def update_capture_attribution(
     inferred attribution and re-scopes brief/inference quarantine.
     """
     capture = await _owned_capture(session, capture_id, actor.user)
+    _proposal = (capture.context_hints or {}).get(
+        "attribution_proposal") or {}
+    guessed_label = str(_proposal.get("guessed_label") or "").strip() \
+        if _proposal.get("reason") in {"textual_cue", "pre_bx_backfill"} \
+        else ""
     updates = body.model_dump(exclude_unset=True)
     if "subject_id" in updates:
         # Moving partitions goes through the wall service so search
@@ -1060,9 +1095,51 @@ async def update_capture_attribution(
     # Integration-14: an explicit correction holds/restores linked
     # commitments (pushes cancelled) and pending digest cards to
     # match, so brief/push/digest never name quarantined work.
-    from app.services.shared_device import sync_capture_surfaces
+    from app.services.shared_device import (
+        batch_correct,
+        forget_owner_label,
+        remember_owner_label,
+        sync_capture_surfaces,
+    )
 
+    # CB: confirming a greeting-quarantined capture is the owner's
+    # learns that greeting name as a removable owner alias and
+    # releases the matching pile; confirming it is someone else's
+    # forgets any such alias. Derived rows follow either way.
+    if capture.actor_kind == "owner" \
+            and (capture.subject_kind or "self") == "self" and guessed_label:
+        hints = dict(capture.context_hints or {})
+        hints.pop("attribution_proposal", None)
+        capture.context_hints = hints
+        session.add(capture)
+        await remember_owner_label(session, actor.user.id, guessed_label)
+        await sync_capture_surfaces(session, capture, force_hold=True)
+        from app.services.subjects import retag_derived_for_source
+
+        await retag_derived_for_source(
+            session, owner_user_id=actor.user.id,
+            source_type="capture", source_id=capture.id)
+        await session.commit()
+        pile = list((await session.execute(select(Capture).where(
+            Capture.user_id == actor.user.id,
+            Capture.actor_kind == "unknown"))).scalars())
+        matching = [c.id for c in pile if str(((c.context_hints or {}).get(
+            "attribution_proposal") or {}).get(
+            "guessed_label") or "").strip().casefold()
+            == guessed_label.casefold()]
+        if matching:
+            await batch_correct(session, actor.user.id, matching,
+                                actor_kind="owner")
+        return await _detail(session, capture)
+    if capture.actor_kind == "other":
+        await forget_owner_label(
+            session, actor.user.id, capture.actor_label or guessed_label)
     await sync_capture_surfaces(session, capture, force_hold=True)
+    from app.services.subjects import retag_derived_for_source
+
+    await retag_derived_for_source(
+        session, owner_user_id=actor.user.id,
+        source_type="capture", source_id=capture.id)
     await session.commit()
     return await _detail(session, capture)
 

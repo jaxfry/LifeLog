@@ -66,6 +66,22 @@ async def _run_scheduled_sessionizer():
             logger.info("Scheduled processing: %s", result)
 
 
+async def _run_shared_source_sweep() -> None:
+    """APScheduler job (CB): shared-source quarantine + pre-BX backfill.
+
+    Bounded per user, quarantine-only, explicit corrections never
+    overridden; held obligations stay tracked, never briefed/pushed.
+    """
+    if not settings.SHARED_SOURCE_SWEEP_ENABLED:
+        return
+    from app.services.shared_device import run_scheduled_sweep
+
+    async with async_session_factory() as session:
+        result = await run_scheduled_sweep(session)
+    if result["quarantined"] or result["released"] or result["errors"]:
+        logger.info("Shared-source sweep: %s", result)
+
+
 async def _run_scheduled_timeline():
     """APScheduler job: generate timeline entries for pending sessions."""
     if settings.INCREMENTAL_INTELLIGENCE_ENABLED:
@@ -427,6 +443,14 @@ async def lifespan(app: FastAPI):
                 max_instances=1,
                 coalesce=True,
             )
+        from app.services.shared_device import register_shared_source_sweep
+
+        register_shared_source_sweep(
+            scheduler,
+            enabled=settings.SHARED_SOURCE_SWEEP_ENABLED,
+            interval_minutes=settings.SHARED_SOURCE_SWEEP_INTERVAL_MINUTES,
+            runner=_run_shared_source_sweep,
+        )
         from app.services.extension_runtime import configure_extension_pollers
 
         poller_count = await configure_extension_pollers(scheduler, arq_pool)
