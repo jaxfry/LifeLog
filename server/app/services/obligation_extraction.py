@@ -43,6 +43,10 @@ from app.services.model_layer import (
     build_evidence_packet,
     complete_packet,
 )
+from app.services.textnorm import (
+    strip_title_tokens,
+    unevidenced_recurrence_tokens,
+)
 
 PROMPT_VERSION = "bn-extraction-v2"
 BATCH_PROMPT_VERSION = "bn-extraction-batch-v2"
@@ -355,6 +359,17 @@ def gate_proposals(
         if completed is not None:
             proposal.title = completed
             flags.append("title_completed_from_quote")
+        # FK: recurrence is a claim needing its own evidence; EK's
+        # majority title check let "quarterly" ride on submit/report.
+        # Strip the unevidenced cadence word (never present it); the
+        # evidenced remainder still commits/cards on its own merits.
+        _unevidenced = unevidenced_recurrence_tokens(
+            proposal.title, proposal.quote)
+        if _unevidenced:
+            _stripped = strip_title_tokens(proposal.title, _unevidenced)
+            if _stripped != proposal.title:
+                proposal.title = _stripped
+                flags.append("unevidenced_recurrence_stripped")
 
         downgrade: str | None = None
         obscured_resolved = bool(

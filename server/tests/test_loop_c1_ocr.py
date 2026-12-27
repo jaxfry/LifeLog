@@ -159,17 +159,17 @@ async def test_cross_line_deadline_swap_is_bulk_blocked(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_hallucinated_title_is_bulk_blocked(
+async def test_hallucinated_title_mints_no_card(
     session: AsyncSession, mock_user: User,
 ) -> None:
+    # FK (c33): bulk-blocking was not enough -- a single accept
+    # committed the invented title. Title tokens must cite the span
+    # at mint; a wholly unevidenced title mints no card at all.
     capture = await _capture(session, mock_user)
     claim = await _claim(
         session, mock_user, capture, quote=f"PHYS 12 board, {_phrase(14)}",
         title="Physics final exam", due=_phrase(14))
-    item = await _surface(session, mock_user, capture, claim)
-    preview = await _preview(session, item)
-    assert preview["confident"] is False
-    assert "title_ungrounded" in preview["blockers"]
+    assert await _surface(session, mock_user, capture, claim) is None
 
 
 @pytest.mark.asyncio

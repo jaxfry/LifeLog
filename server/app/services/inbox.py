@@ -11,7 +11,13 @@ from app.models.context import ReviewDecision, ReviewItem
 from app.models.kernel import Entity, EntityAlias
 from app.services.gate_log import log_gate_outcome, stamp_gate_outcome
 from app.services.subject_identity import subject_match
-from app.services.textnorm import ABBREVIATIONS, DATE_STOPWORDS, slugify
+from app.services.textnorm import (
+    ABBREVIATIONS,
+    DATE_STOPWORDS,
+    slugify,
+    strip_title_tokens,
+    unevidenced_recurrence_tokens,
+)
 from app.services.textnorm import tokens as text_tokens
 
 
@@ -661,6 +667,13 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
     ):
         flags.append("title_ungrounded")
         blockers.append("title_ungrounded")
+    if unevidenced_recurrence_tokens(
+        str(proposal.get("title") or ""), preview["quote"],
+        preview["deadline_quote"],
+    ):
+        # FK: cadence is a claim; majority grounding does not cover it.
+        flags.append("recurrence_unevidenced")
+        blockers.append("recurrence_unevidenced")
     if not _deadline_is_bound(preview["quote"], preview["deadline_quote"]):
         flags.append("deadline_unbound")
         blockers.append("deadline_unbound")
@@ -2285,7 +2298,48 @@ async def review_source_obligation_claim(
             evidence_at=(capture.captured_at if capture is not None
                          else (claim.data or {}).get("observed_at"))):
         return None
+    # FK deterministic title evidence at mint (c33 quarterly report):
+    # EK gated bn_extraction, but this lane minted a card for any
+    # reader title on a borrowed real quote; title grounding was only
+    # a bulk blocker and a single accept committed the invention.
+    # Title content must cite the source span (quote/deadline_quote):
+    # majority grounded and every distinguishing number present, as
+    # EK. A wholly unevidenced title mints no card -- the claim stays
+    # memory and abstention/coverage downstream owns the real line
+    # (uncovered_obligation_lines already refuses to let a hallucinated
+    # title cover it). Recurrence tokens are strict: majority does
+    # not cover "quarterly"; an unevidenced cadence word is stripped
+    # from an otherwise evidenced title, never presented as fact.
+    _deadline_quote = action.get("deadline_quote")
+    _title = str(action.get("title") or "")
+    _span_numbers = {
+        tok for tok in text_tokens(quote) + text_tokens(_deadline_quote)
+        if tok.isdigit()}
+    _invented_numbers = [
+        tok for tok in text_tokens(_title)
+        if tok.isdigit() and tok not in _span_numbers]
+    if _invented_numbers or not _title_is_grounded(
+            _title, quote, _deadline_quote):
+        log_gate_outcome(
+            "source_obligation_title_evidence", "no_card",
+            item_kind="source_obligation", via="mint",
+            blockers=["title_not_evidenced_by_quote"],
+            subject_type="memory_claim", subject_id=str(claim.id))
+        return None
     surface_flags = []
+    _unevidenced_recurrence = unevidenced_recurrence_tokens(
+        _title, quote, _deadline_quote)
+    if _unevidenced_recurrence:
+        _stripped = strip_title_tokens(_title, _unevidenced_recurrence)
+        if _stripped != _title:
+            action = {**action, "title": _stripped}
+            claim.data = {
+                **claim.data, "proposed_action": action,
+                "title_recurrence_stripped_from": _title,
+            }
+            session.add(claim)
+            await session.flush()
+            surface_flags.append("unevidenced_recurrence_stripped")
     if not (claim.data or {}).get("grounding_exact"):
         surface_flags.append("fuzzy_grounding")
     if not intent_ok:
@@ -2370,7 +2424,9 @@ async def review_source_obligation_claim(
         session, user_id=owner, kind="source_obligation",
         source_type="memory_claim", source_id=claim.id,
         title=(f"Check the photo before tracking: {action['title']}"
-               if claim.data.get("attribution") == "local_ocr" or surface_flags
+               if claim.data.get("attribution") == "local_ocr"
+               or [f for f in surface_flags
+                   if f != "unevidenced_recurrence_stripped"]
                else f"Track this obligation? {action['title']}"),
         summary=summary, consequential=True, life_area_id=area_id,
         capture_id=resolved_capture_id, confidence=claim.conclusion_confidence,
