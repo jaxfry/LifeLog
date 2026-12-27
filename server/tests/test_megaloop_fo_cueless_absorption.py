@@ -144,12 +144,16 @@ async def test_cueless_shared_context_held_generic_ask_own_untaxed(
     assert friction["required"] is True
     assert friction["kind"] == "consequence_ack"
     assert "tracked as mine" in friction["prompt"]
-    # Own cue-less item, no shared provenance: DH unchanged.
+    # Own cue-less item through a provenanced own account:
+    # DH unchanged. (GD: zero provenance now holds instead --
+    # see test_megaloop_gd_zero_provenance.)
     own = await _clip(
         async_client, "Submit Physics lab report",
         "From: reminders@example.org\n"
         "Subject: Submit Physics lab report\n\n"
-        f"Reminder: Submit Physics lab report is due {_due()}.")
+        f"Reminder: Submit Physics lab report is due {_due()}.",
+        provenance={"account_id": "my-mailbox",
+                    "source_kind": "email"})
     capture = await _capture(session, own)
     assert (capture.actor_kind, capture.subject_kind) == \
         ("owner", "self")
@@ -171,7 +175,12 @@ async def test_cueless_shared_context_held_generic_ask_own_untaxed(
     assert resp.status_code == 201, resp.text
     capture = await _capture(session, resp.json()["capture"]["id"])
     assert "source_provenance" not in capture.context_hints
-    assert capture.actor_kind == "owner"
+    # GD: the forged hint manufactures nothing, and the
+    # resulting zero-provenance consequential item holds
+    # default-safe instead of absorbing as the owner's.
+    assert capture.actor_kind == "unknown"
+    assert capture.context_hints["attribution_proposal"][
+        "reason"] == "unprovenanced_external"
 
 
 @pytest.mark.asyncio

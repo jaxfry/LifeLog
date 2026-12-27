@@ -229,6 +229,30 @@ def held_naming_allowed(audience: str | None) -> bool:
 # to the recorded decision and removed by undo, exactly like an
 # alias. ``learn_alias=False`` withholds the trust too.
 CUELESS_SHARED_CONTEXT = "cueless_shared_context"
+# GD (panel c36 fatal): FO's wall depends on the adapter asserting
+# shared provenance. With zero provenance the cue-less pile absorbed
+# whole again (c36 held-out leak 13/13, held 0/0, both other-person
+# obligations actioned, replicating c34) -- absence of provenance
+# was read as ownership. Default-safe flips the failure mode:
+# provenance absent is not evidence of ownership. The channel an
+# item arrived through is classified server-side from facts the
+# client cannot forge (paired-device auth, owner-connected source,
+# server-stamped provenance): own-device / connected-source /
+# provenanced-own-account / owner-authored keep the DH own default
+# untaxed, shared-context keeps the FO hold, and external content
+# with none of those -- shared-unknown, nobody asserted whose
+# mailbox/calendar it came from -- holds consequential obligations
+# (obligation verb + due date, cue-less or about another person)
+# behind one generic ask, count-only on every non-owner surface.
+# Non-consequential shared-unknown texture is weak-tagged only.
+# A channel the owner is repeatedly named on (>=3 owner-named,
+# dominating belonging-other) is established as theirs and stays
+# untaxed; a claim never establishes a channel (nothing to scope
+# trust to -- the next unprovenanced pile asks again, which is the
+# honest cost of an adapter that asserts nothing; stamping the
+# account, shared or own, ends it). Deterministic: no model call,
+# so cold/unratified egress is untouched.
+UNPROVENANCED_EXTERNAL = "unprovenanced_external"
 _PROVENANCE_ID_KEYS = (
     "account_id", "calendar_id", "device_id", "session_id",
     "playlist_id")
@@ -292,6 +316,119 @@ def capture_source_provenance(capture) -> dict | None:
     return normalize_source_provenance(hints.get("source_provenance"))
 
 
+def capture_channel(capture) -> str:
+    """GD: server-derived arrival channel (never client-asserted).
+
+    ``shared_context`` (FO) / ``provenanced_account`` (adapter
+    asserted an account/calendar with no shared flag) /
+    ``own_device`` (paired-device auth) / ``connected_source``
+    (owner connected it, unmarked) / ``owner_authored`` (not
+    external) all carry an ownership assertion and keep the own
+    default. ``shared_unknown`` is external content with none of
+    those: a clip/note naming a source app but no account, device
+    or connection -- nobody asserted whose it is.
+    """
+    provenance = capture_source_provenance(capture)
+    if provenance_shared_context(provenance):
+        return "shared_context"
+    if provenance is not None:
+        return "provenanced_account"
+    if getattr(capture, "device_id", None):
+        return "own_device"
+    if getattr(capture, "source_connection_id", None):
+        return "connected_source"
+    if _is_external(capture):
+        return "shared_unknown"
+    return "owner_authored"
+
+
+def consequential_obligation(text: str | None) -> bool:
+    """Obligation verb + explicit due date: the actioned shape.
+
+    The same shape ``track_owner_obligation`` held-tracks, so a
+    GD hold always has a tracked row behind the count-only
+    surface and never holds texture that could not be actioned.
+    """
+    body = text or ""
+    return bool(_OBLIGATION_RE.search(body)
+                and _DATE_RE.search(body))
+
+
+def unprovenanced_external_hold(capture, cues: dict) -> bool:
+    """GD default-safe predicate (ingest + sweep share it).
+
+    Shared-unknown channel, consequential obligation, no
+    owner-name evidence, no belonging cue (that quarantines on
+    its own path). About-cues count as the other-person signal:
+    DH about-is-owner holds on own channels, but an about-named
+    consequential item from a channel nobody asserted is held
+    until the owner says whose channel it is.
+    """
+    if cues.get("owner_named") or cues.get("other"):
+        return False
+    if capture_channel(capture) != "shared_unknown":
+        return False
+    return consequential_obligation(_capture_text(capture))
+
+
+def channel_owner_established(captures, key: str | None, *,
+                              owner_labels=()) -> bool:
+    """GD escape: channel repeatedly naming the owner is theirs.
+
+    Owner-named evidence only -- explicit corrections (including
+    GD claims) never establish a channel, or one claimed pile
+    would silently trust the channel for the next other-person
+    pile arriving through it.
+    """
+    if not key:
+        return False
+    owner_evidence = other_evidence = 0
+    for capture in captures:
+        if source_key(capture) != key:
+            continue
+        cues = textual_cues(_capture_text(capture),
+                            owner_labels=owner_labels, external=True)
+        if cues["owner_named"]:
+            owner_evidence += 1
+        if cues["other"]:
+            other_evidence += 1
+    return owner_evidence >= ESTABLISHED_OWNER_EVIDENCE \
+        and owner_evidence >= 2 * other_evidence
+
+
+def unprovenanced_claim_consequence() -> str:
+    """The consequence an unprovenanced-pile claim must name."""
+    return (
+        "Claiming releases the held items that arrived with no "
+        "source information and tracks their deadlines as yours. "
+        "No channel is trusted by claiming: there is no account, "
+        "device or connection to scope trust to, so future "
+        "unprovenanced items ask again. The decision is recorded "
+        "and can be undone, which re-quarantines the items; a "
+        "push already sent or an obligation already completed "
+        "while claimed cannot be un-sent or un-actioned.")
+
+
+class UnprovenancedClaimConfirmationRequired(
+        AttributionClaimConfirmationRequired):
+    """FJ friction for a nameless unprovenanced pile (GD).
+
+    Same consequence-ack step-up as FO: bare tap, generic yes and
+    the choice label alone refuse before any mutation.
+    """
+
+    def __init__(self) -> None:
+        self.named_person = None
+        self.consequence = unprovenanced_claim_consequence()
+        ValueError.__init__(
+            self,
+            "Claiming held items that arrived with no source "
+            "information needs confirmation: acknowledge that "
+            "these are mine and their deadlines will be tracked "
+            f"as mine. {self.consequence} If you do not "
+            "recognise them, choose not-mine and they stay held.")
+
+
 def shared_context_claim_consequence() -> str:
     """The consequence a cue-less shared-context claim must name."""
     return (
@@ -339,7 +476,7 @@ def shared_context_claim_kind(confirmation) -> str | None:
         confirmation = next(
             (v for k, v in confirmation.items()
              if _norm_name(k) in {"shared_context", "cueless",
-                                  "shared"}), None)
+                                  "shared", "unprovenanced"}), None)
     if not isinstance(confirmation, str) or not confirmation.strip():
         return None
     text = _norm_name(confirmation)
@@ -1388,6 +1525,22 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         if kind is None:
             raise SharedContextClaimConfirmationRequired()
         confirmation_kinds["shared_context"] = kind
+    # GD: an unprovenanced pile has no name to type and no
+    # context to trust; claiming still releases consequential
+    # deadlines as the owner's, so the same consequence ack
+    # applies. No expansion, no channel trust is learned below --
+    # the next unprovenanced pile asks again.
+    unprovenanced_pile = any(
+        ((c.context_hints or {}).get("attribution_proposal")
+         or {}).get("reason") == UNPROVENANCED_EXTERNAL
+        for c in captures)
+    if actor_kind == "owner" and subject_kind in (None, "self") \
+            and unprovenanced_pile:
+        friction_required = True
+        kind = shared_context_claim_kind(claim_confirmation)
+        if kind is None:
+            raise UnprovenancedClaimConfirmationRequired()
+        confirmation_kinds["unprovenanced"] = kind
     # CB: correcting a greeting-quarantined pile to the owner confirms
     # that greeting name is the owner's real name. Learn it as an alias
     # (scoped to this decision, removable, never permanent) and
@@ -1975,7 +2128,16 @@ async def ensure_attribution_review_cards(
         if not proposal:
             continue
         label = str(proposal.get("guessed_label") or "").strip() or None
-        key = label.casefold() if label else "__shared__"
+        # GD: nameless piles stay distinct by reason -- claiming
+        # the unprovenanced pile must never release the FO
+        # shared-context pile (or a legacy cue-less pile), whose
+        # evidence and claim consequence differ.
+        if label:
+            key = label.casefold()
+        elif proposal.get("reason") == UNPROVENANCED_EXTERNAL:
+            key = "__unprovenanced__"
+        else:
+            key = "__shared__"
         piles.setdefault(key, (label, []))[1].append(capture)
     existing = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == user_id,
@@ -2027,11 +2189,18 @@ async def ensure_attribution_review_cards(
                 for c in existing):
             continue  # decided/dismissed pile: do not re-ask
         count = len(pile)
+        _unprovenanced_pile = not label and any(
+            ((c.context_hints or {}).get("attribution_proposal")
+             or {}).get("reason") == UNPROVENANCED_EXTERNAL
+            for c in pile)
         # ER: held state + named person lead; the question trails.
         title = (
             f"Held — addressed to {label}: are these yours? "
             f"({count} item{'s' if count != 1 else ''})"
             if label else
+            f"Held — no source info: are these yours? "
+            f"({count} item{'s' if count != 1 else ''})"
+            if _unprovenanced_pile else
             f"Held from a shared source — are these yours? "
             f"({count} item{'s' if count != 1 else ''})")
         # DH owner-tier hedged naming (inbox only): name up to
@@ -2083,7 +2252,7 @@ async def ensure_attribution_review_cards(
             ((c.context_hints or {}).get("attribution_proposal")
              or {}).get("reason") == CUELESS_SHARED_CONTEXT
             for c in pile)
-        if _shared_context_pile:
+        if _shared_context_pile or _unprovenanced_pile:
             _claim_friction = True
         # ER: evidence first, held-by-default explicit, not-mine
         # the named action for a name that is not the owner's.
@@ -2102,6 +2271,21 @@ async def ensure_attribution_review_cards(
                 + (f" Claiming needs you to type the name "
                    f"{label!r}: {claim_consequence(label)}"
                    if _claim_friction else ""))
+        elif _unprovenanced_pile:
+            summary = (
+                "Evidence: these arrived with no source "
+                "information -- no account, device or connected "
+                "source asserted whose they are -- so whose they "
+                "are is uncertain. "
+                + (f"{named}. " if named else "")
+                + "They are held by default: ignoring this card "
+                "keeps them out of your reminders and briefs and "
+                "decides nothing. Choose \"Not mine — keep held\" "
+                "if you don't recognise them; only choose \"These "
+                "are mine\" if they are yours — that releases them "
+                "and tracks their deadlines as yours. Claiming "
+                "needs you to acknowledge that consequence: "
+                + unprovenanced_claim_consequence())
         elif _shared_context_pile:
             summary = (
                 "Evidence: these arrived through a shared "
@@ -2159,8 +2343,14 @@ async def ensure_attribution_review_cards(
                 "prominent_choice": ATTRIBUTION_NOT_MINE,
                 # FO: provenance uncertainty, machine-readable.
                 "shared_context": _shared_context_pile,
+                # GD: provenance absence, machine-readable --
+                # distinct from FO shared context, never merged.
+                "provenance_absent": _unprovenanced_pile,
+                "channel": ("shared_unknown"
+                            if _unprovenanced_pile else None),
                 "attribution_uncertainty": (
-                    "high" if _shared_context_pile else None),
+                    "high" if (_shared_context_pile
+                               or _unprovenanced_pile) else None),
             },
             # FJ: proportional claim friction, machine-readable.
             # Named-self / confirmed-alias / legacy cue-less piles
@@ -2171,16 +2361,21 @@ async def ensure_attribution_review_cards(
             "claim_friction": {
                 "required": _claim_friction,
                 "named_person": label if _claim_friction else None,
-                "kind": ("consequence_ack" if _shared_context_pile
+                "kind": ("consequence_ack"
+                         if (_shared_context_pile
+                             or _unprovenanced_pile)
                          else "type_the_name" if _claim_friction
                          else None),
                 "prompt": (
                     "Acknowledge: these are mine and their "
                     "deadlines will be tracked as mine"
-                    if _shared_context_pile else
+                    if (_shared_context_pile
+                        or _unprovenanced_pile) else
                     f"Type {label!r} to claim these items"
                     if _claim_friction else None),
                 "consequence": (
+                    unprovenanced_claim_consequence()
+                    if _unprovenanced_pile else
                     shared_context_claim_consequence()
                     if _shared_context_pile else
                     claim_consequence(label)
@@ -2785,6 +2980,11 @@ def quarantine_proposal(capture: Capture, *, guessed_label: str | None,
                     "context with no name attached, so it is held "
                     "out of your brief until you say whose it is."
                     if reason == CUELESS_SHARED_CONTEXT else
+                    "This arrived with no source information -- "
+                    "no account, device or connected source "
+                    "asserted whose it is -- so it is held out "
+                    "of your brief until you say whose it is."
+                    if reason == UNPROVENANCED_EXTERNAL else
                     "This source looks shared, so it is held out of "
                     "your brief until you say whose it is.",
     }
@@ -2793,6 +2993,12 @@ def quarantine_proposal(capture: Capture, *, guessed_label: str | None,
         # pile, claim friction and scoped trust agree on it.
         proposal["shared_context_key"] = provenance_context_key(
             capture_source_provenance(capture))
+        proposal["attribution_uncertainty"] = "high"
+    if reason == UNPROVENANCED_EXTERNAL:
+        # GD: no context identity exists to stamp -- that absence
+        # is the reason. Channel + uncertainty only.
+        proposal["channel"] = "shared_unknown"
+        proposal["provenance_absent"] = True
         proposal["attribution_uncertainty"] = "high"
     capture.actor_kind = "unknown"
     capture.actor_label = None
@@ -3102,9 +3308,13 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
     """Narrow quarantine sweep; backfill pre-BX rows (CB/CO, DH D1).
 
     One bounded, idempotent pass, safe to schedule:
-    * cue-less and about-cue items never quarantine, shared source
-      or not -- they are the owner's, tagged attribution_weak
-      (inference ceiling) when the source looks shared;
+    * cue-less and about-cue items on an asserted channel never
+      quarantine -- they are the owner's, tagged attribution_weak
+      (inference ceiling) when the source looks shared; GD:
+      consequential items on a shared-unknown channel (external,
+      no provenance/device/connection) quarantine like FO
+      shared-context items, unless the channel is
+      owner-established;
     * only belonging cues (addressee/speaker is someone else) on
       legacy or shared-source rows quarantine, and only before
       the item has surfaced: the retroactive sweep never retracts
@@ -3293,14 +3503,52 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
                 derived_retagged += await _retag_derived(
                     session, capture)
                 continue
+            # GD: absorbed pre-GD unprovenanced consequential
+            # item (post-BX ingest shape; legacy rows keep the DH
+            # migration release) quarantines the same way, unless
+            # the channel is owner-established. Already-surfaced
+            # work is never retracted: tag weak instead.
+            if not legacy \
+                    and unprovenanced_external_hold(capture, cues) \
+                    and not channel_owner_established(
+                        captures, key, owner_labels=labels):
+                if await _already_surfaced(session, capture):
+                    tag_attribution_weak(
+                        capture, reason=UNPROVENANCED_EXTERNAL)
+                    session.add(capture)
+                    weak_tagged += 1
+                    not_retracted += 1
+                    continue
+                quarantine_proposal(
+                    capture, guessed_label=None,
+                    evidence=["arrived with no source information "
+                              "-- no account, device or connected "
+                              "source asserted whose it is"],
+                    reason=UNPROVENANCED_EXTERNAL)
+                session.add(capture)
+                await session.flush()
+                quarantined += 1
+                synced = await sync_capture_surfaces(session, capture)
+                commitments_held += synced["commitments_held"]
+                cards_held += synced["review_items_held"]
+                if await track_owner_obligation(
+                        session, capture,
+                        labels[0] if labels else None):
+                    held += 1
+                derived_retagged += await _retag_derived(
+                    session, capture)
+                continue
         if not cues["other"]:
-            # Cue-less / about-only: the owner's. Tag the inference
-            # ceiling when shared/about; never hold, never ask.
-            if key in shared or cues["about"]:
+            # Cue-less / about-only on an asserted channel: the
+            # owner's. Tag the inference ceiling when
+            # shared/about/unprovenanced; never hold, never ask.
+            if key in shared or cues["about"] \
+                    or capture_channel(capture) == "shared_unknown":
                 tag_attribution_weak(
                     capture,
                     reason="shared_source" if key in shared
-                    else "about_named_person",
+                    else "about_named_person" if cues["about"]
+                    else UNPROVENANCED_EXTERNAL,
                     about_label=cues["about"][0][0]
                     if cues["about"] else None)
                 session.add(capture)
