@@ -232,7 +232,7 @@ enum LiveSearch {
 /// activation, timetable, roster row/shifts, shared-device attribution,
 /// life-map/model structures — arrives in this one shape from
 /// `GET /ratification/proposals`, already in Today priority order
-/// (school > attribution > roster > timetable > structure). Listing
+/// (school > roster > timetable > attribution > structure; CV c16). Listing
 /// applies nothing; silence never ratifies; "Not now" snoozes
 /// server-side. Owner JWT only: cards carry snippets and roster rows,
 /// so they never ride a scoped grant or device key.
