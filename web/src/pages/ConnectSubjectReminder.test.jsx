@@ -160,6 +160,7 @@ describe('subject and grant UI', () => {
     // No create-a-Life-Area trap anywhere on the consent surface.
     expect(document.body.textContent).not.toMatch(/create a Life Area/i);
 
+    await userEvent.click(screen.getByText(/Someone missing\? Add them yourself/));
     await userEvent.type(screen.getByLabelText(/Their name/), 'Baby');
     await userEvent.selectOptions(
       screen.getByLabelText(/Why LifeLog may keep/),
@@ -226,6 +227,11 @@ describe('reminder maze deleted', () => {
     expect(document.body.textContent).not.toMatch(/Follow matching instructions/);
     expect(screen.queryByLabelText(/Remind me about new deadlines/)).toBeNull();
     expect(document.body.textContent).not.toMatch(/Whenever I borrow something/);
+    // Policy/attention are plain sentences now, corrections one tap
+    // inside a disclosure — no selects to define behaviour with.
+    expect(document.querySelectorAll('select')).toHaveLength(0);
+    expect(screen.getByText(/appears in Things to do on its own/)).toBeTruthy();
+    expect(screen.getByText(/one calm daily summary/)).toBeTruthy();
   });
 
   it('a chosen fixed timing can be handed back to learning', async () => {

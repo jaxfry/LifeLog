@@ -142,7 +142,7 @@ describe('AnyLife surface', () => {
     expect(await screen.findByText(/proposed — not confirmed/)).toBeTruthy();
     expect(screen.getByText(/Why now: promised Thursday/)).toBeTruthy();
     await userEvent.click(
-      screen.getByRole('button', { name: 'Yes, that’s open' }));
+      screen.getByRole('button', { name: 'Yes, that’s still open' }));
     expect(openLoopsAPI.ratify).toHaveBeenCalledWith('loop1');
   });
 
@@ -161,13 +161,13 @@ describe('AnyLife surface', () => {
       language: 'fr',
       labels: {
         your_day: 'Votre journée',
-        shapes: 'Engagements qui ne sont pas que des échéances',
-        open_loops: 'Boucles ouvertes',
+        shapes: 'Ce qui se répète, attend, ou vous est dû',
+        open_loops: 'En attente de quelqu’un (ou l’inverse)',
         attribution: 'De qui est-ce, et à propos de qui ?',
-        voice: 'Ratification par la voix',
+        voice: 'Questions par la voix',
         people: 'Les personnes concernées',
         reminder_timing: 'Quand les rappels arrivent',
-        page_title: 'Votre journée, vos boucles',
+        page_title: 'Votre journée',
       },
       reminder_timing: {
         preset: 'standard', preset_chosen: false, learned_applies: true,
@@ -190,7 +190,7 @@ describe('AnyLife surface', () => {
       },
     });
     mount();
-    expect(await screen.findByText('Votre journée, vos boucles')).toBeTruthy();
+    expect(await screen.findByRole('heading', { level: 1, name: 'Votre journée' })).toBeTruthy();
     expect(screen.getByText('Quand les rappels arrivent')).toBeTruthy();
     expect(screen.getByText(/D’après vos habitudes/)).toBeTruthy();
     // Annual rhythm in French, title verbatim, no minute counts.

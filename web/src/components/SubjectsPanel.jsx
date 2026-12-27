@@ -149,8 +149,9 @@ export default function SubjectsPanel() {
         <p className="text-sm text-stone-500">Loading people…</p>
       ) : subjects.length === 0 ? (
         <p className="text-sm text-stone-500 rounded-xl border border-dashed border-stone-300 p-4">
-          Only you so far. Add someone when LifeLog starts holding
-          records that are about them, not you.
+          Only you so far. When something about someone else arrives, it
+          waits for your say-so before anything is filed about them —
+          you don’t have to set anyone up in advance.
         </p>
       ) : (
         <ul className="space-y-3">
@@ -247,11 +248,14 @@ export default function SubjectsPanel() {
         </ul>
       )}
 
+      <details className="rounded-2xl border border-stone-200 bg-stone-50/70 px-4 py-3">
+        <summary className="cursor-pointer text-sm text-stone-600 hover:text-stone-900">
+          Someone missing? Add them yourself
+        </summary>
       <form
-        className="rounded-2xl border border-stone-200 bg-stone-50/70 p-4 space-y-3"
+        className="space-y-3 mt-4"
         onSubmit={(e) => { e.preventDefault(); if (name.trim()) create.mutate(); }}
       >
-        <h4 className="text-sm font-semibold text-stone-900">Add a person</h4>
         <div className="grid md:grid-cols-2 gap-3">
           <label className="text-xs font-medium text-stone-700">
             Their name
@@ -302,6 +306,7 @@ export default function SubjectsPanel() {
           {create.isPending ? 'Adding…' : 'Add person'}
         </button>
       </form>
+      </details>
 
       {status && <p role="status" className="text-sm text-teal-800">{status}</p>}
       {error && <p role="alert" className="text-sm text-rose-700">{error}</p>}

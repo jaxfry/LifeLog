@@ -145,7 +145,7 @@ describe('suggested start acts in place (item 28)', () => {
     await userEvent.click(await screen.findByRole(
       'button', { name: 'Start now' }));
     expect(personalAPI.startFocus).toHaveBeenCalledWith(
-      { commitment_id: 't1', planned_minutes: 15 });
+      { commitment_id: 't1', planned_minutes: null });
     await screen.findByText(/Started\. Finish whenever/);
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(personalAPI.outcome).toHaveBeenCalledWith('t1', 'finished');

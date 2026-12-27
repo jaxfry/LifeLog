@@ -151,7 +151,12 @@ describe('First use without setup', () => {
     const user = userEvent.setup();
     schoolAPI.createWork.mockImplementation(() => new Promise(() => {}));
     view(<School />);
-    await user.click(await screen.findByRole('button', { name: 'Add assignment' }));
+    // Manual CRUD is a correction disclosure, not a peer button: the
+    // header door is photographing the board.
+    expect(await screen.findByRole('link', { name: /Photograph the board/ })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Work' }));
+    await user.click(screen.getByText(/Something missing\? Add it yourself/));
+    await user.click(screen.getByRole('button', { name: 'Add assignment' }));
     expect(screen.queryByText(/school year name/i)).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     await user.type(screen.getByLabelText('What needs doing?'), 'Lab report');

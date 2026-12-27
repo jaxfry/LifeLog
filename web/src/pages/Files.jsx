@@ -8,10 +8,8 @@ import {
   CheckCircle, 
   Loader2, 
   Search,
-  Filter,
   MoreVertical,
   Download,
-  Tag
 } from 'lucide-react';
 import { filesAPI } from '../services/api';
 import { format } from 'date-fns';
@@ -20,8 +18,6 @@ const Files = () => {
   const [dragActive, setDragActive] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
-  const [category, setCategory] = useState('');
-  const [tags, setTags] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const fileInputRef = useRef(null);
   const queryClient = useQueryClient();
@@ -97,11 +93,8 @@ const Files = () => {
 
         await uploadMutation.mutateAsync({
           file: fileObj.file,
-          metadata: {
-            category: category || 'document',
-            tags: tags,
-            description: `Uploaded via Web UI`
-          }
+          // No category, no tags: LifeLog reads the file and sorts it.
+          metadata: {}
         });
 
         // Update status to success
@@ -129,8 +122,8 @@ const Files = () => {
     <div className="p-6 max-w-7xl mx-auto space-y-6">
       <div className="flex justify-between items-center">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">File Manager</h1>
-          <p className="text-gray-500">Upload and manage your digital assets with AI analysis</p>
+          <h1 className="text-2xl font-bold text-gray-900">Your files</h1>
+          <p className="text-gray-500">Drop files in and put them away — LifeLog reads and sorts them. Nothing to label.</p>
         </div>
       </div>
 
@@ -178,34 +171,6 @@ const Files = () => {
           {/* Selected Files List */}
           {selectedFiles.length > 0 && (
             <div className="mt-6 space-y-4">
-              <div className="flex gap-4 mb-4">
-                <div className="flex-1">
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Category</label>
-                  <select 
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value)}
-                    className="w-full rounded-lg border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500"
-                  >
-                    <option value="">Select Category...</option>
-                    <option value="document">Document</option>
-                    <option value="image">Image</option>
-                    <option value="receipt">Receipt</option>
-                    <option value="screenshot">Screenshot</option>
-                    <option value="other">Other</option>
-                  </select>
-                </div>
-                <div className="flex-[2]">
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Tags (comma separated)</label>
-                  <input
-                    type="text"
-                    value={tags}
-                    onChange={(e) => setTags(e.target.value)}
-                    placeholder="work, project, important"
-                    className="w-full rounded-lg border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500"
-                  />
-                </div>
-              </div>
-
               <div className="border rounded-lg divide-y">
                 {selectedFiles.map((fileObj) => (
                   <div key={fileObj.id} className="flex items-center justify-between p-3 bg-gray-50">
@@ -286,7 +251,7 @@ const Files = () => {
             <thead className="bg-gray-50 text-gray-600 font-medium">
               <tr>
                 <th className="px-6 py-3">Name</th>
-                <th className="px-6 py-3">Category</th>
+                <th className="px-6 py-3">Sorted as</th>
                 <th className="px-6 py-3">AI Status</th>
                 <th className="px-6 py-3">Date</th>
                 <th className="px-6 py-3 text-right">Actions</th>

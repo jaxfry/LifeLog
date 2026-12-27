@@ -10,7 +10,7 @@ import { lifeAreasAPI, lifemapAPI } from '../services/api';
 // ask, or search flow asks for an area up front anymore.
 export default function LifeAreas() {
   const client = useQueryClient();
-  const [form, setForm] = useState({ name: '', description: '', color: '#2563eb' });
+  const [name, setName] = useState('');
   const [selected, setSelected] = useState(null);
   const [error, setError] = useState('');
   const map = useQuery({ queryKey: ['lifemap'], queryFn: lifemapAPI.get });
@@ -21,9 +21,14 @@ export default function LifeAreas() {
     enabled: Boolean(selected),
   });
   const create = useMutation({
-    mutationFn: lifeAreasAPI.create,
+    // Colour is assigned, never asked for: a stable pick from the name.
+    mutationFn: (value) => lifeAreasAPI.create({
+      name: value,
+      color: ['#0f766e', '#2563eb', '#9333ea', '#b45309', '#be185d', '#15803d'][
+        [...value].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 6],
+    }),
     onSuccess: (area) => {
-      setForm({ name: '', description: '', color: '#2563eb' });
+      setName('');
       setSelected(area.id);
       setError('');
       client.invalidateQueries({ queryKey: ['life-areas'] });
@@ -71,12 +76,10 @@ export default function LifeAreas() {
         Areas you or a source created by hand still work for scoping connected
         apps. Nothing new needs one.
       </p>
-      <form className="grid md:grid-cols-[1fr_2fr_auto_auto] gap-3 items-end mt-4" onSubmit={(event) => { event.preventDefault(); create.mutate(form); }}>
-        <label className="text-sm font-medium">Name<input className="input-field mt-1" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="School" required /></label>
-        <label className="text-sm font-medium">Purpose<input className="input-field mt-1" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Classes, assignments, studying, and learning" /></label>
-        <label className="text-sm font-medium">Color<input type="color" className="block h-11 w-16 mt-1" value={form.color} onChange={(e) => setForm({ ...form, color: e.target.value })} /></label>
+      <form className="flex flex-wrap gap-3 items-end mt-4" onSubmit={(event) => { event.preventDefault(); create.mutate(name.trim()); }}>
+        <label className="text-sm font-medium">Name only — LifeLog handles the rest<input className="input-field mt-1" value={name} onChange={(e) => setName(e.target.value)} placeholder="School" required /></label>
         <button className="btn-secondary flex items-center gap-2" disabled={create.isPending}><Plus size={17} /> Add area</button>
-        {error && <p className="text-sm text-red-600 md:col-span-4">{error}</p>}
+        {error && <p className="text-sm text-red-600 w-full">{error}</p>}
       </form>
       {isLoading ? <Loader2 className="animate-spin mt-4" /> : areas.length > 0 && (
         <div className="grid lg:grid-cols-[320px_1fr] gap-5 mt-5">
