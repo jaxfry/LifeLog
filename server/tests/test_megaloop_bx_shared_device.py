@@ -48,9 +48,12 @@ def test_textual_cues_name_the_other_person():
         cues = textual_cues(_robin_email(title, due),
                             owner_labels=["regular"], external=True)
         assert [n for n, _ in cues["other"]] == ["Robin Ashford"], title
+        # DH: a title prefix tags the subject (about), it does not
+        # make the actor someone else -- no quarantine from it.
         cal = textual_cues(f"Robin Ashford: {title}\n{due} 09:00 - 10:00",
                            owner_labels=["regular"], external=True)
-        assert cal["other"] and cal["other"][0][0] == "Robin Ashford"
+        assert cal["other"] == []
+        assert cal["about"] and cal["about"][0][0] == "Robin Ashford"
     workplace = textual_cues(
         "From: Robin Ashford <robin@example.org>\nSubject: Harborview "
         "Dental Studio — weekly update\n\nHi, quick update on my shifts "
@@ -232,17 +235,21 @@ async def test_shared_source_detection_and_sweep(
 
     result = (await async_client.post(
         "/api/v1/anylife/attribution/shared-sources", json={})).json()
-    assert result["quarantined"] == 2  # Robin's + cue-less, not owner's
+    # DH: only Robin's belonging-cue row quarantines. The cue-less
+    # row from the owner's mailbox is the owner's, tagged weak
+    # (inference ceiling), not held.
+    assert result["quarantined"] == 1
     for row in rows:
         await session.refresh(row)
     assert rows[0].actor_kind == "owner"
     assert rows[1].actor_kind == "unknown"
-    assert rows[2].actor_kind == "unknown"  # shared source, no cue needed
-    assert rows[2].context_hints["attribution_proposal"]["reason"] == \
+    assert rows[2].actor_kind == "owner"
+    assert rows[2].context_hints["attribution_weak"]["reason"] == \
         "shared_source"
+    assert "attribution_proposal" not in rows[2].context_hints
     held = [c for c in (await session.execute(select(Commitment))).scalars()
             if (c.data or {}).get("attribution_pending")]
-    assert len(held) == 2
+    assert len(held) == 1
 
 
 @pytest.mark.asyncio

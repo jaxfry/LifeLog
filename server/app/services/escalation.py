@@ -1609,7 +1609,8 @@ async def sweep_inbox_escalations(
         today=resolve_personal_day(moment, _anchor_tz, _anchor).label,
         suppression_patterns=await load_suppression_patterns(
             session, owner_user_id),
-        horizon_days=HELD_LEAD_HORIZON_DAYS)
+        horizon_days=HELD_LEAD_HORIZON_DAYS,
+        audience="broadcast")  # DH: push/APNs tier, count-only
     result: dict[str, Any] = {
         "escalated": entries, "notification_id": None, "suppressed_reason": None,
         "held_due": held_due,

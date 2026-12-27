@@ -43,13 +43,55 @@ from app.models.captures import Capture
 from app.models.files import Commitment
 
 WEAK_CAP = 0.55
-# CB: an external source (mailbox/calendar/clip app) is only trusted
-# for cue-less items once it is *established* as the owner's: several
-# owner-named or explicitly owner-corrected items and no item naming
-# anyone else. Until then cue-less items are held provisional, never
-# briefed/pushed, and released automatically once established (or by
-# one batched correction). Conservative by default, never permanent.
+# DH (disease D1): cue-less items from the owner's own connected
+# source are the owner's until belonging evidence says otherwise --
+# connecting the source is what attribution meant. Establishment is
+# now only a release/migration signal for pre-DH provisional holds,
+# and one other-named item no longer defeats it permanently (see
+# source_established). Shared/weak attribution caps *structure
+# inference* (AM §7 ceiling, tagged attribution_weak), it does not
+# suppress obligation surfacing.
 ESTABLISHED_OWNER_EVIDENCE = 3
+INFERENCE_CEILING = 0.69
+
+# DH (disease D2): audience tiers for held-item naming. The owner,
+# authenticated in their own app, may see hedged names ("might be
+# yours: X, due Y -- tap to decide"); hedged naming asserts no
+# ownership and silence still ratifies nothing. Broadcast (lock
+# screen / APNs / speaker), scoped grants / MCP clients, and remote
+# model packets stay count-only / no-title. Default everywhere is
+# the count-only tier; owner naming is opt-in per call site.
+AUDIENCE_OWNER = "owner"
+AUDIENCE_BROADCAST = "broadcast"
+AUDIENCE_GRANT = "grant"
+AUDIENCE_MODEL = "model"
+AUDIENCES = frozenset({
+    AUDIENCE_OWNER, AUDIENCE_BROADCAST, AUDIENCE_GRANT, AUDIENCE_MODEL})
+
+
+def held_naming_allowed(audience: str | None) -> bool:
+    """Only the authenticated-owner tier may name held items."""
+    return audience == AUDIENCE_OWNER
+
+
+def tag_attribution_weak(capture: Capture, *, reason: str,
+                         about_label: str | None = None) -> None:
+    """Weak/shared attribution: inference ceiling, not a hard wall.
+
+    The capture stays owner/self and its obligation surfaces
+    (provisionally hedged while unratified); the tag records that
+    structure inference from it caps at the AM §7 ceiling and must
+    not seed personal structure. It is not a quarantine proposal
+    and creates no ask by itself.
+    """
+    hints = dict(capture.context_hints or {})
+    hints["attribution_weak"] = {
+        "reason": reason,
+        "about_label": about_label,
+        "inference_ceiling": INFERENCE_CEILING,
+        "seeds_personal_structure": False,
+    }
+    capture.context_hints = hints
 
 
 # --- CB: owner real-name / username labels ------------------------------
@@ -688,10 +730,13 @@ async def ensure_attribution_review_cards(
     refreshes) exactly one ask-charged ``attribution_correction``
     card per pile, grouped by guessed label so accepting the
     cue-less/shared pile can never release a separately-named
-    person's pile. Held obligation titles are never named on the
-    card; only the guessed addressee and the count. A dismissed or
-    decided pile is not re-asked until new captures join it.
-    Caller commits.
+    person's pile. DH audience tier: this card is owner-inbox only
+    (never voice/grant/model/push), so its summary names held items
+    hedged ("might be yours: X, due Y") -- naming asserts no
+    ownership and ignoring the card ratifies nothing. The card
+    title stays count-only, since titles travel further than
+    summaries. A dismissed or decided pile is not re-asked until
+    new captures join it. Caller commits.
     """
     from app.models.context import ReviewItem
 
@@ -757,15 +802,52 @@ async def ensure_attribution_review_cards(
             if label else
             f"Are these yours? {count} held item"
             f"{'s' if count != 1 else ''} from a shared source")
+        # DH owner-tier hedged naming (inbox only): name up to
+        # three held obligations so the owner can recognise the
+        # pile without opening it. Sensitive titles stay unnamed
+        # here -- the sensitive-lexicon scope is lane DL's call.
+        from app.services.amendments import sensitive_category_for
+        from app.services.commitments import commitment_local_due_date
+
+        owner_items: list[dict] = []
+        seen_titles: set[str] = set()
+        for capture in pile:
+            for commitment in await linked_commitments(session, capture):
+                name = str(commitment.title or "").strip()
+                if not name or name.casefold() in seen_titles:
+                    continue
+                if sensitive_category_for(None, name) is not None:
+                    continue
+                seen_titles.add(name.casefold())
+                due = commitment_local_due_date(commitment)
+                owner_items.append({
+                    "title": name[:160],
+                    "due": str(due)[:10] if due else None,
+                    "hedged_line": (
+                        f"might be yours: {name[:160]}"
+                        + (f", due {str(due)[:10]}" if due else "")
+                        + " -- tap to decide"),
+                })
+        owner_items.sort(key=lambda item: (
+            item["due"] is None, item["due"] or "", item["title"]))
+        shown = owner_items[:3]
+        named = "; ".join(item["hedged_line"] for item in shown)
+        if len(owner_items) > len(shown):
+            named += f"; +{len(owner_items) - len(shown)} more held"
         summary = (
-            "These are held out of your brief and reminders until "
+            (f"{named}. " if named else "")
+            + "These are held out of your reminders until "
             "you say whose they are. \"These are mine\" releases "
             "them and tracks their deadlines; \"Not mine\" keeps "
             "them held as someone else's; deciding later leaves "
-            "them held.")
+            "them held and decides nothing.")
         payload = {
             "group_key": key, "guessed_label": label,
             "capture_ids": pile_ids,
+            # Owner-inbox tier only; broadcast/grant/model surfaces
+            # must never render this field (see held_naming_allowed).
+            "owner_held_items": shown,
+            "audience": AUDIENCE_OWNER,
             # DD: reserve-expiry clock starts when the pile first
             # asks, whether it surfaces at once or defers; retries
             # preserve the first stamp.
@@ -812,12 +894,19 @@ async def held_due_signal(
     session: AsyncSession, user_id: uuid.UUID, *, today: date,
     suppression_patterns: list | None = None,
     horizon_days: int = 1,
+    audience: str = AUDIENCE_BROADCAST,
 ) -> dict | None:
-    """Count-only hedged signal for still-held due items (DC, c19).
+    """Hedged signal for still-held due items (DC c19; DH tiers).
 
-    Held titles/labels never leak -- the signal is exactly a count
+    Audience decides naming: broadcast (lock screen/APNs/speaker,
+    the default), grant/MCP and model tiers get exactly a count
     plus a due window ("2 held items due tomorrow -- decide
-    attribution"). Window: recent-overdue (<=7d, AD decay) through
+    attribution") and no title ever. The authenticated-owner tier
+    (owner brief/inbox) additionally gets ``items`` with hedged
+    lines ("might be yours: X, due Y -- tap to decide") and an
+    ``owner_message``; hedged naming asserts no ownership and
+    silence ratifies nothing. Unknown audiences fail closed to
+    count-only. Window: recent-overdue (<=7d, AD decay) through
     tomorrow, matching the brief/push due-soon horizon; ancient held
     overdue decays to silence like every other provisional surface.
     Sensitive, conditional/negated, cancellation-announced, and
@@ -957,6 +1046,25 @@ async def held_due_signal(
             f"{'s' if message_count != 1 else ''} {when} "
             f"-- {suffix}"),
     }
+    if held_naming_allowed(audience):
+        signal["audience"] = AUDIENCE_OWNER
+        # Owner tier only. Sorted soonest-first, capped like other
+        # named brief lines; the count above stays exact.
+        items = [{
+            "title": title,
+            "due": due.isoformat(),
+            "undecided": undecided,
+            "hedged_line": (
+                f"might be yours: {title}, due {due.isoformat()}"
+                " -- tap to decide" if undecided else
+                f"still held: {title}, due {due.isoformat()}"),
+        } for title, due, undecided in sorted(
+            kept, key=lambda row: (row[1], row[0].casefold()))[:5]]
+        signal["items"] = items
+        signal["owner_message"] = "; ".join(
+            item["hedged_line"] for item in items) + (
+            f"; +{count - len(items)} more held"
+            if count > len(items) else "")
     if horizon_days > 1:
         signal["earliest_due"] = earliest.isoformat()
         # Integration-23 (DF x DE/DD): the standalone rung is
@@ -1003,24 +1111,29 @@ _STOP_NAMES = frozenset({
     "sunday", "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december",
 })
-# (pattern, evidence, external_only) -- greeting/for/title cues only mean
-# "addressed to someone else" on an external channel (mail/calendar/clip);
-# in the owner's own note "for Maya" is the owner talking about Maya.
-# Self-identification means the actor is that person on any channel,
-# including a shared device logged in as the owner.
+# DH (disease D1): about-vs-belonging. A cue that an obligation is
+# *about* another person ("Call Maya", "Dentist for Maya", "Maya:
+# bring forms", "Maya's appointment") is the normal shape of a
+# parent's/partner's/student's life -- it tags the subject, it does
+# not make the actor someone else, and it never quarantines. Only
+# *belonging* cues defeat default-self: the other person is the
+# addressee (greeting), the speaker (self-identification, first-
+# person sender), or explicitly "not for you". Subject/actor
+# conflation was the pile-generator.
+# (pattern, evidence, external_only, belonging)
 _CUE_PATTERNS = (
-    (re.compile(rf"\b({_NAME})\s+here\b"), "speaker named themselves", False),
-    (re.compile(rf"\b[Tt]his is\s+({_NAME})\b"), "speaker named themselves", False),
-    (re.compile(rf"\bI(?:'m| am)\s+({_NAME})\b"), "speaker named themselves", False),
+    (re.compile(rf"\b({_NAME})\s+here\b"), "speaker named themselves", False, True),
+    (re.compile(rf"\b[Tt]his is\s+({_NAME})\b"), "speaker named themselves", False, True),
+    (re.compile(rf"\bI(?:'m| am)\s+({_NAME})\b"), "speaker named themselves", False, True),
     (re.compile(rf"(?m)^\s*(?:Hi|Hello|Dear|Hey)\s+({_NAME})\s*[,!]"),
-     "addressed to a named person", True),
-    (re.compile(rf"\bfor\s+({_NAME})\b"), "stated to be for a named person", True),
-    (re.compile(rf"(?m)^\s*({_NAME})\s*:"), "titled with a named person", True),
+     "addressed to a named person", True, True),
+    (re.compile(rf"\bfor\s+({_NAME})\b"), "about a named person", True, False),
+    (re.compile(rf"(?m)^\s*({_NAME})\s*:"), "titled with a named person", True, False),
     (re.compile(rf"\b({_NAME})'s\s+(?:appointment|licence|license|insurance|"
                 r"timesheet|shift|shifts|retreat|deadline|renewal|premium)\b"),
-     "possessive obligation of a named person", True),
+     "possessive obligation about a named person", True, False),
     (re.compile(rf"(?m)^\s*(?:Renew|Pay|Submit|Book|Call|Collect|Return)\s+"
-                rf"({_NAME})\b"), "obligation titled for a named person", True),
+                rf"({_NAME})\b"), "obligation about a named person", True, False),
 )
 _FROM_RE = re.compile(rf"(?m)^From:\s*({_NAME})\s*<[^>]+>")
 _SIGNOFF_RE = re.compile(rf"(?m)[\u2014\u2013-]\s*({_NAME})\s*$")
@@ -1044,18 +1157,25 @@ def _is_owner_name(name: str, owner_labels) -> bool:
 
 def textual_cues(text: str | None, *, owner_labels=(),
                  external: bool = True) -> dict:
-    """Named-person cues in text: {other: [(name, evidence)], owner: bool}.
+    """Named-person cues: {other, about, owner_named, not_for_you}.
 
+    ``other`` = belonging cues only (addressee/speaker): these
+    defeat default-self and may quarantine. ``about`` = subject
+    cues ("for Maya", "Call Maya"): tag-only, never quarantine.
+    "This is for Robin, not for you" promotes its about-name to
+    belonging -- the text explicitly excludes the owner.
     Deterministic and propose-only: a cue never asserts the other
-    person, it only defeats default-self. Sender headers alone are not
-    a cue (reminders@ sends the owner's mail too); a named sender with
-    first-person body / matching sign-off is the actor speaking.
+    person. Sender headers alone are not a cue (reminders@ sends
+    the owner's mail too); a named sender with first-person body /
+    matching sign-off is the actor speaking.
     """
     body = text or ""
     other: list[tuple[str, str]] = []
+    about: list[tuple[str, str]] = []
     owner_named = False
-    seen: set[str] = set()
-    for pattern, evidence, external_only in _CUE_PATTERNS:
+    seen_other: set[str] = set()
+    seen_about: set[str] = set()
+    for pattern, evidence, external_only, belonging in _CUE_PATTERNS:
         if external_only and not external:
             continue
         for match in pattern.finditer(body):
@@ -1064,9 +1184,12 @@ def textual_cues(text: str | None, *, owner_labels=(),
                 continue
             if _is_owner_name(name, owner_labels):
                 owner_named = True
-            elif name.casefold() not in seen:
-                seen.add(name.casefold())
+            elif belonging and name.casefold() not in seen_other:
+                seen_other.add(name.casefold())
                 other.append((name, evidence))
+            elif not belonging and name.casefold() not in seen_about:
+                seen_about.add(name.casefold())
+                about.append((name, evidence))
     sender = _FROM_RE.search(body)
     if sender and _FIRST_PERSON_RE.search(body):
         name = _clean_name(sender.group(1))
@@ -1075,14 +1198,22 @@ def textual_cues(text: str | None, *, owner_labels=(),
         if name and (signed is None or signed.casefold() == name.casefold()):
             if _is_owner_name(name, owner_labels):
                 owner_named = True
-            elif name.casefold() not in seen:
+            elif name.casefold() not in seen_other:
+                seen_other.add(name.casefold())
                 other.append((name, "named sender speaking in first person"))
     if owner_labels and any(
             str(label).casefold() in body.casefold()
             for label in owner_labels if label):
         owner_named = True
-    return {"other": other, "owner_named": owner_named,
-            "not_for_you": "not for you" in body.casefold()}
+    not_for_you = "not for you" in body.casefold()
+    if not_for_you and about and not other:
+        other = [(about[0][0], "stated to be for a named person, not for you")]
+        about = about[1:]
+    # A name that is both subject and addressee is belonging; do
+    # not also report it as merely-about.
+    about = [(n, e) for n, e in about if n.casefold() not in seen_other]
+    return {"other": other, "about": about, "owner_named": owner_named,
+            "not_for_you": not_for_you}
 
 
 def needs_attribution_check(capture) -> bool:
@@ -1198,16 +1329,22 @@ def _is_legacy(capture) -> bool:
 
 def source_established(captures, key: str | None, *,
                        owner_labels=()) -> bool:
-    """Source proven the owner's: enough owner evidence, nobody else.
+    """Source proven the owner's: owner evidence dominates.
 
-    Owner evidence = explicit owner correction or owner-named text.
-    Any other-named item (cue, actor label, quarantine guess) defeats
-    establishment permanently for that grouping -- a shared mailbox
-    never becomes trusted for cue-less items.
+    DH: about-names ("for Maya") never defeat establishment --
+    they are the owner's life, not another actor. A belonging cue
+    for someone else counts against, but one forwarded/other-
+    addressed item no longer defeats establishment permanently:
+    the source is established once owner evidence reaches the
+    threshold and at least doubles belonging-other evidence. A
+    genuinely shared mailbox (comparable evidence both ways)
+    never establishes. Establishment now only releases pre-DH
+    provisional holds; cue-less items need no establishment.
     """
     if not key:
         return False
     owner_evidence = 0
+    other_evidence = 0
     for capture in captures:
         if source_key(capture) != key:
             continue
@@ -1216,14 +1353,16 @@ def source_established(captures, key: str | None, *,
         proposal = (getattr(capture, "context_hints", None) or {}).get(
             "attribution_proposal") or {}
         if cues["other"] or getattr(capture, "actor_kind", None) == "other" \
-                or proposal.get("guessed_label"):
-            return False
+                or (proposal.get("guessed_label")
+                    and proposal.get("reason") == "textual_cue"):
+            other_evidence += 1
         explicit_owner = capture.attribution_source == "explicit" \
             and (capture.subject_kind or "self") == "self"
         if capture.actor_kind == "owner" \
                 and (explicit_owner or cues["owner_named"]):
             owner_evidence += 1
-    return owner_evidence >= ESTABLISHED_OWNER_EVIDENCE
+    return owner_evidence >= ESTABLISHED_OWNER_EVIDENCE \
+        and owner_evidence >= 2 * other_evidence
 
 
 def _provisional(capture) -> bool:
@@ -1287,6 +1426,8 @@ def _merge_evidence(evidence: dict, captures, *, owner_labels) -> dict:
         key: {"actors": list(value.get("actors") or []),
               "owner_evidence_ids": list(
                   value.get("owner_evidence_ids") or []),
+              "other_evidence_ids": list(
+                  value.get("other_evidence_ids") or []),
               "other_named": bool(value.get("other_named"))}
         for key, value in (evidence or {}).items()
         if isinstance(value, dict)
@@ -1300,6 +1441,7 @@ def _merge_evidence(evidence: dict, captures, *, owner_labels) -> dict:
             if len(merged) >= _SWEEP_STATE_MAX_SOURCES:
                 continue
             entry = merged[key] = {"actors": [], "owner_evidence_ids": [],
+                                   "other_evidence_ids": [],
                                    "other_named": False}
         # Other people's names are hashed in the summary: shared
         # detection only needs distinctness, and the summary must not
@@ -1318,9 +1460,17 @@ def _merge_evidence(evidence: dict, captures, *, owner_labels) -> dict:
                             owner_labels=owner_labels, external=True)
         proposal = (getattr(capture, "context_hints", None) or {}).get(
             "attribution_proposal") or {}
+        # DH: belonging evidence counts; about-names never do, and
+        # a cue-less/shared proposal guess is not other-evidence.
         if cues["other"] or getattr(capture, "actor_kind", None) == "other" \
-                or proposal.get("guessed_label"):
+                or (proposal.get("guessed_label")
+                    and proposal.get("reason") == "textual_cue"):
             entry["other_named"] = True
+            capture_id = str(capture.id)
+            if capture_id not in entry["other_evidence_ids"] \
+                    and len(entry["other_evidence_ids"]) \
+                    < _SWEEP_STATE_MAX_OWNER_IDS:
+                entry["other_evidence_ids"].append(capture_id)
         explicit_owner = capture.attribution_source == "explicit" \
             and (capture.subject_kind or "self") == "self"
         if capture.actor_kind == "owner" \
@@ -1337,8 +1487,11 @@ def _evidence_established(evidence: dict, key: str | None) -> bool:
     if not key:
         return False
     entry = (evidence or {}).get(key) or {}
-    return not entry.get("other_named") and len(
-        entry.get("owner_evidence_ids") or []) >= ESTABLISHED_OWNER_EVIDENCE
+    owner = len(entry.get("owner_evidence_ids") or [])
+    other = len(entry.get("other_evidence_ids") or [])
+    if entry.get("other_named") and not other:
+        other = 1  # pre-DH summary: one unnamed defeat, not permanent
+    return owner >= ESTABLISHED_OWNER_EVIDENCE and owner >= 2 * other
 
 
 async def _load_sweep_state(session: AsyncSession, user_id: uuid.UUID,
@@ -1383,28 +1536,53 @@ async def _store_sweep_state(session: AsyncSession, user_id: uuid.UUID,
     await session.flush()
 
 
+async def _already_surfaced(session: AsyncSession,
+                            capture: Capture) -> bool:
+    """The obligation already briefed/planned/pushed as the owner's.
+
+    DH retroactive-sweep guard: a planned or in-progress linked
+    commitment that is not itself held, or a pending push for one,
+    is surfacing the owner may already rely on. A regex must not
+    retract it; explicit correction still can.
+    """
+    from app.models.files import Notification
+
+    for commitment in await linked_commitments(session, capture):
+        if commitment.status in {"planned", "in_progress"} \
+                and not commitment_quarantined(commitment.data):
+            return True
+        pending = (await session.execute(select(Notification).where(
+            Notification.commitment_id == commitment.id,
+            Notification.status == "pending"))).scalars().first()
+        if pending is not None:
+            return True
+    return False
+
+
 async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
                                owner_label: str | None = None, *,
                                owner_labels=None, limit: int = 500,
                                commit: bool = True,
                                advance_backfill: bool = True) -> dict:
-    """Quarantine un-attributed captures; backfill pre-BX rows (CB/CO).
+    """Narrow quarantine sweep; backfill pre-BX rows (CB/CO, DH D1).
 
     One bounded, idempotent pass, safe to schedule:
-    * shared sources (>=2 named actors): non-explicit, non-owner-named
-      captures quarantine, cue-less included;
-    * pre-BX legacy rows (default-self, no source/confidence) naming
-      another person quarantine even if their source is not (yet)
-      known shared, and legacy cue-less external rows from an
-      unestablished source are held provisional;
-    * provisional holds release automatically once their source is
-      established as the owner's (owner evidence, nobody else named);
+    * cue-less and about-cue items never quarantine, shared source
+      or not -- they are the owner's, tagged attribution_weak
+      (inference ceiling) when the source looks shared;
+    * only belonging cues (addressee/speaker is someone else) on
+      legacy or shared-source rows quarantine, and only before
+      the item has surfaced: the retroactive sweep never retracts
+      an already-briefed/planned obligation on a regex -- it tags
+      it weak instead. (Explicit owner correction to "other"
+      still retracts; that is a decision, not a regex.)
+    * pre-DH manufactured holds (shared_source/unestablished_source
+      with no belonging cue) release automatically;
     * derived claims/readings/loops re-tag from lineage after every
-      quarantine/release, so already-read pre-BX material stops
-      reading as owner-self.
+      quarantine/release.
     Explicit owner corrections -- capture-level or derived-row-level --
-    are never overridden. Held obligations stay tracked, never
-    briefed/pushed; batched correction restores them.
+    are never overridden. Held obligations stay tracked; batched
+    correction restores them.
 
     CO paging: an advancing pass scans the ``limit`` most recent
     captures (the CB window, so detection/release behaviour for new
@@ -1464,7 +1642,8 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         # Current-cycle evidence from earlier pages counts too.
         for key, entry in evidence_cur.items():
             base = source_evidence.setdefault(key, {
-                "actors": [], "owner_evidence_ids": [], "other_named": False})
+                "actors": [], "owner_evidence_ids": [],
+                "other_evidence_ids": [], "other_named": False})
             base["actors"] = sorted(
                 set(base["actors"]) | set(entry["actors"]),
                 key=lambda name: (name != "__owner__", name),
@@ -1474,6 +1653,11 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
                         and len(base["owner_evidence_ids"]) \
                         < _SWEEP_STATE_MAX_OWNER_IDS:
                     base["owner_evidence_ids"].append(capture_id)
+            for capture_id in entry.get("other_evidence_ids") or []:
+                if capture_id not in base["other_evidence_ids"] \
+                        and len(base["other_evidence_ids"]) \
+                        < _SWEEP_STATE_MAX_OWNER_IDS:
+                    base["other_evidence_ids"].append(capture_id)
             base["other_named"] = base["other_named"] or entry["other_named"]
     else:
         evidence_cur = {}
@@ -1486,17 +1670,31 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
     }
     quarantined = backfilled = released = held = 0
     commitments_held = cards_held = derived_retagged = 0
+    weak_tagged = not_retracted = 0
     for capture in captures:
         if capture.attribution_source == "explicit" \
                 or capture.subject_id is not None:
             continue
         key = source_key(capture)
-        # Release provisional holds whose source proved the owner's.
-        if _provisional(capture) and key not in shared \
-                and _evidence_established(source_evidence, key):
+        cues = textual_cues(_capture_text(capture), owner_labels=labels,
+                            external=True)
+        proposal = (capture.context_hints or {}).get(
+            "attribution_proposal") or {}
+        # DH migration: manufactured holds (cue-less shared /
+        # unestablished) release -- no belonging evidence ever
+        # supported them. A shared_source hold whose text does
+        # carry a belonging cue stays held.
+        manufactured = proposal.get("reason") in {
+            "unestablished_source", "shared_source"} and not cues["other"]
+        if capture_quarantined(capture) and (
+                manufactured
+                or (_provisional(capture) and key not in shared
+                    and _evidence_established(source_evidence, key))):
             hints = dict(capture.context_hints or {})
             hints.pop("attribution_proposal", None)
             capture.context_hints = hints
+            if key in shared:
+                tag_attribution_weak(capture, reason="shared_source")
             capture.actor_kind = "owner"
             capture.actor_label = None
             capture.subject_kind = "self"
@@ -1512,39 +1710,49 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
             continue
         if capture_quarantined(capture):
             continue
-        cues = textual_cues(_capture_text(capture), owner_labels=labels,
-                            external=True)
         if cues["owner_named"] and not cues["other"]:
             continue
         legacy = _is_legacy(capture)
-        reason = evidence = guessed = None
-        if key in shared:
-            reason = "shared_source"
-            guessed = cues["other"][0][0] if cues["other"] else None
-            evidence = [e for _, e in cues["other"]] or [
-                "multiple named actors use this source"]
-        elif legacy and cues["other"] and _is_external(capture):
-            # Pre-BX absorbed capture naming someone else: retag even
-            # though no second actor has been seen in its source yet.
-            reason = "pre_bx_backfill"
-            guessed = cues["other"][0][0]
-            evidence = [e for _, e in cues["other"]]
-        elif legacy and capture.source_connection_id and key \
-                and not _evidence_established(source_evidence, key):
-            reason = "unestablished_source"
-            evidence = ["this source is not yet established as yours"]
-        if reason is None:
+        if not cues["other"]:
+            # Cue-less / about-only: the owner's. Tag the inference
+            # ceiling when shared/about; never hold, never ask.
+            if key in shared or cues["about"]:
+                tag_attribution_weak(
+                    capture,
+                    reason="shared_source" if key in shared
+                    else "about_named_person",
+                    about_label=cues["about"][0][0]
+                    if cues["about"] else None)
+                session.add(capture)
+                weak_tagged += 1
             continue
-        quarantine_proposal(capture, guessed_label=guessed,
-                            evidence=evidence, reason=reason)
+        if not _is_external(capture) or not (legacy or key in shared):
+            # Belonging cue on a non-shared, attributed source was
+            # already decided at ingest; the sweep does not
+            # second-guess it retroactively.
+            continue
+        # DH: never retract what already surfaced. A planned/
+        # in-progress linked commitment (or its pending push)
+        # means the owner has been briefed on it; a regex
+        # arriving later tags inference lineage weak instead of
+        # silently un-briefing a deadline.
+        if await _already_surfaced(session, capture):
+            tag_attribution_weak(
+                capture, reason="belonging_cue_after_surfacing",
+                about_label=cues["other"][0][0])
+            session.add(capture)
+            weak_tagged += 1
+            not_retracted += 1
+            continue
+        reason = "pre_bx_backfill" if legacy else "shared_source"
+        quarantine_proposal(capture, guessed_label=cues["other"][0][0],
+                            evidence=[e for _, e in cues["other"]],
+                            reason=reason)
         session.add(capture)
         await session.flush()
         quarantined += 1
         if legacy:
             backfilled += 1
-        # Integration-14: retract what already surfaced -- linked
-        # commitments (brief/push, pushes cancelled) and pending
-        # review cards (digest membership).
         synced = await sync_capture_surfaces(session, capture)
         commitments_held += synced["commitments_held"]
         cards_held += synced["review_items_held"]
@@ -1599,6 +1807,8 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
             "commitments_held": commitments_held,
             "review_items_held": cards_held,
             "derived_retagged": derived_retagged,
+            "weak_tagged": weak_tagged,
+            "not_retracted": not_retracted,
             "scanned": len(captures),
             "recent_scanned": len(recent),
             "backfill_scanned": len(backfill),

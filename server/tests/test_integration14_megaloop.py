@@ -255,22 +255,36 @@ async def test_shared_sweep_retracts_commitment_push_and_digest_card(
     assert entry is not None and reason is None
     await session.commit()
 
+    # DH (disease D1): the sweep holds only Robin's belonging-cue
+    # row. The cue-less row is the owner's and its already-surfaced
+    # planned commitment/push/card are never retracted on a regex.
     result = (await async_client.post(
         "/api/v1/anylife/attribution/shared-sources", json={})).json()
-    assert result["quarantined"] == 2
-    assert result["commitments_held"] >= 1
-    assert result["review_items_held"] >= 1
+    assert result["quarantined"] == 1, result
     for row in rows:
         await session.refresh(row)
     assert rows[0].actor_kind == "owner"  # owner's mail untouched
-    assert rows[2].actor_kind == "unknown"
+    assert rows[1].actor_kind == "unknown"  # Robin belonging cue
+    assert rows[2].actor_kind == "owner"  # cue-less = owner's
+    await session.refresh(commitment)
+    assert commitment.status == "planned"
+    assert not (commitment.data or {}).get("attribution_pending")
+    await session.refresh(push)
+    assert push.status == "pending"
+
+    # An explicit owner correction to "other" is a decision, not a
+    # regex: it still retracts commitment + push + card.
+    fixed = (await async_client.post(
+        "/api/v1/anylife/attribution/batch-correct", json={
+            "capture_ids": [str(rows[2].id)], "actor_kind": "other",
+            "actor_label": "Robin Ashford"})).json()
+    assert fixed["corrected"] == 1
     await session.refresh(commitment)
     assert commitment.status == "suggested"
-    assert commitment.data["attribution_pending"] is True
+    assert (commitment.data or {}).get("quarantined") is True
     await session.refresh(push)
-    assert push.status == "cancelled"  # scheduled push retracted
+    assert push.status == "cancelled"
     assert await ensure_due_reminder(session, commitment) is None
-
     inbox = (await async_client.get("/api/v1/inbox")).json()
     assert not any("Yoga" in r["title"] for r in inbox)
     brief = await compile_context_brief(
@@ -278,7 +292,7 @@ async def test_shared_sweep_retracts_commitment_push_and_digest_card(
     assert "Yoga retreat" not in str(brief.get("open_commitments"))
     assert "Yoga retreat" not in str(brief.get("unaccepted_due"))
 
-    # Correction to the owner restores commitment + card.
+    # Correction back to the owner restores commitment + card.
     fixed = (await async_client.post(
         "/api/v1/anylife/attribution/batch-correct", json={
             "capture_ids": [str(rows[2].id)], "actor_kind": "owner"})).json()

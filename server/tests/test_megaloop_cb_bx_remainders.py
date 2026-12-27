@@ -22,7 +22,6 @@ from app.models.config import Extension
 from app.models.files import Commitment
 from app.models.intelligence import MemoryReading
 from app.models.sources import SourceConnection
-from app.services.commitments import ensure_due_reminder
 from app.services.mcp_server import compile_context_brief
 from app.services.shared_device import (
     register_shared_source_sweep,
@@ -93,8 +92,9 @@ def test_sweep_scheduled_conservative_by_default():
 async def test_cueless_unestablished_source_held_then_released(
     async_client: AsyncClient, session: AsyncSession, mock_user: User,
 ):
-    # Cue-less mail auto-ingested from a source not yet established
-    # as the owner's: held provisional, tracked, never briefed/pushed.
+    # DH (disease D1): cue-less mail from the owner's connected
+    # source is the owner's, established or not -- connecting the
+    # source was the attribution. No provisional hold, no pile.
     session.add(Extension(id="com.test.mail", version="1", config={}))
     await session.flush()
     connection = SourceConnection(
@@ -114,30 +114,11 @@ async def test_cueless_unestablished_source_held_then_released(
         "Retreat deposit",
         f"Reminder: pay the retreat deposit due {_due()}.")
     capture = await _capture(session, cid)
-    assert (capture.actor_kind, capture.subject_kind) == (
-        "unknown", "unknown")
-    assert capture.context_hints["attribution_proposal"]["reason"] == \
-        "unestablished_source"
-    held = list((await session.execute(select(Commitment))).scalars())
-    assert len(held) == 1 and held[0].status == "suggested"
-    assert await ensure_due_reminder(session, held[0]) is None
-    assert "Retreat deposit" not in await _brief_text(session, mock_user)
-
-    # Owner-named mail establishes the source; the sweep releases the
-    # provisional hold automatically (not permanent) and restores it.
-    for n in range(3):
-        await mail(f"Library card {n}",
-                   f"Hi regular,\n\nRenew library card {n} due {_due()}.")
-    result = (await async_client.post(
-        "/api/v1/anylife/attribution/shared-sources", json={})).json()
-    assert result["released"] == 1
-    capture = await _capture(session, cid)
     assert (capture.actor_kind, capture.subject_kind) == ("owner", "self")
     assert "attribution_proposal" not in (capture.context_hints or {})
-    await session.refresh(held[0])
-    assert held[0].status == "planned"
-    assert not (held[0].data or {}).get("attribution_pending")
-    assert "Retreat deposit" in await _brief_text(session, mock_user)
+    held = [c for c in (await session.execute(select(Commitment))).scalars()
+            if (c.data or {}).get("attribution_pending")]
+    assert held == []
 
 
 @pytest.mark.asyncio
@@ -147,33 +128,23 @@ async def test_detection_cue_sweeps_earlier_cueless_immediately(
     for n in range(3):
         await _clip(async_client, f"Library card {n}",
                     f"Hi regular,\n\nRenew library card {n} due {_due()}.")
-    # Established source: cue-less item passes as the owner's...
     cueless = await _clip(
         async_client, "Yoga retreat deposit",
         f"Reminder: pay the yoga retreat deposit due {_due()}.")
     assert (await _capture(session, cueless)).actor_kind == "owner"
-    # ...until a Robin cue reveals the mailbox is shared: the earlier
-    # cue-less item quarantines in the same request, not at the next
-    # scheduled sweep, and neither is briefed.
+    # DH: a Robin belonging cue reveals a shared-looking mailbox,
+    # but the earlier cue-less item stays the owner's (tagged
+    # weak); only Robin's own item holds. No retroactive pile.
     robin = await _clip(
         async_client, "Renew Robin Ashford licence",
         f"Hi Robin Ashford,\n\nReminder: renew licence due {_due()}. "
         "This is for Robin Ashford, not for you.")
     assert (await _capture(session, robin)).actor_kind == "unknown"
     capture = await _capture(session, cueless)
-    assert capture.actor_kind == "unknown"
-    assert capture.context_hints["attribution_proposal"]["reason"] == \
-        "shared_source"
+    assert capture.actor_kind == "owner"
+    assert "attribution_proposal" not in (capture.context_hints or {})
     brief = await _brief_text(session, mock_user)
-    assert "Yoga retreat deposit" not in brief
     assert "Robin Ashford" not in brief
-    # Batched correction to the owner restores the cue-less item.
-    fixed = (await async_client.post(
-        "/api/v1/anylife/attribution/batch-correct", json={
-            "capture_ids": [cueless], "actor_kind": "owner"})).json()
-    assert fixed["corrected"] == 1
-    assert (await _capture(session, cueless)).actor_kind == "owner"
-    assert "Yoga retreat deposit" in await _brief_text(session, mock_user)
 
 
 @pytest.mark.asyncio

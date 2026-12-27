@@ -405,18 +405,19 @@ async def _new_capture(
             subject_kind = "other"
             subject_label = partition.display_name
     # BX default-self hole: attribution source+confidence are always
-    # recorded; account alone never attributes. External channels
-    # (clip/source connection) start inferred-weak, direct owner
-    # authoring is its own source, and a textual cue naming another
-    # person -- or a source already known to name multiple actors --
-    # quarantines as an unknown proposal instead of absorbing.
+    # recorded; account alone never attributes. DH (disease D1):
+    # only a belonging cue (addressee/speaker is someone else)
+    # quarantines. About-cues ("Call Maya"), cue-less items from a
+    # shared-looking or unestablished source are the owner's --
+    # connecting the source was the attribution -- tagged
+    # attribution_weak (inference ceiling), never held.
     from app.services.shared_device import (
         detect_shared_sources,
         load_owner_labels,
         quarantine_proposal,
-        source_established,
         source_key,
         sweep_shared_sources,
+        tag_attribution_weak,
         textual_cues,
         track_owner_obligation,
     )
@@ -468,44 +469,34 @@ async def _new_capture(
                 capture, guessed_label=cues["other"][0][0],
                 evidence=[e for _, e in cues["other"]],
                 reason="textual_cue")
-        elif external and source_key(capture) and not cues["owner_named"]:
-            recent = list((await session.execute(select(Capture).where(
-                Capture.user_id == user.id).order_by(
-                Capture.captured_at.desc()).limit(200))).scalars())
-            if source_key(capture) in detect_shared_sources(
-                    recent, owner_labels=owner_labels):
-                proposal = quarantine_proposal(
-                    capture, guessed_label=None,
-                    evidence=["multiple named actors use this source"],
-                    reason="shared_source")
-            elif source_connection_id is not None \
-                    and not source_established(
-                        [c for c in recent if c.id != capture.id],
-                        source_key(capture), owner_labels=owner_labels):
-                # CB cue-less before detection: an automatically
-                # ingested source not yet established as the owner's
-                # cannot attribute by account alone. Held provisional
-                # (tracked, never briefed/pushed); released once the
-                # source establishes, or by one batched correction.
-                # Owner-initiated clips are an owner action and pass;
-                # cue/detection sweeps still quarantine them.
-                proposal = quarantine_proposal(
-                    capture, guessed_label=None,
-                    evidence=["this source is not yet established "
-                              "as yours"],
-                    reason="unestablished_source")
+        elif external and not cues["owner_named"]:
+            shared = False
+            if source_key(capture):
+                recent = list((await session.execute(select(Capture).where(
+                    Capture.user_id == user.id).order_by(
+                    Capture.captured_at.desc()).limit(200))).scalars())
+                shared = source_key(capture) in detect_shared_sources(
+                    recent, owner_labels=owner_labels)
+            if shared or cues["about"]:
+                tag_attribution_weak(
+                    capture,
+                    reason="shared_source" if shared
+                    else "about_named_person",
+                    about_label=cues["about"][0][0]
+                    if cues["about"] else None)
+                session.add(capture)
+                await session.flush()
         if proposal is not None:
             session.add(capture)
             await session.flush()
             # Held-tracked, brief/push-excluded until batched correction.
             await track_owner_obligation(session, capture, user.username)
             if proposal.get("reason") == "textual_cue" and external:
-                # CB: this cue may be the moment the source is first
-                # known shared -- sweep now so earlier cue-less items
-                # from it quarantine retroactively instead of waiting
-                # for the scheduled sweep to brief-name them meanwhile.
-                # Recent window only: the backfill cursor advances
-                # on scheduled/manual passes, not in this request.
+                # This cue may be the moment the source is first
+                # known shared -- sweep now so earlier belonging-cue
+                # items from it hold too. DH: cue-less/about items
+                # and anything already surfaced are never retracted
+                # by the sweep. Recent window only.
                 await sweep_shared_sources(
                     session, user.id, owner_labels=owner_labels,
                     commit=False, advance_backfill=False)

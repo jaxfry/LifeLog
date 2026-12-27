@@ -330,6 +330,18 @@ async def anylife_surface(
     now = _now()
     profile = await _profile(session, user_id)
     walls, queue = await _subjects_and_queue(session, user_id)
+    # DH owner tier: this surface is authenticated-owner only, so
+    # held due items are named hedged ("might be yours: X, due Y
+    # -- tap to decide"). Broadcast/grant/model tiers never see
+    # these names (held_due_signal audience gate).
+    from app.services.brief_quality import load_suppression_patterns
+    from app.services.shared_device import held_due_signal
+
+    held_due = await held_due_signal(
+        session, user_id, today=now.date(),
+        suppression_patterns=await load_suppression_patterns(
+            session, user_id),
+        audience="owner")
     language, language_source = resolve_language(
         profile.data if profile else None)
     return {
@@ -343,6 +355,7 @@ async def anylife_surface(
         "commitments": await _shaped_commitments(session, user_id, now),
         "open_loops": await _open_loops(session, user_id),
         "attribution_queue": queue,
+        "held_due": held_due,
         "subject_walls": walls,
         "voice_ratify": await _voice_status(session, user_id, now),
     }

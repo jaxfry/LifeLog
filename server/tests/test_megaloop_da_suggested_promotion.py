@@ -223,9 +223,11 @@ async def test_attribution_card_releases_held_pile_and_learns_alias(
     assert card.kind == "attribution_correction"
     assert card.status == "pending"
     assert not (card.payload or {}).get("ask_deferred")
-    # Held obligation titles are not named on the ask itself.
+    # DH: card title stays count-only; the owner-inbox summary
+    # names the held item hedged, asserting no ownership.
     assert "Physics lab" not in (card.title or "")
-    assert "Physics lab" not in (card.summary or "")
+    assert "might be yours: Submit Physics lab report 1" in \
+        (card.summary or "")
 
     again = await ensure_attribution_review_cards(session, mock_user.id)
     await session.commit()
@@ -302,13 +304,13 @@ async def _claim(session, user, *, title, due, app="Mail"):
 async def test_corroboration_sweep_hold_then_attribution_accept_restores(
     session, mock_user,
 ):
-    """Harness shape end to end (smoke c17 p1/p2).
+    """Harness shape end to end (smoke c17 p1/p2), DH-narrowed.
 
-    Two sources corroborate -> planned + pushes. Shared-source
-    sweep quarantines the captures and demotes to suggested/held
-    (brief/push correctly exclude held). The sweep must surface
-    the attribution ask; accepting it restores planned + brief +
-    push, without releasing the separately-named Robin pile.
+    Two sources corroborate -> planned + pushes. DH (disease D1):
+    a later shared-source sweep must not retract the already-
+    surfaced corroborated obligation on a regex, and cue-less
+    items are the owner's. The separately-named Robin pile stays
+    held and unbriefed; its ask is the only attribution card.
     """
     await _profile(session, mock_user)
     due = date(2027, 1, 9)
@@ -340,32 +342,21 @@ async def test_corroboration_sweep_hold_then_attribution_accept_restores(
     result = await sweep_shared_sources(
         session, mock_user.id, owner_labels=["regular"])
     await session.commit()
-    assert result["quarantined"] >= 2
+    assert result["quarantined"] == 0, result
 
     row = rows[0]
-    await session.refresh(row)
-    assert row.status == "suggested"
-    assert (row.data or {}).get("quarantined") is True
-    assert title not in _brief_titles(await _brief(session, mock_user))
-    assert not await _pending_notices(session, title)
-
-    cards = list((await session.execute(select(ReviewItem).where(
-        ReviewItem.kind == "attribution_correction",
-        ReviewItem.status == "pending"))).scalars())
-    # Cue-less/shared pile and Robin-named pile are separate asks:
-    # accepting one must never release the other.
-    assert len(cards) == 2, [(c.title, c.payload) for c in cards]
-    shared_card = next(
-        c for c in cards if not (c.payload or {}).get("guessed_label"))
-    await decide_review_item(session, shared_card, "accept")
-    await session.commit()
-
     await session.refresh(row)
     assert row.status == "planned"
     assert not (row.data or {}).get("quarantined")
     assert title in _brief_titles(await _brief(session, mock_user))
     assert await _pending_notices(session, title)
-    # Robin pile untouched by the shared-pile decision.
+
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.kind == "attribution_correction",
+        ReviewItem.status == "pending"))).scalars())
+    # Only the Robin-named pile asks; no cue-less/shared pile exists.
+    assert len(cards) == 1, [(c.title, c.payload) for c in cards]
+    assert (cards[0].payload or {}).get("guessed_label") == "Robin Ashford"
     await session.refresh(robin_held)
     assert robin_held.status == "suggested"
     assert (robin_held.data or {}).get("quarantined") is True
