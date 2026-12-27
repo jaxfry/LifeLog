@@ -1352,7 +1352,11 @@ async def compile_context_brief(
             # Shared-device quarantine: a capture attributed to someone
             # else (or unattributed) is not the owner's recent activity.
             # It stays searchable and correctable, never briefed as theirs.
-            if cap.actor_kind != "owner":
+            # ET: subject-unknown/other without a partition is held
+            # too, even when the actor reads owner.
+            from app.services.shared_device import capture_quarantined
+
+            if cap.subject_id is None and capture_quarantined(cap):
                 continue
             # EG: a declared-context capture already surfaces in
             # user_context; listing it again as a recent capture
@@ -1586,8 +1590,11 @@ async def compile_context_brief(
         # DG brief count + top item: rank the same scope-filtered
         # pending asks the count covers. Quarantined/deferred,
         # sensitive, and unratified-structure titles are never named
-        # here (privacy walls unchanged); attribution's own card
-        # title names only the guessed addressee + count.
+        # here (privacy walls unchanged). ET (c31): the attribution
+        # card's own title names the held person, so embedding it
+        # as the brief top leaked held content on 3/1 brief days --
+        # the brief carries count + a generic held prompt only; the
+        # card itself (owner inbox) is where titles may show.
         # Integration-24 (DG x DH x DL): the walls are checked on
         # the title/linkage, not only on payload annotations -- a
         # legacy unannotated sensitive card or an unflagged card
@@ -1614,14 +1621,36 @@ async def compile_context_brief(
                         None, obligation_title(str(row.title or ""))) \
                     is None \
                     and not await review_item_quarantined(session, row):
-                _key = ask_rank_key(row, now=now)
-                _nameable_tops[row.id] = (_key, {
-                    "id": str(row.id), "kind": row.kind,
-                    "title": str(row.title)[:140],
-                })
-                if _inbox_top_key is None or _key < _inbox_top_key:
-                    _inbox_top_key = _key
-                    inbox_top = _nameable_tops[row.id][1]
+                # ET: attribution card -> generic held prompt, never
+                # its title; any other card whose title names the
+                # pending/decided-other person is not nameable here.
+                from app.services.shared_device import (
+                    HELD_GENERIC_PROMPT,
+                    attribution_wall_label,
+                    decided_other_labels,
+                    text_names_label,
+                )
+
+                if row.kind == "attribution_correction":
+                    _top_title = HELD_GENERIC_PROMPT
+                elif await attribution_wall_label(
+                        session, owner, [str(row.title or "")]) \
+                        or any(text_names_label(
+                            str(row.title or ""), _label)
+                            for _label in await decided_other_labels(
+                                session, owner)):
+                    _top_title = None
+                else:
+                    _top_title = str(row.title)[:140]
+                if _top_title is not None:
+                    _key = ask_rank_key(row, now=now)
+                    _nameable_tops[row.id] = (_key, {
+                        "id": str(row.id), "kind": row.kind,
+                        "title": _top_title,
+                    })
+                    if _inbox_top_key is None or _key < _inbox_top_key:
+                        _inbox_top_key = _key
+                        inbox_top = _nameable_tops[row.id][1]
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
         if row.kind in {"source_obligation", "claim_confirmation",

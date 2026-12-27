@@ -225,6 +225,13 @@ async def generate_plan(
     ).scalars().all())
     commitments = [record for record in commitments if (visible is None or record.id in visible)
                    and not (record.data or {}).get("requires_review")]
+    # ET: held/quarantined/not-mine rows are never planned as the
+    # owner's work (a planned twin naming the held person included).
+    from app.services.shared_device import held_commitment_ids
+
+    _held_ids = await held_commitment_ids(
+        session, owner_user_id, commitments)
+    commitments = [r for r in commitments if r.id not in _held_ids]
     commitments.sort(key=lambda record: (deadline_boundary(record) or datetime(9999, 12, 31), record.created_at))
     commitments, dependency_cycle_ids = _dependency_order(commitments)
     accepted_blocks = (

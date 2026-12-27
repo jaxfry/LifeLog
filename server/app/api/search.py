@@ -127,6 +127,18 @@ async def search(
         area_ids=[life_area_id] if life_area_id is not None else None,
         include_selected_areas=life_area_id is None,
     )
+    # ET: held/quarantined/not-mine rows never surface in search
+    # recall; the attribution card is their only naming surface.
+    from app.services.recall_gate import partition_visible
+
+    hits = [
+        hit for hit in hits
+        if hit.source_type not in {
+            "capture", "event", "commitment", "memory_claim",
+            "memory_reading", "open_loop"}
+        or await partition_visible(
+            db_session, current_user.id, hit.source_type, hit.source_id)
+    ]
     timeline = [item for item in timeline if ("timeline", item.id) in visible]
     files = [item for item in files if ("file_attachment", item.id) in visible]
     chunks = [item for item in chunks if ("artifact_chunk", item.id) in visible]

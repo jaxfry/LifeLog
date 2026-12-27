@@ -452,6 +452,58 @@ async def pending_attribution_labels(
     return sorted(labels.values())
 
 
+async def decided_other_labels(
+        session: AsyncSession, user_id) -> list[str]:
+    """Names the owner explicitly decided are not theirs (ET).
+
+    Smoke c31: after ``attribution_not_mine`` the pending label set
+    emptied, so a plain twin naming Robin (no held flags, clean
+    capture) lost its surface wall and recall named the held
+    obligation. The decision is durable: explicit other-actor /
+    other-subject captures and rejected attribution cards keep the
+    name walled on user-visible surfaces. This is a *surface* wall
+    only -- it never blocks a generic accept (that stays EM's
+    pending wall) and an explicitly owner-confirmed commitment
+    naming the person still surfaces (see
+    ``commitment_link_quarantined``).
+    """
+    labels: dict[str, str] = {}
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id,
+        Capture.attribution_source == "explicit"))).scalars())
+    for capture in captures:
+        if capture.subject_id is not None:
+            continue
+        if capture.actor_kind != "other" \
+                and (capture.subject_kind or "self") != "other":
+            continue
+        for raw in (capture.actor_label, capture.subject_label):
+            label = str(raw or "").strip()
+            if label:
+                labels.setdefault(label.casefold(), label)
+    from app.models.context import ReviewItem
+
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == "attribution_correction",
+        ReviewItem.status == "rejected"))).scalars())
+    for card in cards:
+        payload = card.payload or {}
+        if payload.get("resolved_by") not in (None, "attribution_other"):
+            continue
+        label = str(payload.get("guessed_label") or "").strip()
+        if label:
+            labels.setdefault(label.casefold(), label)
+    return sorted(labels.values())
+
+
+# ET: the only held wording a brief/recall/push surface may use.
+# Count + generic prompt; never a held title or the named person.
+# The attribution card itself (owner inbox) is the one designed
+# exception that names the pile for the decision.
+HELD_GENERIC_PROMPT = "Held items need an attribution decision"
+
+
 def text_names_label(text: str | None, label: str | None) -> bool:
     """Whole-name (word-boundary, case-insensitive) mention."""
     text = str(text or "")
@@ -495,7 +547,17 @@ async def commitment_link_quarantined(
     if title and await attribution_wall_label(
             session, owner_user_id, [title]):
         return True
+    # ET (c31): the wall survives the not-mine decision. A twin
+    # minted after the decision, naming the decided-other person
+    # with no held flags, is still not the owner's to surface --
+    # unless the owner explicitly confirmed this commitment itself
+    # (their own "Call Robin Ashford" outranks the name wall).
     data = data or {}
+    if title and not _commitment_explicit(data) \
+            and not data.get("attribution_confirmed"):
+        for label in await decided_other_labels(session, owner_user_id):
+            if text_names_label(title, label):
+                return True
     raw_ids = {str(raw) for raw in (data.get("capture_ids") or [])}
     if data.get("source_capture_id"):
         raw_ids.add(str(data["source_capture_id"]))
@@ -512,11 +574,29 @@ async def commitment_link_quarantined(
             Capture.id == capture_id).execution_options(
             populate_existing=True))).scalars().first()
         if capture is not None and capture.user_id == owner_user_id \
-                and capture.subject_id is None and (
-                    capture.actor_kind != "owner"
-                    or (capture.subject_kind or "self") == "unknown"):
+                and capture.subject_id is None \
+                and capture_quarantined(capture):
             return True
     return False
+
+
+async def held_commitment_ids(
+        session: AsyncSession, owner_user_id, rows) -> set:
+    """Ids of held/quarantined/not-mine rows among ``rows`` (ET).
+
+    The one exclusion wall every user-visible surface applies:
+    recall/QA retrieval, brief, push admission, workload/planning.
+    Deterministic code, never a model instruction. Rows are
+    Commitment-like (id/data/mapping_key/title).
+    """
+    held = set()
+    for row in rows:
+        if await commitment_link_quarantined(
+                session, owner_user_id, row.data,
+                getattr(row, "mapping_key", None),
+                title=getattr(row, "title", None)):
+            held.add(row.id)
+    return held
 
 
 async def linked_commitments(session: AsyncSession, capture: Capture,
@@ -816,6 +896,14 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 commitment.data = {**(commitment.data or {}),
                                    "attribution_pending": actor_kind == "unknown",
                                    "quarantined": True,
+                                   # ET lifecycle: decided not-mine rows
+                                   # are held forever with honest
+                                   # accounting -- never re-proposed as
+                                   # the owner's, never silently dropped.
+                                   **({"attribution_decision": "not_mine",
+                                       "attribution_decided_at":
+                                           now.isoformat()}
+                                      if actor_kind == "other" else {}),
                                    "subject": {"kind": "other",
                                                "label": actor_label or subject_label},
                                    "subject_label": actor_label or subject_label}

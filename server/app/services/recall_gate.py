@@ -466,6 +466,51 @@ async def partition_visible(
             row_data.get("extraction_uncertain")
             or row_data.get("reader_status") == "uncertain"):
         return False
+    # ET (c31): held/quarantined/not-mine rows are never recall
+    # evidence. A held commitment carries no actor_kind/subject_kind
+    # columns, so it read as owner/self here and the day-7 due-date
+    # answer named Robin's obligation after attribution_not_mine.
+    # Flags, a quarantined linked capture, or a title naming the
+    # pending/decided-other person all close this door; the
+    # abstention stays indistinguishable from absent.
+    if isinstance(row_data, dict) and (
+            row_data.get("quarantined")
+            or row_data.get("attribution_pending")
+            or row_data.get("attribution_decision") == "not_mine"):
+        return False
+    if source_type == "commitment":
+        from app.services.shared_device import commitment_link_quarantined
+
+        if await commitment_link_quarantined(
+                session, owner_user_id, row_data,
+                getattr(row, "mapping_key", None),
+                title=getattr(row, "title", None)):
+            return False
+    elif source_type in {"memory_claim", "memory_reading", "open_loop"} \
+            and getattr(row, "subject_id", None) is None \
+            and isinstance(row_data, dict) \
+            and not (row_data.get("user_confirmed")
+                     or row_data.get("confirmed_via")
+                     or row_data.get("explicit_owner_confirmation")):
+        # Derived rows from a held capture retag subject unknown;
+        # wall-free unknown lineage otherwise reads as speakable.
+        # A statement/title naming the pending or decided-other
+        # person is held content, whatever the lineage tag says.
+        from app.services.shared_device import (
+            decided_other_labels,
+            pending_attribution_labels,
+            text_names_label,
+        )
+
+        texts = [str(row_data.get(key) or "")
+                 for key in ("statement", "title", "quote")]
+        texts.append(str(getattr(row, "title", "") or ""))
+        labels = (
+            await pending_attribution_labels(session, owner_user_id)
+            + await decided_other_labels(session, owner_user_id))
+        if any(text_names_label(text, label)
+               for text in texts for label in labels):
+            return False
     actor = getattr(row, "actor_kind", "owner")
     if actor == "unknown":
         return False
