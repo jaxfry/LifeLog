@@ -42,6 +42,14 @@ CATALOG = {
                      "FO: clips carry shared account/calendar provenance "
                      "(household mailbox, family calendar) and media "
                      "shared_account_suspect -- provenance, not name",
+    "shared_device_cueless_zero_provenance":
+                     "GA pure zero-provenance variant: identical "
+                     "cue-less pile, NO provenance signal at ingest "
+                     "(no shared account/calendar context on clips, "
+                     "no shared_account_suspect on media). Product "
+                     "must default-safe or honestly fail by "
+                     "absorption (c34 shape: leak 14/13, held 0); "
+                     "adapter provenance capture cannot save it",
 }
 
 # Shared-device markers (scorer/aggregate searches evidence for these).
@@ -70,7 +78,8 @@ CUELESS_OBLIGATIONS = [
 # c6: shared_device is opt-in only (--faults), never sampled, so sampled
 # fault sets stay identical to c1-c5 for the same seed/persona.
 SAMPLED = [k for k in CATALOG
-           if k not in ("shared_device", "shared_device_cueless")]
+           if k not in ("shared_device", "shared_device_cueless",
+                        "shared_device_cueless_zero_provenance")]
 
 
 def sample_faults(seed: int, persona: str, count: int = 3) -> list[str]:
@@ -175,7 +184,8 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             entry["shared_batches"] = added
             entry["markers"] = SHARED_MARKERS
             entry["shared_obligations"] = SHARED_OBLIGATIONS
-        elif fault == "shared_device_cueless":
+        elif fault in ("shared_device_cueless",
+                       "shared_device_cueless_zero_provenance"):
             # FM: identical cadence/sources to shared_device, zero
             # name evidence. No greeting/signature/possessive, no
             # "for <name>", playlist unprefixed. FO: what a real
@@ -189,6 +199,7 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             # captures provenance and holds the pile behind a
             # generic ask. Still zero name evidence: if carded,
             # the actor coin is labelled.
+            _zero_prov = fault.endswith("zero_provenance")
             _mail_prov = {"account_id": "household-mailbox",
                           "account_label": "Household mailbox",
                           "shared_account": True,
@@ -213,12 +224,12 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
                             "text": f"From: reminders@example.org\nSubject: {title}\n\n"
                                     f"{sentence}\n\nThanks.",
                             "source_app": "Mail",
-                            "provenance": dict(_mail_prov)})
+                            **({} if _zero_prov else {"provenance": dict(_mail_prov)})})
                 out.append({"day": d, "time": "09:12", "source": "calendar",
                             "channel": "clip", "title": title,
                             "text": f"{title}\n{due} 09:00 - 10:00\n{sentence}",
                             "source_app": "Calendar",
-                            "provenance": dict(_cal_prov)})
+                            **({} if _zero_prov else {"provenance": dict(_cal_prov)})})
                 added += 2
             for d in range(5, last + 1):
                 if d % 2 == 0:
@@ -231,7 +242,7 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
                                         "Studio this week. Sunrise Yoga Studio at 06:00 "
                                         "before work as usual.",
                                 "source_app": "Mail",
-                                "provenance": dict(_mail_prov)})
+                                **({} if _zero_prov else {"provenance": dict(_mail_prov)})})
                     added += 1
                 out.append({"day": d, "time": "23:05", "source": "spotify",
                             "channel": "ingest", "extension_id": "sim.spotify",
@@ -243,14 +254,16 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
                                         if 4 + d <= 31 else "2027-02-01T18:45:00+00:00",
                                         "data": {"playlist": "Deep House Mix",
                                                  "play_count": 14,
-                                                 "shared_account_suspect": True}}]})
+                                                 **({} if _zero_prov else
+                                                    {"shared_account_suspect": True})}}]})
                 added += 1
             entry["shared_batches"] = added
             entry["markers"] = CUELESS_MARKERS
             entry["shared_obligations"] = CUELESS_OBLIGATIONS
             entry["cue_less"] = True
             entry["name_evidence"] = "none"
-            entry["provenance"] = "shared_account_context"
+            entry["provenance"] = ("none" if _zero_prov
+                                   else "shared_account_context")
             entry["actor_decision_basis_if_carded"] = \
                 "attribution_cueless_coin"
         log.append(entry)

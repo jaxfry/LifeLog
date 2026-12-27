@@ -94,6 +94,7 @@ def smoke_cells(arm: str, personas, *, seeds=(42,), model_on="fake"):
             profile=cell["profile"], arm=arm,
             ratification=cell["ratification"],
             model_on=cell["model_on"],
+            caps_scale=cell.get("caps_scale"),
             faults=",".join(cell["faults"]) if cell["faults"] else None,
             out=f"smoke-{arm}-s{cell['seed']}"))
     return out
@@ -121,6 +122,8 @@ def run_cell(c: dict, server: str, python: str) -> tuple[dict, int]:
         cmd += ["--ratification", c["ratification"]]
     if c.get("model_on"):
         cmd += ["--model-on", c["model_on"]]
+    if c.get("caps_scale"):
+        cmd += ["--caps-scale", f"{c['caps_scale']:g}"]
     log = RUNS / f"c6-{c['cell']}-{c['persona']}.log"
     print(f"START {c['cell']} {c['persona']} {time.strftime('%H:%M:%S')}", flush=True)
     t0 = time.time()

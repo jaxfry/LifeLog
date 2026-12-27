@@ -378,3 +378,17 @@ wiring):
 --seed <42|7> --arm <arm> --model-on fake|cheap
 --server runs/.tmp/<candidate>-server --out runs/smoke-<candidate>-<arm>`
 (`arms.runner_argv` / `rigor.smoke_cells` expand exactly this.)
+
+## 11. GA held-out arms (c35 methodology objection)
+
+`harness2/arms.py` adds `typical_fresh` / `ignorer_fresh` /
+`ignorer_never_ratified` (fresh seeds 123/999/2027, user
+ratification — no harness bundle gift), `caps_x1` (production
+caps verbatim via `--caps-scale 1`, recorded in evidence;
+unbound = binding UNMEASURED, never PASS), and
+`shared_cueless_zero_provenance` (cue-less pile, no provenance
+signal at ingest; absorption = honest FAIL). Gates are
+pre-registered in `arms.PREREGISTERED_GATES` and
+`megaloop/impl/GA.md` before any run; plan is two exclusive
+windows (6 + 4 cells, each <=30 min). A held-out FAIL is a
+finding: re-seeding until green is prohibited.

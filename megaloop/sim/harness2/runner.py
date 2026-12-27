@@ -77,6 +77,9 @@ class Run:
         # contaminating for an ignorer). "user" = the actor owns the
         # cold-start decision and it is measured (cold_ignorer arm).
         self.arm = getattr(args, "arm", None)
+        # GA caps scale: None = legacy shell env (unrecorded, labelled
+        # as such); 1 = production caps verbatim; 14 = historical x14.
+        self.caps_scale = getattr(args, "caps_scale", None)
         self.ratification_mode = (
             getattr(args, "ratification", None) or "harness")
         self.fake_client = (model_on.FakeCheapClient()
@@ -166,6 +169,8 @@ async def boot(run: Run) -> dict:
         for key in model_on.PROVIDER_KEY_ENVS:
             env[key] = ""
         env["FIREWORKS_HELPER_PATH"] = ""
+    if run.caps_scale is not None:
+        env.update(arms_mod.caps_env(run.caps_scale))
     os.environ.update(env)
     sys.path.insert(0, str(server))
     import sqlalchemy.dialects.sqlite
@@ -895,6 +900,13 @@ async def run_persona(args) -> dict:
                      "age_days": getattr(args, "age_days", 0),
                      "model_on": run.model_on,
                      "arm": run.arm,
+                     "caps_scale": run.caps_scale,
+                     "caps_usd": (arms_mod.caps_env(run.caps_scale)
+                                  if run.caps_scale is not None
+                                  else None),
+                     "seed_freshness": arms_mod.seed_freshness(
+                         args.seed, args.actor),
+                     "actor_rng_draws": run.actor.rng_draws,
                      "ratification": run.ratification_mode,
                      "model_on_label": run.model_on_info.get("label")},
     }
@@ -1136,6 +1148,11 @@ def main() -> int:
                     help="EI smoke arm (shared/hostile/rubberstamp/"
                          "cold_ignorer): sets actor/faults/ratification "
                          "defaults; explicit flags win")
+    ap.add_argument("--caps-scale", type=float, default=None,
+                    help="GA cap scale recorded in evidence: 1="
+                         "production daily caps verbatim (caps_x1 "
+                         "arm), 14=historical smoke scaling; unset="
+                         "legacy shell env, labelled unrecorded")
     ap.add_argument("--ratification", default=None,
                     choices=["harness", "user"],
                     help="EI ratification provenance: harness=DQ "
@@ -1158,6 +1175,8 @@ def main() -> int:
             args.faults = ",".join(cell["faults"])
         if "--ratification" not in argv:
             args.ratification = cell["ratification"]
+        if "--caps-scale" not in argv and cell.get("caps_scale"):
+            args.caps_scale = cell["caps_scale"]
         if "--days" not in argv and args.tier == "persona":
             args.days = cell["days"]
     args.ratification = args.ratification or "harness"
@@ -1191,6 +1210,8 @@ def main() -> int:
                "--server", args.server, "--out", str(out)]
         if getattr(args, "arm", None):
             cmd += ["--arm", args.arm]
+        if getattr(args, "caps_scale", None) is not None:
+            cmd += ["--caps-scale", f"{args.caps_scale:g}"]
         if getattr(args, "fireworks_helper", None):
             cmd += ["--fireworks-helper", args.fireworks_helper,
                     "--fireworks-model", args.fireworks_model]
