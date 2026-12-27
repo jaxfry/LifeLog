@@ -1,16 +1,110 @@
 {
-    "id": "com.lifelog.aw",
-    "version": "1.0.6",
-    "api_version": "1",
-    "capabilities": [
-        "collector",
-        "normalizer"
-    ],
-    "permissions": [
-        "network"
-    ],
-    "client": {
-        "file": "collector.py",
-        "type": "python"
+  "id": "com.lifelog.aw",
+  "name": "ActivityWatch",
+  "version": "1.1.0",
+  "api_version": "2",
+  "capabilities": [
+    "client_collector",
+    "normalizer"
+  ],
+  "collection_mode": "client_push",
+  "permissions": [
+    "network"
+  ],
+  "client": {
+    "file": "collector.py",
+    "type": "python"
+  },
+  "event_types": [
+    "app_usage",
+    "browsing",
+    "device_status"
+  ],
+  "fact_mappings": [
+    {
+      "event_type": "app_usage",
+      "predicate": "used_app",
+      "object_entity_type": "application",
+      "value_path": "app",
+      "transform": "none",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "browsing",
+      "predicate": "browsed",
+      "object_entity_type": "domain",
+      "value_path": "url",
+      "transform": "domain",
+      "confidence": 1.0
     }
+  ],
+  "entity_mappings": [
+    {
+      "event_type": "app_usage",
+      "entity_ref": "application",
+      "entity_type": "application",
+      "name_path": "app",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "device_status",
+      "entity_ref": "activity_state",
+      "entity_type": "activity",
+      "name_path": "status",
+      "confidence": 1.0
+    }
+  ],
+  "relation_mappings": [
+    {
+      "event_type": "device_status",
+      "subject": "record",
+      "predicate": "concerns",
+      "object": "entity",
+      "object_entity_ref": "activity_state",
+      "confidence": 1.0
+    }
+  ],
+  "measurement_mappings": [
+    {
+      "event_type": "app_usage",
+      "entity_ref": "application",
+      "metric": "duration_seconds",
+      "value_path": "duration",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    },
+    {
+      "event_type": "device_status",
+      "entity_ref": "activity_state",
+      "metric": "duration_seconds",
+      "value_path": "duration",
+      "value_type": "numeric",
+      "occurred_at_path": "start_time",
+      "confidence": 1.0
+    }
+  ],
+  "life_areas": [
+    {
+      "slug": "productivity",
+      "name": "Productivity",
+      "description": "Desktop focus, active applications, browsing patterns, and work sessions.",
+      "icon": "laptop",
+      "color": "#0ea5e9",
+      "recognition_hints": [
+        "focus",
+        "coding",
+        "work",
+        "application",
+        "browser"
+      ],
+      "suggested_questions": [
+        "Where did my screen time go today?",
+        "Which apps or sites took most of my time this week?"
+      ],
+      "policies": {
+        "default_visibility": "global"
+      }
+    }
+  ]
 }

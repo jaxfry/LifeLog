@@ -99,8 +99,9 @@ class ExtensionManifest(BaseModel):
     version: str = Field(min_length=1, max_length=50)
     api_version: Literal["1", "2"] = "1"
     capabilities: list[
-        Literal["collector", "normalizer", "artifact_source", "notification_channel"]
+        Literal["collector", "client_collector", "normalizer", "artifact_source", "notification_channel"]
     ] = Field(default_factory=lambda: ["normalizer"])
+    collection_mode: Literal["server_poll", "client_push"] | None = None
     permissions: list[Literal["network", "filesystem", "notifications"]] = Field(default_factory=list)
     scheduler_cron: str | None = None
     fact_mappings: list[FactMapping] = Field(default_factory=list)
@@ -111,6 +112,17 @@ class ExtensionManifest(BaseModel):
     ontology_entity_types: list[OntologyEntityTypeDefinition] = Field(default_factory=list)
     ontology_predicates: list[OntologyPredicateDefinition] = Field(default_factory=list)
     life_areas: list[LifeAreaDefinition] = Field(default_factory=list)
+
+    def is_client_collector(self) -> bool:
+        """Return True when the extension pushes data from a client/device rather than polling on the server."""
+        if "client_collector" in self.capabilities or self.collection_mode == "client_push":
+            return True
+        extras = self.model_extra or {}
+        return bool(extras.get("client")) and self.collection_mode != "server_poll"
+
+    def is_server_poller(self) -> bool:
+        """Return True when the extension provides a server-side poller for SourceConnection."""
+        return "collector" in self.capabilities and not self.is_client_collector()
 
     @field_validator("scheduler_cron")
     @classmethod

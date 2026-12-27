@@ -676,3 +676,162 @@ async def test_extensions_api_redacts_sensitive_config(async_client, session, mo
     legacy = next(item for item in body if item["id"] == "com.lifelog.legacy")
     assert legacy["config"]["api_key"] == "[REDACTED]"
     assert "legacy-secret" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_source_connection_rejects_client_push_collector_activitywatch(
+    async_client,
+    session,
+    mock_user,
+):
+    import json
+    from pathlib import Path
+
+    await _persist_user(session, mock_user)
+    aw_manifest = json.loads(
+        (Path(__file__).parents[1] / "extensions/com.lifelog.aw/manifest.json").read_text()
+    )
+    session.add(
+        Extension(
+            id="com.lifelog.aw",
+            version=aw_manifest["version"],
+            api_version=aw_manifest["api_version"],
+            config=aw_manifest,
+            is_active=True,
+        )
+    )
+    await session.commit()
+
+    response = await async_client.post(
+        "/api/v1/sources",
+        json={"extension_id": "com.lifelog.aw", "name": "Desktop AW"},
+    )
+    assert response.status_code == 400
+    assert "server-polled collector" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_source_connection_rejects_private_feed_url_in_public_config(
+    async_client,
+    session,
+    mock_user,
+):
+    import json
+    from pathlib import Path
+
+    await _persist_user(session, mock_user)
+    ics_manifest = json.loads(
+        (Path(__file__).parents[1] / "extensions/com.lifelog.ics/manifest.json").read_text()
+    )
+    session.add(
+        Extension(
+            id="com.lifelog.ics",
+            version=ics_manifest["version"],
+            api_version=ics_manifest["api_version"],
+            config=ics_manifest,
+            is_active=True,
+        )
+    )
+    await session.commit()
+
+    response = await async_client.post(
+        "/api/v1/sources",
+        json={
+            "extension_id": "com.lifelog.ics",
+            "name": "Calendar",
+            "config": {"feed_url": "https://calendar.example/private/basic.ics"},
+        },
+    )
+    assert response.status_code == 400
+    assert "secrets endpoint" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_life_area_templates_returns_installed_first_party_templates(
+    async_client,
+    session,
+    mock_user,
+):
+    from app.core.extension_utils import sync_extensions_db
+
+    await _persist_user(session, mock_user)
+    await sync_extensions_db(session)
+
+    response = await async_client.get("/api/v1/life-area-templates")
+    assert response.status_code == 200
+    templates = response.json()
+    slugs = {item["slug"] for item in templates}
+    assert {"school", "health", "productivity", "schedule"} <= slugs
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_activitywatch_manifest_mappings_extract_measurements_without_duplicate_relations(
+    session,
+):
+    import json
+    from pathlib import Path
+
+    from app.models.kernel import Measurement, Relation
+    from app.workers.process import process_log
+
+    user = User(username="aw-owner", hashed_password="x")
+    session.add(user)
+    aw_manifest = json.loads(
+        (Path(__file__).parents[1] / "extensions/com.lifelog.aw/manifest.json").read_text()
+    )
+    session.add(
+        Extension(
+            id="com.lifelog.aw",
+            version=aw_manifest["version"],
+            api_version=aw_manifest["api_version"],
+            config=aw_manifest,
+            is_active=True,
+        )
+    )
+    await session.flush()
+
+    raw_log = RawLog(
+        owner_user_id=user.id,
+        device_id="desktop-1",
+        extension_id="com.lifelog.aw",
+        payload={
+            "events": [
+                {
+                    "id": 10,
+                    "timestamp": "2026-09-10T10:00:00Z",
+                    "duration": 180.0,
+                    "bucket_type": "currentwindow",
+                    "bucket_id": "aw-watcher-window_mac",
+                    "data": {"app": "VS Code", "title": "main.py"},
+                },
+                {
+                    "id": 11,
+                    "timestamp": "2026-09-10T10:05:00Z",
+                    "duration": 60.0,
+                    "bucket_type": "afkstatus",
+                    "bucket_id": "aw-watcher-afk_mac",
+                    "data": {"status": "not-afk"},
+                },
+            ]
+        },
+        payload_hash="aw-manifest-test-hash",
+    )
+    session.add(raw_log)
+    await session.commit()
+
+    await process_log(session, raw_log.id)
+
+    used_app_relations = (
+        await session.execute(select(Relation).where(Relation.predicate == "used_app"))
+    ).scalars().all()
+    assert len(used_app_relations) == 1
+
+    measurements = (
+        await session.execute(select(Measurement).where(Measurement.metric == "duration_seconds"))
+    ).scalars().all()
+    assert sorted(m.value for m in measurements) == [60.0, 180.0]
+

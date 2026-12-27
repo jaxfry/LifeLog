@@ -172,3 +172,131 @@ async def test_canvas_material_result_deletion_and_error_contracts(monkeypatch):
     _CanvasClient.responses = [_response(429, {"error": "slow down"})]
     with pytest.raises(httpx.HTTPStatusError):
         await poller.poll(_canvas_context().model_dump())
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_canvas_poll_source_connection_creates_commitment_and_supersedes_due_date_in_inbox(
+    session,
+    monkeypatch,
+):
+    from contextlib import asynccontextmanager
+    from datetime import datetime
+
+    from sqlmodel import select
+
+    from app.models.auth import User
+    from app.models.config import Extension
+    from app.models.context import ReviewItem
+    from app.models.files import Commitment
+    from app.models.sources import SourceCheckpoint, SourceConnection
+    from app.services.extension_runtime import poll_source_connection
+    from app.services.source_secrets import set_source_secret
+
+    manifest_data = json.loads(
+        (Path(__file__).parents[1] / "extensions/com.lifelog.canvas/manifest.json").read_text()
+    )
+    user = User(username="canvas-e2e-owner", hashed_password="x")
+    extension = Extension(
+        id="com.lifelog.canvas",
+        version=manifest_data["version"],
+        api_version=manifest_data["api_version"],
+        config=manifest_data,
+        is_active=True,
+    )
+    session.add(user)
+    session.add(extension)
+    await session.flush()
+
+    connection = SourceConnection(
+        user_id=user.id,
+        extension_id="com.lifelog.canvas",
+        name="School Canvas",
+        config={"base_url": "https://canvas.example", "assignment_acceptance": "review"},
+    )
+    session.add(connection)
+    await session.flush()
+    await set_source_secret(session, connection.id, "access_token", "canvas-secret-token")
+    await session.commit()
+
+    @asynccontextmanager
+    async def session_factory():
+        yield session
+
+    poller = _load_extension_module("com.lifelog.canvas", "poller.py")
+    monkeypatch.setattr("app.services.extension_runtime.async_session_factory", session_factory)
+    monkeypatch.setattr(poller.httpx, "AsyncClient", _CanvasClient)
+
+    # First sync cycle: courses -> assignments -> materials -> submissions
+    _CanvasClient.requests = []
+    _CanvasClient.responses = [
+        _response(200, [{"id": 7, "name": "Calculus 12", "course_code": "CALC12"}]),
+        _response(
+            200,
+            [
+                {
+                    "id": 42,
+                    "name": "Problem Set 4",
+                    "due_at": "2026-09-12T22:00:00Z",
+                    "updated_at": "2026-09-01T10:00:00Z",
+                }
+            ],
+        ),
+        _response(200, []),
+        _response(200, []),
+    ]
+    first_counts = await poll_source_connection(connection.id)
+    assert first_counts == {"received": 2, "created": 2}
+
+    checkpoint = (
+        await session.execute(
+            select(SourceCheckpoint).where(SourceCheckpoint.connection_id == connection.id)
+        )
+    ).scalars().one()
+    assert checkpoint.value["phase"] == "courses"
+    assert checkpoint.value.get("last_completed_at") is not None
+
+    commitments = (
+        await session.execute(
+            select(Commitment).where(Commitment.owner_user_id == user.id)
+        )
+    ).scalars().all()
+    assert len(commitments) == 1
+    assert commitments[0].title == "Problem Set 4"
+    assert commitments[0].due_at == datetime(2026, 9, 12, 22, 0)
+    commitments[0].status = "planned"
+    session.add(commitments[0])
+    await session.commit()
+
+    # Second sync cycle: assignment due date moved -> creates consequential Inbox review
+    _CanvasClient.responses = [
+        _response(200, [{"id": 7, "name": "Calculus 12", "course_code": "CALC12"}]),
+        _response(
+            200,
+            [
+                {
+                    "id": 42,
+                    "name": "Problem Set 4",
+                    "due_at": "2026-09-15T22:00:00Z",
+                    "updated_at": "2026-09-03T10:00:00Z",
+                }
+            ],
+        ),
+        _response(200, []),
+        _response(200, []),
+    ]
+    second_counts = await poll_source_connection(connection.id)
+    assert second_counts["received"] == 2
+    assert second_counts["created"] == 1
+
+    reviews = (
+        await session.execute(
+            select(ReviewItem).where(
+                ReviewItem.user_id == user.id,
+                ReviewItem.kind == "commitment_update",
+            )
+        )
+    ).scalars().all()
+    assert len(reviews) == 1
+    assert reviews[0].payload["changes"]["due_at"] == "2026-09-15T22:00:00"
+

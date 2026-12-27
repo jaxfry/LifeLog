@@ -28,6 +28,8 @@ _SENSITIVE_CONFIG_KEYS = {
     "client_secret",
     "credential",
     "credentials",
+    "feed_url",
+    "ics_url",
     "password",
     "refresh_token",
     "secret",
@@ -163,8 +165,11 @@ async def create_source_connection(
         manifest = ExtensionManifest.model_validate(extension.config)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Source adapter manifest is invalid") from exc
-    if "collector" not in manifest.capabilities:
-        raise HTTPException(status_code=400, detail="Extension does not provide a collector source adapter")
+    if not manifest.is_server_poller():
+        raise HTTPException(
+            status_code=400,
+            detail="Extension does not provide a server-polled collector source adapter",
+        )
     _validate_public_config(body.config)
     connection = SourceConnection(
         user_id=user.id,

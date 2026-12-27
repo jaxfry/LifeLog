@@ -358,9 +358,18 @@ async def extract_event_facts(session: AsyncSession, event: Event) -> tuple[int,
         .values(is_superseded=True)
     )
 
+    seen_drafts: set[tuple[str, str, str]] = set()
     for extractor_name, draft in named_drafts:
         if not draft.object_name:
             continue
+        draft_key = (
+            draft.predicate,
+            draft.object_entity_type,
+            draft.object_name.casefold(),
+        )
+        if draft_key in seen_drafts:
+            continue
+        seen_drafts.add(draft_key)
         entity, created = await _get_or_create_entity(
             session,
             entity_type=draft.object_entity_type,

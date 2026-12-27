@@ -38,7 +38,7 @@ def normalize(payload: dict[str, Any] | list[dict[str, Any]]) -> list[dict[str, 
                 "type": event_type,
                 "data": {
                     **data,
-                    "external_id": record.get("id"),
+                    "external_id": data.get("external_id") or record.get("id"),
                     "start_time": record.get("start_time"),
                     "end_time": record.get("end_time"),
                     "source": data.get("source", "lifelog_ios"),

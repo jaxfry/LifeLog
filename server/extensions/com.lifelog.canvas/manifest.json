@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "api_version": "2",
   "capabilities": ["collector", "normalizer"],
+  "collection_mode": "server_poll",
   "permissions": ["network"],
   "scheduler_cron": "*/15 * * * *",
   "event_types": [
