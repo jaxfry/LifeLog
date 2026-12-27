@@ -421,12 +421,19 @@ async def test_shared_evidence_carries_across_backfill_pages(
     await sweep()  # evidence page: mailbox proved shared
     await sweep()  # wrap: evidence becomes the previous cycle
     result = await sweep()  # cue-less page again, evidence carried
-    assert result["quarantined"] == 3
+    # DH: carried shared evidence tags cue-less items weak
+    # (inference ceiling); it never quarantines them. Only the
+    # Robin belonging-cue row itself held, on its own page.
+    assert result["quarantined"] == 0
+    assert result["weak_tagged"] >= 3
     for row in cueless:
         await session.refresh(row)
-        assert row.actor_kind == "unknown"
-        assert row.context_hints["attribution_proposal"]["reason"] == \
+        assert row.actor_kind == "owner"
+        assert row.context_hints["attribution_weak"]["reason"] == \
             "shared_source"
+        assert "attribution_proposal" not in row.context_hints
+    await session.refresh(evidence_page[0])
+    assert evidence_page[0].actor_kind == "unknown"
     assert (await sweep())["quarantined"] == 0
 
 
@@ -472,12 +479,10 @@ async def test_established_evidence_releases_provisional_across_pages(
         return await sweep_shared_sources(
             session, mock_user.id, owner_labels=["regular"], limit=3)
 
-    await sweep()  # provisional page, establishment not yet seen
-    await session.refresh(provisional)
-    assert provisional.actor_kind == "unknown"
-    await sweep()  # owner-evidence page
-    await sweep()  # wrap
-    result = await sweep()  # provisional page + carried evidence
+    # DH: a manufactured unestablished-source hold needs no
+    # establishment evidence to release -- it never had belonging
+    # evidence. First sweep that reaches its page releases it.
+    result = await sweep()
     assert result["released"] == 1
     await session.refresh(provisional)
     assert (provisional.actor_kind, provisional.subject_kind) == (

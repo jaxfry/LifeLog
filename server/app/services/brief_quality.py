@@ -914,9 +914,10 @@ def render_compact(
                 counts.get("unaccepted_due", 0)
                 + unaccepted_total - len(unaccepted)
             )
-    # DC: still-held due items are counted, never named -- count +
-    # due window only, credited in overflow.unaccepted_due (the
-    # scorer's overflow-credit rule for hedged provisional surfacing).
+    # DC/DH: the compact/speakable shape is a broadcast/grant
+    # surface -- held items are counted, never named here, even if
+    # a caller hands in an owner-tier signal. Owner-tier hedged
+    # naming lives on the owner brief/inbox payload, not this one.
     if held_due and held_due.get("count"):
         brief["held_due"] = {
             "count": int(held_due["count"]),

@@ -1381,7 +1381,8 @@ async def plan_owner_pushes(
                 moment, _anchor_tz, _anchor).label,
             suppression_patterns=await load_suppression_patterns(
                 session, owner_id),
-            horizon_days=HELD_LEAD_HORIZON_DAYS)
+            horizon_days=HELD_LEAD_HORIZON_DAYS,
+        audience="broadcast")  # DH: push/APNs tier, count-only
         if held_due and held_due.get("undecided_count", 0) > 0 and not (
                 held_due.get("undecided_window",
                              held_due.get("window")) == "due_soon"

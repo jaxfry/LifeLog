@@ -1612,8 +1612,11 @@ async def compile_context_brief(
     if whole_life:
         from app.services.shared_device import held_due_signal
 
+        # DH: a grant/MCP client is a third party -- count-only
+        # even whole-life; hedged naming is owner-tier only.
         held_due = await held_due_signal(
-            session, owner, today=today, suppression_patterns=patterns)
+            session, owner, today=today, suppression_patterns=patterns,
+            audience="grant")
         if held_due:
             overflow["unaccepted_due"] = (
                 overflow.get("unaccepted_due", 0) + held_due["count"])
@@ -2042,7 +2045,11 @@ async def compile_context_brief(
         "unaccepted_due": unaccepted_shown,
         "unaccepted_due_count": unaccepted_due_count,
         "provisional_obligation_count": unaccepted_due_count,
-        **({"held_due": held_due} if held_due else {}),
+        # DH defense-in-depth: grant payload carries count/window/
+        # message only, whatever tier produced the signal.
+        **({"held_due": {k: held_due[k] for k in
+                         ("count", "undecided_count", "window", "message")
+                         if k in held_due}} if held_due else {}),
         "unreadable_captures": unreadable_captures,
         "needs_review_count": needs_review_total,
         "counts": counts,
