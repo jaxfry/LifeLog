@@ -318,12 +318,25 @@ async def _apply_extraction_result(
             Commitment.owner_user_id == owner_id,
             col(Commitment.status).in_(
                 ["suggested", "planned", "in_progress"])))).scalars())
+        def _norm_title(title: str) -> str:
+            return " ".join(
+                "".join(ch if ch.isalnum() else " "
+                        for ch in title.casefold()).split())
+
         if any(
-            obligation_identity_match(
+            (obligation_identity_match(
                 twin.title, commitment_local_due_date(twin),
                 data["title"], data["committed_due_date"],
                 shared_source=str(capture.id)
                 in commitment_capture_ids(twin))
+             # EK: dateless identity otherwise requires a shared
+             # source, so a second capture re-minted the same undated
+             # obligation (c29 Daycare drop-off x2). Exact normalized
+             # title with both sides dateless is already tracked.
+             or (commitment_local_due_date(twin) is None
+                 and data["committed_due_date"] is None
+                 and _norm_title(twin.title)
+                 == _norm_title(data["title"])))
             and not (
                 twin.subject_id is not None
                 and twin.subject_id != capture.subject_id
