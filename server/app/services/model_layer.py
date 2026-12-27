@@ -40,16 +40,26 @@ from sqlmodel import col, select
 from app.core.config import settings
 from app.models.context import ReviewItem
 from app.models.ownership import AgentAuditEvent
-from app.services.amendments import check_and_record_ask, sensitive_category_for
+from app.services.amendments import (
+    SENSITIVE_CATEGORIES,
+    check_and_record_ask,
+    sensitive_category_for,
+)
 
 CONFIDENCE_WORDS = ("certain", "likely", "possible", "guessing")
 PROPOSAL_KINDS = ("role", "project", "people", "routine", "place", "other")
 STATUSES = ("current", "ended", "uncertain")
 SEALED_PARTITION_STATES = frozenset({"sealed", "revoked", "ended", "pending"})
 # Remote egress floor: these never leave for a remote model (BE s6).
-REMOTE_BLOCKED_SENSITIVE = frozenset(
-    {"health", "banking", "finance", "sexuality", "religion", "politics"}
-)
+# CP (row 20): the old set named categories the screen never returns
+# ("politics"/"finance" vs politics_union/finances; job_search,
+# immigration, legal, disability, ethnicity, relationship and
+# pregnancy_fertility absent), so screened evidence in those
+# categories still egressed. Block the screen's whole vocabulary;
+# legacy stored aliases stay blocked too. Strengthening only.
+REMOTE_BLOCKED_SENSITIVE = frozenset(SENSITIVE_CATEGORIES) | {
+    "banking", "finance", "politics",
+}
 # v2 (BO): L2 seed carries an explicit distrust warning (BC arm B was
 # seeded *with* that warning; blind seeding is untested), verbosity
 # discipline (BD: dropping other/possible junk is worth ~+0.2 proposed

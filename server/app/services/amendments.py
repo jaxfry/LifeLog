@@ -16,6 +16,7 @@ sensitive label, raise a ceiling, or spend budget off-ledger.
 
 import json
 import re
+import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -258,6 +259,107 @@ _COMPILED_TERMS: dict[str, tuple[re.Pattern, ...]] = {
 }
 _COMPILED_CONDITIONAL = tuple(_term_pattern(t) for t in _CONDITIONAL_HEALTH_TERMS)
 
+# --------------------------------------------------------------------------
+# CP (row 20): local second signal, fail-closed union.
+#
+# BS measured 9/9 novel/euphemistic labels passing the closed lexicon
+# unscreened (oncology, chemo, sober-since, grief group, methadone,
+# "chez le psy", union organizing, job hunt, visa renewal) and those
+# misses compound into model egress. The second signal is therefore
+# local and deterministic -- sending sensitive text out to ask whether
+# it is sensitive would itself be egress -- and union-only: it can add
+# a screening verdict, never remove one the lexicon/kind/conditional
+# rules produced, so no egress path weakens. It is morphological and
+# compositional rather than nine memorised labels: accent-folded token
+# stems (oncolog-, chemotherap-, griev-) catch inflections and FR
+# cognates, and token pairs catch constructions whose parts are each
+# innocuous alone (union+organizing, job+hunt, visa+renewal -- while
+# "credit union", "job site" and "Visa card" stay unscreened).
+# Unlike place-of-care words these terms describe the person's own
+# situation (treatment, recovery, organizing, status), not a workplace,
+# so there is no work-kind exemption -- same as "therapy" already.
+# Cost is false positives of the church-website kind, accepted
+# fail-closed; that fixture stays xfail, it is not bought back here.
+_SECOND_SIGNAL_STEMS: dict[str, tuple[str, ...]] = {
+    "health": (
+        "oncolog", "chemotherap", "chimiotherap", "radiotherap",
+        "dialys", "methadon", "buprenorphin", "naltrexon", "suboxon",
+        "hospice", "palliati", "bereav", "griev", "sobriet",
+        "deuil", "desintox", "sevrage",
+    ),
+}
+_SECOND_SIGNAL_TOKENS: dict[str, frozenset[str]] = {
+    # Exact tokens only: "chemo" must not stem-match "chemist", and
+    # FR "psy" is the practitioner, not a prefix of anything else here.
+    "health": frozenset({"chemo", "sober", "grief", "psy"}),
+}
+_SECOND_SIGNAL_PAIRS: dict[str, tuple[tuple[frozenset[str], frozenset[str]], ...]] = {
+    "health": (
+        (frozenset({"recovery"}),
+         frozenset({"group", "sponsor", "program", "programme"})),
+        (frozenset({"seance", "seances"}),
+         frozenset({"psy", "therapie", "psychologue", "psychiatre"})),
+    ),
+    "politics_union": (
+        (frozenset({"union"}),
+         frozenset({"organizing", "organising", "organizer", "organiser",
+                    "dues", "steward", "picket", "strike", "bargaining",
+                    "drive", "local"})),
+        (frozenset({"organizing", "organising"}),
+         frozenset({"workers", "workplace", "labour", "labor"})),
+        (frozenset({"picket"}), frozenset({"line"})),
+        (frozenset({"shop"}), frozenset({"steward"})),
+        (frozenset({"collective"}), frozenset({"bargaining"})),
+        (frozenset({"syndical", "syndicale", "syndicaux"}),
+         frozenset({"organisation", "organisateur", "greve", "piquet"})),
+    ),
+    "job_search": (
+        (frozenset({"job"}),
+         frozenset({"hunt", "hunting", "seeking", "seeker"})),
+        (frozenset({"hunting", "looking"}), frozenset({"job", "emploi"})),
+        (frozenset({"seeking", "cherche"}),
+         frozenset({"employment", "work", "emploi", "travail"})),
+    ),
+    "immigration": (
+        (frozenset({"visa"}),
+         frozenset({"renewal", "renew", "renewing", "extension", "extend",
+                    "expiry", "expires", "expired", "interview",
+                    "appointment", "status", "stamp", "stamping",
+                    "renouvellement", "prolongation"})),
+        (frozenset({"residence", "residency"}),
+         frozenset({"permit", "renewal", "application", "card"})),
+        (frozenset({"work"}), frozenset({"permit"})),
+        (frozenset({"citizenship", "citoyennete"}),
+         frozenset({"application", "test", "ceremony", "interview",
+                    "demande", "examen", "ceremonie"})),
+        (frozenset({"permis"}),
+         frozenset({"travail", "sejour", "residence"})),
+    ),
+}
+
+
+def _folded_tokens(haystack: str) -> frozenset[str]:
+    folded = unicodedata.normalize("NFKD", haystack.casefold())
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    return frozenset(re.findall(r"[a-z0-9]+", folded))
+
+
+def _second_signal_category(haystack: str) -> str | None:
+    """CP row-20 second signal: stems/exact tokens/pairs, union-only."""
+    tokens = _folded_tokens(haystack)
+    if not tokens:
+        return None
+    for category in SENSITIVE_CATEGORIES:
+        if tokens & _SECOND_SIGNAL_TOKENS.get(category, frozenset()):
+            return category
+        stems = _SECOND_SIGNAL_STEMS.get(category, ())
+        if stems and any(t.startswith(s) for t in tokens for s in stems):
+            return category
+        for left, right in _SECOND_SIGNAL_PAIRS.get(category, ()):
+            if tokens & left and tokens & right:
+                return category
+    return None
+
 
 def sensitive_category_for(
     kind: str | None,
@@ -280,7 +382,8 @@ def sensitive_category_for(
         p.search(haystack) for p in _COMPILED_CONDITIONAL
     ):
         return "health"
-    return None
+    # Union-only: reached only when every rule above said unscreened.
+    return _second_signal_category(haystack)
 
 
 def is_sensitive_text(text: str | None, kind: str | None = None) -> bool:
