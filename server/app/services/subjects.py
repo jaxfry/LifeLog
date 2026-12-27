@@ -606,6 +606,42 @@ async def build_subject_export_zip(
             OpenLoop.owner_user_id == owner_user_id,
             partition_condition(OpenLoop, scope))
         .order_by(col(OpenLoop.created_at)))).scalars())
+    # GB: egress rows attributable to exactly this partition ride
+    # the handover (EG residual: subject export carried none, so a
+    # proxy subject could not see what of theirs left the machine).
+    # Attribution is the packet scope recorded in detail: exact
+    # subject id, or explicit None for the self partition (NULL =
+    # self, wall rule 1). Rows with no scope key (legacy/unknown
+    # lineage) stay out and are named in manifest.excluded --
+    # never widen a partition export on a guess. Detail is
+    # re-whitelisted content-free, same as account export.
+    from app.models.ownership import AgentAuditEvent
+    from app.services.egress_ledger import (
+        EGRESS_LEDGER_ACTIONS,
+        safe_egress_detail,
+    )
+
+    egress_rows = list((await session.execute(
+        select(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == owner_user_id,
+            col(AgentAuditEvent.action).in_(
+                list(EGRESS_LEDGER_ACTIONS)))
+        .order_by(col(AgentAuditEvent.created_at)))).scalars())
+    egress_ledger = []
+    for row in egress_rows:
+        detail = row.detail or {}
+        if "scope_subject_id" not in detail:
+            continue
+        row_scope = detail.get("scope_subject_id")
+        if row_scope == str(subject.id) or (
+                subject.kind == "self" and row_scope is None):
+            egress_ledger.append({
+                "action": row.action,
+                "target_type": row.target_type,
+                "detail": safe_egress_detail(
+                    detail, action=row.action),
+                "created_at": _iso(row.created_at),
+            })
     manifest = {
         "format": "lifelog-subject-export/1",
         "exported_at": _iso(_utcnow()),
@@ -621,11 +657,13 @@ async def build_subject_export_zip(
                    "commitments": len(commitments),
                    "claims": len(derived_claims),
                    "readings": len(derived_readings),
-                   "open_loops": len(derived_loops)},
+                   "open_loops": len(derived_loops),
+                   "egress_ledger_entries": len(egress_ledger)},
         "excluded": [
             "search_documents (rebuildable projection of the above)",
             "other subject partitions, including owner-self when exporting a proxy",
             "derived rows with unknown/mixed lineage (quarantined)",
+            "egress rows with no recorded packet scope (unknown lineage)",
         ],
     }
     payload = {
@@ -659,6 +697,7 @@ async def build_subject_export_zip(
             "status": c.status, "due_at": _iso(c.due_at),
             "completed_at": _iso(c.completed_at),
         } for c in commitments],
+        "egress_ledger": egress_ledger,
     }
     lines = [f"# {subject.display_name} — LifeLog subject export", "",
              f"Consent: {subject.consent_status} ({subject.consent_basis or 'none recorded'})",

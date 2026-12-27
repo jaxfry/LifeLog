@@ -45,7 +45,7 @@ from pathlib import Path
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, func, select
+from sqlmodel import col, select
 
 from app.core.files import UPLOAD_DIR
 from app.models.ask_ledger import AskLedgerEntry
@@ -55,7 +55,6 @@ from app.models.brief import SuppressedTopic
 from app.models.captures import Capture, CaptureArtifact, CaptureTombstone
 from app.models.claims import MemoryClaim
 from app.models.client_grants import ClientAccessGrant
-from app.models.config import SystemConfig
 from app.models.context import ContextLink, LifeArea, MemoryPolicy, ReviewItem
 from app.models.files import Commitment, FileAttachment
 from app.models.inference import (
@@ -70,6 +69,10 @@ from app.models.planning import WorkBreakdownItem
 from app.models.subjects import Subject
 from app.services.assistant_context import render_life_markdown
 
+# GB: page size for claims export, not a cap. The archive pages
+# through every eligible claim; truncating a life at 5000 memories
+# on exit was quantified by FD and is now removed (decision:
+# pagination to completeness, fields kept for archive compat).
 _CLAIMS_LIMIT = 5000
 _PRECOMPRESSED_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".heic", ".heif", ".gif",
@@ -511,41 +514,44 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         ).scalars()
     )
 
-    claims_rows = list(
-        (
-            await session.execute(
-                select(MemoryClaim)
-                .where(
-                    MemoryClaim.owner_user_id == user.id,
-                    MemoryClaim.invalidated_at.is_(None),
-                    # Unratified structure is not exported as fact (§2);
-                    # ratified structure claims export with the record.
-                    ~(
-                        (MemoryClaim.extractor == "inference")
-                        & (MemoryClaim.reconciliation_status != "accepted")
-                    ),
+    # GB pagination decision: page through ALL eligible claims
+    # (newest first, id tiebreak for a stable page boundary).
+    # FD quantified the old 5000 cap's loss; exit must not drop the
+    # oldest memories. truncated/dropped stay in the archive shape
+    # (now always False/0) so older importers keep parsing.
+    claims: list[MemoryClaim] = []
+    offset = 0
+    while True:
+        page = list(
+            (
+                await session.execute(
+                    select(MemoryClaim)
+                    .where(
+                        MemoryClaim.owner_user_id == user.id,
+                        MemoryClaim.invalidated_at.is_(None),
+                        # Unratified structure is not exported as
+                        # fact (§2); ratified structure claims
+                        # export with the record.
+                        ~(
+                            (MemoryClaim.extractor == "inference")
+                            & (MemoryClaim.reconciliation_status
+                               != "accepted")
+                        ),
+                    )
+                    .order_by(col(MemoryClaim.learned_at).desc(),
+                              col(MemoryClaim.id))
+                    .offset(offset)
+                    .limit(_CLAIMS_LIMIT)
                 )
-                .order_by(col(MemoryClaim.learned_at).desc())
-                .limit(_CLAIMS_LIMIT + 1)
-            )
-        ).scalars()
-    )
-    claims_truncated = len(claims_rows) > _CLAIMS_LIMIT
-    claims = claims_rows[:_CLAIMS_LIMIT]
-    # FD scale honesty: a boolean flag hides how much of a real life
-    # the cap dropped. Count the eligible total (same filter) so the
-    # archive + restore summary name the loss exactly; pagination /
-    # raising the cap is a separate product decision.
+            ).scalars()
+        )
+        claims.extend(page)
+        if len(page) < _CLAIMS_LIMIT:
+            break
+        offset += _CLAIMS_LIMIT
+    claims_truncated = False
     claims_total = len(claims)
-    if claims_truncated:
-        claims_total = int(await session.scalar(
-            select(func.count()).select_from(MemoryClaim).where(
-                MemoryClaim.owner_user_id == user.id,
-                MemoryClaim.invalidated_at.is_(None),
-                ~((MemoryClaim.extractor == "inference")
-                  & (MemoryClaim.reconciliation_status != "accepted")),
-            )) or len(claims))
-    claims_dropped = claims_total - len(claims)
+    claims_dropped = 0
 
     conversations = list(
         (
@@ -1094,16 +1100,18 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             entry["enabled"] = bool(detail.get("enabled"))
         decisions_payload.append(entry)
     lanes_now = await resolve_lanes(session, user.id)
-    alias_row = await session.get(SystemConfig, f"owner_labels:{user.id}")
-    owner_aliases: list[str] = []
-    if alias_row is not None:
-        try:
-            parsed_aliases = json.loads(alias_row.value)
-        except (ValueError, TypeError):
-            parsed_aliases = []
-        if isinstance(parsed_aliases, list):
-            owner_aliases = [a for a in parsed_aliases
-                             if isinstance(a, str) and a.strip()]
+    # GB: FJ scoped alias records ({label, scope, ...}) replaced
+    # plain strings; the old isinstance(str) filter silently dropped
+    # every alias from the archive (DS round-trip red at int35 tip).
+    # Export labels via the records loader (legacy strings included);
+    # scope provenance does not ride the archive -- restored aliases
+    # land legacy-scoped and stay removable.
+    from app.services.shared_device import load_owner_alias_records
+
+    owner_aliases = [
+        record["label"]
+        for record in await load_owner_alias_records(session, user.id)
+    ]
     capture_tombstone_rows = list((await session.execute(
         select(CaptureTombstone)
         .where(CaptureTombstone.user_id == user.id)

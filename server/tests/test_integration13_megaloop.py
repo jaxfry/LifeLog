@@ -105,8 +105,18 @@ async def test_defaults_off_zero_egress_even_with_key(session, monkeypatch):
     assert (await run_brief_phrasing_for_owner(
         session, user.id, now=NOW))["status"] == "disabled"
     await session.commit()
-    # Zero egress means zero ledger rows of any kind, not just no call.
-    assert await _audits(session, user) == []
+    # Zero egress means zero egress-ledger rows, not just no call.
+    # GB pin update: FA local protection (int33) deliberately serves
+    # the defaults-off owner deterministically on-machine and leaves
+    # one content-free local_protection audit row (egress none,
+    # model_calls 0). That row is not egress; anything else is.
+    audits = await _audits(session, user)
+    assert [a for a in audits if a.action in (
+        "model_egress", "model_withheld", "model_queue")] == []
+    for audit in audits:
+        assert audit.action == "local_protection", audit
+        assert audit.detail.get("egress") == "none", audit.detail
+        assert audit.detail.get("model_calls") == 0, audit.detail
     # Connector boundary is opt-in per connection, default legacy.
     legacy = SourceConnection(
         user_id=user.id, extension_id="com.lifelog.spotify",
