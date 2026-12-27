@@ -101,6 +101,57 @@ class AccountedModel(WrapperModel):
                                    "max_tokens": (model_settings or {}).get("max_tokens"),
                                    "started_at": datetime.now(UTC).replace(tzinfo=None)}
         self.attempts.append(attempt)
+        # DL choke-point screen (all attempts, ledger context or
+        # not): detected sensitive text goes remote only under
+        # per-category consent; absent owner/consent = blocked.
+        # System-prompt parts are not screened (generic category
+        # naming); user/tool-return content is.
+        from app.services.egress_ledger import (
+            SensitiveEgressBlocked,
+            record_model_withheld,
+            sensitive_egress_decision,
+        )
+        from app.services.egress_ledger import (
+            is_remote_endpoint as _is_remote,
+        )
+
+        def _texts(value: Any) -> list[str]:
+            dump = getattr(value, "model_dump", None)
+            data = dump(mode="json") if callable(dump) else value
+            out: list[str] = []
+            if isinstance(data, dict):
+                if data.get("part_kind") == "system-prompt":
+                    return out
+                for key, item in data.items():
+                    if key == "content" and isinstance(item, str):
+                        out.append(item)
+                    else:
+                        out.extend(_texts(item))
+            elif isinstance(data, (list, tuple)):
+                for item in data:
+                    out.extend(_texts(item))
+            return out
+
+        consent = None
+        if self.egress_session is not None \
+                and self.egress_owner_user_id is not None:
+            from app.services.amendments import sensitive_consent
+
+            consent = await sensitive_consent(
+                self.egress_session, self.egress_owner_user_id)
+        detected, blocked = sensitive_egress_decision(
+            [t for m in messages for t in _texts(m)], consent)
+        remote = _is_remote(None, self.accounting_provider)
+        if remote and blocked:
+            await record_model_withheld(
+                self.egress_session, self.egress_owner_user_id,
+                purpose=self.egress_purpose or "accounted_model",
+                provider=self.accounting_provider,
+                model=self.egress_model, remote=True,
+                sensitive_categories=blocked,
+                fallback="local_or_none",
+                operation=self.egress_purpose)
+            raise SensitiveEgressBlocked(blocked)
         if self.egress_purpose is not None:
             # CN packet ledger BEFORE the provider attempt (the 402
             # retry re-enters here and ledger its own row: it egresses
@@ -109,10 +160,7 @@ class AccountedModel(WrapperModel):
             # the ledger write fails, nothing leaves.
             import json
 
-            from app.services.egress_ledger import (
-                is_remote_endpoint,
-                record_model_egress,
-            )
+            from app.services.egress_ledger import record_model_egress
 
             def _dump(value: Any) -> Any:
                 dump = getattr(value, "model_dump", None)
@@ -129,10 +177,12 @@ class AccountedModel(WrapperModel):
                 model=self.egress_model,
                 # No base URL reaches this wrapper; known test/fake
                 # providers are local, everything else counts remote.
-                remote=is_remote_endpoint(None, self.accounting_provider),
+                remote=remote,
                 payload=payload, evidence_items=len(messages),
                 message_count=len(messages),
-                operation=self.egress_purpose)
+                operation=self.egress_purpose,
+                sensitive_screening="consent_checked",
+                sensitive_categories=detected)
         try:
             response = await self.wrapped.request(messages, model_settings, model_request_parameters)
             cost, known, _pricing = response_price(response, self.accounting_provider)

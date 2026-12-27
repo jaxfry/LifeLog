@@ -186,16 +186,26 @@ async def test_suggested_card_gates_held_conditional_sensitive_twin(
     cards = await ensure_suggested_commitment_cards(
         session, mock_user.id, now=BASE)
     await session.commit()
+    # DL: the owner's own sensitive row gets an acceptance card too,
+    # labelled owner-only; held/conditional/negated still do not.
     assert [c.title for c in cards] == [
-        "Review discovered work: Return library book bundle 4"]
-    # Held/conditional/negated/sensitive never brief-name or push.
+        "Review discovered work: Return library book bundle 4",
+        "Review discovered work: Therapy Tuesdays booking"]
+    assert cards[1].payload["sensitive_category"] == "health"
+    assert cards[1].payload["owner_only"] is True
+    assert cards[1].payload["broadcast_safe"] is False
+    # Held/conditional/negated never name; sensitive names hedged
+    # on the owner surface only.
     entries = await pending_escalations(
         session, mock_user.id, now=BASE, window_days=14)
     titles = {e["title"] for e in entries}
     assert "Pay Robin Ashford invoice" not in titles
     assert "Maybe book dentist" not in titles
     assert "Do not pay invoice" not in titles
-    assert "Therapy Tuesdays booking" not in titles
+    sensitive_entry = next(
+        e for e in entries if e["title"] == "Therapy Tuesdays booking")
+    assert sensitive_entry["owner_only"] is True
+    assert "not confirmed" in sensitive_entry["hedge"]
     # CZ1 identity: the duplicate twin names once.
     assert [e["title"] for e in entries].count(
         "Return library book bundle 4") == 1

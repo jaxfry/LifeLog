@@ -820,8 +820,10 @@ async def held_due_signal(
     attribution"). Window: recent-overdue (<=7d, AD decay) through
     tomorrow, matching the brief/push due-soon horizon; ancient held
     overdue decays to silence like every other provisional surface.
-    Sensitive, conditional/negated, cancellation-announced, and
-    unresolved-date rows are excluded (CZ2 walls), identity twins
+    Conditional/negated, cancellation-announced, and
+    unresolved-date rows are excluded (CZ2 walls); sensitive rows
+    count (DL: counting is not naming -- the signal is count-only),
+    identity twins
     count once (CZ1), and suppressed topics are not even counted.
 
     DD (smoke c20): the window is deadline-local -- due-tomorrow
@@ -837,7 +839,6 @@ async def held_due_signal(
     signal shape is unchanged; the lead signal additionally carries
     ``earliest_due`` for the sweep's fire-time computation.
     """
-    from app.services.amendments import sensitive_category_for
     from app.services.brief_quality import matches_suppression
     from app.services.commitments import (
         commitment_local_due_date,
@@ -856,7 +857,7 @@ async def held_due_signal(
                 session, user_id, data, row.mapping_key):
             continue
         title = str(row.title or "").strip()
-        if not title or sensitive_category_for(None, title) is not None:
+        if not title:
             continue
         if suppression_patterns and matches_suppression(
                 title, suppression_patterns):

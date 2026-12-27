@@ -1490,7 +1490,8 @@ async def compile_context_brief(
             entry for entry in await provisional_entries_for_items(
                 session, obligation_items, now=now, today=today,
             )
-            if not matches_suppression(entry["title"], patterns)
+            if not entry.get("owner_only")
+            and not matches_suppression(entry["title"], patterns)
             # BX x BW: quarantined attribution is never named in the
             # brief (subject_brief/pending_escalations already filter
             # subject_open; the whole-life brief must too).

@@ -1908,8 +1908,8 @@ async def ensure_suggested_commitment_cards(
     explicit expansion; caps and ledger accounting unchanged).
 
     Never minted for: held/quarantined rows or linked captures
-    (attribution decision owns those), conditional/negated/
-    sensitive readings, unresolved/conflicting dates, sealed
+    (attribution decision owns those), conditional/negated
+    readings, unresolved/conflicting dates, sealed
     subject partitions, CZ1 identity duplicates (earliest row is
     the representative; a planned twin already owns surfacing, a
     held twin suppresses), rows a pending provisional card already
@@ -1920,7 +1920,7 @@ async def ensure_suggested_commitment_cards(
     from app.services.amendments import (
         charge_review_item_ask,
         obligation_title,
-        sensitive_category_for,
+        owner_sensitive_annotation,
     )
     from app.services.commitments import (
         commitment_capture_ids,
@@ -1988,8 +1988,11 @@ async def ensure_suggested_commitment_cards(
             continue
         data = row.data or {}
         title = str(row.title or "").strip()
-        if not title or sensitive_category_for(None, title) is not None:
+        if not title:
             continue
+        # DL: the owner's own sensitive obligation gets an acceptance
+        # card like any other, labelled owner-only in the payload;
+        # inference minting / broadcast / egress stay walled.
         if commitment_quarantined(data) or data.get("cancellation"):
             continue
         if str(data.get("modality") or "").casefold() in {
@@ -2077,6 +2080,7 @@ async def ensure_suggested_commitment_cards(
                 "due_date": due_date,
                 "due_at": row.due_at.isoformat() if row.due_at else None,
                 "suggested_surface": True,
+                **owner_sensitive_annotation(title),
             },
             consequential=bool(
                 data.get("consequential")
@@ -2168,13 +2172,12 @@ async def bulk_accept_confident(
     # DB: explicit expansion bulk-accept for suggested-commitment
     # digest members. The owner expanded the one digest card and
     # named these ids; gates are the surfacing walls (held /
-    # conditional / negated / sensitive / unresolved date), not the
+    # conditional / negated / unresolved date), not the
     # source-obligation confidence bar -- the card itself was the
     # ask, already charged. Default (no ids) bulk stays source-only.
     acceptance_plan: dict[uuid.UUID, dict] = {}
     if item_ids is not None:
         from app.models.files import Commitment
-        from app.services.amendments import sensitive_category_for
         from app.services.commitments import commitment_local_due_date
         from app.services.shared_device import (
             commitment_link_quarantined,
@@ -2208,8 +2211,9 @@ async def bulk_accept_confident(
                 reasons.append("conditional")
             if str(data.get("polarity") or "").casefold() == "negative":
                 reasons.append("negated")
-            if sensitive_category_for(None, row.title) is not None:
-                reasons.append("sensitive")
+            # DL: explicit owner expansion may accept the owner's own
+            # sensitive obligation; silence/corroboration may not
+            # (that auto-accept wall stays in corroboration above).
             if data.get("date_status") in {
                     "conflict", "unknown", "ambiguous"} or \
                     data.get("date_needs_review") or \

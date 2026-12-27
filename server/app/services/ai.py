@@ -24,10 +24,19 @@ from app.services.cost_controls import (
     reserve_budget,
     settle_reservation,
 )
-from app.services.egress_ledger import is_remote_endpoint, record_model_egress
+from app.services.egress_ledger import (
+    SensitiveEgressBlocked as _LedgerSensitiveEgressBlocked,
+)
+from app.services.egress_ledger import (
+    is_remote_endpoint,
+    record_model_egress,
+    record_model_withheld,
+    sensitive_egress_decision,
+)
 from app.services.model_router import ModelRole, model_router
 
-__all__ = ["DailyBudgetReached"]
+__all__ = ["DailyBudgetReached", "ModelProvidersUnavailable",
+           "SensitiveEgressBlocked"]
 
 logger = get_logger(__name__)
 
@@ -45,6 +54,58 @@ def _provider_candidates(role: ModelRole) -> list[dict[str, Any]]:
     return _PROVIDERS or _build_providers(role)
 
 
+class ModelProvidersUnavailable(RuntimeError):
+    """No configured generation provider returned usable output."""
+
+
+class SensitiveEgressBlocked(
+        ModelProvidersUnavailable, _LedgerSensitiveEgressBlocked):
+    """Remote provider(s) withheld: sensitive text, no consent.
+
+    Subclasses ModelProvidersUnavailable so existing local/template
+    fallback paths trigger exactly as for a model outage.
+    """
+
+    def __init__(self, categories: tuple[str, ...] = ()):
+        _LedgerSensitiveEgressBlocked.__init__(self, categories)
+
+
+async def _sensitive_decision(
+    session: AsyncSession | None,
+    owner_user_id: uuid.UUID | None,
+    texts: list[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """DL choke-point screen: consent loaded before any egress.
+
+    No owner/session = consent cannot be shown = absent. A
+    default-on model never overrides this gate.
+    """
+    consent = None
+    if session is not None and owner_user_id is not None:
+        from app.services.amendments import sensitive_consent
+
+        consent = await sensitive_consent(session, owner_user_id)
+    return sensitive_egress_decision(texts, consent)
+
+
+def _user_prompt_texts(
+    user_prompt: UserPrompt,
+) -> tuple[list[str], bool]:
+    """(screenable texts, has unscreenable media) for a user prompt."""
+    if isinstance(user_prompt, str):
+        return [user_prompt], False
+    texts: list[str] = []
+    has_media = False
+    for part in user_prompt:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        if part.get("type") == "image_url" or "image_url" in part:
+            has_media = True
+    return texts, has_media
+
+
 async def embedding_with_fallback(text: str, *, db_session: AsyncSession | None = None,
                                   owner_user_id: uuid.UUID | None = None) -> list[float]:
     """Generate one embedding through the capability router."""
@@ -55,8 +116,28 @@ async def embedding_with_fallback(text: str, *, db_session: AsyncSession | None 
 async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession | None = None,
                                    owner_user_id: uuid.UUID | None = None) -> list[list[float]]:
     """Generate a batch of recall embeddings in one provider request."""
+    # DL: legacy raw text screened at the choke point; remote
+    # deployments are skipped without category consent, local
+    # deployments remain the fallback.
+    detected, blocked = await _sensitive_decision(
+        db_session, owner_user_id, list(texts))
+    withheld_ledgered = False
     last_error: Exception | None = None
     for deployment in model_router.require(ModelRole.EMBEDDING):
+        remote = is_remote_endpoint(
+            deployment.api_base, deployment.provider)
+        if remote and blocked:
+            if not withheld_ledgered:
+                withheld_ledgered = True
+                await record_model_withheld(
+                    db_session, owner_user_id,
+                    purpose="legacy_embedding",
+                    provider=deployment.provider,
+                    model=deployment.model, remote=True,
+                    sensitive_categories=blocked,
+                    fallback="local_embedding_or_none",
+                    operation="embedding")
+            continue
         if db_session is not None:
             await ensure_ai_budget(
                 db_session, owner_user_id=owner_user_id, purpose=Purpose.EMBED,
@@ -70,11 +151,12 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
         await record_model_egress(
             db_session, owner_user_id, purpose="legacy_embedding",
             provider=deployment.provider, model=deployment.model,
-            remote=is_remote_endpoint(
-                deployment.api_base, deployment.provider),
+            remote=remote,
             payload=json.dumps(texts, ensure_ascii=False).encode(),
             evidence_items=len(texts), document_count=len(texts),
-            role=ModelRole.EMBEDDING.value, operation="embedding")
+            role=ModelRole.EMBEDDING.value, operation="embedding",
+            sensitive_screening="consent_checked",
+            sensitive_categories=detected)
         try:
             client = AsyncOpenAI(
                 api_key=deployment.api_key,
@@ -116,6 +198,8 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
                           "error_type": error_type, "cost_known": known, "token_usage_available": usage is not None,
                           "pricing": "provider_reported" if isinstance(reported, (int, float)) else
                           "catalogue_estimate" if known else "unknown", "document_count": len(texts)}))
+    if blocked and last_error is None:
+        raise SensitiveEgressBlocked(blocked)
     raise RuntimeError(f"All embedding deployments failed. Last error: {last_error}") from last_error
 
 
@@ -165,6 +249,16 @@ async def call_llm(
     elif db_session is not None:
         await ensure_ai_budget(db_session, owner_user_id=owner_user_id,
                                purpose=purpose, surface=surface)
+    # DL: screen the user-side raw text at this choke point before
+    # any provider attempt. System prompts are not screened (they
+    # name categories generically); media parts cannot be
+    # lexicon-screened and are ledgered unscreenable_media.
+    prompt_texts, has_media = _user_prompt_texts(user_prompt)
+    detected, blocked = await _sensitive_decision(
+        db_session, owner_user_id, prompt_texts)
+    screening = ("unscreenable_media" if has_media and not detected
+                 else "consent_checked")
+    withheld_ledgered = False
     last_error: Exception | None = None
 
     for provider in _provider_candidates(role):
@@ -204,11 +298,25 @@ async def call_llm(
             if provider.get("api_base") == settings.HACK_CLUB_AI_BASE_URL
             else (model.split("/")[0] if "/" in model else "unknown")
         )
+        remote = is_remote_endpoint(
+            provider.get("api_base"), provider_name)
+        if remote and blocked:
+            # Consent absent: skip remote, try a local provider
+            # (the fallback); ledger the withheld attempt once.
+            if not withheld_ledgered:
+                withheld_ledgered = True
+                await record_model_withheld(
+                    db_session, owner_user_id,
+                    purpose="legacy_interpretation",
+                    provider=provider_name, model=model, remote=True,
+                    sensitive_categories=blocked,
+                    fallback="local_provider_or_none",
+                    operation=(session_context or {}).get("operation"))
+            continue
         await record_model_egress(
             db_session, owner_user_id, purpose="legacy_interpretation",
             provider=provider_name, model=model,
-            remote=is_remote_endpoint(
-                provider.get("api_base"), provider_name),
+            remote=remote,
             payload=json.dumps(
                 {"model": model,
                  "messages": [
@@ -217,7 +325,9 @@ async def call_llm(
                  "response_format": response_format},
                 sort_keys=True, default=str).encode(),
             evidence_items=1, message_count=2, role=role.value,
-            operation=(session_context or {}).get("operation"))
+            operation=(session_context or {}).get("operation"),
+            sensitive_screening=screening,
+            sensitive_categories=detected)
         request_started = time.monotonic()
         recorded = False
         try:
@@ -348,11 +458,9 @@ async def call_llm(
         # Failure records carry shadow cost where tokens are known; the
         # reservation itself is released so it cannot double-count.
         await release_reservation(db_session, reservation)
+    if blocked and last_error is None:
+        raise SensitiveEgressBlocked(blocked)
     raise ModelProvidersUnavailable(f"All LLM providers failed. Last error: {last_error}") from last_error
-
-
-class ModelProvidersUnavailable(RuntimeError):
-    """No configured generation provider returned usable output."""
 
 
 def _purpose_for_call(role: ModelRole, session_context: dict | None) -> Purpose:
@@ -428,7 +536,10 @@ async def transcribe_audio(
                 provider.get("api_base"), provider.get("provider_name")),
             packet_hash=digest.hexdigest(), payload_bytes=audio_bytes,
             evidence_items=1, role=ModelRole.TRANSCRIPTION.value,
-            operation="transcription")
+            operation="transcription",
+            # DL: audio cannot be lexicon-screened pre-egress; the
+            # ledger says so instead of claiming a screen.
+            sensitive_screening="unscreenable_media")
         try:
             with open(file_path, "rb") as audio_file:
                 if provider.get("provider_name") == "openrouter":

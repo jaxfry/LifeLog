@@ -333,32 +333,85 @@ def _validate_stakes(
     return out
 
 
+def _sensitive_category(title: str) -> str | None:
+    from app.services.amendments import sensitive_category_for
+
+    return sensitive_category_for("commitment", title)
+
+
+def _local_fallback_tier(
+    candidate: StakesCandidate, today: date | None,
+) -> dict[str, Any]:
+    """DL local fallback: deterministic, never tier A / none.
+
+    A sensitive title blocked from a remote model still gets a
+    usable tier from due proximity alone (no title judgement, no
+    egress), mirroring brief-phrasing's template fallback. B/push
+    inside 3 days, C otherwise; the stamp is labelled
+    ``local_fallback`` so it is never mistaken for a model verdict
+    and is re-judged once consent (or a local model) allows.
+    """
+    due: date | None = None
+    if candidate.due_date:
+        try:
+            due = date.fromisoformat(str(candidate.due_date)[:10])
+        except ValueError:
+            due = None
+    near = bool(
+        due is not None and today is not None
+        and (due - today).days <= 3)
+    return {"tier": "B" if near else "C", "push": near,
+            "source": "local_fallback"}
+
+
 async def classify_stakes_candidates(
     candidates: list[StakesCandidate],
     client: StakesModelClient,
     *,
     suppression_patterns: list[str] | None = None,
     max_batch: int = 40,
+    sensitive_consent: dict[str, bool] | None = None,
+    today: date | None = None,
 ) -> dict[str, Any]:
     """One nightly batch. Gate first: closed, suppressed, already-cached,
-    and (for remote models) sensitive candidates never enter the prompt.
+    and sensitive candidates enter a remote prompt only under
+    per-category consent (DL; absent consent = blocked, with a
+    local deterministic fallback tier instead of unknown silence).
     """
+    from app.services.amendments import sensitive_blocks_remote
+
     patterns = suppression_patterns or []
     stats: dict[str, Any] = {
-        "classified": {}, "skipped_closed": 0, "skipped_suppressed": 0,
+        "classified": {}, "local_fallback": {},
+        "skipped_closed": 0, "skipped_suppressed": 0,
         "skipped_cached": 0, "skipped_sensitive": 0, "deferred": 0,
         "tokens_est": 0, "model_calls": 0, "status": "complete",
     }
     pending: list[StakesCandidate] = []
     for candidate in candidates:
+        category = _sensitive_category(candidate.title)
+        blocked = bool(client.remote and sensitive_blocks_remote(
+            category, sensitive_consent))
+        cached = cached_stakes(candidate)
         if candidate.status.casefold() in CLOSED_STATUSES:
             stats["skipped_closed"] += 1
         elif matches_suppression(candidate.title, patterns):
             stats["skipped_suppressed"] += 1
-        elif cached_stakes(candidate) is not None:
-            stats["skipped_cached"] += 1
-        elif client.remote and _is_sensitive(candidate.title):
+        elif cached is not None and not (
+                cached.get("source") == "local_fallback"
+                and not blocked):
+            # A fallback stamp is re-judged once egress is allowed
+            # (consent-on / local model); a model stamp stands.
+            if blocked and cached.get("source") == "local_fallback":
+                stats["skipped_sensitive"] += 1
+                stats["local_fallback"][candidate.id] = \
+                    _local_fallback_tier(candidate, today)
+            else:
+                stats["skipped_cached"] += 1
+        elif blocked:
             stats["skipped_sensitive"] += 1
+            stats["local_fallback"][candidate.id] = \
+                _local_fallback_tier(candidate, today)
         else:
             pending.append(candidate)
     if len(pending) > max_batch:
@@ -497,13 +550,32 @@ async def run_nightly_stakes(
     candidates = deduped
     # Pre-egress ledger needs the batch shape before the call; classify
     # does the gating, so peek at who would be sent with the same rules.
-    sendable = [
-        c for c in candidates
-        if c.status.casefold() not in CLOSED_STATUSES
-        and not matches_suppression(c.title, patterns)
-        and cached_stakes(c) is None
-        and not (client.remote and _is_sensitive(c.title))
-    ][:40]
+    from app.services.amendments import (
+        sensitive_blocks_remote,
+        sensitive_consent,
+    )
+
+    consent = await sensitive_consent(session, owner_id)
+
+    def _sendable(c: StakesCandidate) -> bool:
+        if c.status.casefold() in CLOSED_STATUSES:
+            return False
+        if matches_suppression(c.title, patterns):
+            return False
+        cached = cached_stakes(c)
+        blocked = bool(client.remote and sensitive_blocks_remote(
+            _sensitive_category(c.title), consent))
+        if blocked:
+            return False
+        return cached is None or cached.get("source") == "local_fallback"
+
+    sendable = [c for c in candidates if _sendable(c)][:40]
+    sensitive_blocked = sum(
+        1 for c in candidates
+        if client.remote and sensitive_blocks_remote(
+            _sensitive_category(c.title), consent)
+        and c.status.casefold() not in CLOSED_STATUSES
+        and not matches_suppression(c.title, patterns))
     if sendable:
         prompt = build_stakes_prompt(sendable)
         await record_audit(
@@ -518,10 +590,28 @@ async def run_nightly_stakes(
                 "candidates": len(sendable),
                 "review_candidates": sum(
                     1 for c in sendable if c.id.startswith("review:")),
+                "skipped_sensitive": sensitive_blocked,
+                "sensitive_screening": "consent_checked",
+            },
+        )
+    elif sensitive_blocked:
+        # DL ledger coherence: no egress happened, and the ledger
+        # says so (withheld + local fallback), instead of silence
+        # that reads as "nothing was blocked".
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_withheld", target_type="stakes_gate",
+            detail={
+                "purpose": "stakes_tier", "provider": client.provider,
+                "model": client.model, "remote": client.remote,
+                "skipped_sensitive": sensitive_blocked,
+                "sensitive_screening": "consent_checked",
+                "fallback": "local_deterministic_tier",
             },
         )
     stats = await classify_stakes_candidates(
-        candidates, client, suppression_patterns=patterns)
+        candidates, client, suppression_patterns=patterns,
+        sensitive_consent=consent, today=moment.date())
     if stats["status"] == "queued":
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
@@ -533,10 +623,19 @@ async def run_nightly_stakes(
         return stats
     by_id = {str(row.id): row for row in rows}
     written = review_written = 0
-    for candidate_id, verdict in stats["classified"].items():
+    verdicts = {
+        **{cid: {**v, "source": v.get("source") or "model"}
+           for cid, v in stats["classified"].items()},
+        **stats.get("local_fallback", {}),
+    }
+    for candidate_id, verdict in verdicts.items():
+        is_fallback = verdict.get("source") == "local_fallback"
         stamp = {
             **verdict,
-            "model": stats.get("model"), "provider": stats.get("provider"),
+            "model": ("deterministic_fallback" if is_fallback
+                      else stats.get("model")),
+            "provider": ("local" if is_fallback
+                         else stats.get("provider")),
             "prompt_version": PROMPT_VERSION,
             "classified_at": moment.isoformat(),
         }
@@ -1297,10 +1396,19 @@ async def plan_owner_pushes(
             entry_meta[entry["review_item_id"]] = \
                 await stamp_review_item_s1_metadata(
                     session, item, now=moment)
+    # DL tier-0: sensitive entries never name in a push plan; they
+    # ride the digest count-only (candidate below when alone).
     digest_entries = [
         entry for entry in entries
-        if entry.get("days_until_due", 99) <= 2]
+        if entry.get("days_until_due", 99) <= 2
+        and entry.get("broadcast_safe", True)]
+    sensitive_digest_entries = [
+        entry for entry in entries
+        if entry.get("days_until_due", 99) <= 2
+        and not entry.get("broadcast_safe", True)]
     for entry in entries:
+        if not entry.get("broadcast_safe", True):
+            continue
         if not entry.get("consequential") \
                 or (entry.get("confidence") or 0) < 0.70 \
                 or entry.get("days_until_due", 0) < 3:
@@ -1350,6 +1458,26 @@ async def plan_owner_pushes(
                 e["review_item_id"] for e in digest_entries),
         ))
     held_digest = False
+    if digest_id is None and sensitive_digest_entries:
+        # DL: a sensitive-only owner still gets a scheduler-visible
+        # count-only digest candidate (generic title, no tier /
+        # displacement rights), so the sweep materializes the
+        # count push on cadence instead of never.
+        digest_id = f"digest:{owner_id}:{today.isoformat()}"
+        candidates.append(PushCandidate(
+            id=digest_id,
+            title=(
+                f"{len(sensitive_digest_entries)} possible private "
+                "deadline"
+                f"{'s' if len(sensitive_digest_entries) != 1 else ''} "
+                "(not confirmed) -- open LifeLog to see"),
+            due=date.fromisoformat(
+                sensitive_digest_entries[0]["due_date"]),
+            kind="digest", fire_date=today,
+            member_ids=tuple(
+                e["review_item_id"]
+                for e in sensitive_digest_entries),
+        ))
     if digest_id is None:
         # DF (smoke c22): a held-only owner had no digest candidate,
         # so the CM scheduler never swept them on its cadence and

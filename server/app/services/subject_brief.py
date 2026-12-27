@@ -181,6 +181,9 @@ async def compile_subject_brief(
     patterns = await load_suppression_patterns(session, owner)
     provisional = []
     for entry in provisional_all:
+        # DL: scoped-grant payloads never name sensitive entries.
+        if entry.get("owner_only"):
+            continue
         if matches_suppression(entry["title"], patterns):
             continue
         if not entry.get("subject_open", True):

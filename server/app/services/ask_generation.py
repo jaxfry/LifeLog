@@ -257,6 +257,20 @@ async def run_ask_generation_for_owner(
 
         async def answered_checker(summary_text, survivors):
             nonlocal ledgered
+            # DL: if the call_llm choke point will withhold this
+            # batch (sensitive, no consent), do not ledger egress
+            # that never happens; call_llm ledgers the withheld row.
+            from app.services.amendments import sensitive_consent
+            from app.services.egress_ledger import (
+                sensitive_egress_decision,
+            )
+
+            _detected, _blocked = sensitive_egress_decision(
+                [summary_text]
+                + [str(getattr(c, "claim", "")) for c in survivors],
+                await sensitive_consent(session, owner_id))
+            if _blocked:
+                return await production_checker(summary_text, survivors)
             if not ledgered:
                 ledgered = True
                 await record_audit(
