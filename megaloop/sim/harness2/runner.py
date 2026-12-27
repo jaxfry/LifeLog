@@ -603,6 +603,7 @@ async def do_brief(run: Run, day: int) -> None:
         "unaccepted_due": [c.get("title") for c in brief.get("unaccepted_due", [])],
         "unaccepted_due_count": brief.get("unaccepted_due_count"),
         "overflow": brief.get("overflow"),
+        "overflow_items": brief.get("overflow_items"),
         "keys": sorted(brief.keys())})
     before = run.actor.admin_seconds
     run.actor.charge("brief_skim")

@@ -626,7 +626,9 @@ async def compile_context_brief(
         CAPTURE_SALIENCE_FLOOR,
         THREAD_SALIENCE_FLOOR,
         admission_sort_key,
-        admit_obligations,
+        admit_obligations_attributed,
+        append_overflow_item,
+        count_only_overflow_item,
         apply_series_identity,
         capture_salience,
         commitment_salience,
@@ -1277,10 +1279,15 @@ async def compile_context_brief(
     needs_review_total = len(needs_review)
     # Exact urgency totals over every open commitment, before admission.
     all_open_commitments = list(open_commitments)
-    open_commitments, overflow = admit_obligations(
-        open_commitments, today,
-        ancient_cap=0 if mode == "compact" else 2,
-    )
+    # FY: every counted row carries attribution (ref/bucket/due) so
+    # "+N more overdue" is openable/dismissible, never anonymous.
+    open_commitments, overflow, overflow_items = \
+        admit_obligations_attributed(
+            open_commitments, today,
+            ancient_cap=0 if mode == "compact" else 2,
+        )
+    for _capped in needs_review[8:]:
+        append_overflow_item(overflow_items, _capped, "needs_review")
     needs_review = needs_review[:8]
     for entry in open_commitments + needs_review:
         entry.pop("bucket", None)
@@ -1357,6 +1364,7 @@ async def compile_context_brief(
     compact_calendar = [
         {
             "title": ev["title"],
+            "ref": ev["id"],
             "time": msg(language, "all_day_short") if ev["all_day"]
             else _format_local_time(ev["start_at"], user_zone),
             **({"location": ev["location"]} if ev.get("location") else {}),
@@ -2004,6 +2012,11 @@ async def compile_context_brief(
             overflow.get("unaccepted_due", 0)
             + unaccepted_due_count - len(unaccepted_shown)
         )
+        _shown_ids = {id(e) for e in unaccepted_shown}
+        for _entry in unaccepted_due:
+            if id(_entry) not in _shown_ids:
+                append_overflow_item(
+                    overflow_items, _entry, "unaccepted_due")
 
     # DC (smoke c19): still-held due items were unnamed, so brief due
     # recall failed even after push recovered. Count-only hedge:
@@ -2034,6 +2047,9 @@ async def compile_context_brief(
         overflow["unaccepted_due"] = (
             overflow.get("unaccepted_due", 0) + _sensitive_due_count)
         overflow["sensitive_due_count"] = _sensitive_due_count
+        overflow_items.append(count_only_overflow_item(
+            "sensitive_due_count", _sensitive_due_count,
+            "sensitive_wall"))
 
     # 7b. Reminder reliability: a reminder the phone never synced did not
     # fire, however confident the server schedule looks. Surface missed ones
@@ -2297,6 +2313,7 @@ async def compile_context_brief(
             scope=scope_label,
             held_due=held_due,
             inbox_review=inbox_review,
+            overflow_items=overflow_items,
         )
 
     # 8. Deterministic, zero-LLM headline & highlights for ambient clients
@@ -2582,6 +2599,7 @@ async def compile_context_brief(
             "overflow_line": overflow_line(overflow, language)}
            if overflow and overflow_line(overflow, language) else
            ({"overflow": overflow} if overflow else {})),
+        **({"overflow_items": overflow_items} if overflow_items else {}),
         "missed_reminders": missed_reminders,
         "missed_count": missed_count,
         "awaiting_phone_sync_count": awaiting_sync,
@@ -2639,6 +2657,7 @@ async def compile_context_brief(
                 scope=scope_label,
                 held_due=held_due,
             inbox_review=inbox_review,
+                overflow_items=overflow_items,
             )
             if (
                 len(compact.get("open_commitments", []))
@@ -2678,7 +2697,8 @@ async def compile_context_brief(
         language=language,
         scope=scope_label,
         held_due=held_due,
-            inbox_review=inbox_review,
+        inbox_review=inbox_review,
+        overflow_items=overflow_items,
     )
 
 async def _call_tool(

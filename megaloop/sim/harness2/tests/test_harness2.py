@@ -1346,3 +1346,72 @@ def test_fx_counted_gate_source_split_and_line_proxy():
               "text": "Alpha report bundle 2027-01-09"}
     s4 = score.score(_dj_gt(obligations=obs), _dj_ev(briefs=[brief4]))
     assert s4["brief"]["counted_gate"]["status"].startswith("UNMEASURED")
+def _fy_aged_out(overflow_items, commitments_all):
+    """Minimal aged evidence shape for FY cleanliness scoring."""
+    checkpoints = []
+    briefs = []
+    for d in (14, 30, 45, 60, 75, 90):
+        checkpoints.append({
+            "day": d, "brief_day": d + 1,
+            "brief_mentions": {"job": 0, "routine": 0, "live": 0,
+                               "decoy": 0, "cancelled": 0},
+            "matched": {"job": [], "routine": [], "live": [],
+                        "decoy": []},
+            "plan": {"front_cards": 1, "waiting_by_reason": {},
+                     "suppressed_rows": 1},
+            "pending_rows_fetched": 1, "decoy_pending": [],
+            "cancelled_commitments": [],
+            "structures_by_state": {},
+            "brief_overflow": {"overdue": 1},
+            "brief_overflow_items": overflow_items,
+            "commitments_all": commitments_all,
+        })
+        briefs.append({
+            "day": d + 1, "open_commitments": [],
+            "unaccepted_due": [], "overflow": {"overdue": 1},
+            "overflow_items": overflow_items,
+        })
+    return {"persona": "p1-student", "wall_s": 1, "errors": [],
+            "cheap_usage": {}, "ingest": {}, "triage": [],
+            "checkpoints": checkpoints, "briefs": briefs}
+
+
+def test_fy_aged_cleanliness_denominator_and_attribution():
+    """FY: aged brief cleanliness is non-vacuous (planted cancelled
+    due item = stale opportunities + counted due lines) and a
+    counted overflow item must attribute to a real row."""
+    import json as _json
+    import tempfile
+
+    from harness2 import aged_score
+
+    def run(out):
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False) as fh:
+            _json.dump(out, fh)
+            path = fh.name
+        return aged_score.score(path)["brief_cleanliness"]
+
+    row = {"id": "c1", "title": "Bring your notes", "status": "planned"}
+    attributed = run(_fy_aged_out(
+        [{"bucket": "overdue", "ref": "c1", "due": "2027-01-09"}],
+        [row]))
+    assert attributed["gate"] == "PASS", attributed
+    assert attributed["denominator"] > 0
+    assert attributed["stale_opportunities"] == 6
+    assert attributed["counted_due"] == 6
+    assert attributed["anonymous_counted"] == 0
+
+    # Pre-FY evidence shape: counted, no attribution -> FAIL, and
+    # the denominator proves it is not a vacuous zero.
+    anonymous = run(_fy_aged_out(None, []))
+    assert anonymous["gate"] == "FAIL", anonymous
+    assert anonymous["anonymous_counted"] == 6
+    assert anonymous["denominator"] > 0
+
+    # Ref resolving to a cancelled row is counted-stale, not clean.
+    closed = run(_fy_aged_out(
+        [{"bucket": "overdue", "ref": "c1"}],
+        [{**row, "status": "cancelled"}]))
+    assert closed["gate"] == "FAIL", closed
+    assert closed["counted_closed_rows"]
