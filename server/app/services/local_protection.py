@@ -236,6 +236,19 @@ async def _mint_candidate(
         for twin in twins
     ):
         return "already_tracked"
+    # FI x FH: a closure tombstone blocks the twin on both mint
+    # paths. Capture evidence keeps its timestamp (post-closure
+    # evidence is a new cycle); a pending card carries no trusted
+    # evidence time here, so it matches on subject alone -- a
+    # legacy pre-closure card must not resurrect cancelled work
+    # as a suggested twin after the announcement.
+    from app.services.inbox import closure_retired_subject
+
+    if await closure_retired_subject(
+            session, owner=owner_id, title=title,
+            evidence_at=capture.captured_at
+            if capture is not None else None):
+        return "already_tracked"
     if await _card_vetoed(session, owner_id, title=title, due=due_text):
         return "card_vetoed"
     owner_card = card

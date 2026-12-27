@@ -532,6 +532,34 @@ async def _rescue_card_owner(
     return card_owner
 
 
+async def _drop_closure_retired_rescues(
+    session: AsyncSession, capture: Capture, rescues: list[dict],
+) -> list[dict]:
+    """FI: a rescue minted from pre-closure evidence is cancelled work.
+
+    The closure announcement may already have been processed (same
+    mature scope, proposals before abstention) before this card
+    mints; FG retirement had no card to retire then. The closure
+    tombstone blocks the mint. Evidence captured after the closure
+    is a new cycle and rescues normally.
+    """
+    if not rescues or capture.user_id is None:
+        return rescues
+    from app.services.inbox import (
+        closure_tombstone_matches,
+        closure_tombstones,
+    )
+
+    tombstones = await closure_tombstones(session, capture.user_id)
+    if not tombstones:
+        return rescues
+    return [
+        rescue for rescue in rescues
+        if not closure_tombstone_matches(
+            tombstones, rescue.get("title"), capture.captured_at)
+    ]
+
+
 async def maybe_surface_abstention(
     session: AsyncSession,
     capture: Capture,
@@ -639,6 +667,13 @@ async def maybe_surface_abstention(
          if len(line.strip()) >= 8 and obligation_like(line.strip())],
         anchor=(capture.captured_at.date() if capture.captured_at
                 else _now().date()), context=body)
+    kept_rescues = await _drop_closure_retired_rescues(
+        session, capture, rescues)
+    if rescues and not kept_rescues:
+        # Every dated line here is closure-retired work; a generic
+        # "nothing tracked -- check?" hint would re-ask it.
+        return None
+    rescues = kept_rescues
     card_owner = await _rescue_card_owner(session, capture, rescues, item)
     if card_owner is not None:
         return card_owner
@@ -1002,6 +1037,11 @@ async def surface_coverage_hint(
         uncovered,
         anchor=(capture.captured_at.date() if capture.captured_at
                 else _now().date()), context=text)
+    kept_rescues = await _drop_closure_retired_rescues(
+        session, capture, rescues)
+    if rescues and not kept_rescues:
+        return None  # uncovered lines are closure-retired work (FI)
+    rescues = kept_rescues
     card_owner = await _rescue_card_owner(session, capture, rescues, item)
     if card_owner is not None:
         return card_owner

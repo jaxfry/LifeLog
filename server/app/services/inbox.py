@@ -1242,6 +1242,145 @@ async def _find_commitment_exact_title(
     return rows[0] if len(rows) == 1 else None
 
 
+# FI closure tombstone (aged c33 defect 3): FG retirement only acted
+# on cards/rows that already existed when the closure announcement
+# was processed. In the aged driver path the obligation clip and the
+# cancellation clip sit in the same mature scope: proposals (closure
+# claim) apply first, the abstention rescue card mints after, from
+# evidence that predates the cancellation -- so nothing was retired,
+# no stamp persisted, and the brief named/counted the cancelled
+# obligation overdue for 76 days. The closure now persists as a
+# tombstone keyed on subject identity + observed time, independent
+# of card existence. Last event wins: evidence captured after the
+# closure (a new cycle) is not blocked, and a reinstatement
+# announcement deactivates the tombstone.
+CLOSURE_TOMBSTONE_TYPE = "closure_retired_obligation"
+
+
+def _closure_time(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+
+
+async def closure_tombstones(
+    session: AsyncSession, owner: uuid.UUID,
+) -> list[dict]:
+    """Active closure tombstones: [{candidate, verb, observed_at}]."""
+    from app.models.inference import UserConstraint
+
+    rows = list((await session.execute(select(UserConstraint).where(
+        UserConstraint.owner_user_id == owner,
+        UserConstraint.constraint_type == CLOSURE_TOMBSTONE_TYPE,
+        col(UserConstraint.active).is_(True),
+    ))).scalars())
+    return [{
+        "candidate": str((row.payload or {}).get("candidate") or ""),
+        "verb": (row.payload or {}).get("verb"),
+        "observed_at": _closure_time(
+            (row.payload or {}).get("observed_at")),
+    } for row in rows if (row.payload or {}).get("candidate")]
+
+
+def closure_tombstone_matches(
+    tombstones: list[dict], title: object,
+    evidence_at: object = None,
+) -> bool:
+    """Subject retired by a closure at/after this evidence?
+
+    Evidence captured after the closure announcement is a new
+    cycle (or a reinstatement the announcement lane has not read
+    yet) and is never blocked. Unknown evidence/closure times
+    match on subject alone -- the FG stamp defence's behaviour.
+    """
+    evidence_time = _closure_time(evidence_at)
+    for tombstone in tombstones:
+        if not subject_match(title, tombstone["candidate"]):
+            continue
+        observed = tombstone.get("observed_at")
+        if evidence_time is not None and observed is not None \
+                and evidence_time > observed:
+            continue
+        return True
+    return False
+
+
+async def closure_retired_subject(
+    session: AsyncSession, *, owner: uuid.UUID, title: object,
+    evidence_at: object = None,
+) -> bool:
+    return closure_tombstone_matches(
+        await closure_tombstones(session, owner), title, evidence_at)
+
+
+async def _record_closure_tombstone(
+    session: AsyncSession, *, owner: uuid.UUID, candidate: str,
+    verb: str, observed_at: str | None,
+) -> None:
+    from app.models.inference import UserConstraint
+    from app.services.subject_identity import subject_tokens
+
+    rows = list((await session.execute(select(UserConstraint).where(
+        UserConstraint.owner_user_id == owner,
+        UserConstraint.constraint_type == CLOSURE_TOMBSTONE_TYPE,
+        col(UserConstraint.active).is_(True),
+    ))).scalars())
+    observed = _closure_time(observed_at)
+    for row in rows:
+        if not subject_match(
+                candidate, (row.payload or {}).get("candidate")):
+            continue
+        prior = _closure_time((row.payload or {}).get("observed_at"))
+        if observed is not None and (prior is None or observed > prior):
+            row.payload = {
+                **(row.payload or {}), "verb": verb,
+                "observed_at": observed.isoformat(),
+            }
+            session.add(row)
+        await session.flush()
+        return
+    session.add(UserConstraint(
+        owner_user_id=owner,
+        constraint_type=CLOSURE_TOMBSTONE_TYPE,
+        payload={
+            "candidate": candidate, "verb": verb,
+            "observed_at": observed.isoformat() if observed else None,
+            "subject_tokens": sorted(subject_tokens(candidate)),
+            "reason": "closure_announcement",
+        },
+        fingerprint=f"closure:{candidate.casefold()}",
+        active=True,
+    ))
+    await session.flush()
+
+
+async def _deactivate_closure_tombstones(
+    session: AsyncSession, *, owner: uuid.UUID, candidate: str,
+) -> int:
+    from app.models.inference import UserConstraint
+
+    rows = list((await session.execute(select(UserConstraint).where(
+        UserConstraint.owner_user_id == owner,
+        UserConstraint.constraint_type == CLOSURE_TOMBSTONE_TYPE,
+        col(UserConstraint.active).is_(True),
+    ))).scalars())
+    deactivated = 0
+    for row in rows:
+        if subject_match(candidate, (row.payload or {}).get("candidate")):
+            row.active = False
+            session.add(row)
+            deactivated += 1
+    if deactivated:
+        await session.flush()
+    return deactivated
+
+
 async def _handle_reinstatement(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     candidate: str, quote: str, area_id: uuid.UUID | None,
@@ -1260,6 +1399,10 @@ async def _handle_reinstatement(
         commitment_local_due_date,
     )
 
+    # FI: last event wins even when nothing was ever tracked -- the
+    # closure tombstone must not keep blocking the reinstated subject.
+    await _deactivate_closure_tombstones(
+        session, owner=owner, candidate=candidate)
     record = await _find_commitment_exact_title(
         session, owner=owner, title=candidate, capture_id=capture_id)
     if record is None:
@@ -1412,6 +1555,12 @@ async def _retire_provisional_closure(
     still waits for the user's verdict on the closure card.
     Returns cards retired (rescue-only edits not counted).
     """
+    # FI: persist the tombstone first, whether or not a card exists
+    # yet -- a card minted later from pre-closure evidence (same-scope
+    # batch order) is blocked at mint/entry time, not briefed overdue.
+    await _record_closure_tombstone(
+        session, owner=owner, candidate=candidate, verb=verb,
+        observed_at=observed_at)
     retired = 0
     items = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == owner,
@@ -2127,6 +2276,15 @@ async def review_source_obligation_claim(
             or not (action.get("due_expression") or obligation_like(quote))
         ):
             return None
+    # FI: old evidence re-read after a closure announcement for the
+    # same subject mints nothing (same-scope batch order: closure
+    # claim applied before this obligation claim). Evidence captured
+    # after the closure is a new cycle and passes.
+    if await closure_retired_subject(
+            session, owner=owner, title=action["title"],
+            evidence_at=(capture.captured_at if capture is not None
+                         else (claim.data or {}).get("observed_at"))):
+        return None
     surface_flags = []
     if not (claim.data or {}).get("grounding_exact"):
         surface_flags.append("fuzzy_grounding")

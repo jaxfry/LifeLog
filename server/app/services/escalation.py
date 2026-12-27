@@ -588,6 +588,11 @@ async def provisional_entries_for_items(
     # filtering here retires both surfaces at once.
     owners = {i.user_id for i in candidates}
     if owners and deduped:
+        from app.models.captures import Capture
+        from app.services.inbox import (
+            closure_tombstone_matches,
+            closure_tombstones,
+        )
         from app.services.subject_identity import subject_match
 
         closed_labels = []
@@ -599,11 +604,34 @@ async def provisional_entries_for_items(
             stamp = (row.payload or {}).get("closure_retired") or {}
             if stamp.get("candidate"):
                 closed_labels.append(str(stamp["candidate"]))
-        if closed_labels:
+        # FI: the closure tombstone persists even when no card
+        # existed at closure time (aged c33 batch order), so the
+        # defence keys on it too -- with the entry capture's time
+        # as evidence time, so a new cycle after the closure names.
+        tombstones = []
+        for owner in owners:
+            tombstones.extend(await closure_tombstones(session, owner))
+        capture_times = {}
+        capture_ids = []
+        for entry in deduped:
+            try:
+                capture_ids.append(uuid.UUID(str(entry.get("capture_id"))))
+            except (ValueError, TypeError):
+                pass
+        if capture_ids:
+            capture_times = {
+                str(row.id): row.captured_at
+                for row in (await session.execute(select(Capture).where(
+                    col(Capture.id).in_(capture_ids)))).scalars()
+            }
+        if closed_labels or tombstones:
             deduped = [
                 entry for entry in deduped
                 if not any(subject_match(entry["title"], label)
                            for label in closed_labels)
+                and not closure_tombstone_matches(
+                    tombstones, entry["title"],
+                    capture_times.get(str(entry.get("capture_id"))))
             ]
     return deduped
 
@@ -816,6 +844,14 @@ async def _suggested_commitment_entries(
         str((payload or {}).get("cancellation", {}).get("commitment_id"))
         for payload in closure_rows
     }
+    # FI: suggested row minted after the closure from pre-closure
+    # evidence is cancelled work, same tombstone as card entries.
+    from app.services.inbox import (
+        closure_tombstone_matches,
+        closure_tombstones,
+    )
+
+    tombstones = await closure_tombstones(session, owner_user_id)
     subjects = {
         subject.id: subject
         for subject in await list_subjects(session, owner_user_id)
@@ -836,6 +872,30 @@ async def _suggested_commitment_entries(
         # broadcast/grant consumers read the annotation below.
         if commitment_quarantined(data) or data.get("cancellation"):
             continue
+        if tombstones and closure_tombstone_matches(
+                tombstones, title, None):
+            # Evidence time from linked captures, when known: a
+            # new cycle captured after the closure still names.
+            from app.models.captures import Capture
+
+            linked = [str(v) for v in data.get("capture_ids") or []]
+            for key in ("capture_id", "source_capture_id"):
+                if data.get(key):
+                    linked.append(str(data[key]))
+            evidence_at = None
+            for raw in linked:
+                try:
+                    capture = await session.get(
+                        Capture, uuid.UUID(str(raw)))
+                except (ValueError, TypeError):
+                    capture = None
+                if capture is not None and capture.captured_at and (
+                        evidence_at is None
+                        or capture.captured_at > evidence_at):
+                    evidence_at = capture.captured_at
+            if closure_tombstone_matches(
+                    tombstones, title, evidence_at):
+                continue
         if data.get("date_status") in {"conflict", "unknown"}:
             continue
         if (data.get("date_needs_review") or data.get("requires_review")
