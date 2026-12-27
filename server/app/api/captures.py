@@ -504,9 +504,11 @@ async def _new_capture(
                 # known shared -- sweep now so earlier cue-less items
                 # from it quarantine retroactively instead of waiting
                 # for the scheduled sweep to brief-name them meanwhile.
+                # Recent window only: the backfill cursor advances
+                # on scheduled/manual passes, not in this request.
                 await sweep_shared_sources(
                     session, user.id, owner_labels=owner_labels,
-                    commit=False)
+                    commit=False, advance_backfill=False)
     from app.services.memory_dependencies import invalidate_day
     from app.services.summarizer import _capture_logical_date
 

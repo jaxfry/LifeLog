@@ -526,7 +526,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startFocus(_ item: SchoolWorkItem, minutes: Int = 25) async {
+    func startFocus(_ item: SchoolWorkItem, minutes: Int? = nil) async {
         do {
             let api = LifeLogAPI(configuration: configurationStore.configuration)
             activeFocus = try await api.startSchoolFocus(commitmentID: item.commitment.id, plannedMinutes: minutes)

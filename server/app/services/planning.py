@@ -9,12 +9,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
 from app.models.files import Commitment, CommitmentProgress, PlanBlock
-from app.models.planning import AvailabilityWindow, PlannerRun, PlanningProfile, WorkBreakdownItem
+from app.models.planning import (
+    AvailabilityWindow,
+    PlannerRun,
+    PlanningProfile,
+    WorkBreakdownItem,
+    WorkSession,
+)
 from app.services.commitments import deadline_boundary
 from app.services.planning_inputs import collect_inputs
 
-PLANNER_VERSION = 5
+PLANNER_VERSION = 6
 WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+# CO: daily capacity is unknown unless the caller/profile states it or
+# evidence supports an inference. Suggested blocks still need a
+# scheduling parameter, so an evidence-free plan uses this *proposed*
+# capacity -- recorded as a proposal in the planner run and in every
+# block rationale, never written back as the owner's capacity and
+# never re-read as an explicit choice on regeneration. The value
+# matches the old silent default so unknown-capacity plans schedule
+# exactly as before; only the semantics stopped lying.
+PROPOSED_DAILY_CAPACITY_MINUTES = 120
+PROPOSED_BLOCK_MINUTES = 45
 
 
 async def generate_plan(
@@ -23,27 +39,28 @@ async def generate_plan(
     end_at: datetime,
     *,
     owner_user_id: uuid.UUID,
-    daily_capacity_minutes: int = 120,
+    daily_capacity_minutes: int | None = None,
     block_minutes: int | None = None,
     area_id: uuid.UUID | None = None,
 ) -> list[PlanBlock]:
-    """Create deterministic suggested blocks from due dates, effort, and progress."""
+    """Create deterministic suggested blocks from due dates, effort, and progress.
+
+    ``daily_capacity_minutes=None`` means unknown, not 120: capacity is
+    then inferred from the planning profile, availability windows, or
+    observed work sessions, and only proposed (labelled as such) when
+    no evidence exists. See ``_resolve_daily_capacity``.
+    """
     if end_at <= start_at:
         raise ValueError("end_at must be after start_at")
-    if not 15 <= daily_capacity_minutes <= 1440:
+    if daily_capacity_minutes is not None and not 15 <= daily_capacity_minutes <= 1440:
         raise ValueError("daily_capacity_minutes must be between 15 and 1440")
+    if block_minutes is not None and not 5 <= block_minutes <= 720:
+        raise ValueError("block_minutes must be between 5 and 720")
     profile = (
         await session.execute(
             select(PlanningProfile).where(PlanningProfile.owner_user_id == owner_user_id)
         )
     ).scalars().first()
-    if block_minutes is None:
-        block_minutes = max((value for value in profile.preferred_block_minutes
-                             if 5 <= value <= daily_capacity_minutes), default=5) if profile else min(
-            45, daily_capacity_minutes
-        )
-    if not 5 <= block_minutes <= daily_capacity_minutes:
-        raise ValueError("block_minutes must be between 5 and daily capacity")
     visible = None
     if area_id is not None:
         from app.services.context import get_owned_area, scoped_target_ids
@@ -61,6 +78,31 @@ async def generate_plan(
             select(AvailabilityWindow).where(AvailabilityWindow.owner_user_id == owner_user_id)
         )
     ).scalars().all()
+    capacity = await _resolve_daily_capacity(
+        session, owner_user_id=owner_user_id, explicit=daily_capacity_minutes,
+        profile=profile, availability=availability, timezone=timezone)
+    effective_capacity = capacity["effective_minutes"]
+    requested_block_minutes = block_minutes
+    if block_minutes is None:
+        if profile and profile.preferred_block_minutes:
+            block_minutes = max(
+                (value for value in profile.preferred_block_minutes
+                 if 5 <= value <= effective_capacity),
+                default=min(5, effective_capacity))
+            block_source = "inferred"
+        else:
+            block_minutes = min(PROPOSED_BLOCK_MINUTES, effective_capacity)
+            block_source = "proposed"
+    elif block_minutes > effective_capacity:
+        if capacity["source"] == "explicit":
+            raise ValueError("block_minutes must be between 5 and daily capacity")
+        # The caller asked for a block size, not a capacity: an
+        # inferred/proposed capacity smaller than the block truncates
+        # the block instead of failing the whole plan.
+        block_minutes = max(1, effective_capacity)
+        block_source = "explicit"
+    else:
+        block_source = "explicit"
     availability_values = sorted(
         (
             window.weekday,
@@ -75,8 +117,14 @@ async def generate_plan(
     input_values = {
         "start_at": start_at.isoformat(),
         "end_at": end_at.isoformat(),
+        # Unknown stays null; the effective scheduling parameter and
+        # how it was derived live under daily_capacity, so a proposed
+        # or inferred value can never be re-read as a stated fact.
         "daily_capacity_minutes": daily_capacity_minutes,
+        "daily_capacity": capacity,
         "block_minutes": block_minutes,
+        "block_minutes_requested": requested_block_minutes,
+        "block_minutes_source": block_source,
         "area_id": str(area_id) if area_id else None,
         "timezone": timezone_name,
         "profile_updated_at": profile.updated_at.isoformat() if profile else None,
@@ -260,7 +308,7 @@ async def generate_plan(
             cursor = _next_available(
                 cursor,
                 end_at,
-                daily_capacity_minutes,
+                effective_capacity,
                 used_by_day,
                 [*accepted_blocks, *busy_intervals, *generated, *blocked_intervals],
                 allowed_intervals,
@@ -273,7 +321,7 @@ async def generate_plan(
             day_capacity = _daily_capacity(
                 cursor,
                 timezone,
-                daily_capacity_minutes,
+                effective_capacity,
                 profile.daily_capacity_minutes if profile else {},
             )
             available_today = day_capacity - used_by_day.get(day_key, 0)
@@ -303,7 +351,7 @@ async def generate_plan(
                 timezone=timezone_name,
                 start_at=cursor,
                 end_at=block_end,
-                rationale=_rationale(commitment, remaining),
+                rationale=_rationale(commitment, remaining, capacity),
                 planner_version=PLANNER_VERSION,
             )
             session.add(block)
@@ -327,6 +375,7 @@ async def generate_plan(
     planner_run.status = "completed"
     planner_run.completed_at = _utcnow()
     planner_run.output = {
+        "daily_capacity": capacity,
         "block_ids": [str(block.id) for block in generated],
         "unscheduled_commitment_ids": [
             str(commitment.id)
@@ -342,7 +391,7 @@ async def generate_plan(
                 "due_date": commitment.data.get("due_date"),
                 "reason": infeasible_reasons.get(
                     commitment.id,
-                    "Not enough allowed capacity before the protected deadline.",
+                    _capacity_shortfall_reason(capacity),
                 ),
             }
             for commitment in commitments
@@ -378,15 +427,159 @@ async def regenerate_current_plan(
     start_at = max(changed_at, latest.window_start_at)
     if latest.window_end_at <= start_at:
         return []
+    # Only an explicitly stated capacity carries over as explicit.
+    # Inferred/proposed capacities re-resolve from current evidence,
+    # so a proposal can never harden into a fact by regeneration.
+    # Legacy runs (pre-CO) recorded no source: a value other than the
+    # old silent default could only have been stated, while exactly
+    # that default is indistinguishable from invention and is
+    # treated as unknown (effective scheduling is unchanged when no
+    # evidence has appeared since).
+    inputs = latest.inputs or {}
+    capacity = inputs.get("daily_capacity") or {}
+    if capacity.get("source") == "explicit":
+        explicit_capacity = inputs.get("daily_capacity_minutes")
+    elif capacity:
+        explicit_capacity = None
+    else:
+        legacy = inputs.get("daily_capacity_minutes")
+        explicit_capacity = (
+            int(legacy) if isinstance(legacy, int)
+            and legacy != PROPOSED_DAILY_CAPACITY_MINUTES else None)
+    requested_block = inputs.get(
+        "block_minutes_requested", inputs.get("block_minutes"))
     return await generate_plan(
         session,
         start_at,
         latest.window_end_at,
         owner_user_id=owner_user_id,
-        daily_capacity_minutes=int(latest.inputs.get("daily_capacity_minutes", 120)),
-        block_minutes=int(latest.inputs.get("block_minutes", 45)),
-        area_id=uuid.UUID(latest.inputs["area_id"]) if latest.inputs.get("area_id") else None,
+        daily_capacity_minutes=explicit_capacity,
+        block_minutes=int(requested_block) if requested_block else None,
+        area_id=uuid.UUID(inputs["area_id"]) if inputs.get("area_id") else None,
     )
+
+
+def _median_minutes(values: list[int]) -> int:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) // 2
+
+
+async def _resolve_daily_capacity(
+    session: AsyncSession,
+    *,
+    owner_user_id: uuid.UUID,
+    explicit: int | None,
+    profile: PlanningProfile | None,
+    availability: list[AvailabilityWindow],
+    timezone: ZoneInfo,
+) -> dict:
+    """Resolve the scheduling capacity with honest provenance (CO).
+
+    explicit (caller stated it) > inferred (profile weekday values,
+    availability windows, or observed completed work sessions) >
+    proposed (no evidence; a labelled scheduling proposal, not a
+    claim about the owner). ``known_minutes`` is null unless stated.
+    Per-weekday profile values still override the effective fallback
+    day by day in ``_daily_capacity``.
+    """
+    overrides = bool(profile and profile.daily_capacity_minutes)
+    if explicit is not None:
+        return {"known_minutes": explicit, "effective_minutes": explicit,
+                "source": "explicit", "evidence": "caller",
+                "profile_weekday_overrides": overrides}
+    if profile and profile.daily_capacity_minutes:
+        configured = []
+        for raw in profile.daily_capacity_minutes.values():
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 0 < value <= 1440:
+                configured.append(value)
+        if configured:
+            return {"known_minutes": None,
+                    "effective_minutes": _median_minutes(configured),
+                    "source": "inferred",
+                    "evidence": "planning_profile_weekday_capacity",
+                    "sample_weekdays": len(configured),
+                    "profile_weekday_overrides": True}
+    window_minutes: dict[int, int] = {}
+    for window in availability:
+        if window.kind not in {"available", "preferred"}:
+            continue
+        minutes = (
+            (window.ends_at.hour * 60 + window.ends_at.minute)
+            - (window.starts_at.hour * 60 + window.starts_at.minute))
+        if minutes > 0:
+            window_minutes[window.weekday] = (
+                window_minutes.get(window.weekday, 0) + minutes)
+    if window_minutes:
+        return {"known_minutes": None,
+                "effective_minutes": min(
+                    _median_minutes(list(window_minutes.values())), 1440),
+                "source": "inferred", "evidence": "availability_windows",
+                "sample_weekdays": len(window_minutes),
+                "profile_weekday_overrides": overrides}
+    # Observed work: median completed-session minutes per local day,
+    # bounded to the 200 most recent completed sessions and requiring
+    # at least two distinct days so one long day is not a capacity.
+    sessions = list((
+        await session.execute(
+            select(WorkSession)
+            .where(
+                WorkSession.owner_user_id == owner_user_id,
+                WorkSession.status == "completed",
+                col(WorkSession.ended_at).is_not(None),
+            )
+            .order_by(col(WorkSession.ended_at).desc())
+            .limit(200)
+        )
+    ).scalars().all())
+    per_day: dict[str, int] = {}
+    for work in sessions:
+        if work.ended_at is None or work.ended_at <= work.started_at:
+            continue
+        minutes = int((work.ended_at - work.started_at).total_seconds() // 60)
+        if minutes > 0:
+            key = _local_day_key(work.started_at, timezone)
+            per_day[key] = per_day.get(key, 0) + minutes
+    if len(per_day) >= 2:
+        observed = _median_minutes(list(per_day.values()))
+        if observed >= 15:
+            return {"known_minutes": None,
+                    "effective_minutes": min(observed, 1440),
+                    "source": "inferred",
+                    "evidence": "observed_work_sessions",
+                    "sample_days": len(per_day),
+                    "profile_weekday_overrides": overrides}
+    return {"known_minutes": None,
+            "effective_minutes": PROPOSED_DAILY_CAPACITY_MINUTES,
+            "source": "proposed", "evidence": "unknown",
+            "profile_weekday_overrides": overrides}
+
+
+def _capacity_note(capacity: dict) -> str:
+    if capacity["source"] == "explicit":
+        return ""
+    if capacity["source"] == "inferred":
+        return (f" Daily capacity inferred as "
+                f"{capacity['effective_minutes']} minutes/day from "
+                f"{capacity['evidence'].replace('_', ' ')}; "
+                f"not a stated limit.")
+    return (f" Daily capacity unknown; proposed "
+            f"{capacity['effective_minutes']} minutes/day for these "
+            f"suggestions only.")
+
+
+def _capacity_shortfall_reason(capacity: dict) -> str:
+    if capacity["source"] == "explicit":
+        return "Not enough allowed capacity before the protected deadline."
+    return (f"Not enough {capacity['source']} capacity "
+            f"({capacity['effective_minutes']} minutes/day) before the "
+            f"protected deadline.")
 
 
 def _next_available(
@@ -546,12 +739,14 @@ def _dependency_order(commitments: list[Commitment]) -> tuple[list[Commitment], 
     return ordered, set()
 
 
-def _rationale(commitment: Commitment, remaining: int) -> str:
+def _rationale(commitment: Commitment, remaining: int,
+               capacity: dict | None = None) -> str:
     due = commitment.due_at.isoformat() if commitment.due_at else (
         f"due on {commitment.data['due_date']} (time not stated)" if commitment.data.get("due_date")
         else "no fixed deadline"
     )
-    return f"{remaining} estimated minutes remain; {due}."
+    note = _capacity_note(capacity) if capacity else ""
+    return f"{remaining} estimated minutes remain; {due}.{note}"
 
 
 def _interval_start(value) -> datetime:

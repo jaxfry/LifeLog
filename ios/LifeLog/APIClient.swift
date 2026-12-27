@@ -533,10 +533,10 @@ struct LifeLogAPI: Sendable {
         _ = try await perform(request)
     }
 
-    func startSchoolFocus(commitmentID: UUID, plannedMinutes: Int = 25) async throws -> SchoolFocusSession {
+    func startSchoolFocus(commitmentID: UUID, plannedMinutes: Int? = nil) async throws -> SchoolFocusSession {
         struct Body: Encodable {
             let commitmentID: UUID
-            let plannedMinutes: Int
+            let plannedMinutes: Int?
             enum CodingKeys: String, CodingKey {
                 case commitmentID = "commitment_id"
                 case plannedMinutes = "planned_minutes"
