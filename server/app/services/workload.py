@@ -492,7 +492,14 @@ async def current_workload(
     calendar_today = kept_calendar
     overdue_count = sum(1 for item in items if item["is_overdue"])
     due_today_count = sum(1 for item in items if item["is_due_today"])
+    # BU: model-down queue/stale banner rides the front-door payload
+    # too, not only the life map -- a paused lane is visible where the
+    # owner actually looks, never silent staleness.
+    from app.services.model_layer import interpretation_status
+
+    interpretation = await interpretation_status(session, owner_user_id)
     return {"generated_at": current.isoformat(), "items": items, "next_action": next_action,
+            "interpretation": interpretation,
             "scope_coverage": scope_coverage(None if whole_life else [area_id]),
             "suppressed_hidden_count": suppressed_hidden,
             "calendar_today": calendar_today,

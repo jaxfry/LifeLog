@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, Heart, Loader2, Trash2, X } from 'lucide-react';
 import { lifemapAPI, userContextAPI } from '../services/api';
+import InterpretationBanner from '../components/InterpretationBanner';
 
 // The draft life map replaces About Me. LifeLog writes this draft from
 // what it has seen; the user only ratifies or corrects, in one tap.
@@ -57,6 +58,8 @@ export default function LifeMap() {
       </p>
       <p className="text-sm text-stone-600">{data.coverage?.sentence}</p>
     </header>
+
+    <InterpretationBanner interpretation={data.interpretation} />
 
     {data.thin && <section className="rounded-2xl border border-stone-200 bg-white p-6 space-y-3">
       <p className="font-medium text-stone-900">So far I don't know enough to draft anything. That's fine.</p>

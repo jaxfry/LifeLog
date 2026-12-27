@@ -209,24 +209,43 @@ async def _run_nightly_inference() -> None:
 
 
 async def _run_model_nightly() -> None:
-    """Nightly LLM adjudication (BO): L2 seed + merge pairs -> cards.
+    """Nightly model lanes (BO adjudication + BU stakes/brief/asks).
 
-    Runs after deterministic inference so the seed is fresh. Gated by
-    MODEL_NIGHTLY_ENABLED inside the service; model-down queues
-    durably and T0 surfaces are untouched.
+    Runs after deterministic inference so the seed is fresh. Each lane
+    obeys its own default-off MODEL_*_ENABLED flag inside
+    run_model_nightly_lanes; model-down queues durably (stale banner)
+    and T0 surfaces are untouched.
     """
-    if not settings.MODEL_NIGHTLY_ENABLED:
+    from app.services.model_wiring import any_nightly_enabled
+
+    if not any_nightly_enabled():
         return
     async with async_session_factory() as session:
-        from app.services.nightly_adjudication import (
-            run_model_nightly_all_owners,
-        )
+        from app.services.model_wiring import run_model_nightly_lanes
 
-        result = await run_model_nightly_all_owners(session)
-        if result["owners"]:
+        result = await run_model_nightly_lanes(session)
+        logger.info("Nightly model lanes: %s", {
+            lane: (value.get("owners") if isinstance(value, dict) else None)
+            for lane, value in result.items() if lane != "enabled"
+        })
+
+
+async def _run_capture_extraction() -> None:
+    """BU: recent self note captures -> BN obligation extraction.
+
+    Default off (MODEL_EXTRACTION_ENABLED); egress-ledgered per call
+    inside the sweep, uncertain dates card, nothing auto-plans.
+    """
+    if not settings.MODEL_EXTRACTION_ENABLED:
+        return
+    async with async_session_factory() as session:
+        from app.services.model_wiring import run_extraction_sweep
+
+        result = await run_extraction_sweep(session)
+        if result["captures"]:
             logger.info(
-                "Nightly adjudication: %d owner(s), %d failed",
-                result["owners"], result["failed"],
+                "Capture extraction sweep: %d capture(s), %d failed",
+                result["captures"], result["failed"],
             )
 
 
@@ -376,6 +395,15 @@ async def lifespan(app: FastAPI):
             hour=settings.MODEL_NIGHTLY_CRON_HOUR,
             minute=settings.MODEL_NIGHTLY_CRON_MINUTE,
             id="model_nightly_adjudication",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _run_capture_extraction,
+            "interval",
+            minutes=settings.MODEL_EXTRACTION_INTERVAL_MINUTES,
+            id="capture_extraction",
             replace_existing=True,
             max_instances=1,
             coalesce=True,

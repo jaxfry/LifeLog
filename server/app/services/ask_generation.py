@@ -1,0 +1,357 @@
+"""BU ask-pipeline generator: honest P/unlock/cost or abstain (BR owed).
+
+BR shipped selection (suppression -> answered-check -> value rank ->
+lint -> cap) but no generator, because no site emitted P/unlock/cost
+and inventing that metadata at card creation is exactly the dishonest
+move BK warns about. This generator therefore derives every number
+from a stated evidence source, records the provenance beside the ask,
+and *abstains* (no candidate, counted reason) when a number has no
+source:
+
+- Inferred structures (proposed/candidate): P = the deterministic
+  pipeline's ``existence_confidence`` (only when strictly inside
+  (0, 1) with >=2 evidence days; a 0/1 or single-day score is not a
+  probability worth ranking on). Unlocks = distinct source kinds
+  whose scoping a ratification settles. Cost-of-wrong = the explicit
+  kind-consequence policy table below (person/role mistakes poison
+  scoping; routine/place less), labelled policy, not evidence.
+- Uncertain-date commitments with a cached stakes tier: P = the
+  *fitted* calibration rate for the extraction confidence word
+  (``fit_confidence_words``, >=10 verdicts) -- an unfitted word has
+  no honest number, so those abstain. Unlocks = 1 commitment + its
+  pending reminders (counted rows). Cost = stakes-tier table
+  (A/B/C); tier ``none``/unknown abstains.
+
+Selected asks land as pending ReviewItems charged to the one ask
+ledger; over-budget asks are deferred-invisible, never dropped.
+Default off (``MODEL_ASK_PIPELINE_ENABLED``); an injected checker
+(tests/fake) enables one run. The production checker is BR's
+``make_llm_answered_checker`` and fails closed inside the pipeline.
+"""
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col, select
+
+from app.core.config import settings
+from app.core.logger import get_logger
+from app.models.context import ReviewItem
+from app.models.files import Commitment, Notification
+from app.models.inference import InferredStructure
+from app.services.ask_pipeline import AskCandidate, run_ask_pipeline
+from app.services.audit import record_audit
+
+logger = get_logger(__name__)
+
+# Policy tables, named as policy in provenance -- not measurements.
+KIND_COST_OF_WRONG = {
+    "person": 3.0, "people": 3.0, "role": 3.0, "recurring_context": 3.0,
+    "project": 2.0, "routine": 1.0, "place": 1.0, "other": 1.0,
+}
+TIER_COST_OF_WRONG = {"A": 3.0, "B": 2.0, "C": 1.0}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _candidate(**kwargs: Any) -> AskCandidate | None:
+    """Build a candidate only when every ranking number is sourced."""
+    provenance = kwargs.pop("provenance", {})
+    for key in ("p", "unlocks", "cost_of_wrong"):
+        if kwargs.get(key) is None or not provenance.get(key):
+            return None
+    if not (0.0 < float(kwargs["p"]) < 1.0):
+        return None
+    if float(kwargs["unlocks"]) <= 0 or float(kwargs["cost_of_wrong"]) <= 0:
+        return None
+    candidate = AskCandidate(**kwargs)
+    object.__setattr__(candidate, "_provenance", provenance)
+    return candidate
+
+
+def provenance_of(candidate: AskCandidate) -> dict[str, str]:
+    return dict(getattr(candidate, "_provenance", {}) or {})
+
+
+async def _fitted_word_rates(
+        session: AsyncSession, owner_id: uuid.UUID) -> dict[tuple, dict]:
+    from app.models.ask_ledger import AskLedgerEntry
+    from app.services.inference_calibration import fit_confidence_words
+
+    rows = list((await session.execute(select(AskLedgerEntry).where(
+        AskLedgerEntry.owner_user_id == owner_id))).scalars())
+    return fit_confidence_words(rows)
+
+
+async def generate_ask_candidates(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        now: datetime | None = None,
+) -> tuple[list[AskCandidate], dict[str, int]]:
+    """Evidence-derived candidates + abstention counts by reason."""
+    moment = now or _now()
+    candidates: list[AskCandidate] = []
+    abstained: dict[str, int] = {}
+
+    def abstain(reason: str) -> None:
+        abstained[reason] = abstained.get(reason, 0) + 1
+
+    structures = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_id,
+            col(InferredStructure.state).in_(["candidate", "proposed"]),
+        ).order_by(col(InferredStructure.existence_confidence).desc())
+    )).scalars())[:30]
+    for row in structures:
+        p = float(row.existence_confidence or 0.0)
+        if not (0.0 < p < 1.0):
+            abstain("structure_p_not_a_probability")
+            continue
+        if int(row.evidence_day_count or 0) < 2:
+            abstain("structure_single_evidence_day")
+            continue
+        kinds = [str(k) for k in (row.source_kinds or []) if k]
+        if not kinds:
+            abstain("structure_no_source_kinds")
+            continue
+        cost = KIND_COST_OF_WRONG.get(str(row.kind).casefold())
+        if cost is None:
+            abstain("structure_kind_no_cost_policy")
+            continue
+        candidate = _candidate(
+            id=f"structure:{row.id}",
+            claim=f"{row.label} is a real {row.kind} in your life",
+            evidence=(
+                f"Seen on {row.evidence_day_count} days across "
+                f"{', '.join(sorted(set(kinds)))}"),
+            why_checked="Checked your records; nothing confirms it yet",
+            p=p, unlocks=float(len(set(kinds))), cost_of_wrong=cost,
+            kind=2, form="ratify", state="tentative",
+            provenance={
+                "p": "inferred_structure.existence_confidence",
+                "unlocks": "distinct source_kinds settled by ratification",
+                "cost_of_wrong": "kind_consequence_policy_v1",
+            })
+        if candidate is None:
+            abstain("structure_metadata_incomplete")
+        else:
+            candidates.append(candidate)
+
+    rates = await _fitted_word_rates(session, owner_id)
+    commitments = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_id,
+        col(Commitment.status).in_(["planned", "in_progress", "suggested"]),
+    ))).scalars())
+    for row in commitments:
+        data = row.data or {}
+        extraction = data.get("extraction") or {}
+        candidates_dates = extraction.get("date_candidates") or []
+        uncertain = bool(extraction.get("uncertain")) or len(
+            candidates_dates) > 1
+        if not uncertain or not candidates_dates:
+            continue
+        tier = ((data.get("stakes") or {}).get("tier"))
+        cost = TIER_COST_OF_WRONG.get(str(tier))
+        if cost is None:
+            abstain("commitment_no_stakes_tier")
+            continue
+        word = str(extraction.get("confidence") or "")
+        snapshot = extraction.get("model_snapshot") or {}
+        fit = rates.get((
+            str(snapshot.get("model") or "unknown"),
+            str(snapshot.get("prompt_version") or "unknown"), word))
+        rate = (fit or {}).get("rate")
+        if rate is None:
+            # A confidence word with no fitted verdict history has no
+            # honest numeric P. Abstain rather than map word->number.
+            abstain("commitment_confidence_word_unfitted")
+            continue
+        reminders = len(list((await session.execute(
+            select(Notification).where(
+                Notification.commitment_id == row.id,
+                Notification.status == "pending"))).scalars()))
+        candidate = _candidate(
+            id=f"commitment-date:{row.id}",
+            claim=f"{row.title} is due {candidates_dates[0]}",
+            evidence=(
+                f"Source read candidate dates "
+                f"{', '.join(str(d) for d in candidates_dates)}"),
+            why_checked="Checked the source; it does not settle the date",
+            p=float(rate), unlocks=float(1 + reminders),
+            cost_of_wrong=cost, kind=2, form="ratify",
+            state="tentative",
+            provenance={
+                "p": f"fitted confidence-word rate ({word}, "
+                     f"n={(fit or {}).get('n')})",
+                "unlocks": "1 commitment + pending reminder rows",
+                "cost_of_wrong": "cached stakes tier table",
+            })
+        if candidate is None:
+            abstain("commitment_metadata_incomplete")
+        else:
+            candidates.append(candidate)
+    _ = moment
+    return candidates, abstained
+
+
+async def _evidence_summary(
+        session: AsyncSession, owner_id: uuid.UUID,
+        suppression_patterns: list[str]) -> str:
+    """Suppression-filtered summary for the answered-by-data checker."""
+    from app.services.brief_quality import matches_suppression
+
+    lines: list[str] = []
+    structures = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_id,
+            InferredStructure.state == "ratified"))).scalars())[:40]
+    for row in structures:
+        line = f"Confirmed {row.kind}: {row.label}"
+        if not matches_suppression(line, suppression_patterns):
+            lines.append(line)
+    commitments = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_id,
+        col(Commitment.status).in_(["planned", "in_progress"]),
+    ))).scalars())[:40]
+    from app.services.commitments import commitment_local_due_date
+
+    for row in commitments:
+        line = f"Owed: {row.title} due {commitment_local_due_date(row)}"
+        if not matches_suppression(line, suppression_patterns):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+async def run_ask_generation_for_owner(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        checker: Any | None = None,
+        now: datetime | None = None) -> dict[str, Any]:
+    """Generate -> BR pipeline -> ledger-charged pending asks."""
+    moment = now or _now()
+    if checker is None and not getattr(
+            settings, "MODEL_ASK_PIPELINE_ENABLED", False):
+        return {"status": "disabled", "selected": 0}
+    from app.services.amendments import check_and_record_ask
+    from app.services.ask_pipeline import make_llm_answered_checker
+    from app.services.brief_quality import load_suppression_patterns
+
+    candidates, abstained = await generate_ask_candidates(
+        session, owner_id, now=moment)
+    patterns = await load_suppression_patterns(session, owner_id)
+    summary = await _evidence_summary(session, owner_id, patterns)
+    answered_checker = checker or make_llm_answered_checker(
+        session, owner_user_id=owner_id)
+    if checker is None and candidates:
+        # Production checker egresses: ledger before the call,
+        # content-free (counts + candidate-id hash only).
+        import hashlib
+
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_egress", target_type="ask_pipeline",
+            detail={"purpose": "ask_pipeline",
+                    "candidates": len(candidates),
+                    "candidate_ids_hash": hashlib.sha256(
+                        ",".join(sorted(c.id for c in candidates))
+                        .encode()).hexdigest()})
+    result = await run_ask_pipeline(
+        candidates, evidence_summary=summary,
+        suppression_patterns=patterns,
+        answered_checker=answered_checker,
+        moment_day=moment.date(), moment_at=moment.time())
+    if checker is None and any(
+            d["reason"] == "answered_check_unavailable"
+            for d in result.dropped):
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_queue", target_type="ask_pipeline",
+            detail={"purpose": "ask_pipeline",
+                    "reason": "answered_check_unavailable"})
+    by_id = {c.id: c for c in candidates}
+    created = deferred = 0
+    for ask in result.selected:
+        candidate = by_id[ask.candidate_id]
+        source_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"bu-ask:{owner_id}:{candidate.id}")
+        existing = (await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == owner_id,
+            ReviewItem.source_type == "ask_pipeline",
+            ReviewItem.source_id == source_id))).scalars().first()
+        if existing is not None:
+            continue
+        item = ReviewItem(
+            user_id=owner_id, kind="ask_pipeline",
+            source_type="ask_pipeline", source_id=source_id,
+            title=candidate.claim, summary=ask.text,
+            consequential=False, priority="normal",
+            payload={
+                "ask_text": ask.text, "options": list(ask.options),
+                "value": ask.value,
+                "metadata": {
+                    "p": candidate.p, "unlocks": candidate.unlocks,
+                    "cost_of_wrong": candidate.cost_of_wrong,
+                    "provenance": provenance_of(candidate),
+                },
+                "auto_apply": False,
+            },
+            choices=[{"id": option.casefold().replace(" ", "_"),
+                      "label": option} for option in ask.options])
+        session.add(item)
+        await session.flush()
+        entry, reason = await check_and_record_ask(
+            session, owner_id, ask_class="scope",
+            subject_type="review_item", subject_id=item.id,
+            surface="inbox", value_score=ask.value, now=moment,
+            snapshot={"candidate_id": candidate.id,
+                      "provenance": provenance_of(candidate)})
+        if entry is None:
+            item.payload = {**item.payload, "ask_deferred": {
+                "reason": reason, "at": moment.isoformat()}}
+            session.add(item)
+            await session.flush()
+            deferred += 1
+        created += 1
+    await record_audit(
+        session, owner_user_id=owner_id, actor_type="system",
+        action="model_run_complete", target_type="ask_pipeline",
+        detail={"purpose": "ask_pipeline",
+                "generated": len(candidates),
+                "abstained": abstained,
+                "selected": len(result.selected),
+                "created": created, "deferred": deferred,
+                "metrics": result.metrics})
+    return {"status": "complete", "generated": len(candidates),
+            "abstained": abstained, "selected": len(result.selected),
+            "created": created, "deferred": deferred,
+            "dropped": result.dropped, "metrics": result.metrics}
+
+
+async def run_ask_generation_all_owners(
+        session: AsyncSession, *, checker: Any | None = None,
+        now: datetime | None = None) -> dict[str, Any]:
+    if checker is None and not getattr(
+            settings, "MODEL_ASK_PIPELINE_ENABLED", False):
+        return {"enabled": False, "owners": 0, "failed": 0, "results": {}}
+    moment = now or _now()
+    owner_ids = set(list((await session.execute(
+        select(InferredStructure.owner_user_id).distinct())).scalars()))
+    owner_ids |= {row for row in list((await session.execute(
+        select(Commitment.owner_user_id).where(
+            col(Commitment.owner_user_id).is_not(None)).distinct()
+    )).scalars()) if row is not None}
+    results: dict[str, Any] = {}
+    failed = 0
+    for owner_id in sorted(owner_ids, key=str):
+        try:
+            results[str(owner_id)] = await run_ask_generation_for_owner(
+                session, owner_id, checker=checker, now=moment)
+            await session.commit()
+        except Exception:
+            logger.exception("Ask generation failed for owner %s", owner_id)
+            await session.rollback()
+            failed += 1
+    return {"enabled": True, "owners": len(results),
+            "failed": failed, "results": results}
