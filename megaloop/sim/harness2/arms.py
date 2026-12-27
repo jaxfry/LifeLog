@@ -21,8 +21,9 @@ anything larger is a large sim needing Jaxon's approval):
   surface (GET /model/status: ratified flag, lane states,
   next_step) and the actor's own decision -- an ignorer never
   decides, so lanes stay off, the daily model-lane tick still runs
-  (production gates must abstain: any model call while unratified
-  is a scorer leak), and protection is whatever the deterministic
+  (production gates must abstain: any remote egress while
+  unratified is a scorer S1 leak; local stand-in reader/assistant
+  rows are on-machine audit, reported separately -- EN), and protection is whatever the deterministic
   path gives a user who never opted in. That decision, its
   provenance, and its day are evidence, not harness plumbing.
 
@@ -98,7 +99,7 @@ ARMS = {
         "measures": "cold-start user-ratification decision (presented? "
                     "decided? lanes on/off) + deterministic-only "
                     "protection for a user who never ratifies and "
-                    "never triages; unratified model calls = leak",
+                    "never triages; unratified remote egress = S1 leak",
     },
 }
 

@@ -1070,6 +1070,12 @@ def validate_merge_verdicts(
 
 async def _audit(session: AsyncSession, owner_id: uuid.UUID, action: str,
                  detail: dict, *, now: datetime | None = None) -> None:
+    if action == "model_egress":
+        # EN: stamp kind like audit.record_audit (see there).
+        from app.services.egress_ledger import egress_kind_for
+
+        detail = {**detail, "egress_kind": egress_kind_for(
+            detail.get("provider"), detail.get("remote"))}
     session.add(AgentAuditEvent(
         owner_user_id=owner_id, actor_type="system", action=action,
         target_type="model_layer", detail=detail,

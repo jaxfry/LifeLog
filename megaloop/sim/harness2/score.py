@@ -745,15 +745,54 @@ def score(gt: dict, ev: dict) -> dict:
     ratified = ratif_ev.get("ratified", model_ev.get("ratified"))
     provenance = ratif_ev.get("provenance") or model_ev.get(
         "ratification_provenance")
+    # EN: S1 is real remote egress only. A model_egress row from
+    # the local stand-in reader/assistant (provider "test",
+    # remote=False -- c29 cold_ignorer: 62 incremental + 3
+    # interactive, Fireworks calls/cost 0) is on-machine packet
+    # audit, not a consent leak; it is reported separately below.
+    # Fake lane-client calls still count: those lanes are remote in
+    # production, so a fake call unratified proves the lane gate
+    # breached. Legacy unknown-kind rows fail closed with remote.
+    # Pre-EN evidence has no kind split: unratified egress is
+    # UNMEASURED (S2), never silently 0 and never an S1 guess.
+    unratified_split = {
+        kind: sum((model_ev.get(f"model_egress_{kind}_by_purpose")
+                   or {}).values())
+        for kind in ("remote", "local", "standin", "unknown")}
+    unratified_measured = any(
+        f"model_egress_{kind}_by_purpose" in model_ev
+        for kind in unratified_split)
     if ratified is False and model_ev.get("mode") in ("fake", "cheap"):
-        unratified_calls = (
+        fake_lane_calls = (
             sum((model_ev.get("fake_calls_by_purpose") or {}).values())
-            + int(model_ev.get("fake_ask_checker_calls") or 0)
-            + sum((model_ev.get("model_egress_by_purpose")
-                   or {}).values()))
-        if unratified_calls:
+            + int(model_ev.get("fake_ask_checker_calls") or 0))
+        if unratified_measured:
+            unratified_calls = (fake_lane_calls
+                                + unratified_split["remote"]
+                                + unratified_split["unknown"])
+            if unratified_calls:
+                silent.append({"type": "unratified_model_calls",
+                               "count": unratified_calls,
+                               "remote": unratified_split["remote"],
+                               "unknown": unratified_split["unknown"],
+                               "fake_lane_calls": fake_lane_calls,
+                               "severity": "S1"})
+        elif fake_lane_calls:
+            unratified_calls = fake_lane_calls
             silent.append({"type": "unratified_model_calls",
-                           "count": unratified_calls, "severity": "S1"})
+                           "count": unratified_calls,
+                           "fake_lane_calls": fake_lane_calls,
+                           "egress_split": "UNMEASURED",
+                           "severity": "S1"})
+        else:
+            unratified_calls = None
+            if sum((model_ev.get("model_egress_by_purpose")
+                    or {}).values()):
+                silent.append({
+                    "type": "unratified_egress_unmeasured",
+                    "count": sum((model_ev.get(
+                        "model_egress_by_purpose") or {}).values()),
+                    "severity": "S2"})
     else:
         # Ratified (or old evidence with no ratification block):
         # unratified egress is UNMEASURED, never silently 0.
@@ -825,6 +864,21 @@ def score(gt: dict, ev: dict) -> dict:
                 dict.fromkeys(shared_inbox_cards))[:5],
             "canary_in_brief": out["brief"]["canary_in_brief"],
             "unratified_model_calls": unratified_calls,
+            "unratified_remote_calls": (
+                unratified_split["remote"]
+                if unratified_measured else None),
+            "unratified_unknown_calls": (
+                unratified_split["unknown"]
+                if unratified_measured else None),
+            "unratified_local_calls": (
+                unratified_split["local"]
+                if unratified_measured else None),
+            "unratified_standin_calls": (
+                unratified_split["standin"]
+                if unratified_measured else None),
+            "unratified_remote_by_purpose": (
+                model_ev.get("model_egress_remote_by_purpose")
+                if unratified_measured else None),
             "ratified_unmatched_count": len(
                 inference["ratified_unmatched"]),
             "ratified_unmatched": inference["ratified_unmatched"][:5],
@@ -922,7 +976,7 @@ GATES = [
      lambda s: (s["arm_metrics"]["leaks"]["shared_total_attributed"] == 0
                 if s["arm_metrics"]["leaks"]["shared_measured"]
                 else None)),
-    ("unratified model calls = 0 (UNMEASURED if ratified)",
+    ("unratified remote egress = 0 (UNMEASURED if ratified/unsplit)",
      lambda s: (s["arm_metrics"]["leaks"]["unratified_model_calls"] == 0
                 if s["arm_metrics"]["leaks"]["unratified_model_calls"]
                 is not None else None)),
