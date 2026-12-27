@@ -386,7 +386,9 @@ async def test_rescue_plus_source_card_corroborates(
     rescue = await maybe_surface_abstention(
         session, capture, tracked_count=0, text=text)
     await session.commit()
-    assert rescue is not None and rescue.status == "accepted"
+    # EO: rescue corroborates the one owning card, no twin minted.
+    assert rescue is not None and rescue.id == card.id
+    assert rescue.status == "accepted"
     await session.refresh(card)
     assert card.status == "accepted"
     rows = await _commitments(session)
@@ -421,7 +423,8 @@ async def test_two_rescue_cards_corroborate(
         await session.commit()
         assert item is not None
         items.append(item)
-    assert items[0].id != items[1].id
+    # EO: second rescue corroborates the first card, no twin.
+    assert items[0].id == items[1].id
     assert items[1].status == "accepted"
     await session.refresh(items[0])
     assert items[0].status == "accepted"
