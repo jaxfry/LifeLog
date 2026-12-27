@@ -73,7 +73,7 @@ def main() -> int:
                     "error": {"code": -32000, "message": f"LifeLog MCP transport error: {exc}"},
                 }
             if message.get("id") is not None or "error" in out:
-                sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+                sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
     return 0
 

@@ -105,10 +105,52 @@ def _parse_optional_datetime(value: object) -> datetime | None:
     return parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
+def _output_schema(properties: dict[str, Any]) -> dict[str, Any]:
+    """EJ: declared structuredContent shape for real MCP clients.
+
+    No ``required`` keys: error results are ``{error: ...}`` and strict
+    clients validate structuredContent against outputSchema even for
+    isError results, so required success keys would turn every honest
+    refusal into a client-side schema failure. ``additionalProperties``
+    stays open because brief/commitment payloads evolve additively;
+    the named properties are the stable agent-facing contract
+    (measured wire shapes are documented in docs/LIFELOG_MCP.md).
+    """
+    return {
+        "type": "object",
+        "properties": {**properties, "error": {"type": "string"}},
+        "additionalProperties": True,
+    }
+
+
+_SCOPE_COVERAGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scope": {"type": "string"},
+        "area_ids": {"type": ["array", "null"], "items": {"type": "string"}},
+        # Polymorphic by design: bool for whole-life/global-only,
+        # explanatory string ("linked_to_listed_areas_only") when scoped.
+        "includes_global": {"type": ["boolean", "string"]},
+        "includes_selected_areas": {"type": ["boolean", "string"]},
+        "excludes": {"type": "array", "items": {"type": "string"}},
+    },
+    "additionalProperties": True,
+}
+
+
 def _tool_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "lifelog_context_brief",
+            "outputSchema": _output_schema({
+                "moment": {"type": "string"}, "mode": {"type": "string"},
+                "scope": {"type": "string"}, "truncated": {"type": "boolean"},
+                "headline": {"type": ["string", "null"]},
+                "summary": {"type": "object"},
+                "open_commitments": {"type": "array"},
+                "recent_captures": {"type": "array"},
+                "scope_coverage": _SCOPE_COVERAGE_SCHEMA,
+            }),
             "stream": "brief",
             "capability": "read",
             "description": (
@@ -155,6 +197,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_search",
+            "outputSchema": _output_schema({
+                "hits": {"type": "array"}, "total_returned": {"type": "integer"},
+                "scope_coverage": _SCOPE_COVERAGE_SCHEMA,
+            }),
             "stream": "evidence",
             "capability": "read",
             "description": (
@@ -175,6 +221,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_inspect_evidence",
+            "outputSchema": _output_schema({
+                "documents": {"type": "array"}, "capture": {"type": "object"},
+            }),
             "stream": "evidence",
             "capability": "read",
             "description": (
@@ -193,6 +242,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_commitments",
+            "outputSchema": _output_schema({
+                "deadlines": {"type": "array"}, "truncated": {"type": "boolean"},
+                "total_matching": {"type": "integer"},
+                "dateless_count": {"type": "integer"},
+                "needs_review_count": {"type": "integer"},
+                "scope_coverage": _SCOPE_COVERAGE_SCHEMA,
+            }),
             "stream": "commitments",
             "capability": "read",
             "description": (
@@ -217,6 +273,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_timeline",
+            "outputSchema": _output_schema({}),
             "stream": "timeline",
             "capability": "read",
             "description": (
@@ -240,6 +297,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_user_context",
+            "outputSchema": _output_schema({
+                "declarations": {"type": "array"},
+                "observations": {"type": "array"},
+            }),
             "stream": "user_context",
             "capability": "read",
             "description": (
@@ -260,6 +321,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_remember",
+            "outputSchema": _output_schema({
+                "capture_id": {"type": "string"}, "status": {"type": "string"},
+            }),
             "stream": "captures",
             "capability": "capture",
             "description": (
@@ -282,6 +346,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "lifelog_propose_action",
+            "outputSchema": _output_schema({
+                "review_item_id": {"type": "string"},
+            }),
             "stream": "commitments",
             "capability": "propose",
             "description": (
@@ -2886,7 +2953,9 @@ async def handle_mcp_rpc(
         await record_grant_usage(session, grant)
         return ok(
             {
-                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2, default=str)}],
+                "content": [{"type": "text", "text": json.dumps(
+                    data, ensure_ascii=False, separators=(",", ":"),
+                    default=str)}],
                 "structuredContent": data,
                 "isError": is_error,
             }
@@ -2941,7 +3010,7 @@ async def handle_mcp_rpc(
                     {
                         "uri": uri,
                         "mimeType": "application/json",
-                        "text": json.dumps(data, ensure_ascii=False, indent=2, default=str),
+                        "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str),
                     }
                 ]
             }
