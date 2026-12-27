@@ -59,8 +59,16 @@ say said says remind remember recall know think last first next
 see saw seen meet met meeting talk talked speak spoke get got go
 went going come came happen happened please lifelog hey hi hello
 much many long often ever still already just really thing things whether among
-take took taken
+take took taken being been now
+ago yesterday today tomorrow recently day days week weeks month months
+year years one two three four five six seven eight nine ten eleven
+twelve twenty thirty
 """.split())  # noqa: SIM905
+# FZ: temporal framing ("twenty days ago", "recently") is scaffolding
+# like "last": the record's occurred_at carries the when, and keeping
+# "twenty/days/ago" in the denominator false-abstained honest evidence
+# (battery s-t3 coverage .25 on the exact cancelled record). Weekday/
+# month anchors stay literal -- they name which day, not framing.
 
 _WEEKDAYS = frozenset(
     {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"})
@@ -132,6 +140,22 @@ def anchor_terms(question: str) -> list[str]:
     return anchors
 
 
+# FZ: pronoun-free personal shapes. "Where is the passport renewal
+# form?" / "What time is the sunrise yoga class?" carry no pronoun
+# and no anchor, so they reached the model ungated with near-miss
+# hits (battery s-u2/s-u4) -- in a LifeLog chat, location-of-object
+# and schedule-time questions are about the owner's records, not
+# general knowledge ("where is the capital" is the accepted cost;
+# the gate abstains rather than hallucinates, and the wording is
+# indistinguishable from absent).
+_PERSONAL_SHAPE_RE = re.compile(
+    r"^\s*(?:hey\s+|hi\s+|ok(?:ay)?\s+|please\s+|lifelog[,:]?\s+)*"
+    r"(?:where (?:is|are|was|were) (?:the|my|our)\b"
+    r"|what (?:time|day|date) is (?:the|my|our)\b)",
+    re.IGNORECASE,
+)
+
+
 def is_recall_question(question: str) -> bool:
     """Recall of a personal record, vs advice/action/general chat.
 
@@ -145,7 +169,7 @@ def is_recall_question(question: str) -> bool:
         return False
     if not _QUESTION_SHAPE_RE.search(text):
         return False
-    if _PERSONAL_RE.search(text):
+    if _PERSONAL_RE.search(text) or _PERSONAL_SHAPE_RE.search(text):
         return bool(salient_terms(text))
     return bool(anchor_terms(text)) and bool(_PAST_OR_POSSESSIVE_RE.search(text))
 
@@ -182,6 +206,19 @@ _SYNONYM_CLASSES = (
     frozenset({"job", "work", "employment"}),
     frozenset({"wedding", "married", "marriage"}),
     frozenset({"park", "parked", "parking"}),
+    # FZ battery paraphrase misses (hits=0, gate never saw the record):
+    frozenset({"bike", "bicycle"}),
+    frozenset({"mom", "mother", "mum", "mama"}),
+    frozenset({"dad", "father"}),
+    frozenset({"pet", "dog", "cat"}),
+    frozenset({"kid", "kids", "child", "children"}),
+    frozenset({"flat", "apartment"}),
+    frozenset({"address", "street", "home", "house"}),
+    frozenset({"service", "serviced", "repair", "tune"}),
+    frozenset({"health", "checkup", "vet", "vaccinations"}),
+    frozenset({"expire", "expires", "expiry", "renewal", "renew"}),
+    frozenset({"join", "joined", "member", "membership"}),
+    frozenset({"exercise", "run", "running", "walk", "walks", "gym"}),
 )
 _CONVERSES = {"lend": "borrow", "lent": "borrow", "loan": "borrow",
               "borrow": "lend", "give": "receive", "send": "receive"}
@@ -194,8 +231,19 @@ _PROMISE_CONSTRUCTION_RE = re.compile(
 
 
 def _stem_match(left: str, right: str) -> bool:
-    return left == right or (
-        len(left) >= 6 and len(right) >= 6 and left[:5] == right[:5])
+    if left == right:
+        return True
+    if len(left) >= 6 and len(right) >= 6 and left[:5] == right[:5]:
+        return True
+    # FZ: inflection prefix (bring/bringing, cancel/cancelled,
+    # park/parked). Shorter side >=4 so car/card, rent/rental-as-
+    # different-fact stay apart at the 3-letter floor.
+    short, long = sorted((left, right), key=len)
+    # Inflection suffix only: boat/boathouse and rent/rental are
+    # different facts, bring/bringing and cancel/cancelled are not.
+    return len(short) >= 4 and long.startswith(short) and \
+        long[len(short):] in {"s", "es", "d", "ed", "ing", "er", "est",
+                              "ly", "led", "ling", "ment", "ments"}
 
 
 def _class_members(term: str) -> frozenset[str]:
@@ -212,16 +260,26 @@ def expanded_query(question: str) -> str:
     searching "dentist appointment" never surfaces the "dental clinic"
     record for the gate to pass. Alternates are appended, original terms
     kept first, so ranking still prefers verbatim hits.
+
+    FZ: query is salient terms + alternates, not the raw question.
+    Raw-question lexical search matched "landlord's" (possessive
+    token) against nothing and diluted ranking with scaffolding
+    (battery t-d7: the Mr. Chen record never surfaced); on Postgres
+    websearch AND-semantics the scaffolding words are worse.
     """
+    terms = salient_terms(question)
+    if not terms:
+        return question
     alternates: list[str] = []
-    for term in salient_terms(question):
+    for term in terms:
         for member in sorted(_class_members(term)):
-            if member not in alternates and not _stem_match(term, member):
+            if member not in alternates and member not in terms and \
+                    not _stem_match(term, member):
                 alternates.append(member)
         converse = _CONVERSES.get(term)
         if converse and converse not in alternates:
             alternates.append(converse)
-    return question if not alternates else f"{question} {' '.join(alternates[:24])}"
+    return " ".join([*terms, *alternates[:24]])
 
 
 def _literal_supported(term: str, corpus_tokens: set[str], corpus_text: str) -> bool:
@@ -231,9 +289,7 @@ def _literal_supported(term: str, corpus_tokens: set[str], corpus_text: str) -> 
         return True
     # Light stem tolerance (moved/move, appointment/appointments), same
     # rule the AE citation-support check uses for honest paraphrase.
-    return len(term) >= 6 and any(
-        len(other) >= 6 and other[:5] == term[:5] for other in corpus_tokens
-    )
+    return any(_stem_match(term, other) for other in corpus_tokens)
 
 
 def _direction_reversed(term: str, corpus_text: str, anchors: tuple[str, ...]) -> bool:
@@ -346,10 +402,44 @@ class GateDecision:
 # paraphrased away, so half support suffices there (DK).
 _ATTRIBUTE_LOOKUP_RE = re.compile(
     r"^\s*(?:hey\s+|hi\s+|ok(?:ay)?\s+|please\s+|lifelog[,:]?\s+)*"
-    r"(?:what|when|where|who)\s+(?:is|was|are|were)\s+"
-    r"(?:my|our|the)\b",
+    r"(?:(?:what|when|where|who)\s+(?:is|was|are|were)\s+"
+    r"(?:my|our|the)\b"
+    # FZ: "what time is the sunrise yoga class" is an attribute of a
+    # named thing, not event recall -- half-support passed it on
+    # "time"+"class" from unrelated own records (battery s-u2).
+    r"|what\s+(?:time|day|date)\s+is\s+(?:the|my|our)\b)",
     re.IGNORECASE,
 )
+# FZ existence shape: "did I ever buy a boat / join the chess team"
+# asks whether the topic fact exists at all; half-support passed it
+# on the verb alone (buy->pan, join+team->rowing). All terms required.
+_EXISTENCE_RE = re.compile(
+    r"\b(?:did|have|has)\s+(?:i|we)\s+ever\b|\bever\s+(?:did|have)\b",
+    re.IGNORECASE)
+# FZ meta terms name the kind of answer, not the fact: evidence
+# "landlord Mr. Chen" answers "landlord's name" without the word
+# "name", "Maple Street apartment" answers "current address street"
+# without "current". Dropped from the required set only when other
+# terms remain; "name" additionally requires a proper-name value in
+# evidence (below) so "sister called" cannot answer "sister's name".
+_META_TERMS = frozenset({"name", "current"})
+# FZ value-bearing attributes: topic mention is not the value.
+# "Salary review moved" must not pass "what is my salary" (battery
+# t-u2/a-u2 gate-passed at coverage 1.0 on the single term). A digit
+# in evidence is the deterministic floor for these; phrasing/citation
+# checks still apply downstream.
+_VALUE_DIGIT_TERMS = frozenset({
+    "salary", "number", "age", "price", "cost", "weight", "height",
+    "wage", "wages"})
+# Capture-date spelling line appended by _evidence_text
+# ("Sunday December 2026"): it dates the note, not the event.
+_DATE_SPELLING_LINE_RE = re.compile(
+    r"^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday) "
+    r"(?:january|february|march|april|may|june|july|august|september|"
+    r"october|november|december) \d{4}$")
+_PAST_EVENT_RE = re.compile(
+    r"\b(?:did|was|were|happened|went|took|finished|completed)\b",
+    re.IGNORECASE)
 
 
 def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
@@ -370,12 +460,33 @@ def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
     matched = tuple(
         term for term in terms
         if _term_supported(term, corpus_tokens, corpus_text, tuple(anchors)))
+    # FZ: weekday/month anchors name the event's day. The capture-date
+    # spelling line ("Sunday December 2026") dates the note, so it
+    # cannot satisfy "appointment in December" for an April booking
+    # captured in December (battery t-u4/s-u8/a-u8). Past-event
+    # questions ("what did I do in March") keep it: there the record
+    # date is the event date. Name/number anchors are unaffected.
+    anchor_text = corpus_text
+    anchor_tokens = corpus_tokens
+    if not _PAST_EVENT_RE.search(question or ""):
+        kept = [line for line in corpus_text.splitlines()
+                if not _DATE_SPELLING_LINE_RE.match(line.strip())]
+        anchor_text = "\n".join(kept)
+        anchor_tokens = set(text_tokens(anchor_text))
     # Anchors stay literal (BS): synonyms widen salient coverage, never
     # stand in for the named person/place/date the question asks about.
     missing_anchors = tuple(
         anchor for anchor in anchors
-        if not _literal_supported(anchor, corpus_tokens, corpus_text))
+        if not _literal_supported(
+            anchor,
+            anchor_tokens if anchor in _WEEKDAYS or anchor in _MONTHS
+            else corpus_tokens,
+            anchor_text if anchor in _WEEKDAYS or anchor in _MONTHS
+            else corpus_text))
     coverage = len(matched) / len(terms) if terms else 0.0
+    # FZ required set: meta terms dropped when real terms remain.
+    required = [term for term in terms if term not in _META_TERMS] or terms
+    required_matched = [term for term in required if term in matched]
     # Direction-reversed / opposite-fact evidence is not merely
     # unsupported: "Maya promised me" must veto "what did I promise
     # Maya", "I borrowed a drill" must veto "who did I lend my drill
@@ -387,10 +498,68 @@ def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
         or _opposite_fact(term, corpus_text, corpus_tokens))
     if reversed_terms:
         support_ok = False
-    elif _ATTRIBUTE_LOOKUP_RE.search(question or ""):
-        support_ok = bool(terms) and len(matched) == len(terms)
+    elif _ATTRIBUTE_LOOKUP_RE.search(question or "") or \
+            _EXISTENCE_RE.search(question or ""):
+        support_ok = bool(required) and \
+            len(required_matched) == len(required)
     else:
-        support_ok = bool(matched) and coverage >= 0.5
+        support_ok = bool(required_matched) and \
+            len(required_matched) / len(required) >= 0.5
+    # FZ anchor co-occurrence: union support let "Robin" (picnic
+    # record) + "budget" (Maya record) pass "what did Robin say
+    # about the budget" at coverage 1.0. When a name anchor exists,
+    # one anchor-bearing record must support >half the required
+    # terms; multi-record answers still pass when the anchor record
+    # carries the topic (BS promise/budget union: Maya record 2/3).
+    if support_ok and anchors and len(required) > 1:
+        name_anchors = [a for a in anchors
+                        if a not in _WEEKDAYS and a not in _MONTHS
+                        and not any(c.isdigit() for c in a)]
+        if name_anchors:
+            best = 0.0
+            for text in evidence_texts:
+                lowered = (text or "").casefold()
+                tokens = set(text_tokens(lowered))
+                if not any(_literal_supported(a, tokens, lowered)
+                           for a in name_anchors):
+                    continue
+                hits = sum(
+                    1 for term in required
+                    if _term_supported(term, tokens, lowered,
+                                       tuple(anchors)))
+                best = max(best, hits / len(required))
+            support_ok = best > 0.5
+    # FZ value floors (see _VALUE_DIGIT_TERMS / _META_TERMS).
+    if support_ok and any(term in _VALUE_DIGIT_TERMS for term in terms):
+        # Digit must sit in a record supporting the value term, and
+        # capture dates (ISO / spelled) never count as the value.
+        support_ok = False
+        for text in evidence_texts:
+            cleaned = re.sub(r"\d{4}-\d{2}-\d{2}[^\n]*", " ",
+                             (text or "").casefold())
+            cleaned = "\n".join(
+                line for line in cleaned.splitlines()
+                if not _DATE_SPELLING_LINE_RE.match(line.strip()))
+            tokens = set(text_tokens(cleaned))
+            if any(_term_supported(term, tokens, cleaned,
+                                   tuple(anchors))
+                   for term in terms if term in _VALUE_DIGIT_TERMS) \
+                    and any(char.isdigit() for char in cleaned):
+                support_ok = True
+                break
+    if support_ok and "name" in terms:
+        question_words = {word.casefold() for word in
+                          re.findall(r"[^\W_]+", question or "")}
+        proper = False
+        for text in evidence_texts:
+            for sentence in (text or "").splitlines():
+                words = re.findall(r"[^\W_]+", sentence)
+                for word in words[1:]:  # skip sentence-initial cap
+                    if word[:1].isupper() and len(word) >= 3 and \
+                            word.casefold() not in question_words and \
+                            word.casefold() not in _SCAFFOLD:
+                        proper = True
+        support_ok = proper
     passed = bool(
         terms and corpus_text and not missing_anchors and support_ok
     )
