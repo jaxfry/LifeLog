@@ -30,6 +30,20 @@ carries -- never whether an ask may exist:
   (inferred_structure, title=claim sentence) proposals of the
   same structure dedupe by (structure kind, label tokens) --
   title-token dedupe could never match those two phrasings.
+- EE: c28 suppressed 0/0/0/0 -- every EA reason was unreachable
+  in production shape: answered markers were stamped by nobody
+  (BR checker ran only pre-creation in ask generation), payload
+  ``state`` is absent from proposal_card/model_layer payloads
+  (decided state lives on the structure/entity/commitment rows),
+  only det structure cards carry ``expires_at`` (+14d), and
+  stale_low_value (>45d, value<0.2) sits outside a 14d window
+  with a ceiling below the value scale (conf 0.5 x unlock>=1).
+  Fixes: BR verdicts + live decided-state reasons are planner
+  inputs (``ask_suppression`` resolves/stamps them nightly),
+  attribution/named-S1 are never suppressed for any reason, and
+  the stale ceiling is reachable (45d, <0.8). Stale stays a
+  >14d mechanism by design -- not lowered to manufacture sim
+  suppressions; answered/already-decided fire in-window.
 
 Pure functions over duck-typed review items; no DB, no model.
 """
@@ -58,10 +72,15 @@ DECAY_STALE_FLOOR = 0.8
 # uncapped and ranked, counts are emitted everywhere the front is,
 # and include_waiting returns the whole ranked remainder.
 FRONT_SIZE = 10
-# Very stale + very low value leaves waiting for suppressed
-# (counted by reason, pull-expandable, row untouched).
+# Very stale + low value leaves waiting for suppressed (counted
+# by reason, pull-expandable, row untouched). EE: ceiling 0.8,
+# mirroring DECAY_STALE_FLOOR -- the old 0.2 was below the value
+# scale (unknown confidence 0.5 x unlock>=1), so almost no real
+# card could ever qualify. Age stays 45d: decay (waiting, visible
+# count) owns 14-45d; suppression is the long-horizon tier and
+# honestly contributes ~0 inside a 14-day window.
 SUPPRESS_STALE_DAYS = 45
-SUPPRESS_VALUE_CEILING = 0.2
+SUPPRESS_VALUE_CEILING = 0.8
 _DECIDED_STATES = frozenset({
     "ratified", "rejected", "merged", "withdrawn", "split",
     "dismissed", "accepted", "ended", "dormant_ended",
@@ -194,34 +213,72 @@ def rank_key(item, *, now: datetime | None = None) -> tuple:
 
 
 def answered_by_data(item) -> bool:
-    """Explicit data-answered marker; never inferred from title text."""
+    """Explicit data-answered marker; never inferred from title text.
+
+    EE: the marker with a producer is ``answered_check`` stamped
+    by the nightly BR sweep (ask_suppression) -- verdict True
+    means the checker saw evidence answering this pending ask.
+    Legacy bare keys stay honoured for imported/older rows.
+    """
     payload = _payload(item)
+    check = payload.get("answered_check")
+    if isinstance(check, dict) and check.get("verdict") is True:
+        return True
     return any(payload.get(key) for key in _ANSWERED_KEYS)
 
 
-def suppression_reason(item, *, now: datetime) -> str | None:
-    """Why this row is not a live decision, from row data only.
+def answered_checked(item) -> bool:
+    """A BR verdict (either way) is on record for this row.
 
-    Explicit answered markers win for any card. Derived reasons
-    (expired / decided-state / stale-low-value) never suppress
-    attribution, named S1, consequential or high-priority cards:
-    those stay decidable however old they get.
+    Accounting emits this beside suppressed so "0 suppressed"
+    can be told apart from "never checked" (the c28 shape).
     """
+    payload = _payload(item)
+    check = payload.get("answered_check")
+    if isinstance(check, dict) and isinstance(
+            check.get("verdict"), bool):
+        return True
+    return any(payload.get(key) for key in _ANSWERED_KEYS)
+
+
+def never_suppressed(item, *, now: datetime) -> bool:
+    """Attribution and named S1 are never suppressed, any reason."""
+    return getattr(item, "kind", None) == "attribution_correction" \
+        or is_named_s1(item, now=now)
+
+
+def suppression_reason(item, *, now: datetime,
+                       answered_verdicts: dict | None = None,
+                       decided_reasons: dict | None = None,
+                       ) -> str | None:
+    """Why this row is not a live decision, from row/live data.
+
+    EE inputs: ``answered_verdicts`` {item_id: bool} from the BR
+    answered-checker and ``decided_reasons`` {item_id: reason}
+    resolved from live structure/entity/commitment/claim state
+    (ask_suppression) -- payload snapshots carry neither.
+    Attribution/named-S1 never suppress. Answered/already-decided
+    suppress even consequential/high cards (the decision is
+    moot); expired/stale still exempt those.
+    """
+    if never_suppressed(item, now=now):
+        return None
+    item_id = str(getattr(item, "id", ""))
+    if decided_reasons and decided_reasons.get(item_id):
+        return str(decided_reasons[item_id])
+    if answered_verdicts and answered_verdicts.get(item_id) is True:
+        return "answered_by_data"
     if answered_by_data(item):
         return "answered_by_data"
-    if getattr(item, "kind", None) == "attribution_correction":
-        return None
-    if getattr(item, "consequential", False):
-        return None
-    if str(getattr(item, "priority", "normal")) == "high":
-        return None
-    if is_named_s1(item, now=now):
-        return None
     payload = _payload(item)
     state = str(payload.get("state") or payload.get("structure_state")
                 or "")
     if state in _DECIDED_STATES:
         return f"already_{state}"
+    if getattr(item, "consequential", False):
+        return None
+    if str(getattr(item, "priority", "normal")) == "high":
+        return None
     expires = getattr(item, "expires_at", None)
     if expires is not None and expires <= now:
         return "expired"
@@ -386,6 +443,7 @@ class AskPlan:
     suppressed: list = field(default_factory=list)
     suppressed_reasons: dict = field(default_factory=dict)
     input_rows: int = 0
+    answered_checked_rows: int = 0
 
     @property
     def total_cards(self) -> int:
@@ -422,6 +480,10 @@ class AskPlan:
             "waiting_by_reason": waiting_by,
             "suppressed_rows": len(self.suppressed),
             "suppressed_by_reason": suppressed_by,
+            # EE: checked-vs-never-checked beside suppressed, so a
+            # 0 reads as "checker ran, nothing answered" only when
+            # it actually ran.
+            "answered_checked_rows": self.answered_checked_rows,
             "grouped_member_rows": grouped,
             "accounted_rows": rows(self.cards) + rows(self.waiting)
             + len(self.suppressed),
@@ -429,7 +491,9 @@ class AskPlan:
 
 
 def plan_asks(items, *, now: datetime | None = None,
-              front_size: int = FRONT_SIZE) -> AskPlan:
+              front_size: int = FRONT_SIZE,
+              answered_verdicts: dict | None = None,
+              decided_reasons: dict | None = None) -> AskPlan:
     """Dedupe/batch/rank/decay a pending pile into cards.
 
     Every input item lands in exactly one of cards, waiting or
@@ -442,8 +506,15 @@ def plan_asks(items, *, now: datetime | None = None,
     moment = now or datetime.now(UTC).replace(tzinfo=None)
     items = list(items)
     suppressed, reasons, live = [], {}, []
+    checked = sum(
+        1 for item in items
+        if answered_checked(item)
+        or (answered_verdicts is not None
+            and str(getattr(item, "id", "")) in answered_verdicts))
     for item in items:
-        reason = suppression_reason(item, now=moment)
+        reason = suppression_reason(
+            item, now=moment, answered_verdicts=answered_verdicts,
+            decided_reasons=decided_reasons)
         if reason is None:
             live.append(item)
         else:
@@ -558,7 +629,8 @@ def plan_asks(items, *, now: datetime | None = None,
             waiting.append(card)
     waiting.sort(key=lambda c: rank_key(c.representative, now=moment))
     return AskPlan(cards=front, waiting=waiting, suppressed=suppressed,
-                   suppressed_reasons=reasons, input_rows=len(items))
+                   suppressed_reasons=reasons, input_rows=len(items),
+                   answered_checked_rows=checked)
 
 
 def ask_class_of(item) -> str | None:

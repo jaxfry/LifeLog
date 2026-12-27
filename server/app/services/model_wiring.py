@@ -946,4 +946,14 @@ async def run_model_nightly_lanes(
 
         lanes["ask_pipeline"] = await run_ask_generation_all_owners(
             session, checker=ask_checker, now=moment)
+        # EE: BR verdicts over the whole pending pile, not only
+        # generation candidates -- stamps answered_check so the
+        # planner suppresses asks the data already answered.
+        from app.services.ask_suppression import (
+            run_suppression_sweep_all_owners,
+        )
+
+        lanes["ask_suppression"] = \
+            await run_suppression_sweep_all_owners(
+                session, checker=ask_checker, now=moment)
     return lanes

@@ -247,6 +247,19 @@ async def _evidence_summary(
         line = f"Confirmed {row.kind}: {row.label}"
         if not matches_suppression(line, suppression_patterns):
             lines.append(line)
+    # EE: rejected/merged/ended structures also answer a pending
+    # twin ask ("is X real?" -- already decided no/gone); the
+    # checker cannot see that from ratified-only evidence.
+    decided = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_id,
+            col(InferredStructure.state).in_(
+                ["rejected", "merged", "ended", "withdrawn"]),
+        ))).scalars())[:40]
+    for row in decided:
+        line = f"Decided {row.state} {row.kind}: {row.label}"
+        if not matches_suppression(line, suppression_patterns):
+            lines.append(line)
     commitments = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner_id,
         col(Commitment.status).in_(["planned", "in_progress"]),
@@ -523,6 +536,14 @@ async def run_ask_generation_for_owner(
                 "provenance": provenance_of(candidate),
             },
             "auto_apply": False,
+            # EE: BR verdict this card already passed (selected =
+            # answered False) so the nightly suppression sweep does
+            # not re-check it fresh.
+            "answered_check": {
+                "verdict": False,
+                "checked_at": moment.isoformat(),
+                "checker": "br_answered_check",
+            },
         }
         if candidate.subject_type == "inferred_structure":
             # Proposal identity so the planner groups this with the

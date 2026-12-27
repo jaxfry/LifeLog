@@ -218,8 +218,15 @@ async def list_inbox(
     # Ranking is value x unlock. Nothing is capped: limit slices
     # the ranked front list and headers say what waits.
     from app.services.ask_quality import plan_asks
+    from app.services.ask_suppression import live_decided_reasons
 
-    plan = plan_asks(visible)
+    # EE: already-decided resolves from live rows (payload state
+    # is absent on real cards); answered verdicts ride payload
+    # stamps from the nightly BR sweep.
+    plan = plan_asks(
+        visible,
+        decided_reasons=await live_decided_reasons(
+            session, user.id, visible))
     acct = plan.accounting()
     response.headers["X-Inbox-Suppressed"] = str(len(plan.suppressed))
     response.headers["X-Inbox-Decayed"] = str(
@@ -229,6 +236,10 @@ async def list_inbox(
     response.headers["X-Inbox-Front"] = str(acct["front_cards"])
     response.headers["X-Inbox-Waiting-Cards"] = str(acct["waiting_cards"])
     response.headers["X-Inbox-Pending-Rows"] = str(acct["pending_rows"])
+    # EE: checked-vs-never-checked beside suppressed (c28 read 0
+    # suppressed with no checker ever running on the pile).
+    response.headers["X-Inbox-Answered-Checked"] = str(
+        acct["answered_checked_rows"])
     if expand_group is not None:
         for card in plan.cards + plan.waiting:
             if card.representative.id == expand_group:
@@ -269,6 +280,7 @@ async def inbox_plan(
     """
     from app.services.amendments import charge_review_item_ask
     from app.services.ask_quality import plan_asks
+    from app.services.ask_suppression import live_decided_reasons
 
     items = list((await session.execute(
         select(ReviewItem).where(
@@ -280,7 +292,10 @@ async def inbox_plan(
         if reason is None:
             visible.append(item)
     await session.commit()
-    plan = plan_asks(visible)
+    plan = plan_asks(
+        visible,
+        decided_reasons=await live_decided_reasons(
+            session, user.id, visible))
 
     def card_out(card):
         return {
