@@ -30,6 +30,7 @@ uncertain. Rules, end to end:
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import UTC, datetime
@@ -41,6 +42,109 @@ from app.models.captures import Capture
 from app.models.files import Commitment
 
 WEAK_CAP = 0.55
+# CB: an external source (mailbox/calendar/clip app) is only trusted
+# for cue-less items once it is *established* as the owner's: several
+# owner-named or explicitly owner-corrected items and no item naming
+# anyone else. Until then cue-less items are held provisional, never
+# briefed/pushed, and released automatically once established (or by
+# one batched correction). Conservative by default, never permanent.
+ESTABLISHED_OWNER_EVIDENCE = 3
+
+
+# --- CB: owner real-name / username labels ------------------------------
+# The username is often not the name mail greets ("Hi Jaxon" vs login
+# "regular"). Confirmed owner aliases live per-user in SystemConfig
+# (no migration); they are learned from an explicit owner correction
+# of a greeting-quarantined capture, or set directly, and are
+# removable -- a wrong alias is correctable, never permanent. Removing
+# an alias never retro-quarantines explicit corrections; future cues
+# naming that person quarantine again.
+
+def _owner_labels_key(user_id: uuid.UUID) -> str:
+    return f"owner_labels:{user_id}"
+
+
+async def load_owner_labels(session: AsyncSession, user) -> list[str]:
+    """[username, *confirmed aliases] for cue matching."""
+    from app.models.config import SystemConfig
+
+    labels = [user.username] if getattr(user, "username", None) else []
+    row = await session.get(SystemConfig, _owner_labels_key(user.id))
+    if row is not None:
+        try:
+            aliases = json.loads(row.value)
+        except (ValueError, TypeError):
+            aliases = []
+        for alias in aliases if isinstance(aliases, list) else []:
+            if isinstance(alias, str) and alias.strip() \
+                    and alias.casefold() not in {x.casefold() for x in labels}:
+                labels.append(alias.strip())
+    return labels
+
+
+async def _store_owner_aliases(session: AsyncSession, user_id: uuid.UUID,
+                               aliases: list[str]) -> None:
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _owner_labels_key(user_id))
+    value = json.dumps(aliases)
+    if row is None:
+        session.add(SystemConfig(
+            key=_owner_labels_key(user_id), value=value,
+            description="Confirmed owner name aliases for attribution cues"))
+    else:
+        row.value = value
+        session.add(row)
+    await session.flush()
+
+
+async def remember_owner_label(session: AsyncSession, user_id: uuid.UUID,
+                               label: str | None) -> bool:
+    """Record a confirmed owner alias. Caller commits."""
+    label = (label or "").strip()
+    if not label:
+        return False
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _owner_labels_key(user_id))
+    aliases: list[str] = []
+    if row is not None:
+        try:
+            parsed = json.loads(row.value)
+            aliases = [a for a in parsed if isinstance(a, str)] \
+                if isinstance(parsed, list) else []
+        except (ValueError, TypeError):
+            aliases = []
+    if label.casefold() in {a.casefold() for a in aliases}:
+        return False
+    aliases.append(label)
+    await _store_owner_aliases(session, user_id, aliases)
+    return True
+
+
+async def forget_owner_label(session: AsyncSession, user_id: uuid.UUID,
+                             label: str | None) -> bool:
+    """Drop a confirmed owner alias. Caller commits. Explicit capture
+    corrections made while it stood are untouched."""
+    label = (label or "").strip()
+    if not label:
+        return False
+    from app.models.config import SystemConfig
+
+    row = await session.get(SystemConfig, _owner_labels_key(user_id))
+    if row is None:
+        return False
+    try:
+        parsed = json.loads(row.value)
+        aliases = [a for a in parsed if isinstance(a, str)] \
+            if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return False
+    kept = [a for a in aliases if a.casefold() != label.casefold()]
+    if len(kept) == len(aliases):
+        return False
+    await _store_owner_aliases(session, user_id, kept)
+    return True
 _OBLIGATION_RE = re.compile(
     r"\b(remind|renew|pay|book|call|pick up|submit|return|collect|"
     r"appointment|deadline|due|must|need to|don't forget)\b", re.I)
@@ -50,6 +154,8 @@ _DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 def propose_attribution(capture: Capture, signals: dict) -> dict:
     """Score weak/strong signals; mutate capture to the proposal state."""
     owner_label = signals.get("owner_label")
+    owner_labels = signals.get("owner_labels") or (
+        [owner_label] if owner_label else [])
     evidence: list[str] = []
     actor_kind, actor_label, confidence = "unknown", None, 0.3
 
@@ -60,7 +166,8 @@ def propose_attribution(capture: Capture, signals: dict) -> dict:
     usual = (signals.get("usual_actor_label") or "").strip()
 
     if self_id:
-        is_owner = bool(owner_label) and self_id.casefold() == owner_label.casefold()
+        is_owner = self_id.casefold() in {
+            str(x).casefold() for x in owner_labels if x}
         actor_kind = "owner" if is_owner else "other"
         actor_label = None if is_owner else self_id
         confidence = 0.85
@@ -337,6 +444,49 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     captures = list((await session.execute(select(Capture).where(
         Capture.user_id == user_id,
         Capture.id.in_(capture_ids)))).scalars())  # type: ignore[attr-defined]
+    # CB: correcting a greeting-quarantined pile to the owner confirms
+    # that greeting name is the owner's real name. Learn it as an alias
+    # (removable, never permanent) and release every other quarantined
+    # capture guessed to be that same name in the same decision --
+    # otherwise the owner re-corrects the same greeting forever.
+    learned: list[str] = []
+    if actor_kind == "owner" and subject_kind in (None, "self"):
+        # Only a textual-cue guess is a greeting name; a weak
+        # usual-actor guess ("Partner" on a shared tablet) must never
+        # be learned as the owner's name or expand the pile.
+        guessed = {
+            str(((c.context_hints or {}).get("attribution_proposal")
+                 or {}).get("guessed_label") or "").strip()
+            for c in captures
+            if ((c.context_hints or {}).get("attribution_proposal")
+                or {}).get("reason") in {"textual_cue", "pre_bx_backfill"}}
+        guessed.discard("")
+        if guessed:
+            pile = list((await session.execute(select(Capture).where(
+                Capture.user_id == user_id,
+                Capture.actor_kind == "unknown"))).scalars())
+            have = {c.id for c in captures}
+            for extra in pile:
+                proposal = (extra.context_hints or {}).get(
+                    "attribution_proposal") or {}
+                if proposal.get("reason") not in {
+                        "textual_cue", "pre_bx_backfill"}:
+                    continue
+                label = str(proposal.get("guessed_label") or "").strip()
+                if extra.id not in have and label.casefold() in {
+                        g.casefold() for g in guessed}:
+                    captures.append(extra)
+            for label in sorted(guessed):
+                if await remember_owner_label(session, user_id, label):
+                    learned.append(label)
+    elif actor_kind == "other":
+        # The name is someone else's: a previously learned alias for it
+        # was wrong and must not keep absorbing their mail.
+        for label in {actor_label, subject_label} | {
+                str(((c.context_hints or {}).get("attribution_proposal")
+                     or {}).get("guessed_label") or "").strip()
+                for c in captures}:
+            await forget_owner_label(session, user_id, label)
     found = {c.id for c in captures}
     missing = [str(i) for i in capture_ids if i not in found]
     now = datetime.now(UTC).replace(tzinfo=None)
@@ -436,10 +586,20 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                     "at": now.isoformat()}
             card.payload = payload
             session.add(card)
+        # CB: derived claims/readings/loops follow the correction --
+        # restored to self on owner correction, quarantined unknown
+        # on correction to other (explicitly owner-confirmed derived
+        # rows are never overridden; see subjects.retag...).
+        from app.services.subjects import retag_derived_for_source
+
+        await retag_derived_for_source(
+            session, owner_user_id=user_id,
+            source_type="capture", source_id=capture.id)
     await session.commit()
     return {"corrected": len(captures), "missing": missing,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
-            "obligations_kept_tracked": kept_held}
+            "obligations_kept_tracked": kept_held,
+            "owner_labels_learned": learned}
 
 
 # --- BX: default-self hole -------------------------------------------------
@@ -631,48 +791,233 @@ def detect_shared_sources(captures, *, owner_labels=()) -> dict[str, dict]:
             for key, g in groups.items() if len(g["actors"]) >= 2}
 
 
-async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
-                               owner_label: str | None = None) -> dict:
-    """Quarantine un-attributed captures from now-known shared sources.
+def _capture_text(capture) -> str:
+    return "\n".join(filter(None, [getattr(capture, "intent", None),
+                                   getattr(capture, "text_content", None)]))
 
-    Explicit corrections are never overridden; owner-named captures in
-    a shared mailbox stay the owner's. Everything else external in the
-    group becomes an unknown/quarantine proposal with its obligation
-    held-tracked. Returns the shared groups + quarantined count.
+
+def _is_external(capture) -> bool:
+    hints = getattr(capture, "context_hints", None) or {}
+    return bool(getattr(capture, "source_connection_id", None)) \
+        or hints.get("source") == "clip" or bool(hints.get("source_app"))
+
+
+def _is_legacy(capture) -> bool:
+    """Pre-BX row: absorbed under default-self with no source/confidence."""
+    source = getattr(capture, "attribution_source", None)
+    return source in (None, "", "default") \
+        or getattr(capture, "attribution_confidence", None) is None
+
+
+def source_established(captures, key: str | None, *,
+                       owner_labels=()) -> bool:
+    """Source proven the owner's: enough owner evidence, nobody else.
+
+    Owner evidence = explicit owner correction or owner-named text.
+    Any other-named item (cue, actor label, quarantine guess) defeats
+    establishment permanently for that grouping -- a shared mailbox
+    never becomes trusted for cue-less items.
     """
+    if not key:
+        return False
+    owner_evidence = 0
+    for capture in captures:
+        if source_key(capture) != key:
+            continue
+        cues = textual_cues(_capture_text(capture),
+                            owner_labels=owner_labels, external=True)
+        proposal = (getattr(capture, "context_hints", None) or {}).get(
+            "attribution_proposal") or {}
+        if cues["other"] or getattr(capture, "actor_kind", None) == "other" \
+                or proposal.get("guessed_label"):
+            return False
+        explicit_owner = capture.attribution_source == "explicit" \
+            and (capture.subject_kind or "self") == "self"
+        if capture.actor_kind == "owner" \
+                and (explicit_owner or cues["owner_named"]):
+            owner_evidence += 1
+    return owner_evidence >= ESTABLISHED_OWNER_EVIDENCE
+
+
+def _provisional(capture) -> bool:
+    proposal = (getattr(capture, "context_hints", None) or {}).get(
+        "attribution_proposal") or {}
+    return proposal.get("reason") == "unestablished_source"
+
+
+async def _retag_derived(session: AsyncSession, capture: Capture) -> int:
+    from app.services.subjects import retag_derived_for_source
+
+    return await retag_derived_for_source(
+        session, owner_user_id=capture.user_id,
+        source_type="capture", source_id=capture.id)
+
+
+async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
+                               owner_label: str | None = None, *,
+                               owner_labels=None, limit: int = 500,
+                               commit: bool = True) -> dict:
+    """Quarantine un-attributed captures; backfill pre-BX rows (CB).
+
+    One bounded, idempotent pass, safe to schedule:
+    * shared sources (>=2 named actors): non-explicit, non-owner-named
+      captures quarantine, cue-less included;
+    * pre-BX legacy rows (default-self, no source/confidence) naming
+      another person quarantine even if their source is not (yet)
+      known shared, and legacy cue-less external rows from an
+      unestablished source are held provisional;
+    * provisional holds release automatically once their source is
+      established as the owner's (owner evidence, nobody else named);
+    * derived claims/readings/loops re-tag from lineage after every
+      quarantine/release, so already-read pre-BX material stops
+      reading as owner-self.
+    Explicit owner corrections -- capture-level or derived-row-level --
+    are never overridden. Held obligations stay tracked, never
+    briefed/pushed; batched correction restores them.
+    """
+    labels = list(owner_labels) if owner_labels else (
+        [owner_label] if owner_label else [])
     captures = list((await session.execute(select(Capture).where(
         Capture.user_id == user_id).order_by(
-        Capture.captured_at.desc()).limit(500))).scalars())  # type: ignore[attr-defined]
-    shared = detect_shared_sources(captures, owner_labels=[owner_label])
-    quarantined = held = commitments_held = cards_held = 0
+        Capture.captured_at.desc()).limit(limit))).scalars())  # type: ignore[attr-defined]
+    shared = detect_shared_sources(captures, owner_labels=labels)
+    quarantined = backfilled = released = held = 0
+    commitments_held = cards_held = derived_retagged = 0
     for capture in captures:
+        if capture.attribution_source == "explicit" \
+                or capture.subject_id is not None:
+            continue
         key = source_key(capture)
-        if key not in shared or capture.attribution_source == "explicit":
+        # Release provisional holds whose source proved the owner's.
+        if _provisional(capture) and key not in shared \
+                and source_established(captures, key, owner_labels=labels):
+            hints = dict(capture.context_hints or {})
+            hints.pop("attribution_proposal", None)
+            capture.context_hints = hints
+            capture.actor_kind = "owner"
+            capture.actor_label = None
+            capture.subject_kind = "self"
+            capture.subject_label = None
+            capture.attribution_source = (
+                "clip" if hints.get("source") == "clip" else "source")
+            capture.attribution_confidence = 0.65
+            session.add(capture)
+            await session.flush()
+            await sync_capture_surfaces(session, capture)
+            derived_retagged += await _retag_derived(session, capture)
+            released += 1
             continue
         if capture_quarantined(capture):
             continue
-        text = "\n".join(filter(None, [capture.intent, capture.text_content]))
-        cues = textual_cues(text, owner_labels=[owner_label], external=True)
+        cues = textual_cues(_capture_text(capture), owner_labels=labels,
+                            external=True)
         if cues["owner_named"] and not cues["other"]:
             continue
-        guessed = cues["other"][0][0] if cues["other"] else None
-        evidence = [e for _, e in cues["other"]] or [
-            "multiple named actors use this source"]
+        legacy = _is_legacy(capture)
+        reason = evidence = guessed = None
+        if key in shared:
+            reason = "shared_source"
+            guessed = cues["other"][0][0] if cues["other"] else None
+            evidence = [e for _, e in cues["other"]] or [
+                "multiple named actors use this source"]
+        elif legacy and cues["other"] and _is_external(capture):
+            # Pre-BX absorbed capture naming someone else: retag even
+            # though no second actor has been seen in its source yet.
+            reason = "pre_bx_backfill"
+            guessed = cues["other"][0][0]
+            evidence = [e for _, e in cues["other"]]
+        elif legacy and capture.source_connection_id and key \
+                and not source_established(captures, key,
+                                           owner_labels=labels):
+            reason = "unestablished_source"
+            evidence = ["this source is not yet established as yours"]
+        if reason is None:
+            continue
         quarantine_proposal(capture, guessed_label=guessed,
-                            evidence=evidence, reason="shared_source")
+                            evidence=evidence, reason=reason)
         session.add(capture)
+        await session.flush()
         quarantined += 1
-        # Integration-14: retract what already surfaced from this
-        # capture -- linked commitments (brief/push, scheduled
-        # notifications cancelled) and pending review cards (digest
-        # membership) -- not just the capture row itself.
+        if legacy:
+            backfilled += 1
+        # Integration-14: retract what already surfaced -- linked
+        # commitments (brief/push, pushes cancelled) and pending
+        # review cards (digest membership).
         synced = await sync_capture_surfaces(session, capture)
         commitments_held += synced["commitments_held"]
         cards_held += synced["review_items_held"]
-        if await track_owner_obligation(session, capture, owner_label):
+        if await track_owner_obligation(
+                session, capture, labels[0] if labels else None):
             held += 1
-    await session.commit()
+        derived_retagged += await _retag_derived(session, capture)
+    # Derived rows tagged self under default-self whose lineage now
+    # resolves quarantined/other (incl. captures quarantined in an
+    # earlier pass) re-tag unknown; explicit confirmations stand.
+    from app.services.subjects import (
+        retag_self_derived_with_quarantined_lineage,
+    )
+
+    derived_retagged += await retag_self_derived_with_quarantined_lineage(
+        session, user_id)
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
     return {"shared_sources": shared, "quarantined": quarantined,
+            "backfilled": backfilled, "released": released,
             "obligations_held": held,
             "commitments_held": commitments_held,
-            "review_items_held": cards_held}
+            "review_items_held": cards_held,
+            "derived_retagged": derived_retagged}
+
+
+async def run_scheduled_sweep(session: AsyncSession, *,
+                              user_limit: int = 100) -> dict:
+    """Scheduled sweep for every active user (CB). Bounded per user,
+    one user's failure never blocks the rest, quarantine-only: it
+    never asserts another person and never overrides explicit
+    corrections, so running it unattended cannot lose owner work --
+    held items stay tracked and batch-correctable."""
+    from app.models.auth import User
+
+    users = list((await session.execute(select(User).where(
+        User.is_active.is_(True)).limit(user_limit))).scalars())
+    totals = {"users": 0, "quarantined": 0, "backfilled": 0,
+              "released": 0, "errors": 0}
+    for user in users:
+        try:
+            labels = await load_owner_labels(session, user)
+            result = await sweep_shared_sources(
+                session, user.id, owner_labels=labels)
+        except Exception:
+            await session.rollback()
+            totals["errors"] += 1
+            continue
+        totals["users"] += 1
+        for field in ("quarantined", "backfilled", "released"):
+            totals[field] += result[field]
+    return totals
+
+
+def register_shared_source_sweep(scheduler, *, enabled: bool = True,
+                                 interval_minutes: int = 30,
+                                 runner=None) -> bool:
+    """Wire the sweep into APScheduler, conservative by default:
+    enabled, half-hourly, single instance, coalesced, first run
+    delayed past startup. Returns whether a job was registered."""
+    if not enabled:
+        return False
+    from datetime import timedelta
+
+    scheduler.add_job(
+        runner,
+        "interval",
+        minutes=max(5, interval_minutes),
+        id="shared_source_sweep",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+        next_run_time=datetime.now(UTC) + timedelta(minutes=2),
+    )
+    return True
