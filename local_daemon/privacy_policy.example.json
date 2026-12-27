@@ -1,0 +1,22 @@
+{
+  "deny_apps": [
+    "1Password",
+    "Bitwarden",
+    "KeePassXC",
+    "Signal",
+    "Keychain Access"
+  ],
+  "deny_domains": [
+    "chase.com",
+    "bankofamerica.com",
+    "mail.proton.me"
+  ],
+  "deny_title_patterns": [
+    "\\bpassword\\b",
+    "\\bsecret\\b",
+    "\\bSSN\\b"
+  ],
+  "block_private_browsing": true,
+  "strip_url_query_params": true,
+  "strip_url_fragments": false
+}

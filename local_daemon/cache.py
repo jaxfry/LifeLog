@@ -2,11 +2,16 @@
 Local Caching for the Daemon.
 Uses SQLite to store events before they are sent to the central server.
 """
+import base64
+import hashlib
+import os
 import sqlite3
 import logging
 import json
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from . import config
 
@@ -14,6 +19,70 @@ log = logging.getLogger(__name__)
 
 DB_PATH = config.LOCAL_CACHE_DB_PATH
 TABLE_NAME = "event_cache"
+
+
+def _enforce_owner_only_permissions(file_path: str) -> None:
+    """Enforces 0o600 owner-only permissions on a file when supported."""
+    if not file_path or file_path == ":memory:":
+        return
+    if os.path.exists(file_path):
+        try:
+            os.chmod(file_path, 0o600)
+        except OSError as exc:
+            log.warning("Could not set 0600 permissions on %s: %s", file_path, exc)
+
+
+def _derive_fernet_key(raw_key: str) -> bytes:
+    """Returns a valid Fernet key from a raw Fernet key string or arbitrary secret."""
+    key_bytes = raw_key.strip().encode("utf-8")
+    try:
+        Fernet(key_bytes)
+        return key_bytes
+    except (ValueError, TypeError):
+        return base64.urlsafe_b64encode(hashlib.sha256(key_bytes).digest())
+
+
+def _get_cache_key_path() -> str:
+    env_key_path = os.getenv("LOCAL_CACHE_KEY_PATH") or config.LOCAL_CACHE_KEY_PATH
+    if env_key_path:
+        return env_key_path
+    return f"{DB_PATH}.key"
+
+
+def _get_fernet() -> Fernet:
+    """Loads or generates the Fernet cipher used to encrypt cached event payloads."""
+    env_key = os.getenv("LOCAL_CACHE_ENCRYPTION_KEY") or config.LOCAL_CACHE_ENCRYPTION_KEY
+    if env_key:
+        return Fernet(_derive_fernet_key(env_key))
+
+    key_path = _get_cache_key_path()
+    if os.path.exists(key_path):
+        _enforce_owner_only_permissions(key_path)
+        with open(key_path, "rb") as fh:
+            key_bytes = fh.read().strip()
+        return Fernet(key_bytes)
+
+    key_bytes = Fernet.generate_key()
+    parent_dir = os.path.dirname(os.path.abspath(key_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    fd = os.open(key_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, key_bytes)
+    finally:
+        os.close(fd)
+    _enforce_owner_only_permissions(key_path)
+    return Fernet(key_bytes)
+
+
+def _encrypt_payload(data: Dict[str, Any]) -> str:
+    serialized = json.dumps(data).encode("utf-8")
+    return _get_fernet().encrypt(serialized).decode("utf-8")
+
+
+def _decrypt_payload(encrypted_data: str) -> Dict[str, Any]:
+    decrypted = _get_fernet().decrypt(encrypted_data.encode("utf-8"))
+    return json.loads(decrypted.decode("utf-8"))
 
 def get_db_connection():
     """Establishes a connection to the SQLite database."""
@@ -47,6 +116,7 @@ def initialize_cache():
             cursor.execute(f"CREATE INDEX IF NOT EXISTS idx_timestamp ON {TABLE_NAME} (timestamp)")
             cursor.execute(f"CREATE INDEX IF NOT EXISTS idx_added_at ON {TABLE_NAME} (added_at)")
             conn.commit()
+        _enforce_owner_only_permissions(DB_PATH)
         log.info(f"Event cache initialized successfully at {DB_PATH}")
     except sqlite3.Error as e:
         log.error(f"Error initializing event cache: {e}", exc_info=True)
@@ -73,6 +143,7 @@ def add_event_to_cache(event: Dict[str, Any]) -> bool:
     event_timestamp_iso = event["timestamp"].isoformat() if isinstance(event["timestamp"], datetime) else event["timestamp"]
 
     try:
+        encrypted_data = _encrypt_payload(event["data"])
         with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
@@ -84,11 +155,12 @@ def add_event_to_cache(event: Dict[str, Any]) -> bool:
                 event["event_type"],
                 event["source"],
                 event["device_id"],
-                json.dumps(event["data"]),
+                encrypted_data,
                 now_utc_iso
             ))
             conn.commit()
-            log.debug(f"Event {event['event_hash']} added to cache.")
+            _enforce_owner_only_permissions(DB_PATH)
+            log.debug(f"Event {event['event_hash']} added to encrypted cache.")
             return True
     except sqlite3.IntegrityError:
         log.debug(f"Event {event['event_hash']} already exists in cache. Skipping.")
@@ -127,7 +199,7 @@ def get_batched_events(limit: int = config.MAX_BATCH_SIZE) -> List[Dict[str, Any
 
             for row in rows:
                 try:
-                    event_data = json.loads(row["data"])
+                    event_data = _decrypt_payload(row["data"])
                     events_to_send.append({
                         "cache_id": row["id"], # Internal ID for deletion/update
                         "event_hash": row["event_hash"],
@@ -138,8 +210,8 @@ def get_batched_events(limit: int = config.MAX_BATCH_SIZE) -> List[Dict[str, Any
                         "data": event_data
                     })
                     ids_to_update.append(row["id"])
-                except json.JSONDecodeError as e:
-                    log.error(f"Error decoding JSON for event ID {row['id']} from cache: {e}")
+                except (InvalidToken, json.JSONDecodeError, ValueError) as e:
+                    log.error(f"Error decrypting or decoding payload for event ID {row['id']} from cache: {e}")
                     # Potentially mark this event as problematic or skip
                     continue
             
@@ -193,6 +265,4 @@ def get_cache_size() -> int:
         log.error(f"Error getting cache size: {e}", exc_info=True)
         return -1 # Indicate error
 
-# Initialize the cache when this module is loaded
-if __name__ != "__main__": # Avoid running during direct script execution for testing
-    initialize_cache()
+# Call initialize_cache() explicitly during daemon startup before using the cache.

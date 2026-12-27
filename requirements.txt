@@ -28,3 +28,4 @@ sqlalchemy
 pgvector
 greenlet
 requests
+cryptography>=41.0.0

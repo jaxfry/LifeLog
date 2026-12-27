@@ -54,8 +54,11 @@ services:
       RABBITMQ_USER: user
       RABBITMQ_PASS: password
       RABBITMQ_QUEUE: lifelog_events_queue
-      SECRET_KEY: ${SECRET_KEY:-your-secret-key-change-in-production}
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set to a strong non-default secret}
+      LIFELOG_USERNAME: ${LIFELOG_USERNAME:-admin}
+      LIFELOG_PASSWORD: ${LIFELOG_PASSWORD:?LIFELOG_PASSWORD must be set to a bcrypt password hash}
+      INGESTION_AUTH_TOKEN: ${INGESTION_AUTH_TOKEN:?INGESTION_AUTH_TOKEN must be set to a strong bearer token}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       DEBUG: ${DEBUG:-false}
     depends_on:
       postgres:
@@ -83,7 +86,7 @@ services:
       RABBITMQ_QUEUE: lifelog_events_queue
       RABBITMQ_USER: user
       RABBITMQ_PASS: password
-      # Add any other necessary environment variables
+      INGESTION_AUTH_TOKEN: ${INGESTION_AUTH_TOKEN:?INGESTION_AUTH_TOKEN must be set to a strong bearer token}
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -95,7 +98,15 @@ services:
       dockerfile: central_server/processing_service/Dockerfile
     container_name: lifelog_processing_service
     environment:
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-http://host.docker.internal:1234/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ENRICHMENT_MODEL_NAME: ${ENRICHMENT_MODEL_NAME:-llama3.2}
+      ENABLE_LLM_CACHE: ${ENABLE_LLM_CACHE:-false}
+      LLM_CACHE_ENCRYPTION_KEY: ${LLM_CACHE_ENCRYPTION_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_PORT: 5672
       RABBITMQ_INGESTION_QUEUE: lifelog_events_queue
