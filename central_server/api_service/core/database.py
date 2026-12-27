@@ -1,9 +1,8 @@
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
-from sqlalchemy.orm import DeclarativeBase
-from sqlalchemy import MetaData
 import logging
 
+from central_server.db.models import Base
 from .settings import settings
 
 logger = logging.getLogger(__name__)
@@ -22,10 +21,6 @@ AsyncSessionLocal = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
-
-class Base(DeclarativeBase):
-    """Base class for SQLAlchemy models"""
-    metadata = MetaData()
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """Dependency to get database session"""

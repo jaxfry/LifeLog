@@ -53,9 +53,9 @@ class Settings:
     # --- PostgreSQL Database ---
     POSTGRES_HOST: str = os.getenv("POSTGRES_HOST", "localhost")
     POSTGRES_PORT: int = int(os.getenv("POSTGRES_PORT", "5432"))
-    POSTGRES_USER: str = os.getenv("POSTGRES_USER", "lifelog_user")
-    POSTGRES_PASSWORD: str = os.getenv("POSTGRES_PASSWORD", "")
-    POSTGRES_DB: str = os.getenv("POSTGRES_DB", "lifelog_db")
+    POSTGRES_USER: str = os.getenv("POSTGRES_USER", "lifelog")
+    POSTGRES_PASSWORD: str = os.getenv("POSTGRES_PASSWORD", "lifelogpassword")
+    POSTGRES_DB: str = os.getenv("POSTGRES_DB", "lifelog")
 
     @property
     def SQLALCHEMY_DATABASE_URL(self) -> str:

@@ -1,14 +1,13 @@
-pika
 pydantic
 pydantic-settings
-google.genai
+google-genai
 polars
 numpy
 sentence-transformers
 python-dotenv
 tzdata
-SQLAlchemy
-psycopg2-binary # For PostgreSQL connectivity
+SQLAlchemy>=2.0
+psycopg2-binary
 pgvector
 pyarrow
 pandas

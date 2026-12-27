@@ -14,7 +14,7 @@ from sqlalchemy import select
 # Imports from the new processing service structure
 from central_server.processing_service.batch_processor import run_batch_processing
 from central_server.processing_service.db_session import get_db_session_async, check_db_connection_async
-from central_server.processing_service.db_models import Event as EventOrm
+from central_server.db.models import Event as EventOrm
 
 # --- Configure Logging ---
 logging.basicConfig(

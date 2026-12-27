@@ -2,10 +2,9 @@
 # -----------------------------------------------------------------------------
 # LifeLog Agent Installer & Setup Wizard – portable edition
 # -----------------------------------------------------------------------------
-# This script replaces the previous "LifeLog Daemon" installer. The new
-# branding (Agent) reflects that the program may collect data from multiple
-# local sources, not just ActivityWatch. At install‑time, the user can choose
-# which sources to enable.
+# Installs and configures the local LifeLog activity collection agent
+# (local_daemon/daemon.py) to ship ActivityWatch events to the unified
+# LifeLog server on port 8000.
 # -----------------------------------------------------------------------------
 set -Eeuo pipefail
 
@@ -27,22 +26,22 @@ c() { [[ $_COLOR_OK == 1 ]] && printf '%b' "$1"; }
 # ──────────────────────────────────────────────────────────────────────────────
 # Default configuration
 # ──────────────────────────────────────────────────────────────────────────────
-LIFELOG_DIR="$HOME/.lifelog"
+LIFELOG_DIR="${LIFELOG_DIR:-$HOME/.lifelog}"
 AGENT_DIR="$LIFELOG_DIR/agent"
 CONFIG_FILE="$LIFELOG_DIR/config.env"
 LOG_FILE="$LIFELOG_DIR/agent.log"
 SERVICE_NAME="lifelog-agent"
-GITHUB_REPO="your-username/lifelog"   # ← change me
+GITHUB_REPO="jaxfry/LifeLog"
 PYTHON_MIN_VERSION="3.8"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Runtime/config vars (populated later)
 INSTALL_TYPE="" SERVER_ENDPOINT="" AUTH_TOKEN=""
 DEVICE_ID="" COLLECTION_INTERVAL=60 SEND_INTERVAL=300
 LOG_LEVEL="INFO" AUTO_START=true PYTHON_CMD=""
 
-# Data‑source toggles (set by choose_sources)
+# Data-source toggles (set by choose_sources)
 ENABLE_ACTIVITYWATCH=true   # default on
-# More sources can be added here in the future
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Utility functions
@@ -60,7 +59,7 @@ print_banner() {
 │  ███████╗██║██║     ███████╗███████╗╚██████╔╝╚██████╔╝          │
 │  ╚══════╝╚═╝╚═╝     ╚══════╝╚══════╝ ╚═════╝  ╚═════╝           │
 │                                                                 │
-│               🚀  Personal Data‑Collection Agent                │
+│               🚀  Personal Data-Collection Agent                │
 │                                                                 │
 ╰─────────────────────────────────────────────────────────────────╯
 EOF
@@ -98,13 +97,13 @@ yes_no() {
         *)   fail "yes_no(): default must be y or n" ;;
     esac
     while true; do
-        printf "%s [%s] " "$(c "$WHITE")$text$(c "$NC")" "$opts"
+        printf "%s [%s] " "$(c "$WHITE")$text$(c "$NC")" "$opts" >&2
         read -r reply || true
         reply=${reply:-$default}
         case $reply in
             y|Y) return 0 ;;
             n|N) return 1 ;;
-            *)   warn "Please answer y or n." ;;
+            *)   warn "Please answer y or n." >&2 ;;
         esac
     done
 }
@@ -122,7 +121,7 @@ find_python() {
                 if "$cmd" -m pip --version &>/dev/null; then
                     PYTHON_CMD="$cmd"; return 0
                 else
-                    fail "Python at $(command -v "$cmd") but pip missing. Install pip.";
+                    fail "Python at $(command -v "$cmd") but pip missing. Install pip."
                 fi
             fi
         fi
@@ -208,14 +207,14 @@ choose_sources() {
 }
 
 conf_quick() {
-    SERVER_ENDPOINT="http://localhost:8001/api/v1/ingest"
+    SERVER_ENDPOINT="http://localhost:8000/api/v1/ingest"
     AUTH_TOKEN="quick-$RANDOM"
     DEVICE_ID="$(hostname)-$RANDOM"
     ok "Quick config applied"
 }
 
 conf_custom() {
-    SERVER_ENDPOINT=$(prompt "LifeLog server endpoint URL:" "https://your-lifelog-server.com/api/v1/ingest")
+    SERVER_ENDPOINT=$(prompt "LifeLog server endpoint URL:" "http://localhost:8000/api/v1/ingest")
     AUTH_TOKEN=$(prompt "Auth token (leave blank to generate):")
     [[ -z $AUTH_TOKEN ]] && AUTH_TOKEN="token-$(openssl rand -hex 12 2>/dev/null || date +%s)" \
         && info "Generated token: $AUTH_TOKEN"
@@ -227,7 +226,7 @@ conf_custom() {
 }
 
 conf_dev() {
-    SERVER_ENDPOINT="http://localhost:8001/api/v1/ingest"
+    SERVER_ENDPOINT="http://localhost:8000/api/v1/ingest"
     AUTH_TOKEN="dev-$RANDOM"
     DEVICE_ID="dev-$(hostname)"
     COLLECTION_INTERVAL=30 SEND_INTERVAL=60 LOG_LEVEL=DEBUG
@@ -244,6 +243,15 @@ create_dirs() {
 }
 
 download_agent() {
+    local source_dir="${LIFELOG_SOURCE_DIR:-$SCRIPT_DIR}"
+    if [[ -f "$source_dir/local_daemon/daemon.py" ]]; then
+        step "Installing LifeLog agent from local repository (${source_dir}/local_daemon)"
+        rm -rf "$AGENT_DIR/local_daemon"
+        cp -R "$source_dir/local_daemon" "$AGENT_DIR/local_daemon"
+        ok "Agent source copied from local checkout"
+        return
+    fi
+
     step "Downloading LifeLog agent from GitHub (${GITHUB_REPO})"
     local tmp
     tmp=$(mktemp -d)
@@ -252,23 +260,40 @@ download_agent() {
     git clone --quiet --depth 1 "https://github.com/${GITHUB_REPO}.git" "$tmp/repo" \
         || fail "git clone failed"
 
-    if [[ -d $tmp/repo/agent ]]; then
-        cp -R "$tmp/repo/agent/"* "$AGENT_DIR/"
+    if [[ -d "$tmp/repo/local_daemon" ]]; then
+        rm -rf "$AGENT_DIR/local_daemon"
+        cp -R "$tmp/repo/local_daemon" "$AGENT_DIR/local_daemon"
     else
-        cp -R "$tmp/repo/"* "$AGENT_DIR/"
+        fail "Downloaded repository does not contain local_daemon/"
     fi
     ok "Agent source downloaded"
 }
 
 install_python_deps() {
     step "Installing Python requirements"
-    cat > "$AGENT_DIR/requirements.txt" <<'REQ'
+    if [[ -f "$AGENT_DIR/local_daemon/requirements.txt" ]]; then
+        cp "$AGENT_DIR/local_daemon/requirements.txt" "$AGENT_DIR/requirements.txt"
+    else
+        cat > "$AGENT_DIR/requirements.txt" <<'REQ'
 requests>=2.25.0
 apscheduler>=3.8.0
 python-dotenv>=0.19.0
-aw-client>=0.5.6   # used only if ActivityWatch source is enabled
+aw-client>=0.5.6
 REQ
-    "$PYTHON_CMD" -m pip install --quiet --upgrade --user -r "$AGENT_DIR/requirements.txt" \
+    fi
+
+    if [[ "${LIFELOG_SKIP_PIP:-0}" == "1" ]]; then
+        info "Skipping pip install (LIFELOG_SKIP_PIP=1)"
+        return
+    fi
+
+    local pip_args=(install --quiet --upgrade -r "$AGENT_DIR/requirements.txt")
+    # Use --user only when not running inside a virtualenv
+    if ! "$PYTHON_CMD" -c 'import sys; sys.exit(0 if sys.prefix != sys.base_prefix else 1)'; then
+        pip_args=(install --quiet --upgrade --user -r "$AGENT_DIR/requirements.txt")
+    fi
+
+    "$PYTHON_CMD" -m pip "${pip_args[@]}" \
         || fail "pip install failed"
     ok "Python deps installed"
 }
@@ -301,7 +326,7 @@ CONFIG_FILE="$LIFELOG_DIR/config.env"
 AGENT_DIR="$LIFELOG_DIR/agent"
 PYTHON_CMD="${PYTHON_CMD:-python3}"
 cd "$AGENT_DIR"
-exec "$PYTHON_CMD" agent.py "$@"
+exec "$PYTHON_CMD" local_daemon/daemon.py "$@"
 LAUNCH
     chmod +x "$launcher"
     mkdir -p "$HOME/.local/bin"
@@ -310,10 +335,6 @@ LAUNCH
 }
 
 setup_systemd() {
-    if ! command -v systemctl &>/dev/null; then
-        warn "Systemd not available; skipping autostart."
-        return
-    fi
     local svc="$HOME/.config/systemd/user/${SERVICE_NAME}.service"
     mkdir -p "$(dirname "$svc")"
     cat > "$svc" <<EOF
@@ -330,31 +351,43 @@ Restart=always
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload
-    if $AUTO_START; then
-        systemctl --user enable --now "$SERVICE_NAME"
-        ok "systemd service enabled & started"
+    if ! command -v systemctl &>/dev/null; then
+        warn "Systemd not available; service file written to $svc but not started."
+        return
+    fi
+    if systemctl --user daemon-reload 2>/dev/null; then
+        if [[ "$AUTO_START" == "true" ]]; then
+            systemctl --user enable --now "$SERVICE_NAME" 2>/dev/null \
+                && ok "systemd service enabled & started" \
+                || warn "systemd user session unavailable; enable manually with: systemctl --user enable --now $SERVICE_NAME"
+        else
+            ok "systemd service installed (not enabled)"
+        fi
     else
-        ok "systemd service installed (not enabled)"
+        warn "systemd user daemon unavailable; service file written to $svc"
     fi
 }
 
 setup_launchd() {
     local plist="$HOME/Library/LaunchAgents/com.lifelog.agent.plist"
     mkdir -p "$(dirname "$plist")"
+    local run_at_load_tag="<false/>"
+    if [[ "$AUTO_START" == "true" ]]; then
+        run_at_load_tag="<true/>"
+    fi
     cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
     <key>Label</key><string>com.lifelog.agent</string>
     <key>ProgramArguments</key><array><string>$LIFELOG_DIR/lifelog-agent</string></array>
-    <key>RunAtLoad</key><${AUTO_START:+true}${AUTO_START:-false}/>
+    <key>RunAtLoad</key>${run_at_load_tag}
     <key>KeepAlive</key><true/>
     <key>StandardOutPath</key><string>$LIFELOG_DIR/logs/agent.out.log</string>
     <key>StandardErrorPath</key><string>$LIFELOG_DIR/logs/agent.err.log</string>
 </dict></plist>
 EOF
-    if $AUTO_START; then
+    if [[ "$AUTO_START" == "true" ]] && command -v launchctl &>/dev/null; then
         launchctl load -w "$plist"
         ok "launchd agent loaded"
     else
@@ -372,13 +405,28 @@ setup_autostart() {
 
 self_test() {
     step "Running self-test"
-    "$PYTHON_CMD" - <<'PY'
-import json, os, pathlib, sys
-root = pathlib.Path(os.environ['LIFELOG_DIR']) / 'agent'
-missing = [str(p) for p in (root / 'agent.py',).findall() if not p.exists()]  # noqa
+    LIFELOG_DIR="$LIFELOG_DIR" "$PYTHON_CMD" - <<'PY'
+import json
+import os
+import pathlib
+import py_compile
+import sys
+
+root = pathlib.Path(os.environ["LIFELOG_DIR"]) / "agent"
+required_files = (
+    root / "local_daemon" / "daemon.py",
+    root / "local_daemon" / "config.py",
+    root / "local_daemon" / "sender.py",
+    root / "local_daemon" / "cache.py",
+    root / "local_daemon" / "collector.py",
+)
+missing = [str(p) for p in required_files if not p.exists()]
 if missing:
     print(json.dumps({"error": "missing", "files": missing}))
     sys.exit(1)
+
+for file_path in required_files:
+    py_compile.compile(str(file_path), doraise=True)
 PY
     ok "Self-test passed"
 }
@@ -402,7 +450,11 @@ main() {
         development)  conf_dev ;;
     esac
 
-    AUTO_START=$( yes_no "Start agent automatically on login?" y && echo true || echo false )
+    if yes_no "Start agent automatically on login?" y; then
+        AUTO_START=true
+    else
+        AUTO_START=false
+    fi
 
     sep; step "Installing…"
     create_dirs
@@ -410,7 +462,7 @@ main() {
     install_python_deps
     gen_config
     create_launcher
-    $AUTO_START && setup_autostart || true
+    setup_autostart
     self_test
 
     sep
@@ -418,4 +470,6 @@ main() {
     echo -e "Run ${CYAN}lifelog-agent${NC} (or reboot) to start the agent."
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

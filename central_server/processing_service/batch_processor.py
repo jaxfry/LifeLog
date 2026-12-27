@@ -10,32 +10,20 @@ from sqlalchemy.orm import joinedload
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 from sqlalchemy import select
 
-try:
-    # Try relative imports for Docker context
-    from .db_session import get_db_session_async, check_db_connection_async
-    from .db_models import (
-        Event as EventOrm,
-        Project as ProjectOrm,
-        TimelineEntryOrm,
-        EventKind,
-    )
-    from .logic.settings import settings as service_settings
-    from .logic.timeline import TimelineProcessorService
-    from .logic.project_resolver import ProjectResolver
-    from .models import ProcessingEventData
-except ImportError:
-    # Fall back to absolute imports for local context
-    from central_server.processing_service.db_session import get_db_session_async, check_db_connection_async
-    from central_server.processing_service.db_models import (
-        Event as EventOrm,
-        Project as ProjectOrm,
-        TimelineEntryOrm,
-        EventKind,
-    )
-    from central_server.processing_service.logic.settings import settings as service_settings
-    from central_server.processing_service.logic.timeline import TimelineProcessorService
-    from central_server.processing_service.logic.project_resolver import ProjectResolver
-    from central_server.processing_service.models import ProcessingEventData
+from central_server.db.models import (
+    Event as EventOrm,
+    EventKind,
+    Project as ProjectOrm,
+    TimelineEntry as TimelineEntryOrm,
+)
+from central_server.processing_service.db_session import (
+    check_db_connection_async,
+    get_db_session_async,
+)
+from central_server.processing_service.logic.project_resolver import ProjectResolver
+from central_server.processing_service.logic.settings import settings as service_settings
+from central_server.processing_service.logic.timeline import TimelineProcessorService
+from central_server.processing_service.models import ProcessingEventData
 
 # --- Configure Logging ---
 logging.basicConfig(

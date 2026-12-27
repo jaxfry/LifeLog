@@ -37,28 +37,29 @@ While it started as a personal tool, the long-term vision is a **modular platfor
 
 ## How the Pieces Fit Together
 
-The architecture is intentionally **modular**, with each service handling a distinct responsibility. This design means you could, for example, swap the `Processing Service` to use OpenAI instead of Gemini, or add a new `Ingestion Service` to pull data from another source. The goal is flexibility.
+LifeLog runs as a compact **2-container stack** (`lifelog_app` + `lifelog_postgres`) paired with a lightweight local agent:
 
 ```
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│   My Computer   │────│ Ingestion Service│────│Processing Service│
-│  (ActivityWatch)│    │    (FastAPI)    │    │   (AI/LLM)     │
-└─────────────────┘    └─────────────────┘    └─────────────────┘
-                                │                       │
-                                └───────────────────────┼────────┐
-                                                        │        │
-┌─────────────────┐    ┌─────────────────┐    ┌─────────▼──┐   ┌─▼────┐
-│   Web UI        │────│   API Service   │    │PostgreSQL │   │RabbitMQ│
-│   (React/TS)    │    │   (FastAPI)     │    │ +pgvector  │   │        │
-└─────────────────┘    └─────────────────┘    └────────────┘   └────────┘
+┌─────────────────┐      HTTP POST /api/v1/ingest      ┌─────────────────────────────┐
+│   My Computer   │───────────────────────────────────▶│      lifelog_app (:8000)    │
+│ (ActivityWatch  │                                    │  • FastAPI REST API & Ingest│
+│  + Local Agent) │                                    │  • Built React Web UI (SPA) │
+└─────────────────┘                                    │  • APScheduler + Gemini AI  │
+                                                       └──────────────┬──────────────┘
+                                                                      │
+                                                                      ▼
+                                                       ┌─────────────────────────────┐
+                                                       │   lifelog_postgres (pg17)   │
+                                                       │   PostgreSQL + pgvector     │
+                                                       └─────────────────────────────┘
 ```
 
 ## The Tech Stack
 
 This project is built with some of my favorite tools:
 
-*   **Backend**: FastAPI, SQLAlchemy, PostgreSQL with pgvector, RabbitMQ
-*   **Frontend**: React, TypeScript, Tailwind CSS, Vite
+*   **Backend**: FastAPI, SQLAlchemy 2.0, APScheduler, PostgreSQL 17 with pgvector
+*   **Frontend**: React, TypeScript, Tailwind CSS, Vite (served directly by FastAPI)
 *   **AI/ML**: Google Gemini API, Sentence Transformers
 *   **Data Source**: ActivityWatch
 
@@ -66,8 +67,8 @@ This project is built with some of my favorite tools:
 
 1.  **Clone the repo:**
     ```bash
-    git clone https://github.com/jaxfry/lifelog.git
-    cd lifelog
+    git clone https://github.com/jaxfry/LifeLog.git
+    cd LifeLog
     ```
 
 2.  **Set up your environment:**
@@ -75,18 +76,17 @@ This project is built with some of my favorite tools:
     # Copy the example environment file
     cp .env.example .env
 
-    # Now, open .env and add your Google Gemini API key and configure any other settings you need.
+    # Open .env and set GEMINI_API_KEY and LIFELOG_PASSWORD
     ```
 
-3.  **Start everything with Docker:**
+3.  **Start everything with Docker (2 containers):**
     ```bash
-    docker-compose up --build
+    docker compose up --build
     ```
 
 4.  **Check it out:**
-    *   Frontend: [http://localhost:5173](http://localhost:5173)
+    *   Web UI: [http://localhost:8000](http://localhost:8000)
     *   API Docs: [http://localhost:8000/api/v1/docs](http://localhost:8000/api/v1/docs)
-    *   RabbitMQ (if you're curious): [http://localhost:15672](http://localhost:15672)
 
 ## 📱 Setting Up the Local Agent
 
