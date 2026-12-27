@@ -101,7 +101,14 @@ async def test_inbox_preview_shows_parsed_date_phrase_confidence_and_photo(
 
     response = await async_client.get("/api/v1/inbox")
     assert response.status_code == 200, response.text
-    by_id = {row["id"]: row for row in response.json()}
+    # BW: commitment asks present as one digest card; expand it to
+    # inspect member previews (already charged as one card).
+    cards = response.json()
+    assert len(cards) == 1
+    batch = cards[0]["payload"]["digest_card"]["batch_id"]
+    expanded = await async_client.get(
+        "/api/v1/inbox", params={"digest_batch_id": batch})
+    by_id = {row["id"]: row for row in expanded.json()}
 
     preview = by_id[str(item.id)]["obligation"]
     assert preview["title"] == "Physics problem set 7"
@@ -263,8 +270,11 @@ async def test_bulk_accept_only_confident_items_and_reports_the_rest(
     assert "no_due_date" in skipped[str(undated.id)]
     assert body["failed"] == []
 
-    # Skipped items are still pending; accepted ones are gone from the inbox.
-    pending = {row["id"] for row in (await async_client.get("/api/v1/inbox")).json()}
+    # Skipped items are still pending (BW: as members of the one digest
+    # card); accepted ones are gone from the inbox.
+    cards = (await async_client.get("/api/v1/inbox")).json()
+    assert len(cards) == 1
+    pending = set(cards[0]["payload"]["digest_card"]["member_ids"])
     assert pending == {str(ambiguous.id), str(past.id), str(low.id), str(undated.id)}
     commitments = (await session.execute(select(Commitment))).scalars().all()
     assert {c.title for c in commitments} == {"Physics problem set 7", "Chemistry lab report"}

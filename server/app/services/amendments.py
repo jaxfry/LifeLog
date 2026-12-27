@@ -772,22 +772,33 @@ async def record_ask_verdict(
 # map are not verdict asks (capture failures, abstention hints, missed
 # reminders, processing-quality notices) and stay uncharged.
 #
-# Due-escalation carve-out (§1.1): an ask about an obligation due within
-# DUE_ESCALATION_WINDOW (or already overdue) is ledger-logged but never
-# budget-denied -- escalation states a deadline, it must not be starved
-# by structure/commitment caps. It still counts in the rolling windows,
-# so it displaces later non-urgent asks, never the reverse.
+# BW (RESULTS-c6 headline 1): the old due-escalation + user-captured
+# carve-outs charged the ledger but bypassed every cap, so steady-phase
+# ask load was ~30 cards/month against nominal caps of <=4/30d -- only
+# the structure subclass decayed. Both blanket exemptions are retired:
 #
-# User-captured obligation batches (one photographed board, one note)
-# share one charge via batch_id=capture_id (§1.5): each card gets its own
-# audit row, the batch spends budget once. They are also never
-# budget-denied: §1.1 defines an ask as *system-initiated*, and a card
-# confirming work the owner just captured is user-requested processing
-# (like an explicit reminder) -- ledger-logged, counts in the windows,
-# but hiding homework the owner photographed would starve the due
-# obligation the ledger exists to protect. System-initiated commitment/
-# conflict asks (claim confirmation/conflict, source revisions, agent
-# proposals) are the budgeted ones, with the due carve-out above.
+# - Commitment asks (due-escalation and user-captured included) are
+#   budgeted and coalesced into ONE digest card per digest window
+#   (DIGEST_WINDOW_DAYS by phase: cold 2d, forming 3d, steady 10d, so
+#   commitment cards decay ~2/7d forming -> <=3/30d steady, inside the
+#   all-asks cap with the structure reserve intact). Items arriving
+#   while a digest is open join that card at no extra charge; opening
+#   a new digest spends budget and can be denied, deferring the item
+#   invisibly (ask_deferred) until a later digest can open.
+# - The only exemption left is a named S1 escalation: stakes tier A
+#   (BQ cached tier, stamped on the payload), consequential as
+#   proposed, confidence >= 0.70, a real title, due within
+#   DUE_ESCALATION_WINDOW. ``consequential`` alone is not S1 -- in the
+#   c6 sim every source obligation carried it. Unknown tier is not
+#   proven S1 and goes to the digest; the AT ladder (named lead push
+#   due-3d -> digest push -> brief naming) reads pending items
+#   regardless of ask deferral, so S1 protection does not depend on
+#   this card being exempt.
+# - Ledger accounting is honest: one charge = one card the user sees.
+#   A digest batch is presented as a single Inbox card (members named
+#   in its payload, expandable on explicit request); S1 and structure
+#   cards charge individually. ``ask_load_summary`` counts distinct
+#   charges, never member rows.
 # --------------------------------------------------------------------------
 
 REVIEW_ASK_CLASSES: dict[str, str] = {
@@ -809,6 +820,90 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
 }
 _BATCHED_REVIEW_KINDS = frozenset({"source_obligation", "note_actions"})
 DUE_ESCALATION_WINDOW = timedelta(hours=72)
+# One commitment digest card per window; the window lengthens as the
+# account matures, which is the forming -> steady commitment decay.
+# Steady: 10d windows + commitment_30d=3 + structure reserve 1 keeps
+# total visible cards <=4/30d (plus any named-S1 exempt cards, which
+# charge honestly and displace later non-urgent asks).
+DIGEST_WINDOW_DAYS: dict[str, int] = {"cold": 2, "forming": 3, "steady": 10}
+S1_MIN_CONFIDENCE = 0.70
+
+
+def stakes_tier_for_item(item) -> str | None:
+    """Cached BQ stakes tier stamped on a review item, if any."""
+    payload = getattr(item, "payload", None) or {}
+    stakes = payload.get("stakes")
+    tier = stakes.get("tier") if isinstance(stakes, dict) else None
+    tier = tier or payload.get("stakes_tier")
+    return str(tier) if tier else None
+
+
+def is_named_s1_escalation(item, due_at: datetime | None,
+                           moment: datetime) -> bool:
+    """The only cap exemption: a named, tier-A, due-soon obligation."""
+    if due_at is None or due_at > moment + DUE_ESCALATION_WINDOW:
+        return False
+    if stakes_tier_for_item(item) != "A":
+        return False
+    payload = getattr(item, "payload", None) or {}
+    # Consequential as proposed; the escalation sweep's priority flip
+    # must not launder a low-stakes item into S1 (same wall as AT).
+    if not getattr(item, "consequential", False):
+        return False
+    if payload.get("escalation_consequential"):
+        return False
+    confidence = getattr(item, "confidence", None)
+    if confidence is not None and float(confidence) < S1_MIN_CONFIDENCE:
+        return False
+    return bool(str(getattr(item, "title", "") or "").strip())
+
+
+def ask_load_summary(entries: list[AskLedgerEntry]) -> dict:
+    """Honest ask load: cards the user saw, not audit rows.
+
+    Digest members share one batch charge and are presented as one
+    card, so they count once; every other row is its own card.
+    """
+    cards: dict = {}
+    for entry in entries:
+        cards.setdefault(entry.batch_id or entry.id, entry.ask_class)
+    by_class: dict[str, int] = {}
+    for ask_class in cards.values():
+        by_class[ask_class] = by_class.get(ask_class, 0) + 1
+    return {"cards": len(cards), "by_class": by_class,
+            "member_rows": len(entries)}
+
+
+async def _open_digest_batch(
+    session: AsyncSession, owner_user_id: uuid.UUID, *,
+    moment: datetime, phase: str,
+) -> uuid.UUID | None:
+    """Batch id of the owner's still-open commitment digest, if any."""
+    window = timedelta(days=DIGEST_WINDOW_DAYS[phase])
+    entries = await _ledger_entries(
+        session, owner_user_id, since=moment - window)
+    opened: dict[uuid.UUID, datetime] = {}
+    for entry in entries:
+        if entry.ask_class != "commitment" or entry.batch_id is None:
+            continue
+        snapshot = entry.snapshot or {}
+        if not snapshot.get("digest"):
+            continue
+        raw = snapshot.get("digest_opened_at")
+        try:
+            opened_at = datetime.fromisoformat(str(raw)) if raw else None
+        except ValueError:
+            opened_at = None
+        if opened_at is None or opened_at <= moment - window:
+            continue
+        if opened_at > moment:
+            continue
+        previous = opened.get(entry.batch_id)
+        if previous is None or opened_at < previous:
+            opened[entry.batch_id] = opened_at
+    if not opened:
+        return None
+    return max(opened, key=lambda batch: opened[batch])
 
 
 def review_ask_class(item) -> str | None:
@@ -860,19 +955,70 @@ def review_item_due_at(item) -> datetime | None:
     return min(parsed) if parsed else None
 
 
+async def charge_commitment_digest_ask(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    subject_type: str,
+    subject_id: uuid.UUID,
+    surface: str,
+    value_score: float = 0.0,
+    now: datetime | None = None,
+) -> tuple[AskLedgerEntry | None, str | None, uuid.UUID | None]:
+    """Budgeted/coalesced commitment ask (BW), any surface.
+
+    Joins the owner's open digest card at no extra charge, else opens
+    a new digest spending budget, else denies. Returns
+    ``(entry, reason, digest_batch_id)``. Due-soon-ness never exempts
+    here; the named-S1 exemption lives in ``charge_review_item_ask``.
+    """
+    moment = now or _now()
+    existing = await outstanding_ask(
+        session, owner_user_id, subject_type=subject_type,
+        subject_id=subject_id,
+    )
+    if existing is not None:
+        return existing, None, existing.batch_id
+    phase = budget_phase_for_age(
+        await account_age_days(session, owner_user_id, now=moment))
+    open_batch = await _open_digest_batch(
+        session, owner_user_id, moment=moment, phase=phase)
+    if open_batch is not None:
+        entry = await record_existing_ask(
+            session, owner_user_id, ask_class="commitment",
+            subject_type=subject_type, subject_id=subject_id,
+            surface=surface, surfaced_at=moment,
+            value_score=value_score, batch_id=open_batch,
+            snapshot={"digest": True, "digest_joined": True},
+        )
+        return entry, None, open_batch
+    batch_id = uuid.uuid4()
+    entry, reason = await check_and_record_ask(
+        session, owner_user_id, ask_class="commitment",
+        subject_type=subject_type, subject_id=subject_id, surface=surface,
+        value_score=value_score, batch_id=batch_id, now=moment,
+        snapshot={"digest": True, "digest_opened_at": moment.isoformat()},
+    )
+    if entry is None:
+        return None, reason, None
+    return entry, None, batch_id
+
+
 async def charge_review_item_ask(
     session: AsyncSession,
     item,
     *,
     now: datetime | None = None,
 ) -> tuple[AskLedgerEntry | None, str | None]:
-    """Charge a pending ReviewItem ask before it is visible (§1.2).
+    """Charge a pending ReviewItem ask before it is visible (§1.2, BW).
 
-    Returns ``(entry, None)`` when the ask may surface (including the
-    due-escalation carve-out and non-ask kinds, entry None) and
+    Returns ``(entry, None)`` when the ask may surface and
     ``(None, reason)`` when budget denies it; the caller must then keep
     it invisible (payload ``ask_deferred``) until a later surfacing
     attempt succeeds. Re-charging an outstanding ask reuses its row.
+    Commitment asks coalesce into the open digest card (one charge per
+    digest window); only a named S1 escalation is cap-exempt, and it
+    still charges. Non-ask kinds return ``(None, None)``.
     """
     ask_class = review_ask_class(item)
     if ask_class is None or getattr(item, "status", "pending") != "pending":
@@ -885,39 +1031,58 @@ async def charge_review_item_ask(
     if existing is not None:
         _clear_ask_deferred(item)
         return existing, None
+    value_score = float(getattr(item, "confidence", None) or 0.0)
     due_at = review_item_due_at(item)
-    due_escalation = due_at is not None and due_at <= moment + DUE_ESCALATION_WINDOW
-    user_captured = item.kind in _BATCHED_REVIEW_KINDS
-    if due_escalation or user_captured:
+    if ask_class == "commitment" and is_named_s1_escalation(
+            item, due_at, moment):
         entry = await record_existing_ask(
             session, item.user_id, ask_class=ask_class,
             subject_type="review_item", subject_id=item.id, surface="inbox",
-            surfaced_at=moment,
-            value_score=float(getattr(item, "confidence", None) or 0.0),
-            batch_id=(item.capture_id
-                      if item.kind in _BATCHED_REVIEW_KINDS and item.capture_id
-                      else None),
+            surfaced_at=moment, value_score=value_score,
+            snapshot={"s1_named_exempt": True, "stakes_tier": "A"},
         )
         item.payload = {
             **(item.payload or {}),
             "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
-                           "due_escalation_exempt": due_escalation,
-                           "user_captured_exempt": user_captured},
+                           "due_escalation_exempt": True,
+                           "s1_named_exempt": True, "stakes_tier": "A",
+                           "user_captured_exempt": False},
         }
         _clear_ask_deferred(item)
         session.add(item)
         await session.flush()
         return entry, None
-    batch_id = (
-        item.capture_id
-        if item.kind in _BATCHED_REVIEW_KINDS and item.capture_id
-        else None
-    )
+    if ask_class == "commitment":
+        entry, reason, batch_id = await charge_commitment_digest_ask(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, surface="inbox",
+            value_score=value_score, now=moment,
+        )
+        if entry is None:
+            item.payload = {
+                **(item.payload or {}),
+                "ask_deferred": {"reason": reason, "at": moment.isoformat()},
+            }
+            session.add(item)
+            await session.flush()
+            return None, reason
+        item.payload = {
+            **(item.payload or {}),
+            "ask_ledger": {
+                "entry_id": str(entry.id), "ask_class": ask_class,
+                "due_escalation_exempt": False,
+                "user_captured_exempt": False,
+                "digest": True, "digest_batch_id": str(batch_id),
+            },
+        }
+        _clear_ask_deferred(item)
+        session.add(item)
+        await session.flush()
+        return entry, None
     entry, reason = await check_and_record_ask(
         session, item.user_id, ask_class=ask_class,
         subject_type="review_item", subject_id=item.id, surface="inbox",
-        value_score=float(getattr(item, "confidence", None) or 0.0),
-        batch_id=batch_id, now=moment,
+        value_score=value_score, now=moment,
     )
     if entry is None:
         item.payload = {

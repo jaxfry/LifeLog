@@ -103,12 +103,26 @@ class InboxItemOut(BaseModel):
     obligation: ObligationPreview | None = None
 
 
-async def _serialize(session: AsyncSession, items: list[ReviewItem]) -> list[InboxItemOut]:
+async def _serialize(
+    session: AsyncSession, items: list[ReviewItem],
+    payload_overrides: dict[uuid.UUID, dict] | None = None,
+) -> list[InboxItemOut]:
     previews = await obligation_previews(session, items)
-    return [
-        InboxItemOut(**item.model_dump(), obligation=previews.get(item.id))
-        for item in items
-    ]
+    overrides = payload_overrides or {}
+    out = []
+    for item in items:
+        data = item.model_dump()
+        if item.id in overrides:
+            data["payload"] = overrides[item.id]
+        out.append(InboxItemOut(**data, obligation=previews.get(item.id)))
+    return out
+
+
+def _digest_batch_id(item: ReviewItem) -> str | None:
+    ledger = (item.payload or {}).get("ask_ledger") or {}
+    if ledger.get("digest") and ledger.get("digest_batch_id"):
+        return str(ledger["digest_batch_id"])
+    return None
 
 
 @router.get("/inbox", response_model=list[InboxItemOut])
@@ -116,6 +130,9 @@ async def list_inbox(
     status: Literal["pending", "accepted", "rejected", "dismissed"] | None = "pending",
     limit: int = Query(default=100, ge=1, le=500),
     capture_id: uuid.UUID | None = None,
+    # Explicit expansion of one commitment digest card (BW): returns its
+    # members individually. User-initiated, already charged as one card.
+    digest_batch_id: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[InboxItemOut]:
@@ -161,10 +178,11 @@ async def list_inbox(
         ).scalars().all()
     )
     if status == "pending":
-        # Ask-ledger surfacing gate (§1): a commitment/conflict ask over
-        # budget stays invisible until budget frees or its deadline enters
-        # the due-escalation window; legacy uncharged asks charge here,
-        # before visibility. Due obligations are never hidden by budget.
+        # Ask-ledger surfacing gate (§1, BW): a commitment ask coalesces
+        # into the open digest card or opens a budgeted one; over budget
+        # it stays invisible (the AT ladder still names due items
+        # provisionally). Only a named S1 escalation is cap-exempt.
+        # Legacy uncharged asks charge here, before visibility.
         from app.services.amendments import charge_review_item_ask
 
         visible = []
@@ -174,6 +192,41 @@ async def list_inbox(
                 visible.append(item)
         await session.commit()
         items = visible
+        if digest_batch_id is not None:
+            items = [i for i in items
+                     if _digest_batch_id(i) == str(digest_batch_id)]
+            return await _serialize(session, items)
+        if capture_id is None:
+            # Honest ask load (BW): a digest batch is ONE card the user
+            # sees, members named in its payload -- not N cards sharing
+            # one ledger charge. Explicit capture/digest views above
+            # expand members on request, already charged.
+            collapsed: list[ReviewItem] = []
+            overrides: dict[uuid.UUID, dict] = {}
+            representatives: dict[str, ReviewItem] = {}
+            members: dict[str, list[ReviewItem]] = {}
+            for item in items:
+                batch = _digest_batch_id(item)
+                if batch is None:
+                    collapsed.append(item)
+                    continue
+                members.setdefault(batch, []).append(item)
+                if batch not in representatives:
+                    representatives[batch] = item
+                    collapsed.append(item)
+            for batch, representative in representatives.items():
+                group = members[batch]
+                if len(group) > 1:
+                    overrides[representative.id] = {
+                        **(representative.payload or {}),
+                        "digest_card": {
+                            "batch_id": batch,
+                            "member_count": len(group),
+                            "member_ids": [str(i.id) for i in group],
+                            "member_titles": [i.title for i in group],
+                        },
+                    }
+            return await _serialize(session, collapsed, overrides)
     return await _serialize(session, items)
 
 

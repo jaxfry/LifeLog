@@ -1039,9 +1039,9 @@ async def brief_open_loops(
     ``proposal_only`` true, title hedged, next step keep-or-drop -- and
     only after charging the one AskLedger (commitment class, brief
     surface); over budget it is withheld and survives only in the
-    neutral ``proposal_pending_count``. A proposed loop due within the
-    due-escalation window is logged but never budget-denied, so a real
-    deadline is not starved by the ask cap. Tracked (explicit /
+    neutral ``proposal_pending_count``. BW: due-soon proposals are
+    budgeted/coalesced into the commitment digest like every other
+    commitment ask -- no due-escalation exemption. Tracked (explicit /
     auto-applied mechanical / structured) loops are statements, not
     asks, and carry their ratification provenance.
     """
@@ -1062,11 +1062,7 @@ async def brief_open_loops(
         if eligible_surface(loop, now=now, attention_level=settings.level) is not None
     ]
     eligible.sort(key=lambda loop: _brief_rank(loop, now))
-    from app.services.amendments import (
-        DUE_ESCALATION_WINDOW,
-        charge_subject_ask,
-        record_existing_ask,
-    )
+    from app.services.amendments import charge_commitment_digest_ask
 
     items: list[dict[str, Any]] = []
     tracked_total = 0
@@ -1078,25 +1074,11 @@ async def brief_open_loops(
             proposal_pending += 1
             if len(items) >= limit:
                 continue
-            due_escalation = (
-                loop.due_at is not None
-                and loop.due_at <= now + DUE_ESCALATION_WINDOW
+            entry, reason, _batch = await charge_commitment_digest_ask(
+                session, owner, subject_type="open_loop",
+                subject_id=loop.id, surface="brief",
+                value_score=float(loop.confidence or 0.0), now=now,
             )
-            if due_escalation:
-                entry = await record_existing_ask(
-                    session, owner, ask_class="commitment",
-                    subject_type="open_loop", subject_id=loop.id,
-                    surface="brief", surfaced_at=now,
-                    value_score=float(loop.confidence or 0.0),
-                )
-                reason = None
-            else:
-                entry, reason = await charge_subject_ask(
-                    session, owner, ask_class="commitment",
-                    subject_type="open_loop", subject_id=loop.id,
-                    surface="brief",
-                    value_score=float(loop.confidence or 0.0), now=now,
-                )
             if reason is not None:
                 continue  # withheld; neutral count only, no title leak
             charged_new = charged_new or entry is not None

@@ -26,6 +26,7 @@ from app.models.inference import (
 from app.services.amendments import (
     SENSITIVE_CATEGORIES,
     account_age_days,
+    ask_load_summary,
     budget_phase_for_age,
     sensitive_consent,
     serialize_ask_entry,
@@ -321,9 +322,23 @@ async def list_ask_ledger(
         )
     ).scalars().all())
     age = await account_age_days(session, user.id)
+    # Honest ask load (BW): cards the user saw in the last 30d --
+    # digest members count once, as the one card presented.
+    from datetime import UTC, datetime, timedelta
+
+    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)
+    recent = list((
+        await session.execute(
+            select(AskLedgerEntry).where(
+                AskLedgerEntry.owner_user_id == user.id,
+                col(AskLedgerEntry.surfaced_at) >= cutoff,
+            )
+        )
+    ).scalars().all())
     return {
         "budget_phase": budget_phase_for_age(age),
         "account_age_days": round(age, 2),
+        "ask_load_30d": ask_load_summary(recent),
         "entries": [serialize_ask_entry(e) for e in entries],
     }
 
