@@ -194,10 +194,11 @@ def test_brief_tier_overflow_rules_and_unknown_floor():
     shown, overflow = admit_obligations(entries, TODAY)
     named = {e["id"] for e in shown}
     # Due recall intact; tier C/none named only today/tomorrow;
-    # overdue>3 named only tier A; unknown tier = legacy floor.
-    assert named == {"a-overdue5", "unknown-overdue5", "c-today",
-                     "none-tomorrow", "a-today"}
-    assert sum(overflow.values()) == 3  # counted, never silent
+    # overdue>3 named only tier A. BZ: unknown tier decays like B
+    # (model default-off is the normal state; legacy naming asserted
+    # ended facets' leftovers until the ancient cap, c7 lemons 4d).
+    assert named == {"a-overdue5", "c-today", "none-tomorrow", "a-today"}
+    assert sum(overflow.values()) == 4  # counted, never silent
     assert not named_in_brief(entries[3], TODAY)
 
 

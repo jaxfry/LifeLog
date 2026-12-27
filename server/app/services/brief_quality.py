@@ -220,8 +220,15 @@ CLOSED_ENTRY_STATUSES = frozenset({
 # Cached LLM stakes tier (stakes_gate, nightly) as admission tiebreak /
 # overflow rule only -- admission itself stays deterministic law (BI
 # HYBRID: named 134->80, S3 named 44->4, due recall 1.0 throughout).
-# Unknown tier (model down / unclassified) is the legacy floor: named
-# exactly as before BQ, so a missing tier can never silence an S1.
+# BZ: unknown tier (model down / unclassified -- the default state,
+# not an exception) is NOT tier A. BQ's legacy floor named unknown
+# stale-overdue entries indefinitely, so an ended facet's leftover
+# obligation asserted in the brief until the ancient cap (c7 parent
+# lemons 0 -> 4d: due Jan 14, still named Jan 21). Unknown now decays
+# like tier B for stale-overdue naming only: due today/tomorrow and
+# recent overdue still always named, stale entries are counted in
+# overflow (never silent), push floors are untouched, and an explicit
+# owner reminder request keeps naming at any age.
 _TIER_RANK = {"A": 0, "B": 1, None: 2, "C": 3, "none": 4}
 # Overdue beyond this many days is named only at tier A: most of it is
 # done-but-unrecorded (BI stale-completed 11->6 under this rule).
@@ -244,18 +251,22 @@ def named_in_brief(entry: dict[str, Any], today: date) -> bool:
 
     Status gate first, then the stakes overflow rules: tier C/none is
     named only when due today/tomorrow; overdue >3d is named only at
-    tier A (unknown tier keeps legacy naming). Cap competition is
+    tier A or on an explicit owner reminder request (unknown tier
+    decays like B -- see BZ note above). Cap competition is
     admit_obligations' job, not this predicate's.
     """
     if is_closed_entry(entry):
         return False
     tier = entry_tier(entry)
-    if tier is None:
-        return True
     group = obligation_group(entry, today)
     if tier in {"C", "none"} and group not in {"due_today", "due_tomorrow"}:
         return False
-    if group in {"overdue_recent", "overdue_ancient"} and tier != "A":
+    if group in {"overdue_recent", "overdue_ancient"} and tier != "A" \
+            and not (
+                entry.get("explicit_reminder_requested")
+                or entry.get("reminder_at")
+                or entry.get("user_confirmed")
+            ):
         raw = entry.get("due_date") or entry.get("due") or entry.get("due_at")
         try:
             due = date.fromisoformat(str(raw)[:10]) if raw else None
