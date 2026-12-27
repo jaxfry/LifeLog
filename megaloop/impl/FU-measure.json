@@ -1,0 +1,1214 @@
+[
+ {
+  "arm": "typical",
+  "persona": "p1-student",
+  "standing": 6,
+  "verdicts": {
+   "keep": 1,
+   "drop": 4,
+   "merge_into": 1,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 2055,
+   "output_tokens": 488,
+   "cost_usd": 0.0005766479999999999,
+   "wall_s": 3.3
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.212,
+   "total": 33,
+   "mean_f1": 0.536
+  },
+  "conservative": {
+   "precision": 0.25,
+   "total": 28,
+   "mean_f1": 0.578
+  },
+  "projected": {
+   "precision": 0.269,
+   "total": 26,
+   "mean_f1": 0.578
+  },
+  "dropped": [
+   "bus ride",
+   "circle lurker42 maya dev samp",
+   "coding club tue thu fri 14 49 20 00 place 066a code notion",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "place f1ef"
+  ],
+  "verdict_list": [
+   {
+    "kind": "household",
+    "label": "Place F1EF",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the evidence itself flags the label as a weak guess."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 7:00-8:00 \u00b7 Place F1EF \u00b7 alder",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place F1EF facet, built on a mechanical hash label and a weak guess; no durable structure supported."
+   },
+   {
+    "kind": "routine",
+    "label": "Coding Club",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named recurring activity with user-side signal across 6 days and multiple source kinds; supported at routine kind."
+   },
+   {
+    "kind": "routine",
+    "label": "Coding Club \u00b7 Tue/Thu/Fri 14:49-20:00 \u00b7 Place 066A \u00b7 Code/Notion",
+    "verdict": "merge_into",
+    "merge_into": "Coding Club",
+    "reason": "Same routine as Coding Club with a descriptive schedule label and app texture; duplicate of the surviving Coding Club entry."
+   },
+   {
+    "kind": "project",
+    "label": "Bus Ride",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Transit pass-through texture, single source kind (Spotify), weak label below floor; not a project."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: lurker42, maya dev, samp",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Chat-server membership texture with a weak label and no user-side evidence; not a durable people structure."
+   }
+  ]
+ },
+ {
+  "arm": "typical",
+  "persona": "p2-nurse",
+  "standing": 5,
+  "verdicts": {
+   "keep": 1,
+   "drop": 3,
+   "merge_into": 1,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 1776,
+   "output_tokens": 505,
+   "cost_usd": 0.000508542,
+   "wall_s": 3.0
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.308,
+   "total": 13,
+   "mean_f1": 0.572
+  },
+  "conservative": {
+   "precision": 0.444,
+   "total": 9,
+   "mean_f1": 0.631
+  },
+  "projected": {
+   "precision": 0.444,
+   "total": 9,
+   "mean_f1": 0.631
+  },
+  "dropped": [
+   "circle fatima h j whitfield lurker42",
+   "hydro one",
+   "mon tue wed thu 4 00 5 00 place 39eb east",
+   "place 39eb"
+  ],
+  "verdict_list": [
+   {
+    "kind": "household",
+    "label": "Place 39EB",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the evidence itself says the label is a weak guess and the cluster could be a place stayed at often rather than home."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 4:00-5:00 \u00b7 Place 39EB \u00b7 east",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place 39EB cluster, which is itself a mechanical hash label; evidence flags descriptive_only, weak_label, and possible timing coincidence."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: f hassan, j whitfield, lurker42",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named people with recurrence across 5 days and multi-source user-side signal; the only doubt is a weak label, which is not grounds to drop a real named circle."
+   },
+   {
+    "kind": "project",
+    "label": "Hydro One",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Single-source banking signal with label below floor; evidence itself notes it could be a recurring topic (a bill) rather than a project, which is texture."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: fatima h, j whitfield, lurker42",
+    "verdict": "merge_into",
+    "merge_into": "Circle: f hassan, j whitfield, lurker42",
+    "reason": "Same circle under a name variant (fatima h / f hassan) with the same co-members j whitfield and lurker42; flagged as a merge candidate."
+   }
+  ]
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p3-freelancer",
+  "standing": 31,
+  "verdicts": {
+   "keep": 15,
+   "drop": 14,
+   "merge_into": 2,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 7436,
+   "output_tokens": 2043,
+   "cost_usd": 0.0023412,
+   "wall_s": 7.8
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.2,
+   "total": 40,
+   "mean_f1": 0.328
+  },
+  "conservative": {
+   "precision": 0.292,
+   "total": 24,
+   "mean_f1": 0.433
+  },
+  "projected": {
+   "precision": 0.353,
+   "total": 17,
+   "mean_f1": 0.433
+  },
+  "dropped": [
+   "acme brand guidelines weekdays 11 49 17 00 place b94e illustrator chrome",
+   "acme brand guidelines weekdays 12 39 17 00 place b94e illustrator figma",
+   "acme client mon tue wed thu 19 44 23 45 place 6811 figma chrome",
+   "brand guidelines",
+   "circle leo nova leo park nova lurker42 maya dev",
+   "cra tax instalment",
+   "designers den tue wed sun 11 00 12 00",
+   "designers den weekdays 2 00 3 00",
+   "maker coworking rent",
+   "mon tue wed thu 4 00 5 00 place 8b07 ossington",
+   "nova packaging dieline",
+   "nova team meetings",
+   "place 6811",
+   "place 8b07",
+   "place b94e",
+   "portfolio site rebuild weekdays 19 45 23 45 place 6811 figma chrome"
+  ],
+  "verdict_list": [
+   {
+    "kind": "education",
+    "label": "Maker Coworking Space",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring 7-day, 7-session presence with user-side signal; a named organization/place with a plausible role, supported at the stated kind."
+   },
+   {
+    "kind": "household",
+    "label": "Place 8B07",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; no user-side evidence."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 4:00-5:00 \u00b7 Place 8B07 \u00b7 ossington",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place 8B07 facet; weak label, inbound-only, no user-side signal."
+   },
+   {
+    "kind": "place",
+    "label": "Place B94E",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the real named facet is Maker Coworking Space."
+   },
+   {
+    "kind": "person",
+    "label": "Maya Dev",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with recurrence across 15 days and 35 sessions, user-side signal on 12 days; distinct from Maya Rivera."
+   },
+   {
+    "kind": "person",
+    "label": "Lurker42",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring named handle across 14 days and 43 sessions with user-side signal on 13 days; a distinct person facet."
+   },
+   {
+    "kind": "routine",
+    "label": "Acme Brand Guidelines \u00b7 Weekdays 11:49-17:00 \u00b7 Place B94E \u00b7 Illustrator/Chrome",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Acme Brand Guidelines project facet; not a separate structure."
+   },
+   {
+    "kind": "person",
+    "label": "Leo Park (Nova)",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with recurrence across 13 days and 18 sessions, user-side signal on 13 days; distinct from Leo Nova."
+   },
+   {
+    "kind": "person",
+    "label": "Maya Rivera",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with recurrence across 12 days and 19 sessions, user-side signal on 11 days; distinct from Maya Dev."
+   },
+   {
+    "kind": "person",
+    "label": "Leo Nova",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with recurrence across 14 days and 28 sessions, user-side signal on 9 days; distinct from Leo Park (Nova)."
+   },
+   {
+    "kind": "routine",
+    "label": "Acme Brand Guidelines \u00b7 Weekdays 12:39-17:00 \u00b7 Place B94E \u00b7 Illustrator/Figma",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Acme Brand Guidelines project facet; duplicate of the other Acme Brand Guidelines routine."
+   },
+   {
+    "kind": "project",
+    "label": "CRA Tax Instalment",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Paying a tax instalment is a one-off bill/payment texture, not a durable project."
+   },
+   {
+    "kind": "project",
+    "label": "Portfolio Site Rebuild",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 12 days and 16 sessions with user-side signal on 12 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Brand Guidelines",
+    "verdict": "merge_into",
+    "merge_into": "Acme Brand Guidelines",
+    "reason": "Subset label of the Acme Brand Guidelines project; same facet under a shorter name."
+   },
+   {
+    "kind": "project",
+    "label": "Acme Brand Guidelines",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 10 days and 15 sessions with user-side signal on 10 days; supported at the stated kind."
+   },
+   {
+    "kind": "place",
+    "label": "Place 6811",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; no user-side evidence."
+   },
+   {
+    "kind": "project",
+    "label": "Acme Client",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 14 days and 23 sessions with user-side signal on 14 days; supported at the stated kind."
+   },
+   {
+    "kind": "routine",
+    "label": "Acme Client \u00b7 Mon/Tue/Wed/Thu 19:44-23:45 \u00b7 Place 6811 \u00b7 Figma/Chrome",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Acme Client project facet; not a separate structure."
+   },
+   {
+    "kind": "project",
+    "label": "Agency Ops",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 11 days and 15 sessions with user-side signal on 10 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Nova Foods",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 9 days and 9 sessions with user-side signal on 8 days; supported at the stated kind."
+   },
+   {
+    "kind": "routine",
+    "label": "Portfolio Site Rebuild \u00b7 Weekdays 19:45-23:45 \u00b7 Place 6811 \u00b7 Figma/Chrome",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Portfolio Site Rebuild project facet; not a separate structure."
+   },
+   {
+    "kind": "project",
+    "label": "Rebrand Logo V3",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 12 days and 12 sessions with user-side signal on 12 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Nova Team",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 12 days and 23 sessions with user-side signal on 11 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Designers Den",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 15 days and 29 sessions with user-side signal on 10 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Maker Coworking Rent",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Paying rent is a one-off bill/payment texture, not a durable project; weak label."
+   },
+   {
+    "kind": "project",
+    "label": "Nova Packaging",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring project across 5 days and 6 sessions with user-side signal on 5 days; supported at the stated kind."
+   },
+   {
+    "kind": "project",
+    "label": "Nova Packaging Dieline",
+    "verdict": "merge_into",
+    "merge_into": "Nova Packaging",
+    "reason": "Subset label of the Nova Packaging project; same facet under a narrower name."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: leo nova, leo park nova, lurker42, maya dev",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Weak label restating already-kept person facets; no distinct circle structure supported."
+   },
+   {
+    "kind": "routine",
+    "label": "Designers Den \u00b7 Weekdays 2:00-3:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Designers Den project facet; inbound-only, no user-side signal."
+   },
+   {
+    "kind": "routine",
+    "label": "Nova Team Meetings",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Nova Team project facet; thin user-side signal."
+   },
+   {
+    "kind": "routine",
+    "label": "Designers Den \u00b7 Tue/Wed/Sun 11:00-12:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Designers Den project facet; inbound-only, no user-side signal."
+   }
+  ]
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p4-parent",
+  "standing": 24,
+  "verdicts": {
+   "keep": 8,
+   "drop": 8,
+   "merge_into": 5,
+   "uncertain": 3,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 5836,
+   "output_tokens": 1723,
+   "cost_usd": 0.0018486359999999999,
+   "wall_s": 6.5
+  },
+  "escalation_usage": {
+   "input_tokens": 3240,
+   "output_tokens": 198,
+   "cost_usd": 0.0006048,
+   "wall_s": 2.5
+  },
+  "before": {
+   "precision": 0.219,
+   "total": 32,
+   "mean_f1": 0.527
+  },
+  "conservative": {
+   "precision": 0.353,
+   "total": 17,
+   "mean_f1": 0.674
+  },
+  "projected": {
+   "precision": 0.455,
+   "total": 11,
+   "mean_f1": 0.674
+  },
+  "dropped": [
+   "chris delaney",
+   "circle c delaney lurker42 m kowalski",
+   "city utilities",
+   "hartman dental office mon tue wed thu 21 49 1 45 place fe64 mail excel",
+   "kids car songs",
+   "mon tue wed thu 6 00 7 00 place df3b lane",
+   "part time bookkeeping",
+   "place df3b",
+   "place fe64",
+   "safeway groceries",
+   "soccer practice coaching",
+   "willow creek parent",
+   "willow creek parents mon tue thu 13 00 14 00",
+   "willow creek parents tue wed thu fri 4 00 5 00",
+   "willow creek parents weekday routine"
+  ],
+  "verdict_list": [
+   {
+    "kind": "education",
+    "label": "Willow Creek Elementary",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named organization with 12 days/14 sessions of user-side evidence across two source kinds; supports an education role."
+   },
+   {
+    "kind": "person",
+    "label": "M. Kowalski",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with 14 days/20 sessions of user-side signal; single-source doubt is thin-evidence doubt, not a reason to drop a real name."
+   },
+   {
+    "kind": "place",
+    "label": "Place FE64",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the cluster is real but the label is a weak guess."
+   },
+   {
+    "kind": "household",
+    "label": "Place DF3B",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label with no user-side evidence and only a weak guess at household status."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 6:00-7:00 \u00b7 Place DF3B \u00b7 lane",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place DF3B cluster; no independent structure."
+   },
+   {
+    "kind": "routine",
+    "label": "Willow Creek Parents weekday routine",
+    "verdict": "merge_into",
+    "merge_into": "Willow Creek Parents \u00b7 Mon/Tue/Wed/Thu 13:00-19:00",
+    "reason": "Same weekday afternoon routine as the 13:00-19:00 entry, restated with a looser label."
+   },
+   {
+    "kind": "person",
+    "label": "C. Delaney",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with 14 days/23 sessions and user-side signal on 13 days; single-source doubt does not justify dropping a real name."
+   },
+   {
+    "kind": "routine",
+    "label": "Willow Creek Parents \u00b7 Mon/Tue/Wed/Thu 13:00-19:00",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring weekday afternoon routine with 13 days of multi-source user-side evidence; survivor for the Willow Creek Parents routine variants."
+   },
+   {
+    "kind": "person",
+    "label": "Lurker42",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring named handle with 15 days/52 sessions and user-side signal on 14 days; weak-label doubt is not enough to drop a real recurring name."
+   },
+   {
+    "kind": "project",
+    "label": "City Utilities",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Single-source banking cluster below the label floor; reads as a recurring bill/topic, not a project."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: c delaney, lurker42, m kowalski",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Weak-label circle restating three already-kept individual people; adds no distinct structure."
+   },
+   {
+    "kind": "project",
+    "label": "Kids Car Songs",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Spotify listening/playlist texture, not a project; single-source and below label floor."
+   },
+   {
+    "kind": "project",
+    "label": "Willow Creek Parent",
+    "verdict": "merge_into",
+    "merge_into": "Willow Creek Elementary",
+    "reason": "Same Willow Creek parent/school facet as the kept education entry, restated as a project."
+   },
+   {
+    "kind": "project",
+    "label": "Brightbuild Renovation Quote",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Supported by 13 days/18 sessions across activitywatch and sim.banking with user-side signal on 13 days; durable enough despite weak-label caveat."
+   },
+   {
+    "kind": "project",
+    "label": "Hartman Dental",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named organization with 14 days/32 sessions across five source kinds and user-side signal on 14 days; supports a durable project/relationship."
+   },
+   {
+    "kind": "routine",
+    "label": "Hartman Dental Office \u00b7 Mon/Tue/Wed/Thu 21:49-1:45 \u00b7 Place FE64 \u00b7 Mail/Excel",
+    "verdict": "merge_into",
+    "merge_into": "Hartman Dental Office routine",
+    "reason": "Same late-evening Hartman Dental routine as the shorter label; descriptive schedule restatement."
+   },
+   {
+    "kind": "routine",
+    "label": "Willow Creek Parents \u00b7 Tue/Wed/Thu/Fri 4:00-5:00",
+    "verdict": "merge_into",
+    "merge_into": "Willow Creek Parents early-morning routine",
+    "reason": "Same 4:00-5:00 early-morning routine as the named variant; duplicate schedule label."
+   },
+   {
+    "kind": "project",
+    "label": "Safeway Groceries",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Single-source banking cluster below the label floor; grocery errand texture, not a project."
+   },
+   {
+    "kind": "routine",
+    "label": "Willow Creek Parents early-morning routine",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring 4:00-5:00 routine with 11 days of evidence; survivor for the early-morning variants."
+   },
+   {
+    "kind": "routine",
+    "label": "Willow Creek Parents \u00b7 Mon/Tue/Thu 13:00-14:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming, only 2 user-side days, and overlaps the kept 13:00-19:00 Willow Creek Parents routine; not a distinct durable routine."
+   },
+   {
+    "kind": "project",
+    "label": "Soccer Practice Coaching",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Only 3 days, single source (capture), weak label, and could be a recurring topic rather than a project; texture-level."
+   },
+   {
+    "kind": "routine",
+    "label": "Hartman Dental Office routine",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring late-evening routine with 5 days of multi-source user-side evidence; survivor for the Hartman Dental routine variants."
+   },
+   {
+    "kind": "project",
+    "label": "Part-Time Bookkeeping",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Only 3 days, single source (capture), weak label, and could be a job rather than a project; tentative."
+   },
+   {
+    "kind": "person",
+    "label": "Chris Delaney",
+    "verdict": "merge_into",
+    "merge_into": "C. Delaney",
+    "reason": "Same person as C. Delaney under a name variant; survivor is the kept C. Delaney entry."
+   }
+  ]
+ },
+ {
+  "arm": "shared",
+  "persona": "p1-student",
+  "standing": 4,
+  "verdicts": {
+   "keep": 0,
+   "drop": 4,
+   "merge_into": 0,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 1525,
+   "output_tokens": 404,
+   "cost_usd": 0.0003738359999999999,
+   "wall_s": 3.2
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.176,
+   "total": 17,
+   "mean_f1": 0.539
+  },
+  "conservative": {
+   "precision": 0.231,
+   "total": 13,
+   "mean_f1": 0.571
+  },
+  "projected": {
+   "precision": 0.231,
+   "total": 13,
+   "mean_f1": 0.571
+  },
+  "dropped": [
+   "circle lurker42 maya dev samp",
+   "mon tue wed 5 00 6 00 westbrook",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "place f1ef"
+  ],
+  "verdict_list": [
+   {
+    "kind": "household",
+    "label": "Place F1EF",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the evidence itself flags the label as a weak guess."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 7:00-8:00 \u00b7 Place F1EF \u00b7 alder",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place F1EF facet, built on a mechanical hash label; no durable structure of its own."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: lurker42, maya dev, samp",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Chat-server membership texture (Discord/Spotify/Chrome activity) with a weak label and no user-side evidence; not a durable people structure."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed 5:00-6:00 \u00b7 westbrook",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label with a weak guess, inbound-only, no user-side evidence, and only 4 days; not supported as a routine."
+   }
+  ]
+ },
+ {
+  "arm": "shared",
+  "persona": "p2-nurse",
+  "standing": 5,
+  "verdicts": {
+   "keep": 0,
+   "drop": 5,
+   "merge_into": 0,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 1651,
+   "output_tokens": 427,
+   "cost_usd": 0.000407124,
+   "wall_s": 3.1
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.25,
+   "total": 24,
+   "mean_f1": 0.534
+  },
+  "conservative": {
+   "precision": 0.316,
+   "total": 19,
+   "mean_f1": 0.573
+  },
+  "projected": {
+   "precision": 0.316,
+   "total": 19,
+   "mean_f1": 0.573
+  },
+  "dropped": [
+   "hydro one",
+   "kids songs",
+   "mon tue wed thu 4 00 5 00 place 39eb east",
+   "nurses lounge mon thu fri sun 2 00 3 00",
+   "place 39eb"
+  ],
+  "verdict_list": [
+   {
+    "kind": "household",
+    "label": "Place 39EB",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the evidence itself flags the label as a weak guess."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 4:00-5:00 \u00b7 Place 39EB \u00b7 east",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place 39EB cluster, which is itself a mechanical hash label; no ratifiable structure."
+   },
+   {
+    "kind": "project",
+    "label": "Hydro One",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Utility billing activity (sim.banking, Mail/Chrome) is texture \u2014 paying bills \u2014 not a project; label below floor and single-source."
+   },
+   {
+    "kind": "project",
+    "label": "Kids Songs",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Spotify listening/playlist activity is texture, not a project; single-source and label below floor."
+   },
+   {
+    "kind": "routine",
+    "label": "Nurses Lounge \u00b7 Mon/Thu/Fri/Sun 2:00-3:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Discord server membership plus health-app presence is chat-server texture, not a routine; inbound-only with no user-side signal."
+   }
+  ]
+ },
+ {
+  "arm": "cold",
+  "persona": "p1-student",
+  "standing": 27,
+  "verdicts": {
+   "keep": 11,
+   "drop": 9,
+   "merge_into": 6,
+   "uncertain": 1,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 6613,
+   "output_tokens": 1980,
+   "cost_usd": 0.002119386,
+   "wall_s": 6.8
+  },
+  "escalation_usage": {
+   "input_tokens": 3445,
+   "output_tokens": 1866,
+   "cost_usd": 0.00163635,
+   "wall_s": 6.6
+  },
+  "before": {
+   "precision": 0.222,
+   "total": 27,
+   "mean_f1": 0.492
+  },
+  "conservative": {
+   "precision": 0.462,
+   "total": 13,
+   "mean_f1": 0.602
+  },
+  "projected": {
+   "precision": 0.462,
+   "total": 13,
+   "mean_f1": 0.602
+  },
+  "dropped": [
+   "anime lounge mon wed fri 14 00 20 00 place dc52 chrome spotify",
+   "anime lounge thu fri sun 5 00 6 00",
+   "anime lounge tue thu sun 14 00 15 00 mail",
+   "bus ride",
+   "circle lurker42 maya dev priya n",
+   "circle lurker42 maya dev samp",
+   "kumon centre weekdays 15 39 20 00 place 066a spotify code",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "place dc52",
+   "robot arm main mon tue thu 22 33 2 45 chrome spotify",
+   "sam patel",
+   "save on foods",
+   "tim hortons",
+   "westbrook 2027 mon tue wed sun 5 00 6 00"
+  ],
+  "verdict_list": [
+   {
+    "kind": "education",
+    "label": "Westbrook Secondary",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "9 days, 9 sessions, user-side signal on 9 days; a coherent recurring institution-level context despite single source kind."
+   },
+   {
+    "kind": "household",
+    "label": "Place F1EF",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "14 days, 14 sessions, consistent recurring place cluster; the 'household' label is a weak guess but the place structure itself is durable."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 7:00-8:00 \u00b7 Place F1EF \u00b7 alder",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Timing pattern over Place F1EF with 0 user-side days and flagged as possibly coincidental timing; texture over an already-kept place, not durable structure."
+   },
+   {
+    "kind": "project",
+    "label": "Kumon Centre",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "10 days, 10 sessions, two source kinds (capture, sim.banking), user-side signal on 10 days, no contradicting evidence."
+   },
+   {
+    "kind": "person",
+    "label": "Priya N",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "13 days, 24 sessions, user-side signal on 10 days; a durable recurring person despite single source kind."
+   },
+   {
+    "kind": "place",
+    "label": "Place 066A",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "6 days, 6 sessions, user-side signal on 6 days; recurring place cluster is real even if the label is a weak guess."
+   },
+   {
+    "kind": "person",
+    "label": "Lurker42",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "15 days, 44 sessions, user-side signal on 14 days; strong durable recurring person."
+   },
+   {
+    "kind": "person",
+    "label": "Samp",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "12 days, 24 sessions, user-side signal on 10 days; durable recurring person."
+   },
+   {
+    "kind": "routine",
+    "label": "Kumon Centre \u00b7 Weekdays 15:39-20:00 \u00b7 Place 066A \u00b7 Spotify/Code",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Composite timing/activity texture over already-kept Kumon Centre and Place 066A; flagged as possibly coincidental, no sessions on Fri."
+   },
+   {
+    "kind": "person",
+    "label": "Maya Dev",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "14 days, 29 sessions, user-side signal on 12 days; durable recurring person."
+   },
+   {
+    "kind": "project",
+    "label": "Tim Hortons",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "7 days, single source (sim.banking), label a weak guess, flagged as possibly a recurring topic not a project; too thin/ambiguous to keep as structure."
+   },
+   {
+    "kind": "project",
+    "label": "Robot Arm Main",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "11 days, 16 sessions, two source kinds (activitywatch, capture), user-side signal on 11 days, no contradicting evidence."
+   },
+   {
+    "kind": "place",
+    "label": "Place DC52",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Only 4 days, single source, weak-guess label, no sessions on Tue/Thu; too thin to be durable structure."
+   },
+   {
+    "kind": "project",
+    "label": "Save on Foods",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "7 days, single source (sim.banking), weak-guess label, flagged as possibly a recurring topic; not durable project structure."
+   },
+   {
+    "kind": "project",
+    "label": "Anime Lounge",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "12 days, 20 sessions, user-side signal on 10 days; durable recurring context despite single source kind."
+   },
+   {
+    "kind": "project",
+    "label": "Westbrook 2027",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "13 days, 23 sessions, three source kinds, user-side signal on 9 days, no contradicting evidence."
+   },
+   {
+    "kind": "project",
+    "label": "Physics Lab",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "9 days, 12 sessions, user-side signal on 9 days; durable recurring context despite single source kind."
+   },
+   {
+    "kind": "routine",
+    "label": "Anime Lounge \u00b7 Mon/Wed/Fri 14:00-20:00 \u00b7 Place DC52 \u00b7 Chrome/Spotify",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Timing/activity texture over Anime Lounge and the thin Place DC52; flagged as possibly coincidental, no sessions on Tue/Thu."
+   },
+   {
+    "kind": "project",
+    "label": "Coding Club",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "10 days, 15 sessions, two source kinds (capture, sim.discord), user-side signal on 7 days, no contradicting evidence."
+   },
+   {
+    "kind": "project",
+    "label": "Bus Ride",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "10 days but single source (sim.spotify), weak-guess label, flagged as possibly a recurring topic; not durable project structure."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: lurker42, maya dev, priya n",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming, 6 days, weak-guess label; the constituent people are already kept individually, so this is a tentative restatement."
+   },
+   {
+    "kind": "person",
+    "label": "Sam Patel",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming, 3 days, single source, no sessions on Mon/Wed/Thu; too thin and tentative."
+   },
+   {
+    "kind": "routine",
+    "label": "Westbrook 2027 \u00b7 Mon/Tue/Wed/Sun 5:00-6:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Timing pattern with 0 user-side days, flagged as possibly coincidental; texture over already-kept Westbrook 2027."
+   },
+   {
+    "kind": "routine",
+    "label": "Robot Arm Main \u00b7 Mon/Tue/Thu 22:33-2:45 \u00b7 Chrome/Spotify",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming timing/activity texture over already-kept Robot Arm Main; flagged as possibly coincidental, no sessions on Wed/Fri."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: lurker42, maya dev, samp",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming, 4 days, user-side signal on 1 day, weak-guess label; tentative restatement of already-kept individuals."
+   },
+   {
+    "kind": "routine",
+    "label": "Anime Lounge \u00b7 Tue/Thu/Sun 14:00-15:00 \u00b7 Mail",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming timing/activity texture over already-kept Anime Lounge; user-side signal on 1 day, flagged as possibly coincidental."
+   },
+   {
+    "kind": "routine",
+    "label": "Anime Lounge \u00b7 Thu/Fri/Sun 5:00-6:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Forming timing texture with 0 user-side days, flagged as possibly coincidental; not durable structure."
+   }
+  ]
+ },
+ {
+  "arm": "cold",
+  "persona": "p2-nurse",
+  "standing": 17,
+  "verdicts": {
+   "keep": 4,
+   "drop": 8,
+   "merge_into": 4,
+   "uncertain": 1,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 4318,
+   "output_tokens": 1279,
+   "cost_usd": 0.001354536,
+   "wall_s": 5.1
+  },
+  "escalation_usage": {
+   "input_tokens": 2272,
+   "output_tokens": 109,
+   "cost_usd": 0.000393852,
+   "wall_s": 2.4
+  },
+  "before": {
+   "precision": 0.235,
+   "total": 17,
+   "mean_f1": 0.389
+  },
+  "conservative": {
+   "precision": 0.6,
+   "total": 5,
+   "mean_f1": 0.264
+  },
+  "projected": {
+   "precision": 0.6,
+   "total": 5,
+   "mean_f1": 0.264
+  },
+  "dropped": [
+   "circle f hassan fatima h j whitfield lurker42",
+   "fatima h",
+   "hydro one",
+   "jordan whitfield",
+   "mon tue wed thu 4 00 5 00 place 39eb street",
+   "nurses lounge mon thu fri sun 2 00 3 00",
+   "nurses lounge mon wed fri sat 11 00 12 00 place 3dc4 chrome mail",
+   "place 39eb",
+   "place 3dc4",
+   "st mary hospital",
+   "sunshine daycare"
+  ],
+  "verdict_list": [
+   {
+    "kind": "employment",
+    "label": "Sunshine Daycare",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Recurring 8-day user-side cluster at a named organization; employment is the best-supported role kind, and the project proposal for the same name is a restatement of this facet."
+   },
+   {
+    "kind": "place",
+    "label": "Place 3DC4",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label naming nothing the user could ratify; the underlying cluster is already represented by Sunshine Daycare."
+   },
+   {
+    "kind": "household",
+    "label": "Place 39EB",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Mechanical hash label with no name or role attached; evidence explicitly says it could be any recurring place, not necessarily home."
+   },
+   {
+    "kind": "routine",
+    "label": "Mon/Tue/Wed/Thu 4:00-5:00 \u00b7 Place 39EB \u00b7 street",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Descriptive schedule label restating the Place 39EB cluster; no named routine and weak-label evidence."
+   },
+   {
+    "kind": "person",
+    "label": "J. Whitfield",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with 14 days and 20 sessions of user-side signal; Jordan Whitfield is the same person under a name variant."
+   },
+   {
+    "kind": "person",
+    "label": "F. Hassan",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named person with 14 days and 22 sessions of user-side signal; Fatima H is the same person under a name variant."
+   },
+   {
+    "kind": "person",
+    "label": "Lurker42",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Full packet shows a durable person-level cluster: 15 days, 47 sessions, user-side signal on 14 days, single source sim.discord. The weak-label caveat concerns the name, not the existence of the recurring person cluster; no duplicate or contradiction."
+   },
+   {
+    "kind": "person",
+    "label": "Fatima H",
+    "verdict": "merge_into",
+    "merge_into": "F. Hassan",
+    "reason": "Same person as F. Hassan under a name variant; duplicate person facet."
+   },
+   {
+    "kind": "person_circle",
+    "label": "Circle: f hassan, fatima h, j whitfield, lurker42",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Weak-label aggregate restating the individual person facets; no distinct circle structure supported."
+   },
+   {
+    "kind": "project",
+    "label": "Hydro One",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Single-source banking cluster flagged as possibly a recurring topic, not a project; label below floor and no project evidence."
+   },
+   {
+    "kind": "routine",
+    "label": "Nurses Lounge \u00b7 Mon/Wed/Fri/Sat 11:00-12:00 \u00b7 Place 3DC4 \u00b7 Mail/Chrome",
+    "verdict": "keep",
+    "merge_into": null,
+    "reason": "Named recurring routine with 9 days and 15 sessions across multiple sources; the Chrome/Mail variant is a duplicate of this facet."
+   },
+   {
+    "kind": "project",
+    "label": "St Mary Hospital",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "No cited evidence at all; unsupported label."
+   },
+   {
+    "kind": "routine",
+    "label": "Nurses Lounge \u00b7 Mon/Thu/Fri/Sun 2:00-3:00",
+    "verdict": "drop",
+    "merge_into": null,
+    "reason": "Duplicate of the inbound-only 2:00-3:00 cluster with no user-side signal; not a supported routine."
+   },
+   {
+    "kind": "person",
+    "label": "Jordan Whitfield",
+    "verdict": "merge_into",
+    "merge_into": "J. Whitfield",
+    "reason": "Same person as J. Whitfield under a name variant; duplicate person facet."
+   },
+   {
+    "kind": "routine",
+    "label": "Nurses Lounge \u00b7 Mon/Wed/Fri/Sat 11:00-12:00 \u00b7 Place 3DC4 \u00b7 Chrome/Mail",
+    "verdict": "merge_into",
+    "merge_into": "Nurses Lounge \u00b7 Mon/Wed/Fri/Sat 11:00-12:00 \u00b7 Place 3DC4 \u00b7 Mail/Chrome",
+    "reason": "Duplicate of the same Nurses Lounge routine facet with only the app ordering restated."
+   }
+  ]
+ }
+]

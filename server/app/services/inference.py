@@ -3346,7 +3346,23 @@ def calibration_snapshot(
     }
 
 
-def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
+# FU calibrated judge-gate kinds: c35 standing-pile anatomy (live
+# candidate/proposed, one-to-one matched) -- project 7/50, routine
+# 4/47, place 0/6, household 0/14, recurring_context 2/10 at EVERY
+# existence-confidence band (confidence does not calibrate: >=.85
+# matched .374 overall). No threshold rescues these kinds; a judge
+# verdict does (pack .559->.754). Person 11/20 and org-role
+# (education/employment) 5/5 ask deterministically as before.
+JUDGE_GATED_KINDS = frozenset({
+    "project", "routine", "place", "household", "person_circle",
+    "recurring_context",
+})
+_MECHANICAL_PLACE_LABEL = re.compile(r"^Place [0-9A-F]{4}$")
+
+
+def proposal_quality_holds(
+        structure: InferredStructure, *,
+        judge_gate: bool = False) -> tuple[str, ...]:
     """Named quality holds that keep a proposal from being ASKED (DK).
 
     This is the whole quality gate: a descriptive-only cluster has no
@@ -3386,6 +3402,30 @@ def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
             holds.append("label_below_floor")
     if structure.existence_confidence < TENTATIVE_THRESHOLD:
         holds.append("below_quality_floor")
+    # FU tier-0 label-shape prefilter ($0, cold-safe): a mechanical
+    # hash label names nothing the user can ratify (c35 place det
+    # 0/34 matched, household 0/14); a weak-label circle is a handle
+    # list, not a group (3/21). Model labelling / user naming lifts
+    # both by changing the label; the cluster persists tentative.
+    if structure.kind in {"place", "household"} \
+            and structure.label_source == "mechanical" \
+            and _MECHANICAL_PLACE_LABEL.match(structure.label or ""):
+        holds.append("unnamed_place")
+    if structure.kind == "person_circle" \
+            and structure.label_source != "user" \
+            and "weak_label" in (pattern.get("evidence_holds") or []):
+        holds.append("weak_circle_label")
+    # FU judge gate: when the nightly model lane is enabled for this
+    # owner, low-precision kinds card only after a judge keep stamp
+    # (standing-pile judge in run_nightly). Labelling is not judging
+    # existence (llm-labelled matched .302 c35), so llm labels do
+    # not lift it. Lane off (cold/unratified): no hold -- the judge
+    # cannot run, and tier-0 holds above still apply; silence from
+    # a disabled lane must not become a permanent ask ban.
+    if judge_gate and structure.kind in JUDGE_GATED_KINDS \
+            and structure.label_source != "user" \
+            and (pattern.get("judge") or {}).get("verdict") != "keep":
+        holds.append("awaiting_judge")
     return tuple(holds)
 
 
@@ -3605,6 +3645,11 @@ async def surface_proposals(
     await session.flush()
     already = {item.source_id for item in live_pending}
 
+    # FU: judge gate active only where the nightly lane can judge.
+    from app.services.model_lanes import lane_enabled
+
+    judge_gate = await lane_enabled(
+        session, owner_user_id, "nightly_adjudication")
     waiting = [
         s for s in proposed
         if s.id not in already
@@ -3667,7 +3712,7 @@ async def surface_proposals(
     for row in live_rows:
         live_identity_keys |= _structure_identity_keys(row)
     for structure in waiting:
-        holds = proposal_quality_holds(structure)
+        holds = proposal_quality_holds(structure, judge_gate=judge_gate)
         mark = (structure.pattern or {}).get("merge_candidate") or {}
         keeper_key = str(mark.get("with_identity_key") or "")
         # FL: same strength/adjudication guard as card retirement
@@ -4795,7 +4840,11 @@ async def run_inference(
                     "ratified_via", "source_refs", "model_snapshot",
                     "confidence_word", "ended_announced_at",
                     "twin_merged_from", "last_evidence_derived_from",
-                    "last_evidence_refreshed_from"):
+                    "last_evidence_refreshed_from",
+                    # FU: judge verdict stamp survives detector touch;
+                    # without it a judge-dropped row resurrects as
+                    # proposed on the next inference run.
+                    "judge", "merged_into_label", "merged_reason"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         # DZ: an LLM-adjudicated label survives re-inference (it was
@@ -4885,6 +4934,18 @@ async def run_inference(
             # present-tense. A new anchor forms its own candidate.
             structure.state = "dormant"
             pattern["ended_likely"] = True
+            structure.pattern = pattern
+        elif (pattern.get("judge") or {}).get("verdict") == "drop" \
+                and structure.label_source != "user" \
+                and _distinct_days(candidate.units) <= int(
+                    (pattern.get("judge") or {}).get(
+                        "evidence_days") or 0) + 1:
+            # FU: judge-dropped stays withdrawn until genuinely new
+            # evidence (>1 new evidence day) or user naming; the
+            # nightly judge re-adjudicates it then. History kept,
+            # never deleted, never silently re-asked.
+            structure.state = "withdrawn"
+            pattern["withdrawn_reason"] = "judge_drop"
             structure.pattern = pattern
         elif existence >= threshold:
             # Proposed unless a quality hold keeps it tentative;

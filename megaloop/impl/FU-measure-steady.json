@@ -1,0 +1,381 @@
+[
+ {
+  "arm": "typical",
+  "persona": "p1-student",
+  "live": 26,
+  "verdicts": {
+   "keep": 7,
+   "drop": 17,
+   "merge_into": 2,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 5990,
+   "output_tokens": 1651,
+   "cost_usd": 0.00102768,
+   "wall_s": 5.3
+  },
+  "escalation_usage": {
+   "input_tokens": 3410,
+   "output_tokens": 291,
+   "cost_usd": 0.0006696359999999999,
+   "wall_s": 3.0
+  },
+  "before": {
+   "precision": 0.212,
+   "total": 33,
+   "mean_f1": 0.536
+  },
+  "steady": {
+   "precision": 0.455,
+   "total": 11,
+   "mean_f1": 0.56
+  },
+  "dropped": [
+   "anime lounge mon thu fri sat 5 00 6 00",
+   "bus ride",
+   "bus ride mon wed 14 00 20 00 place dc52 spotify chrome",
+   "circle lurker42 maya dev priya n",
+   "circle lurker42 maya dev samp",
+   "coding club robot arm build",
+   "coding club tue thu fri 14 49 20 00 place 066a code notion",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "ms maya okafor",
+   "place 066a",
+   "place dc52",
+   "place f1ef",
+   "robot arm main wed thu sat sun 22 40 1 52 chrome code",
+   "rosa alvarez",
+   "sam patel",
+   "saturday tutoring shift",
+   "school",
+   "school day at westbrook secondary"
+  ]
+ },
+ {
+  "arm": "typical",
+  "persona": "p2-nurse",
+  "live": 10,
+  "verdicts": {
+   "keep": 2,
+   "drop": 7,
+   "merge_into": 1,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 2552,
+   "output_tokens": 785,
+   "cost_usd": 0.000497766,
+   "wall_s": 3.8
+  },
+  "escalation_usage": {
+   "input_tokens": 1460,
+   "output_tokens": 139,
+   "cost_usd": 0.00010689,
+   "wall_s": 2.0
+  },
+  "before": {
+   "precision": 0.308,
+   "total": 13,
+   "mean_f1": 0.572
+  },
+  "steady": {
+   "precision": 0.5,
+   "total": 4,
+   "mean_f1": 0.291
+  },
+  "dropped": [
+   "circle fatima h j whitfield lurker42",
+   "daycare drop off for noah",
+   "hydro one",
+   "mon tue wed thu 4 00 5 00 place 39eb east",
+   "noah",
+   "nurse",
+   "place 39eb",
+   "st mary hospital"
+  ]
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p3-freelancer",
+  "live": 31,
+  "verdicts": {
+   "keep": 14,
+   "drop": 14,
+   "merge_into": 3,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 7436,
+   "output_tokens": 1934,
+   "cost_usd": 0.001201818,
+   "wall_s": 6.4
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.2,
+   "total": 40,
+   "mean_f1": 0.328
+  },
+  "steady": {
+   "precision": 0.4,
+   "total": 15,
+   "mean_f1": 0.45
+  },
+  "dropped": [
+   "acme brand guidelines weekdays 11 49 17 00 place b94e illustrator chrome",
+   "acme brand guidelines weekdays 12 39 17 00 place b94e illustrator figma",
+   "acme client mon tue wed thu 19 44 23 45 place 6811 figma chrome",
+   "brand guidelines",
+   "circle leo nova leo park nova lurker42 maya dev",
+   "cra tax instalment",
+   "designers den tue wed sun 11 00 12 00",
+   "designers den weekdays 2 00 3 00",
+   "leo nova",
+   "maker coworking rent",
+   "mon tue wed thu 4 00 5 00 place 8b07 ossington",
+   "nova packaging dieline",
+   "nova team meetings",
+   "place 6811",
+   "place 8b07",
+   "place b94e",
+   "portfolio site rebuild weekdays 19 45 23 45 place 6811 figma chrome"
+  ]
+ },
+ {
+  "arm": "ignorer",
+  "persona": "p4-parent",
+  "live": 24,
+  "verdicts": {
+   "keep": 6,
+   "drop": 14,
+   "merge_into": 4,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 5836,
+   "output_tokens": 1529,
+   "cost_usd": 0.0009540179999999999,
+   "wall_s": 6.5
+  },
+  "escalation_usage": {
+   "input_tokens": 3149,
+   "output_tokens": 154,
+   "cost_usd": 0.00012080999999999998,
+   "wall_s": 2.2
+  },
+  "before": {
+   "precision": 0.219,
+   "total": 32,
+   "mean_f1": 0.527
+  },
+  "steady": {
+   "precision": 0.667,
+   "total": 6,
+   "mean_f1": 0.593
+  },
+  "dropped": [
+   "brightbuild renovation quote",
+   "chris delaney",
+   "circle c delaney lurker42 m kowalski",
+   "city utilities",
+   "hartman dental office mon tue wed thu 21 49 1 45 place fe64 mail excel",
+   "hartman dental office routine",
+   "kids car songs",
+   "mon tue wed thu 6 00 7 00 place df3b lane",
+   "part time bookkeeping",
+   "place df3b",
+   "place fe64",
+   "safeway groceries",
+   "soccer practice coaching",
+   "willow creek parent",
+   "willow creek parents early morning routine",
+   "willow creek parents mon tue thu 13 00 14 00",
+   "willow creek parents mon tue wed thu 13 00 19 00",
+   "willow creek parents tue wed thu fri 4 00 5 00"
+  ]
+ },
+ {
+  "arm": "shared",
+  "persona": "p1-student",
+  "live": 10,
+  "verdicts": {
+   "keep": 1,
+   "drop": 9,
+   "merge_into": 0,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 2820,
+   "output_tokens": 892,
+   "cost_usd": 0.0005627699999999999,
+   "wall_s": 3.9
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.176,
+   "total": 17,
+   "mean_f1": 0.539
+  },
+  "steady": {
+   "precision": 0.25,
+   "total": 8,
+   "mean_f1": 0.247
+  },
+  "dropped": [
+   "anime lounge thu fri sun 5 00 6 00",
+   "circle lurker42 maya dev priya n",
+   "circle lurker42 maya dev samp",
+   "mon tue wed 5 00 6 00 westbrook",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "place 066a",
+   "place dc52",
+   "place f1ef",
+   "student at westbrook secondary"
+  ]
+ },
+ {
+  "arm": "shared",
+  "persona": "p2-nurse",
+  "live": 17,
+  "verdicts": {
+   "keep": 5,
+   "drop": 11,
+   "merge_into": 1,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 4019,
+   "output_tokens": 1219,
+   "cost_usd": 0.00076242,
+   "wall_s": 5.0
+  },
+  "escalation_usage": {
+   "input_tokens": 2323,
+   "output_tokens": 213,
+   "cost_usd": 0.00015373199999999998,
+   "wall_s": 3.0
+  },
+  "before": {
+   "precision": 0.25,
+   "total": 24,
+   "mean_f1": 0.534
+  },
+  "steady": {
+   "precision": 0.3,
+   "total": 10,
+   "mean_f1": 0.264
+  },
+  "dropped": [
+   "circle f hassan fatima h j whitfield lurker42",
+   "fatima h",
+   "hydro one",
+   "kids songs",
+   "mon tue wed thu 4 00 5 00 place 39eb east",
+   "monthly call with mother in halifax",
+   "noah",
+   "nurse",
+   "nurses lounge mon thu fri sun 2 00 3 00",
+   "place 39eb",
+   "place 3dc4",
+   "st mary hospital"
+  ]
+ },
+ {
+  "arm": "cold",
+  "persona": "p1-student",
+  "live": 27,
+  "verdicts": {
+   "keep": 13,
+   "drop": 14,
+   "merge_into": 0,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 6613,
+   "output_tokens": 1958,
+   "cost_usd": 0.0012136019999999998,
+   "wall_s": 6.5
+  },
+  "escalation_usage": {
+   "input_tokens": 3451,
+   "output_tokens": 1869,
+   "cost_usd": 0.0011507159999999998,
+   "wall_s": 5.8
+  },
+  "before": {
+   "precision": 0.222,
+   "total": 27,
+   "mean_f1": 0.492
+  },
+  "steady": {
+   "precision": 0.462,
+   "total": 13,
+   "mean_f1": 0.602
+  },
+  "dropped": [
+   "anime lounge mon wed fri 14 00 20 00 place dc52 chrome spotify",
+   "anime lounge thu fri sun 5 00 6 00",
+   "anime lounge tue thu sun 14 00 15 00 mail",
+   "bus ride",
+   "circle lurker42 maya dev priya n",
+   "circle lurker42 maya dev samp",
+   "kumon centre weekdays 15 39 20 00 place 066a spotify code",
+   "mon tue wed thu 7 00 8 00 place f1ef alder",
+   "place dc52",
+   "robot arm main mon tue thu 22 33 2 45 chrome spotify",
+   "sam patel",
+   "save on foods",
+   "tim hortons",
+   "westbrook 2027 mon tue wed sun 5 00 6 00"
+  ]
+ },
+ {
+  "arm": "cold",
+  "persona": "p2-nurse",
+  "live": 17,
+  "verdicts": {
+   "keep": 5,
+   "drop": 8,
+   "merge_into": 4,
+   "uncertain": 0,
+   "no_verdict": 0
+  },
+  "judge_usage": {
+   "input_tokens": 4318,
+   "output_tokens": 1192,
+   "cost_usd": 0.0007472639999999999,
+   "wall_s": 6.0
+  },
+  "escalation_usage": null,
+  "before": {
+   "precision": 0.235,
+   "total": 17,
+   "mean_f1": 0.389
+  },
+  "steady": {
+   "precision": 0.6,
+   "total": 5,
+   "mean_f1": 0.264
+  },
+  "dropped": [
+   "circle f hassan fatima h j whitfield lurker42",
+   "fatima h",
+   "hydro one",
+   "jordan whitfield",
+   "mon tue wed thu 4 00 5 00 place 39eb street",
+   "nurses lounge mon thu fri sun 2 00 3 00",
+   "nurses lounge mon wed fri sat 11 00 12 00 place 3dc4 chrome mail",
+   "place 39eb",
+   "place 3dc4",
+   "st mary hospital"
+  ]
+ }
+]

@@ -212,6 +212,13 @@ async def l2_seed_candidates(
         "state": r.state,
         "last_seen": (r.last_evidence_at.date().isoformat()
                       if r.last_evidence_at else None),
+        # FU standing-pile judge inputs (screened in packet builder).
+        "label_source": r.label_source,
+        "detector": r.detector,
+        "descriptive": (r.pattern or {}).get("descriptive"),
+        "evidence_holds": list(
+            (r.pattern or {}).get("evidence_holds") or []),
+        "existence_confidence": r.existence_confidence,
     } for r in rows])
 
 
