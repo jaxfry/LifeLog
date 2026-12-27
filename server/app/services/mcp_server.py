@@ -627,6 +627,7 @@ async def compile_context_brief(
         THREAD_SALIENCE_FLOOR,
         admission_sort_key,
         admit_obligations,
+        apply_series_identity,
         capture_salience,
         commitment_salience,
         decided_obligation_claim_ids,
@@ -640,6 +641,8 @@ async def compile_context_brief(
         overflow_line,
         render_compact,
         scrub_closed_entries,
+        series_display_title,
+        series_verdict,
         thread_salience,
         trim_brief,
     )
@@ -938,6 +941,57 @@ async def compile_context_brief(
             left["title"], left["due"], right["title"], right["due"],
             shared_source=bool(left["captures"] & right["captures"]))
 
+    # FP completed-recurrence identity (c34): closed instances of a
+    # numbered series, for series_verdict at every naming surface
+    # below. Sources: closed commitment rows visible in this scope,
+    # pending closure-verdict cards (announced done/cancelled, owner
+    # verdict outstanding -- naming already stops, BY/FM), and
+    # closure tombstones. A later instance due after its closed
+    # sibling names disambiguated; the completed instance itself,
+    # however it resurfaces, never names or counts.
+    _closed_rows = list((await session.execute(select(
+        Commitment.id, Commitment.title, Commitment.status,
+        Commitment.due_at, Commitment.data,
+    ).where(
+        Commitment.owner_user_id == owner,
+        Commitment.status.in_(
+            ["completed", "cancelled", "dismissed", "superseded"]),
+    ))).all())
+    _visible_closed = await visible_targets(
+        session, user_id=owner,
+        targets=[("commitment", row.id) for row in _closed_rows],
+        area_ids=areas, include_selected_areas=whole_life)
+    closed_instances: list[tuple[str, str | None]] = [
+        (str(row.title), _row_due(row)) for row in _closed_rows
+        if ("commitment", row.id) in _visible_closed
+    ]
+    from app.models.context import ReviewItem as _SeriesClosureItem
+
+    for _payload in (await session.execute(select(
+        _SeriesClosureItem.payload,
+    ).where(
+        _SeriesClosureItem.user_id == owner,
+        _SeriesClosureItem.kind == "source_obligation",
+        _SeriesClosureItem.status == "pending",
+        _SeriesClosureItem.payload["cancellation"]["commitment_id"]
+        .as_string().is_not(None),
+    ))).scalars():
+        _cancellation = (_payload or {}).get("cancellation") or {}
+        _target = _cancellation.get("commitment_id")
+        if _cancellation.get("title") and (
+                whole_life or (
+                    _target and ("commitment", uuid.UUID(str(_target)))
+                    in visible_commitments)):
+            closed_instances.append((
+                str(_cancellation["title"]),
+                str(_cancellation["due_date"])[:10]
+                if _cancellation.get("due_date") else None))
+    from app.services.inbox import closure_tombstones as _tombstones_fn
+
+    closed_instances.extend(
+        (t["candidate"], None)
+        for t in await _tombstones_fn(session, owner))
+
     _quarantined_ids: set[Any] = set()
     _held_identities: list[dict[str, Any]] = []
     # FE volume: wall label sets once, not per commitment row.
@@ -1194,6 +1248,13 @@ async def compile_context_brief(
     # for the owner's closure verdict; only surfacing stops.
     open_commitments = scrub_closed_entries(open_commitments)
     needs_review = scrub_closed_entries(needs_review)
+    # FP: completed-instance twins drop here (neither named nor
+    # counted); evidenced next recurrences carry their instance
+    # discriminator in the display title from here on, so counts,
+    # highlights, brief lines and admission all see one identity.
+    open_commitments = apply_series_identity(
+        open_commitments, closed_instances)
+    needs_review = apply_series_identity(needs_review, closed_instances)
     needs_review.sort(key=lambda e: admission_sort_key(e, today))
     counts: dict[str, int] = {
         "open_commitments": len(open_commitments),
@@ -1262,6 +1323,14 @@ async def compile_context_brief(
             seen_cal.add(ev["id"])
             calendar_today.append(ev)
     calendar_today.sort(key=lambda ev: (ev["start_at"], ev["id"]))
+    # FP: a calendar event for the completed instance does not name
+    # it again; today's next-instance event names disambiguated.
+    calendar_today = apply_series_identity(
+        [{**ev, "_series_due": today.isoformat()}
+         for ev in calendar_today],
+        closed_instances)
+    for _ev in calendar_today:
+        _ev.pop("_series_due", None)
     remaining_calendar: list[dict[str, Any]] = []
     for ev in calendar_today:
         if ev["all_day"]:
@@ -1652,9 +1721,11 @@ async def compile_context_brief(
     # FI x FM: a legacy obligation card for a closure-tombstoned
     # subject still counts as a pending decision, but its title
     # never rides the brief top-ask (cancelled work named as due
-    # is stale). The closure-verdict card itself (no obligation
-    # facts) stays nameable -- naming the ask is not asserting
-    # the obligation.
+    # is stale). FP c34: the closure-verdict card itself is also
+    # never named as top -- "Done? Stop tracking: <completed
+    # instance>" riding the brief for days was the cold-arm stale
+    # naming. The ask stays counted and decidable in the Inbox;
+    # the brief top names the next live ask instead.
     from app.services.inbox import (
         closure_tombstone_matches,
         closure_tombstones,
@@ -1757,9 +1828,13 @@ async def compile_context_brief(
                     text_names_label,
                 )
 
-                _facts = obligation_card_facts(row) \
-                    if _tombstones else None
-                if row.kind == "attribution_correction":
+                _facts = obligation_card_facts(row)
+                if _payload.get("cancellation") \
+                        or _payload.get("reinstatement"):
+                    # FP: closure/reinstatement verdict cards count,
+                    # never name the closed instance as brief top.
+                    _top_title = None
+                elif row.kind == "attribution_correction":
                     _top_title = HELD_GENERIC_PROMPT
                 elif _facts and closure_tombstone_matches(
                         _tombstones, _facts[0], None) and (
@@ -1779,6 +1854,15 @@ async def compile_context_brief(
                     _top_title = None
                 else:
                     _top_title = str(row.title)[:140]
+                    if _facts:
+                        _verdict = series_verdict(
+                            _facts[0], _facts[1], closed_instances)
+                        if _verdict == "suppress":
+                            _top_title = None
+                        elif _verdict == "disambiguate":
+                            _top_title = _top_title.replace(
+                                _facts[0],
+                                series_display_title(_facts[0]))[:140]
                 if _top_title is not None:
                     _key = ask_rank_key(row, now=now)
                     _nameable_tops[row.id] = (_key, {
@@ -1880,6 +1964,12 @@ async def compile_context_brief(
                    for kept in unaccepted_due):
                 continue
             unaccepted_due.append(entry)
+    # FP: provisional next recurrence names disambiguated; a
+    # provisional resurfacing of the completed instance (or a
+    # same-series card due no later than it) neither names nor
+    # counts as unaccepted due.
+    unaccepted_due = apply_series_identity(
+        unaccepted_due, closed_instances)
     unaccepted_due_count = len(unaccepted_due)
     counts["unaccepted_due"] = unaccepted_due_count
     # AB x AD admission: provisional items obey the same
@@ -2020,15 +2110,53 @@ async def compile_context_brief(
             _MissedCommitment.status.in_(
                 ["completed", "cancelled", "dismissed", "superseded"]),
         ))).scalars())
+    # FP c34: FM keyed missed naming on closed *status* only, but a
+    # closure-pending instance (announced done, verdict outstanding,
+    # row still planned) was scrubbed from open_commitments yet named
+    # here for days (shared Physics lab report 1). Closure-pending,
+    # tombstoned, and completed-instance-twin misses never name; a
+    # next-instance miss names disambiguated. Counted missed_count
+    # is unchanged -- reliability honesty keeps the number.
+    _closure_pending_ids: set[str] = set()
+    if missed_visible:
+        for _payload in (await session.execute(select(
+            _ReviewItem.payload,
+        ).where(
+            _ReviewItem.user_id == owner,
+            _ReviewItem.kind == "source_obligation",
+            _ReviewItem.status == "pending",
+            _ReviewItem.payload["cancellation"]["commitment_id"]
+            .as_string().is_not(None),
+        ))).scalars():
+            _target = ((_payload or {}).get("cancellation") or {}).get(
+                "commitment_id")
+            if _target:
+                _closure_pending_ids.add(str(_target))
+
+    def _missed_verdict(row: Any) -> str | None:
+        return series_verdict(
+            row.title, row.scheduled_for.date().isoformat(),
+            closed_instances)
+
     named_missed = [
         row for row in reversed(missed_visible)
         if row.id not in decided_missed_ids
         and row.commitment_id not in _closed_missed_commitments
+        and str(row.commitment_id) not in _closure_pending_ids
         and not is_closed_entry({"title": row.title})
+        and _missed_verdict(row) != "suppress"
+        and not closure_tombstone_matches(
+            _tombstones, row.title, row.scheduled_for)
         and row.scheduled_for >= now - timedelta(days=7)
     ][:3]
+
+    def _missed_title(row: Any) -> str:
+        if _missed_verdict(row) == "disambiguate":
+            return series_display_title(row.title)[:140]
+        return row.title[:140]
+
     missed_reminders = [{
-        "title": row.title[:140],
+        "title": _missed_title(row),
         "commitment_id": str(row.commitment_id) if row.commitment_id else None,
         "scheduled_for": row.scheduled_for.isoformat(),
         "missed_reason": _missed_reason(row),
@@ -2037,7 +2165,7 @@ async def compile_context_brief(
             "missed_presumed_expired"
             if _missed_reason(row) == "presumed_expired"
             else "missed_never_synced",
-            title=row.title,
+            title=_missed_title(row),
             when=row.scheduled_for.replace(tzinfo=UTC).astimezone(
                 owner_tz).strftime("%Y-%m-%d %H:%M %Z"),
         ),

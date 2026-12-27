@@ -590,10 +590,10 @@ async def provisional_entries_for_items(
     if owners and deduped:
         from app.models.captures import Capture
         from app.services.inbox import (
+            closure_subject_match,
             closure_tombstone_matches,
             closure_tombstones,
         )
-        from app.services.subject_identity import subject_match
 
         closed_labels = []
         for row in (await session.execute(select(ReviewItem).where(
@@ -627,7 +627,7 @@ async def provisional_entries_for_items(
         if closed_labels or tombstones:
             deduped = [
                 entry for entry in deduped
-                if not any(subject_match(entry["title"], label)
+                if not any(closure_subject_match(entry["title"], label)
                            for label in closed_labels)
                 and not closure_tombstone_matches(
                     tombstones, entry["title"],

@@ -19,6 +19,7 @@ Everything here is pure and deterministic; ``now`` is injected so decay is
 testable without sleeping or mocking clocks.
 """
 
+import re
 import uuid
 from datetime import date, datetime, timedelta
 from functools import lru_cache
@@ -292,6 +293,118 @@ def scrub_closed_entries(
     ended naming by bypassing admit_obligations.
     """
     return [e for e in (entries or []) if not is_closed_entry(e)]
+
+
+# FP completed-recurrence cleanliness (c34): a numbered series
+# ("Bring robot arm parts to Coding Club 1/2") is not one obligation.
+# The completed instance must never be named again, and the next
+# instance may be named only as itself -- an evidenced row/card due
+# after the closed instance -- with its instance discriminator where
+# a reader (or a truncating surface) can actually see it, not buried
+# past the end of a long title where "…Club 1" and "…Club 2" read
+# identically. Series identity is therefore (stem, instance number,
+# due date), never the stem alone.
+_SERIES_TRAILING_NUMBER = re.compile(r"^(.*?)[\s#]+(\d+)\s*$")
+# Display titles are truncated by ambient surfaces; the instance
+# discriminator must land inside the visible head of the title.
+_SERIES_DISCRIMINATOR_HEAD = 30
+
+
+def series_instance(title: object) -> tuple[str, int | None]:
+    """(normalized stem, trailing instance number or None)."""
+    text = str(title or "").strip()
+    match = _SERIES_TRAILING_NUMBER.match(text)
+    if match and match.group(1).strip():
+        return canonical_key(match.group(1)), int(match.group(2))
+    return canonical_key(text), None
+
+
+def series_display_title(title: object) -> str:
+    """Title with its instance number moved into the visible head.
+
+    Only long numbered titles change: "Bring robot arm parts to
+    Coding Club 2" -> "Bring robot arm [2] parts to Coding Club".
+    Short titles already show their number and pass through verbatim
+    (titles are the owner's words; this is display identity only,
+    the stored title never changes).
+    """
+    text = str(title or "").strip()
+    match = _SERIES_TRAILING_NUMBER.match(text)
+    if not match or len(text) <= _SERIES_DISCRIMINATOR_HEAD:
+        return text
+    stem, number = match.group(1).strip(), match.group(2)
+    words = stem.split()
+    if len(words) < 2:
+        return text
+    # After the third word when it fits the head, else earlier --
+    # the first three words stay intact so the work is recognisable.
+    cut = min(3, len(words) - 1)
+    while cut > 1 and len(" ".join(words[:cut])) + len(number) + 3 \
+            > _SERIES_DISCRIMINATOR_HEAD:
+        cut -= 1
+    return " ".join([*words[:cut], f"[{number}]", *words[cut:]])
+
+
+def _entry_due(entry: dict[str, Any]) -> str | None:
+    raw = entry.get("_series_due") or entry.get("due_date") \
+        or entry.get("due") or entry.get("due_at")
+    return str(raw)[:10] if raw else None
+
+
+def series_verdict(
+    title: object, due: str | None,
+    closed_instances: list[tuple[str, str | None]],
+) -> str | None:
+    """'suppress' / 'disambiguate' / None for a candidate entry.
+
+    ``closed_instances`` are (title, due) of completed/cancelled/
+    closure-pending instances of (possibly) the same series.
+    Same instance number as a closed one is the completed instance
+    itself, however it resurfaced: suppress. A different number due
+    no later than the closed instance is not an evidenced future
+    recurrence: suppress. A different number due after it is the
+    next recurrence: name it, disambiguated. An unnumbered closed
+    title is a series-level closure; a numbered candidate due after
+    it is likewise the next instance, due before it is not.
+    """
+    stem, number = series_instance(title)
+    if number is None or not stem:
+        return None
+    verdict = None
+    for closed_title, closed_due in closed_instances:
+        closed_stem, closed_number = series_instance(closed_title)
+        if closed_stem != stem:
+            continue
+        if closed_number == number:
+            return "suppress"
+        if due and closed_due and due <= closed_due:
+            return "suppress"
+        verdict = "disambiguate"
+    return verdict
+
+
+def apply_series_identity(
+    entries: list[dict[str, Any]] | None,
+    closed_instances: list[tuple[str, str | None]],
+) -> list[dict[str, Any]]:
+    """Drop completed-instance resurfacing; disambiguate recurrences.
+
+    Mutates kept entries' display ``title`` in place (brief payload
+    only). Entries with no closed series sibling pass through
+    untouched, so ordinary titles never churn.
+    """
+    if not closed_instances:
+        return list(entries or [])
+    kept: list[dict[str, Any]] = []
+    for entry in entries or []:
+        verdict = series_verdict(
+            entry.get("title"), _entry_due(entry), closed_instances)
+        if verdict == "suppress":
+            continue
+        if verdict == "disambiguate":
+            entry["title"] = series_display_title(entry.get("title"))
+        kept.append(entry)
+    return kept
 
 
 def named_in_brief(entry: dict[str, Any], today: date) -> bool:

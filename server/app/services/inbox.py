@@ -1173,6 +1173,32 @@ def closure_candidate(text: str | None) -> tuple[str, str] | None:
     return None
 
 
+def _title_numbers(title: object) -> set[str]:
+    return {
+        str(int(group))
+        for token in re.findall(r"[a-z0-9]+", str(title or "").casefold())
+        for group in re.findall(r"\d+", token)
+    }
+
+
+def closure_subject_match(a: object, b: object) -> bool:
+    """Subject match for closure retirement, instance-aware (FP c34).
+
+    ``subject_match`` drops digits, so "…Club 1" and "…Club 2" are
+    one subject there -- right for structure identity, wrong for
+    closing work: completing instance 1 must never retire, tombstone
+    or suppress instance 2 (and vice versa). When both titles carry
+    numbers and they differ, these are different instances of a
+    series, never the same work. A number on only one side is a
+    restatement that dropped (or added) the discriminator and still
+    matches, as before.
+    """
+    numbers_a, numbers_b = _title_numbers(a), _title_numbers(b)
+    if numbers_a and numbers_b and numbers_a != numbers_b:
+        return False
+    return subject_match(a, b)
+
+
 # Reinstatement (BO/BJ): cancel is a state machine, last event wins.
 # A cancellation followed by "back on" means current; keyword status
 # read cancel-then-reinstated as cancelled in both BJ packs.
@@ -1314,7 +1340,7 @@ def closure_tombstone_matches(
     """
     evidence_time = _closure_time(evidence_at)
     for tombstone in tombstones:
-        if not subject_match(title, tombstone["candidate"]):
+        if not closure_subject_match(title, tombstone["candidate"]):
             continue
         observed = tombstone.get("observed_at")
         if evidence_time is not None and observed is not None \
@@ -1399,7 +1425,7 @@ async def _record_closure_tombstone(
     ))).scalars())
     observed = _closure_time(observed_at)
     for row in rows:
-        if not subject_match(
+        if not closure_subject_match(
                 candidate, (row.payload or {}).get("candidate")):
             continue
         prior = _closure_time((row.payload or {}).get("observed_at"))
@@ -1438,7 +1464,7 @@ async def _deactivate_closure_tombstones(
     ))).scalars())
     deactivated = 0
     for row in rows:
-        if subject_match(candidate, (row.payload or {}).get("candidate")):
+        if closure_subject_match(candidate, (row.payload or {}).get("candidate")):
             row.active = False
             session.add(row)
             deactivated += 1
@@ -1643,14 +1669,14 @@ async def _retire_provisional_closure(
         rescues = payload.get("rescue_obligations") or []
         kept_rescues = [
             r for r in rescues
-            if not subject_match(r.get("title"), candidate)
+            if not closure_subject_match(r.get("title"), candidate)
         ]
         title = str(item.title or "")
         for prefix in ("Track this obligation? ",
                        "Review discovered work: ",
                        "Confirm this task: "):
             title = title.removeprefix(prefix)
-        title_matches = subject_match(title, candidate)
+        title_matches = closure_subject_match(title, candidate)
         rescue_matches = len(kept_rescues) != len(rescues)
         if not title_matches and not rescue_matches:
             continue
@@ -1682,7 +1708,7 @@ async def _retire_provisional_closure(
         Commitment.owner_user_id == owner,
         Commitment.status == "suggested",
     ))).scalars():
-        if not subject_match(record.title, candidate):
+        if not closure_subject_match(record.title, candidate):
             continue
         record.status = "cancelled"
         record.data = {
@@ -2263,7 +2289,19 @@ async def review_source_obligation_claim(
             capture_id=resolved_capture_id)
         if handled is not None or cancellation_language:
             return handled
-    if cancellation_language or (completion_read and not action.get("due_expression")):
+    # FP c34: an explicit closure predicate in the quote ("Completed
+    # today: X. No longer outstanding.") governs even when the reader
+    # also attached a due expression (the completed instance's own
+    # due date, restated) -- that shape produced no closure card and
+    # the brief named the completed instance for days. A bare
+    # completed read with a future due and no governing predicate is
+    # still the misclassified-live-obligation shape below.
+    _explicit_closure = closure_candidate(quote) or \
+        closure_candidate(_title_text)
+    if cancellation_language or (
+            completion_read and (
+                not action.get("due_expression")
+                or _explicit_closure is not None)):
         # The verbatim quote governs what is closing, not the reader's
         # proposed title: sim c3 nurse's cancellation quote named the
         # webinar exactly, but a title-swapped read proposed an

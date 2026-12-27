@@ -178,9 +178,10 @@ async def test_brief_never_names_or_counts_closure_pending_due_today(
     assert "error" not in brief, brief
     blob = json.dumps(brief, default=str)
     assert "Live alpha deadline" in blob
-    # The closure card itself may ride the inbox top-ask line (ask
-    # surface, verdict outstanding); the obligation must not be
-    # asserted as due/open anywhere.
+    # FP c34 supersedes FM here: the closure card itself never
+    # rides the brief top-ask either ("Done? Stop tracking: …" was
+    # cold-arm stale naming); it stays counted/decidable in Inbox.
+    assert "Cancelled beta deadline" not in blob
     open_titles = [e["title"] for e in brief.get("open_commitments", [])]
     assert "Cancelled beta deadline" not in open_titles
     assert not any("Cancelled beta deadline" in line
