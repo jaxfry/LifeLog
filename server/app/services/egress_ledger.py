@@ -54,7 +54,7 @@ _SAFE_DETAIL_KEYS = (
     # them hid sensitive-title skips from the ledger surface.
     "admitted", "skipped_sensitive", "lines", "rejected",
     # CN legacy packet ledger: counts + operation name, same rule.
-    "role", "message_count", "document_count", "operation",
+    "role", "message_count", "document_count", "operation", "batch_size",
     # DL: screening verdict (categories are owner-visible labels,
     # never content) + fallback name on withheld rows.
     "sensitive_screening", "sensitive_categories", "fallback",
@@ -169,12 +169,15 @@ async def _write_ledger_row(
     session: AsyncSession | None,
     owner_user_id: uuid.UUID | None,
     *, action: str, purpose: str, detail: dict[str, Any],
+    target_type: str | None = None, target_id: uuid.UUID | None = None,
 ) -> bool:
     if session is None or owner_user_id is None:
         return False
     row = AgentAuditEvent(
         owner_user_id=owner_user_id, actor_type="system",
-        action=action, target_type=purpose[:80], detail=detail)
+        action=action, target_type=(target_type or purpose)[:80],
+        target_id=str(target_id) if target_id is not None else None,
+        detail=detail)
     bind = getattr(session, "bind", None)
     if isinstance(bind, AsyncEngine):
         try:
@@ -244,6 +247,8 @@ async def record_model_withheld(
     sensitive_categories: list[str] | tuple[str, ...] = (),
     fallback: str | None = None,
     operation: str | None = None,
+    target_type: str | None = None,
+    target_id: uuid.UUID | None = None,
 ) -> bool:
     """Ledger a withheld remote attempt. Content-free by type.
 
@@ -265,7 +270,8 @@ async def record_model_withheld(
         detail["operation"] = operation
     return await _write_ledger_row(
         session, owner_user_id, action="model_withheld",
-        purpose=purpose, detail=detail)
+        purpose=purpose, detail=detail,
+        target_type=target_type, target_id=target_id)
 
 
 async def record_model_egress(
@@ -286,6 +292,9 @@ async def record_model_egress(
     document_count: int | None = None,
     sensitive_screening: str | None = None,
     sensitive_categories: list[str] | tuple[str, ...] | None = None,
+    batch_size: int | None = None,
+    target_type: str | None = None,
+    target_id: uuid.UUID | None = None,
 ) -> bool:
     """Write the pre-egress packet-ledger row. Content-free by type.
 
@@ -330,13 +339,18 @@ async def record_model_egress(
         # Category names only (closed vocabulary), never content.
         detail["sensitive_categories"] = [
             str(c)[:40] for c in sensitive_categories][:12]
+    if batch_size is not None:
+        # DY: per-capture rows for one batched call share the packet
+        # hash; batch_size names how many captures that call carried.
+        detail["batch_size"] = int(batch_size)
     # Side-session commit when possible so the row survives a caller
     # rollback; SQLite single-writer falls back to the caller's
     # transaction (ordering -- row before egress -- still holds).
     # Any other ledger failure still blocks egress.
     return await _write_ledger_row(
         session, owner_user_id, action="model_egress",
-        purpose=purpose, detail=detail)
+        purpose=purpose, detail=detail,
+        target_type=target_type, target_id=target_id)
 
 
 def _safe_detail(detail: dict | None) -> dict[str, Any]:

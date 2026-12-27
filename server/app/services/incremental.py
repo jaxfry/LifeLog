@@ -58,6 +58,12 @@ PROCESSOR = "core.incremental_interpretation"
 VERSION = "5"
 MAX_SOURCES = 1000
 MAX_BUNDLE_CHARS = 24000
+# DY: mature scopes waiting in the same drain coalesce into one
+# interpretation run (was one run per event-hour bucket). Caps keep a
+# backlog import from becoming one giant prompt: bundle char limits
+# still defer overflow spans, and the output budget is per run.
+MAX_BATCH_SOURCES = 24
+MAX_BATCH_SPAN = timedelta(hours=72)
 
 _INTERPRETATION_SCHEMA_JSON: str | None = None
 
@@ -170,6 +176,27 @@ async def record_evidence_change(
     return scope
 
 
+def _batch_key(scope: DirtyScope) -> tuple[Any, ...] | None:
+    """DY coalescing key, or None when a scope must run alone.
+
+    Only plain event-hour scopes merge: whole-document and explicitly
+    requested reconsideration scopes keep their own run. The key pins
+    owner + privacy fingerprint (area/sensitivity at record time) +
+    the exact area set on the refs, so a restricted capture can never
+    ride into a public batch (or the reverse).
+    """
+    parts = scope.reason.split(":")
+    if len(parts) != 3 or parts[0] != "incremental":
+        return None
+    areas = frozenset(str(ref.get("area_id")) for ref in scope.source_refs)
+    return (scope.owner_user_id, parts[2], areas)
+
+
+def _privacy_key(scope: DirtyScope) -> str | None:
+    parts = scope.reason.split(":")
+    return parts[2] if len(parts) == 3 and parts[0] == "incremental" else None
+
+
 async def queue_mature_scopes(session: AsyncSession, *, limit: int = 20) -> int:
     if not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
         return 0
@@ -177,19 +204,65 @@ async def queue_mature_scopes(session: AsyncSession, *, limit: int = 20) -> int:
         DirtyScope.reason.startswith("incremental:"), DirtyScope.status == "pending",
         DirtyScope.quiet_until <= _now(),
     ).order_by(DirtyScope.created_at).limit(limit))).scalars().all()
-    count = 0
+    # DY: group mergeable scopes that matured into the same drain.
+    # Order is preserved; unmergeable scopes stay singleton groups.
+    groups: list[list[DirtyScope]] = []
+    by_key: dict[tuple[Any, ...], list[DirtyScope]] = {}
     for candidate in scopes:
-        await lock_memory(session, candidate.owner_user_id)
-        await session.refresh(candidate)
-        if candidate.status != "pending":
+        key = _batch_key(candidate)
+        if key is None:
+            groups.append([candidate])
+        elif key in by_key:
+            by_key[key].append(candidate)
+        else:
+            by_key[key] = [candidate]
+            groups.append(by_key[key])
+    count = 0
+    for group in groups:
+        primary = group[0]
+        await lock_memory(session, primary.owner_user_id)
+        await session.refresh(primary)
+        if primary.status != "pending":
             continue
-        job = ProcessingJob(target_type="dirty_scope", target_id=candidate.id,
+        merged = 0
+        for other in group[1:]:
+            await session.refresh(other)
+            if other.status != "pending":
+                continue
+            refs = list(primary.source_refs)
+            seen = {(ref["type"], ref["id"]) for ref in refs}
+            fresh = [ref for ref in other.source_refs
+                     if (ref["type"], ref["id"]) not in seen]
+            if len(refs) + len(fresh) > MAX_BATCH_SOURCES:
+                continue
+            starts = [value for value in (primary.occurred_from, other.occurred_from) if value]
+            ends = [value for value in (primary.occurred_until, other.occurred_until) if value]
+            if starts and ends and max(ends) - min(starts) > MAX_BATCH_SPAN:
+                continue
+            primary.source_refs = [*refs, *fresh]
+            primary.occurred_from = min(starts) if starts else None
+            primary.occurred_until = max(ends) if ends else None
+            # The merged-away scope resolves into the primary; its refs
+            # stay on the row for audit, and source->primary dependency
+            # rows make privacy invalidation reach the batch. If the
+            # primary is cancelled mid-flight, requeue reads its full
+            # ref list, so no source is lost with the merge.
+            other.status = "resolved"
+            session.add(other)
+            for ref in fresh:
+                await depend(session, primary.owner_user_id, ref["type"],
+                             uuid.UUID(ref["id"]), "dirty_scope", primary.id)
+            merged += 1
+        session.add(primary)
+        job = ProcessingJob(target_type="dirty_scope", target_id=primary.id,
                             stage="incremental_interpretation", processor=PROCESSOR,
                             status="pending", processor_version=VERSION,
-                            output_refs={"coverage": "pending", "source_count": len(candidate.source_refs)})
+                            output_refs={"coverage": "pending",
+                                         "source_count": len(primary.source_refs),
+                                         "merged_scopes": merged})
         session.add(job)
-        candidate.status = "queued"
-        session.add(candidate)
+        primary.status = "queued"
+        session.add(primary)
         await session.flush()
         await queue_processing_job(session, job)
         count += 1
@@ -1126,6 +1199,91 @@ async def _requeue_cancelled_scope(session: AsyncSession, scope: DirtyScope | No
     return requeued
 
 
+def _content_fingerprint(bundle: list[dict[str, Any]]) -> str:
+    """DY identical-content key: evidence text + occurrence window +
+    authorship, with every row id stripped. A duplicate ingestion of
+    the same evidence at the same time hashes equal across captures;
+    the same words on a different day do not (a new occurrence)."""
+    return fingerprint(sorted(
+        [item["text"], item.get("occurred_from"), item.get("occurred_until"),
+         item.get("source_type"), bool(item.get("user_authored"))]
+        for item in bundle))
+
+
+def _source_keys(scope: DirtyScope) -> list[str]:
+    return sorted({f"{ref['type']}:{ref['id']}" for ref in scope.source_refs})
+
+
+async def _prior_completed_run(
+        session: AsyncSession, scope: DirtyScope, *, area: uuid.UUID | None,
+        content_hash: str) -> tuple[DerivationRun, str] | None:
+    """DY cache/no-op lookup over recent completed interpretation runs.
+
+    A hit requires the same privacy fingerprint and area, a fully
+    processed prior coverage, and either identical bundle content or
+    a prior source set that already covers every source in this
+    scope. Runs from before DY carry neither key and never hit.
+    """
+    if _privacy_key(scope) is None:
+        return None
+    runs = (await session.execute(select(DerivationRun).where(
+        DerivationRun.owner_user_id == scope.owner_user_id,
+        DerivationRun.purpose == "incremental_interpretation",
+        DerivationRun.status == "completed",
+        DerivationRun.processor_version == VERSION,
+    ).order_by(DerivationRun.completed_at.desc()).limit(50))).scalars().all()
+    wanted = set(_source_keys(scope))
+    for run in runs:
+        snapshot = run.policy_snapshot or {}
+        if snapshot.get("privacy_key") != _privacy_key(scope):
+            continue
+        if snapshot.get("area_id") != (str(area) if area else None):
+            continue
+        if (run.output_refs or {}).get("coverage") != "processed":
+            continue
+        if snapshot.get("content_hash") == content_hash:
+            return run, "cached"
+        covered = set(snapshot.get("source_keys") or [])
+        if wanted and wanted <= covered:
+            return run, "already_interpreted"
+    return None
+
+
+async def _complete_without_model(
+        session: AsyncSession, scope: DirtyScope, job: ProcessingJob, *,
+        coverage: str, prior_run_id: uuid.UUID, area: uuid.UUID | None) -> None:
+    """DY: close a cache/no-op scope with zero calls and zero egress.
+
+    Capture reading state still lands completed (the evidence was
+    interpreted, by the prior run), so nothing waits on a reading
+    that will never come.
+    """
+    await complete_job(session, job, output_refs={
+        "coverage": coverage, "prior_run_id": str(prior_run_id),
+        "source_count": len(scope.source_refs), "requests": 0,
+        "semantic_completeness": "unverified"})
+    scope.status = "resolved"
+    session.add(scope)
+    for ref in scope.source_refs:
+        if ref["type"] != "capture":
+            continue
+        capture = await session.get(Capture, uuid.UUID(ref["id"]))
+        if capture and await target_visible(
+                session, user_id=scope.owner_user_id, target_type="capture",
+                target_id=capture.id, area_id=area):
+            state = {**capture.classification.get("reading", {}),
+                     "status": "completed", "coverage": coverage,
+                     "scope_id": str(scope.id), "run_id": str(prior_run_id)}
+            actions = capture.classification.get("actions") or {}
+            if actions.get("status") in {None, "waiting_for_understanding"}:
+                actions = {"status": "completed", "commitment_ids": [],
+                           "review_required": False}
+            capture.classification = {**capture.classification,
+                                      "reading": state, "actions": actions}
+            session.add(capture)
+    await session.flush()
+
+
 async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None:
     """Prepare and journal inputs; investigate unlocked; revalidate and publish atomically."""
     from app.services.ai import ensure_ai_budget
@@ -1193,6 +1351,20 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         scope.status = "resolved"
         session.add(scope)
         return
+    # DY identical-content cache / no-op skip, before any budget gate:
+    # a hit makes no call, so it must not defer behind a cap either.
+    # Explicit reconsideration and whole documents always re-read.
+    content_hash = _content_fingerprint(bundle) if bundle else None
+    if bundle and not deferred and not whole_document \
+            and ":requested" not in scope.reason:
+        hit = await _prior_completed_run(
+            session, scope, area=area, content_hash=content_hash)
+        if hit is not None:
+            prior_run, coverage = hit
+            await _complete_without_model(
+                session, scope, job, coverage=coverage,
+                prior_run_id=prior_run.id, area=area)
+            return
     spending = await monthly_usage(session, scope.owner_user_id)
     if spending["optional_ceiling_reached"] or not settings.INCREMENTAL_INTELLIGENCE_ENABLED:
         job.status, job.available_at = "pending", _now() + timedelta(hours=6)
@@ -1220,11 +1392,83 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         session.add(job)
         await queue_processing_job(session, job, reason_key=f"budget:{job.available_at.isoformat()}")
         return
+    # DY sensitive split: screen each bundle item before the prompt is
+    # built. A blocked item is withheld per capture (ledgered, never
+    # egress) instead of poisoning the whole batch at the
+    # AccountedModel choke point, which remains the backstop for
+    # known-context/user-context text. Local providers are not
+    # screened out: sensitive evidence may go to a local model.
+    withheld_capture_ids: set[uuid.UUID] = set()
+    withheld_items = 0
+    model = provider = model_name = None
+    if bundle:
+        model, provider, model_name = _configured_model(ModelRole.EXTRACTION)
+        from app.services.egress_ledger import (
+            is_remote_endpoint,
+            record_model_withheld,
+            sensitive_egress_decision,
+        )
+
+        if is_remote_endpoint(None, provider):
+            from app.services.amendments import sensitive_consent
+
+            consent = await sensitive_consent(session, scope.owner_user_id)
+            kept: list[dict[str, Any]] = []
+            ledgered: set[tuple[str, tuple[str, ...]]] = set()
+            doc_capture: dict[uuid.UUID, uuid.UUID | None] = {}
+            for item in bundle:
+                _detected, blocked = sensitive_egress_decision(
+                    [item["text"]], consent)
+                if not blocked:
+                    kept.append(item)
+                    continue
+                withheld_items += 1
+                span_id = uuid.UUID(item["span_id"])
+                deps.spans.pop(span_id, None)
+                deps.authored_spans.discard(span_id)
+                capture_id = None
+                if item.get("source_type") == "capture":
+                    capture_id = uuid.UUID(item["source_id"])
+                elif item.get("document_id"):
+                    document_id = uuid.UUID(item["document_id"])
+                    if document_id not in doc_capture:
+                        document = await session.get(EvidenceDocument, document_id)
+                        doc_capture[document_id] = document.capture_id if document else None
+                    capture_id = doc_capture[document_id]
+                if capture_id is not None:
+                    withheld_capture_ids.add(capture_id)
+                marker = (str(capture_id), blocked)
+                if marker not in ledgered:
+                    ledgered.add(marker)
+                    await record_model_withheld(
+                        session, scope.owner_user_id,
+                        purpose="incremental_interpretation",
+                        provider=provider, model=model_name, remote=True,
+                        sensitive_categories=blocked,
+                        fallback="local_or_none",
+                        operation="incremental_interpretation",
+                        target_type="capture" if capture_id else None,
+                        target_id=capture_id)
+            bundle = kept
     if not bundle:
-        await complete_job(session, job, output_refs={"coverage": "incomplete" if deferred else "withdrawn",
-                                                      "deferred": deferred})
+        await complete_job(session, job, output_refs={
+            "coverage": "withheld" if withheld_items else
+            "incomplete" if deferred else "withdrawn",
+            "deferred": deferred, "withheld_items": withheld_items,
+            "requests": 0})
         scope.status = "resolved"
         session.add(scope)
+        for capture_id in withheld_capture_ids:
+            capture = await session.get(Capture, capture_id)
+            if capture:
+                capture.classification = {
+                    **capture.classification,
+                    "reading": {"status": "withheld",
+                                "reason": "sensitive_consent",
+                                "scope_id": str(scope.id)},
+                    "actions": {"status": "withheld"}}
+                session.add(capture)
+        await session.flush()
         return
     # Sample every source, rather than allowing the first long document to
     # determine recall for an entire mixed-source batch.
@@ -1313,10 +1557,34 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         + _interpretation_schema_json()) + 4096
     run_tokens = (budget.max_total_tokens if budget else min(settings.INTELLIGENCE_MAX_TOKENS,
                   3 * (estimated_input + settings.INTELLIGENCE_MAX_OUTPUT_TOKENS)))
-    model, provider, model_name = _configured_model(ModelRole.EXTRACTION)
+    # DY per-capture egress ledger: one row per capture actually in
+    # the prompt (withheld/deferred captures get none), shared packet
+    # hash + batch_size, mirroring DV batch extraction.
+    egress_targets: list[tuple[str, uuid.UUID]] = []
+    seen_targets: set[uuid.UUID] = set()
+    document_ids = {uuid.UUID(item["document_id"]) for item in bundle
+                    if item.get("document_id")}
+    doc_capture = {}
+    if document_ids:
+        doc_capture = {
+            document.id: document.capture_id
+            for document in (await session.execute(
+                select(EvidenceDocument).where(
+                    EvidenceDocument.id.in_(document_ids)))).scalars().all()
+        }
+    for item in bundle:
+        capture_id = (uuid.UUID(item["source_id"])
+                      if item.get("source_type") == "capture"
+                      else doc_capture.get(uuid.UUID(item["document_id"]))
+                      if item.get("document_id") else None)
+        if capture_id is not None and capture_id not in seen_targets \
+                and capture_id not in withheld_capture_ids:
+            seen_targets.add(capture_id)
+            egress_targets.append(("capture", capture_id))
     model = AccountedModel(model, provider, request_limit=settings.INTELLIGENCE_MAX_REQUESTS,
                            egress_session=session, egress_owner_user_id=scope.owner_user_id,
-                           egress_purpose="incremental_interpretation", egress_model=model_name)
+                           egress_purpose="incremental_interpretation", egress_model=model_name,
+                           egress_targets=egress_targets)
     run, attempt, should_run = await start_derivation(
         session, owner_user_id=scope.owner_user_id, purpose="incremental_interpretation",
         target_type="dirty_scope", target_id=scope.id,
@@ -1325,7 +1593,13 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         processor=PROCESSOR, processor_version=VERSION, prompt_version=VERSION,
         model_role=ModelRole.EXTRACTION.value, provider=provider, model=model_name,
         policy_snapshot={"area_id": str(area) if area else None, "consequential_writes": "validated_services",
-                         "window": scope.reason, "signal_signature": signal_signature},
+                         "window": scope.reason, "signal_signature": signal_signature,
+                         # DY cache/no-op keys for later scopes. Content
+                         # hash covers the kept bundle only; a run with
+                         # withheld items never satisfies a full bundle.
+                         "privacy_key": _privacy_key(scope),
+                         "content_hash": _content_fingerprint(bundle),
+                         "source_keys": _source_keys(scope)},
         budget_snapshot={"max_requests": settings.INTELLIGENCE_MAX_REQUESTS,
                          "max_tokens": run_tokens, "estimated_input_tokens": estimated_input,
                          "max_output_tokens": budget.max_output_tokens if budget else
@@ -1478,7 +1752,9 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
             await depend(session, deps.owner, kind, identifier, "memory_reading", reading.id)
     # Full agent inputs/tool calls/outputs are inspectable and subject to source
     # dependency invalidation. Budgeted messages bound the retained trace.
-    output = {"coverage": "incomplete" if deferred or rejected or discarded or deps.rejections else "processed",
+    output = {"coverage": "incomplete" if deferred or rejected or discarded or deps.rejections
+              or withheld_items else "processed",
+              "withheld_items": withheld_items,
               "semantic_completeness": "unverified",
               "question_links": answer_count, "discarded_links": discarded,
               "deferred": deferred, "rejected_proposals": rejected,
@@ -1495,6 +1771,16 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         if ref["type"] != "capture":
             continue
         capture = await session.get(Capture, uuid.UUID(ref["id"]))
+        if capture and capture.id in withheld_capture_ids - seen_targets:
+            # DY: withheld evidence was never read; say so instead of
+            # marking the capture completed by the batch.
+            capture.classification = {
+                **capture.classification,
+                "reading": {"status": "withheld", "reason": "sensitive_consent",
+                            "scope_id": str(scope.id), "run_id": str(run.id)},
+                "actions": {"status": "withheld"}}
+            session.add(capture)
+            continue
         if capture and await target_visible(session, user_id=deps.owner, target_type="capture",
                                              target_id=capture.id, area_id=deps.area):
             state = {**capture.classification.get("reading", {}), "status": "completed",
@@ -1506,7 +1792,17 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
                 actions = {"status": "completed", "commitment_ids": [], "review_required": False}
             capture.classification = {**capture.classification, "reading": state, "actions": actions}
             session.add(capture)
-    if not deferred:
+    # Withheld captures behind document refs never hit the loop above.
+    for capture_id in withheld_capture_ids - seen_targets:
+        capture = await session.get(Capture, capture_id)
+        if capture and (capture.classification.get("reading") or {}).get("status") != "withheld":
+            capture.classification = {
+                **capture.classification,
+                "reading": {"status": "withheld", "reason": "sensitive_consent",
+                            "scope_id": str(scope.id), "run_id": str(run.id)},
+                "actions": {"status": "withheld"}}
+            session.add(capture)
+    if not deferred and not withheld_items:
         # Silent abstention + per-line coverage guard, for every capture
         # behind the scope — including board photos whose scope references
         # only evidence documents (the old capture-ref loop never fired
