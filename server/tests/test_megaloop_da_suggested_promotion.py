@@ -164,8 +164,11 @@ async def test_held_commitment_acceptance_never_promotes(session, mock_user):
     session.add(item)
     await session.commit()
 
-    await decide_review_item(session, item, "accept")
-    await session.commit()
+    # EM: generic accept cannot settle held work; card stays
+    # pending, row stays held, brief/push stay walled.
+    with pytest.raises(ValueError, match="Held for attribution"):
+        await decide_review_item(session, item, "accept")
+    await session.rollback()
     await session.refresh(row)
     assert row.status == "suggested"
     assert (row.data or {}).get("quarantined") is True
@@ -236,7 +239,7 @@ async def test_attribution_card_releases_held_pile_and_learns_alias(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     assert ask_load_summary(ledger)["cards"] == 1
 
-    await decide_review_item(session, card, "accept")
+    await decide_review_item(session, card, "attribution_mine")
     await session.commit()
     await session.refresh(held)
     assert held.status == "planned"
@@ -260,7 +263,7 @@ async def test_attribution_reject_and_dismiss_keep_held(session, mock_user):
     await session.commit()
     assert len(cards) == 1
 
-    await decide_review_item(session, cards[0], "dismiss")
+    await decide_review_item(session, cards[0], "attribution_later")
     await session.commit()
     await session.refresh(held)
     assert held.status == "suggested"

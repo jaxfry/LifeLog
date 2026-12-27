@@ -76,7 +76,8 @@ async def compile_subject_brief(
         from app.services.shared_device import commitment_link_quarantined
 
         if await commitment_link_quarantined(
-                session, owner, row.data, row.mapping_key):
+                session, owner, row.data, row.mapping_key,
+                title=row.title):
             continue
         if grant.window_start and row.created_at < grant.window_start:
             continue

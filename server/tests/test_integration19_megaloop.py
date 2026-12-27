@@ -113,7 +113,7 @@ async def test_attribution_first_ranking_nothing_blocked(
         session, mock_user.id, now=BASE)
     await session.commit()
     assert not (cards[0].payload or {}).get("ask_deferred")
-    await decide_review_item(session, cards[0], "reject")
+    await decide_review_item(session, cards[0], "attribution_not_mine")
     await session.commit()
 
     # Second pile same day surfaces beside the decided first.
@@ -155,7 +155,7 @@ async def test_attribution_first_ranking_nothing_blocked(
     assert len(pending) == 1
     assert not (pending[0].payload or {}).get("ask_deferred")
     assert await _ledger_cards(session, mock_user) == 4
-    await decide_review_item(session, pending[0], "dismiss")
+    await decide_review_item(session, pending[0], "attribution_later")
     await session.commit()
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
@@ -181,7 +181,7 @@ async def test_stale_deferred_card_reserve_lifts_after_correction(
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=BASE)
     await session.commit()
-    await decide_review_item(session, cards[0], "reject")
+    await decide_review_item(session, cards[0], "attribution_not_mine")
     await session.commit()
 
     capture2, _held2 = await _held_capture(

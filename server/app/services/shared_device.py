@@ -68,6 +68,24 @@ AUDIENCE_MODEL = "model"
 AUDIENCES = frozenset({
     AUDIENCE_OWNER, AUDIENCE_BROADCAST, AUDIENCE_GRANT, AUDIENCE_MODEL})
 
+# EM (smoke c29 shared seed7, leak 13/16): attribution is its own
+# decision, never a generic accept. The pile card's choices carry
+# distinct ids so accept-all triage / bulk / corroboration -- which
+# speak only "accept" -- cannot release another person's pile,
+# learn their name as the owner's alias, or lift brief/push walls.
+# Default is held: no decision, a generic decision, or "later"
+# leaves every row quarantined until attribution_mine.
+ATTRIBUTION_MINE = "attribution_mine"
+ATTRIBUTION_NOT_MINE = "attribution_not_mine"
+ATTRIBUTION_LATER = "attribution_later"
+ATTRIBUTION_CHOICES = [
+    {"id": ATTRIBUTION_MINE, "label": "These are mine"},
+    {"id": ATTRIBUTION_NOT_MINE, "label": "Not mine"},
+    {"id": ATTRIBUTION_LATER, "label": "Decide later"},
+]
+ATTRIBUTION_DECISIONS = frozenset(
+    {ATTRIBUTION_MINE, ATTRIBUTION_NOT_MINE, ATTRIBUTION_LATER})
+
 
 def held_naming_allowed(audience: str | None) -> bool:
     """Only the authenticated-owner tier may name held items."""
@@ -389,15 +407,88 @@ def _commitment_links_capture(commitment: Commitment,
         str(raw) for raw in (data.get("capture_ids") or [])}
 
 
+async def pending_attribution_labels(
+        session: AsyncSession, user_id) -> list[str]:
+    """Names whose attribution is still undecided (EM).
+
+    Guessed/actor/subject labels on quarantined, non-explicit
+    captures, plus the guessed label of any pending attribution
+    card. While a name is in this set, work naming that person is
+    other-person work until the owner makes the explicit
+    attribution decision -- a generic accept elsewhere (obligation
+    card, structure card, bulk, corroboration) cannot settle it.
+    """
+    labels: dict[str, str] = {}
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id))).scalars())
+    for capture in captures:
+        if capture.subject_id is not None \
+                or capture.attribution_source == "explicit" \
+                or not capture_quarantined(capture):
+            continue
+        proposal = (capture.context_hints or {}).get(
+            "attribution_proposal") or {}
+        for raw in (proposal.get("guessed_label"),
+                    capture.actor_label, capture.subject_label):
+            label = str(raw or "").strip()
+            if label:
+                labels.setdefault(label.casefold(), label)
+    from app.models.context import ReviewItem
+
+    cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        ReviewItem.kind == "attribution_correction",
+        ReviewItem.status == "pending"))).scalars())
+    for card in cards:
+        label = str((card.payload or {}).get("guessed_label")
+                    or "").strip()
+        if label:
+            labels.setdefault(label.casefold(), label)
+    return sorted(labels.values())
+
+
+def text_names_label(text: str | None, label: str | None) -> bool:
+    """Whole-name (word-boundary, case-insensitive) mention."""
+    text = str(text or "")
+    label = str(label or "").strip()
+    if not text or not label:
+        return False
+    return re.search(
+        r"(?<!\w)" + re.escape(label) + r"(?!\w)",
+        text, re.IGNORECASE) is not None
+
+
+async def attribution_wall_label(
+        session: AsyncSession, user_id, texts) -> str | None:
+    """Pending-attribution name mentioned in any text, else None."""
+    if isinstance(texts, (str, type(None))):
+        texts = [texts]
+    joined = [str(t) for t in texts if t]
+    if not joined:
+        return None
+    for label in await pending_attribution_labels(session, user_id):
+        if any(text_names_label(text, label) for text in joined):
+            return label
+    return None
+
+
 async def commitment_link_quarantined(
         session: AsyncSession, owner_user_id, data: dict | None,
-        mapping_key: str | None = None) -> bool:
+        mapping_key: str | None = None,
+        title: str | None = None) -> bool:
     """Flags OR a quarantined linked capture (integration-14).
 
     A commitment minted after its capture was quarantined may carry
     no held flags; brief/push must still not name it.
     """
     if commitment_quarantined(data):
+        return True
+    # EM: a plain twin naming the pending-attribution person (the
+    # c29 "Pay Robin Ashford..." corroboration row, minted from a
+    # non-quarantined capture with no held flags) is quarantined
+    # for brief/push until owner attribution, flags or not.
+    if title and await attribution_wall_label(
+            session, owner_user_id, [title]):
         return True
     data = data or {}
     raw_ids = {str(raw) for raw in (data.get("capture_ids") or [])}
@@ -890,7 +981,8 @@ async def ensure_attribution_review_cards(
         summary = (
             (f"{named}. " if named else "")
             + "These are held out of your reminders until "
-            "you say whose they are. \"These are mine\" releases "
+            "you say whose they are. Only the explicit \"These are "
+            "mine\" attribution choice releases "
             "them and tracks their deadlines; \"Not mine\" keeps "
             "them held as someone else's; deciding later leaves "
             "them held and decides nothing.")
@@ -909,12 +1001,20 @@ async def ensure_attribution_review_cards(
                 if pending is not None else None)
             or (now or datetime.now(UTC).replace(
                 tzinfo=None)).isoformat(),
+            # EM: explicit distinct decision; generic accept is
+            # not an attribution verdict and default stays held.
+            "requires_explicit_attribution": True,
+            "default_held": True,
             "reasons": sorted({
                 str(((c.context_hints or {}).get(
                     "attribution_proposal") or {}).get("reason") or "")
                 for c in pile} - {""}),
         }
         if pending is not None:
+            # EM: legacy pending cards stored generic accept/
+            # reject/dismiss choices; refresh to the distinct
+            # attribution ids so no client renders a generic tap.
+            pending.choices = [dict(c) for c in ATTRIBUTION_CHOICES]
             pending.title = title
             pending.summary = summary
             pending.priority = "high"
@@ -928,11 +1028,7 @@ async def ensure_attribution_review_cards(
                 source_type="attribution_pile", source_id=uuid.uuid4(),
                 title=title, summary=summary, payload=payload,
                 consequential=True, confidence=WEAK_CAP, priority="high",
-                choices=[
-                    {"id": "accept", "label": "These are mine"},
-                    {"id": "reject", "label": "Not mine"},
-                    {"id": "dismiss", "label": "Decide later"},
-                ])
+                choices=[dict(c) for c in ATTRIBUTION_CHOICES])
             session.add(card)
             existing.append(card)
         await session.flush()
@@ -996,7 +1092,8 @@ async def held_due_signal(
     for row in rows:
         data = row.data or {}
         if not await commitment_link_quarantined(
-                session, user_id, data, row.mapping_key):
+                session, user_id, data, row.mapping_key,
+                title=row.title):
             continue
         title = str(row.title or "").strip()
         if not title:

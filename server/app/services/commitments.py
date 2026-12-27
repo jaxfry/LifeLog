@@ -588,7 +588,8 @@ async def ensure_due_reminder(
     from app.services.shared_device import commitment_link_quarantined
 
     quarantined = await commitment_link_quarantined(
-        session, commitment.owner_user_id, data, commitment.mapping_key)
+        session, commitment.owner_user_id, data, commitment.mapping_key,
+        title=commitment.title)
     if not quarantined:
         # Integration-17 (CZ1 x CZ2): a plain twin of a held copy
         # must not push the quarantined obligation under its own
@@ -603,7 +604,7 @@ async def ensure_due_reminder(
                 exclude_id=commitment.id):
             if await commitment_link_quarantined(
                     session, commitment.owner_user_id, twin.data,
-                    twin.mapping_key):
+                    twin.mapping_key, title=twin.title):
                 quarantined = True
                 break
     if (
