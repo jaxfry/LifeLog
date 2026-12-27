@@ -2539,6 +2539,48 @@ async def _mark_obligation_decision(session: AsyncSession, item: ReviewItem, dec
         session.add(claim)
 
 
+async def _settle_duplicate_structure_asks(
+    session: AsyncSession, item: ReviewItem, structure_id: object,
+) -> int:
+    """Auto-retire other pending cards asking the same structure.
+
+    ED: one verdict settles the subject. The det card, LLM card and
+    ask-lane twin must not each demand their own tap (c28 admin +
+    already-decided 409s when the stale twin was decided next).
+    Retired rows carry resolved_by and no owner verdict, so a stale
+    re-post is the idempotent no-op above.
+    """
+    if not structure_id:
+        return 0
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == item.user_id,
+        ReviewItem.status == "pending",
+        ReviewItem.id != item.id))).scalars())
+    settled = 0
+    for row in rows:
+        payload = row.payload or {}
+        same = (
+            (row.kind == "inferred_structure"
+             and str(row.source_id) == str(structure_id))
+            or str(payload.get("structure_id") or "") == str(structure_id)
+            or (row.kind == "ask_pipeline"
+                and str(payload.get("subject_id") or "")
+                == str(structure_id)))
+        if not same:
+            continue
+        row.status = "dismissed"
+        row.decided_at = _now()
+        row.updated_at = _now()
+        row.payload = {**payload,
+                       "resolved_by": "duplicate_of_decided",
+                       "decided_via": str(item.id)}
+        session.add(row)
+        settled += 1
+    if settled:
+        await session.flush()
+    return settled
+
+
 async def decide_review_item(
     session: AsyncSession,
     item: ReviewItem,
@@ -2548,6 +2590,31 @@ async def decide_review_item(
     gate_context: dict | None = None,
 ) -> None:
     if item.status != "pending":
+        # ED idempotent decide (c28: 19/8 http_409 already-decided).
+        # A triage list is a snapshot: deciding one card settles its
+        # duplicates, and the same tap can be retried. Re-posting the
+        # outcome already recorded -- or any decision on a card the
+        # system auto-retired (no owner verdict row) because its
+        # subject was decided on a sibling card -- is a no-op
+        # success returning current state, never a 409 loop. A
+        # *conflicting* owner verdict still 409s: first verdict wins
+        # and changing it is a different, explicit act.
+        outcome = {
+            "accept": "accepted", "yes": "accepted",
+            "acknowledge": "accepted", "ratify": "accepted",
+            "confirm": "accepted", "still_there": "accepted",
+            "reject": "rejected", "no": "rejected",
+            "not_real": "rejected", "keep_existing": "rejected",
+            "dismiss": "dismissed", "defer": "dismissed",
+            "not_now": "dismissed", "not_quite": "dismissed",
+        }.get(decision)
+        if outcome is not None and outcome == item.status:
+            return
+        owner_verdict = (await session.execute(
+            select(ReviewDecision).where(
+                ReviewDecision.review_item_id == item.id))).scalars().first()
+        if owner_verdict is None and item.status == "dismissed":
+            return  # auto-retired duplicate/stale; subject settled
         raise ValueError("Review item has already been decided")
     # Sealed since surfacing: retire+scrub instead of deciding, so no
     # accept path can act on (or echo) a withdrawn subject's content.
@@ -2587,8 +2654,13 @@ async def decide_review_item(
     # Legacy abstention hints stored only manual_entry/dismiss; accept
     # ("checked, nothing to track") is a clean acknowledgement, not a
     # 409 loop for accept-style triage (sim-final: 208 retries).
+    # ED: legacy ask_pipeline cards stored yes/not_quite/no choice
+    # ids; accept/reject are the same taps in the shared vocabulary.
+    _choice_alias = {"accept": "yes", "reject": "no",
+                     "yes": "accept", "no": "reject"}
     if choice_ids and decision not in choice_ids and not (
-            item.kind == "reader_abstention" and decision == "accept"):
+            item.kind == "reader_abstention" and decision == "accept") \
+            and _choice_alias.get(decision) not in choice_ids:
         raise ValueError(f"decision must be one of {choice_ids}")
     if item.kind == "missed_reminder" and decision in {"accept", "dismiss"}:
         # Decoupled, and the coupling that remains is explicit in the
@@ -2664,6 +2736,10 @@ async def decide_review_item(
         await session.flush()
         await surface_proposals(session, item.user_id)
         await surface_dormant_asks(session, item.user_id)
+        # ED: the verdict settles the subject -- retire ask-lane /
+        # duplicate twins instead of re-asking them tomorrow.
+        await _settle_duplicate_structure_asks(
+            session, item, item.source_id)
     elif item.kind == "shape_proposal":
         # Extracted commitment shape (megaloop AA): accept ratifies via
         # the same re-extraction path as the any-life scan UI (client
@@ -2752,6 +2828,74 @@ async def decide_review_item(
         else:
             raise ValueError(
                 "Attribution cards are accepted, rejected, or dismissed")
+    elif item.kind == "ask_pipeline":
+        # ED: ask-lane cards had NO decide handler -- yes/no fell to
+        # "Unsupported review kind" 409 and the card stayed pending,
+        # re-asked and re-409ed every triage (c28). The verdict now
+        # routes to the subject the card names; a subject already
+        # decided on a sibling card closes this card cleanly.
+        payload = item.payload or {}
+        verdict = {"yes": "accept", "no": "reject"}.get(decision, decision)
+        subject_type = str(payload.get("subject_type") or "")
+        subject_id = str(payload.get("subject_id") or "")
+        if verdict in {"not_quite", "dismiss", "defer", "not_now"}:
+            item.status = "dismissed"
+        elif verdict in {"accept", "reject"}:
+            item.status = "accepted" if verdict == "accept" else "rejected"
+            try:
+                subject_uuid = uuid.UUID(subject_id)
+            except (ValueError, TypeError):
+                subject_uuid = None
+            if subject_type == "inferred_structure" and subject_uuid:
+                from app.models.inference import InferredStructure
+                from app.services.inference import decide_structure
+
+                row = await session.get(InferredStructure, subject_uuid)
+                if row is None or row.owner_user_id != item.user_id:
+                    item.status = "dismissed"
+                    item.payload = {**payload, "resolved_by": "subject_gone"}
+                elif row.state in {"candidate", "proposed"}:
+                    await decide_structure(
+                        session, owner_user_id=item.user_id,
+                        structure_id=subject_uuid, decision=verdict,
+                        value=value, review_item_id=item.id)
+                else:
+                    # Already ratified/rejected elsewhere: don't
+                    # re-ask, don't resurrect, don't 409.
+                    item.payload = {
+                        **payload,
+                        "resolved_by": f"subject_already_{row.state}"}
+                    if row.state not in {"ratified"}:
+                        item.status = "dismissed"
+                await _settle_duplicate_structure_asks(
+                    session, item, subject_uuid)
+            elif subject_type == "commitment" and subject_uuid:
+                from app.models.files import Commitment
+
+                row = await session.get(Commitment, subject_uuid)
+                if row is None or row.owner_user_id != item.user_id \
+                        or row.status in {"completed", "cancelled"}:
+                    item.status = "dismissed"
+                    item.payload = {**payload, "resolved_by": "subject_closed"}
+                elif verdict == "accept" and payload.get("claimed_date"):
+                    # Owner confirmed the claimed date: it becomes
+                    # the date, uncertainty cleared, provenance kept.
+                    data = dict(row.data or {})
+                    extraction = dict(data.get("extraction") or {})
+                    extraction["uncertain"] = False
+                    extraction["user_confirmed_date"] = str(
+                        payload["claimed_date"])
+                    data["extraction"] = extraction
+                    data["due_date"] = str(payload["claimed_date"])
+                    row.data = data
+                    row.updated_at = _now()
+                    session.add(row)
+                    await session.flush()
+            # Legacy subjectless cards: the verdict itself is the
+            # record (ReviewDecision below); nothing to route to.
+        else:
+            raise ValueError(
+                "Ask cards are accepted, rejected, or dismissed")
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")

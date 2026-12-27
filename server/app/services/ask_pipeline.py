@@ -69,6 +69,16 @@ class AskCandidate:
     schedule_weekdays: frozenset[int] = frozenset()
     schedule_end: time | None = None
     neighbours: tuple[str, ...] = ()
+    # ED: the subject this ask is about, carried onto the card so
+    # generation can refuse to duplicate a pending ask for the same
+    # subject, the planner can group it with that subject's other
+    # cards, and deciding it can act on the subject. A card without
+    # a subject is undecidable noise (c28: unsupported-kind 409s).
+    subject_type: str = ""  # inferred_structure | commitment
+    subject_id: str = ""
+    subject_label: str = ""
+    subject_kind: str = ""  # structure kind, for proposal identity
+    subject_value: str = ""  # e.g. the claimed due date
 
     @property
     def value(self) -> float:
