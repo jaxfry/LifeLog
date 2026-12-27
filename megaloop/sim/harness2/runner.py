@@ -63,8 +63,13 @@ class Run:
         self.snapshots: dict[str, dict] = {}
         self.standin = standins.Standin(
             args.profile, random.Random(world.sub_seed(args.seed, "ai", args.persona)))
-        self.actor = Actor(args.actor, random.Random(
-            world.sub_seed(args.seed, "persona", args.persona)))
+        # ER: actor knows their own name(s) (persona privilege);
+        # spec may declare own_names, else the account username.
+        self.actor = Actor(
+            args.actor,
+            random.Random(world.sub_seed(args.seed, "persona",
+                                         args.persona)),
+            own_names=self.spec.get("own_names") or ["sim-persona"])
         # DQ model-on mode: off (OFF-BY-DEFAULT) | fake | cheap.
         self.model_on = getattr(args, "model_on", "off") or "off"
         # EI: smoke arm + ratification provenance. "harness" = DQ
@@ -635,9 +640,16 @@ async def do_triage(run: Run, day: int) -> None:
         run.admin_by_day[str(day)] += run.actor.admin_seconds - before
         choices = [c.get("id") for c in item.get("choices") or [] if isinstance(c, dict)]
         if choices and decision not in choices:
+            # ER: never fall through to choices[0] -- pre-ER that
+            # was attribution_mine, so ANY actor decision claimed
+            # the pile. A decision the card does not offer maps
+            # to its reject/held equivalent, else the last
+            # (least-committal ordering is product's to set).
             decision = "accept" if decision == "accept" and "accept" in choices else \
-                next((c for c in ("reject", "dismiss", "keep_existing") if c in choices),
-                     choices[0])
+                next((c for c in ("reject", "dismiss", "keep_existing",
+                                  "attribution_not_mine",
+                                  "attribution_later") if c in choices),
+                     choices[-1])
         await run.api("POST", f"/api/v1/inbox/{item['id']}/decision",
                       json={"decision": decision, "value": {}})
 
