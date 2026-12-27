@@ -322,11 +322,20 @@ async def retrieve(
     exact_phrase = len(query.split()) >= 2 and any(
         query.strip().casefold() in document.content.casefold() for document, _score in lexical
     )
-    use_vectors = (
-        allow_semantic and not exact_phrase and model_router.deployments_for(ModelRole.EMBEDDING)
-        and session.bind is not None
-        and session.bind.dialect.name == "postgresql"
-    )
+    # FE (R09 obj.4): name which retrieval actually ran. An agent that
+    # cannot distinguish "not in your life" from "semantic half never
+    # ran" will confidently answer from absence; stats carries the
+    # degradation reason to the payload instead of only the log.
+    semantic_skip_reason: str | None = None
+    if not allow_semantic:
+        semantic_skip_reason = "disabled_by_caller"
+    elif exact_phrase:
+        semantic_skip_reason = "exact_phrase_lexical_hit"
+    elif not model_router.deployments_for(ModelRole.EMBEDDING):
+        semantic_skip_reason = "no_embedding_deployment"
+    elif session.bind is None or session.bind.dialect.name != "postgresql":
+        semantic_skip_reason = "vector_store_unavailable"
+    use_vectors = semantic_skip_reason is None
     if use_vectors:
         # Avoid disclosing a query to an embedding provider when this scope has
         # no vectors to compare it with, including on a fresh installation.
@@ -350,6 +359,9 @@ async def retrieve(
         eligible = _apply_temporal_filter(eligible, occurred_from=occurred_from, occurred_until=occurred_until,
                                           logical_from=logical_from, logical_until=logical_until)
         use_vectors = await session.scalar(eligible.limit(1)) is not None
+        if not use_vectors:
+            semantic_skip_reason = "no_indexed_vectors_in_scope"
+    semantic_ran = False
     if use_vectors:
         try:
             query_embedding = await embedding_with_fallback(query, db_session=session, owner_user_id=user_id)
@@ -428,8 +440,16 @@ async def retrieve(
                 require_owner_metadata=require_owner_metadata,
                 include_selected_areas=include_selected_areas,
             )
+            semantic_ran = True
         except Exception as exc:
+            semantic_skip_reason = "embedding_provider_error"
             logger.info("Semantic retrieval unavailable: %s", exc)
+    if stats is not None:
+        stats.update(
+            lexical_ran=True,
+            semantic_ran=semantic_ran,
+            semantic_skip_reason=None if semantic_ran else semantic_skip_reason,
+        )
 
     fused: dict[uuid.UUID, tuple[SearchDocument, float, list[str]]] = {}
     for reason, ranked in (("lexical", lexical), ("semantic", semantic)):

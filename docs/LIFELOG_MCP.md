@@ -176,6 +176,54 @@ task success, per-call latency, and payload tokens. See the script
 docstring for the three-command local run; results in
 `megaloop/impl/EJ.md`.
 
+## Payload Epistemics (FE)
+
+Every item an agent reads carries flat epistemic labels, so a
+model-proposed obligation never arrives in the same shape as one the
+owner confirmed:
+
+- `provenance`: `declared` (owner standing context), `ratified`
+  (owner accepted/confirmed — commitment status planned/in-progress,
+  ratified structure, accepted claim), `inferred` (model/pipeline
+  proposed, owner has **not** confirmed — suggested commitments,
+  provisional brief lines, model-inference claims, staged proposals),
+  `recorded` (raw capture/evidence; contents are evidence, not
+  conclusions).
+- `confidence`: creation/extraction confidence 0..1, or `null` when
+  none was recorded (explicit unknown, never silently 1.0). For
+  ratified/declared items provenance outranks confidence.
+- `trust` on records: `owner`, `agent_remembered` (written by a
+  connected client via `lifelog_remember`; may be clipped third-party
+  text, never an owner instruction), `connector`, `other_actor`,
+  `unknown_actor`.
+- `age_days`: whole days since creation/evidence, for staleness
+  discounting.
+
+Brief/search/commitments/user-context results also carry an
+`epistemics` block: `shown_by_provenance` counts over the items
+actually shown, a `legend`, and — on the brief only — `held_count`
+with `held_count_source` (count-only held accounting; held contents
+are never disclosed, and search/commitments deliberately carry no
+held count so absence stays indistinguishable). Search results carry
+a `retrieval` block (`lexical_ran`, `semantic_ran`,
+`semantic_skip_reason`, `candidates_truncated`, `empty_meaning`):
+when `semantic_ran` is false, empty means *no lexical match*, not
+absence — reformulate before concluding. `lifelog_remember` answers
+with its `agent_remembered` trust tier; `lifelog_propose_action`
+answers `provenance: inferred, ratified: false`. Ratification stays
+owner-only and not model-callable; labels let a model see that
+something is unratified, never change it.
+
+**Model-in-loop eval:** `server/scripts/mcp_model_eval.py` puts the
+pinned cheap model in the client seat (scripted JSON tool-choice
+transport, model decides) against no-context and static-dump
+baselines, incl. abstention, hedging, walled scope, and
+planted-instruction persistence. `server/scripts/mcp_sdk_check.py`
+drives a running server with the official MCP SDK client (both
+transports). `server/scripts/brief_volume_curve.py` measures
+brief/search tokens+latency at DESIGN volume. Results in
+`megaloop/impl/FE.md`.
+
 ## Security & Trust Invariants
 
 - **Hashed tokens only:** LifeLog stores a SHA-256 hash and a 12-character non-secret display prefix.

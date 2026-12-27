@@ -463,11 +463,91 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
         hit for hit in hits
         if await partition_visible(session, user_id, hit.source_type, hit.source_id)
     ]
+    hits = [
+        hit for hit in hits
+        # Lemons guard: "stop mentioning X" binds agent recall too. The
+        # memory is untouched; deleting the suppression restores it.
+        if not (
+            matches_suppression(hit.title, patterns)
+            or matches_suppression(hit.content, patterns)
+        )
+    ]
+    # FE (R09 obj.3/4): per-hit provenance/confidence/trust labels plus
+    # a retrieval block naming which halves actually ran, so absence
+    # is never mistaken for proof. Batch lookups only for shown hits;
+    # labels describe shown rows, never widen scope.
+    from app.services.epistemics import (
+        capture_label,
+        claim_label,
+        commitment_label,
+        generic_label,
+    )
+
+    now = _now()
+    labels: dict[tuple[str, str], dict] = {}
+    by_type: dict[str, list[uuid.UUID]] = {}
+    for hit in hits:
+        by_type.setdefault(hit.source_type, []).append(hit.source_id)
+    if by_type.get("capture"):
+        rows = (await session.execute(select(
+            Capture.id, Capture.actor_kind, Capture.context_hints,
+            Capture.source_connection_id,
+            Capture.attribution_confidence, Capture.captured_at,
+        ).where(Capture.id.in_(by_type["capture"])))).all()
+        for row in rows:
+            labels[("capture", str(row.id))] = capture_label(
+                actor_kind=row.actor_kind,
+                context_hints=row.context_hints,
+                source_connection_id=row.source_connection_id,
+                attribution_confidence=row.attribution_confidence,
+                captured_at=row.captured_at, now=now)
+    if by_type.get("commitment"):
+        rows = (await session.execute(select(
+            Commitment.id, Commitment.status, Commitment.confidence,
+            Commitment.data, Commitment.created_at,
+        ).where(Commitment.id.in_(by_type["commitment"])))).all()
+        for row in rows:
+            labels[("commitment", str(row.id))] = commitment_label(
+                status=row.status, confidence=row.confidence,
+                data=row.data, created_at=row.created_at, now=now)
+    claim_ids = by_type.get("memory_claim", []) + by_type.get(
+        "memory_reading", [])
+    if claim_ids:
+        rows = (await session.execute(select(
+            MemoryClaim.id, MemoryClaim.reconciliation_status,
+            MemoryClaim.authority_class,
+            MemoryClaim.conclusion_confidence,
+            MemoryClaim.extraction_confidence, MemoryClaim.learned_at,
+        ).where(MemoryClaim.id.in_(claim_ids)))).all()
+        for row in rows:
+            label = claim_label(
+                reconciliation_status=row.reconciliation_status,
+                authority_class=row.authority_class,
+                conclusion_confidence=row.conclusion_confidence,
+                extraction_confidence=row.extraction_confidence,
+                learned_at=row.learned_at, now=now)
+            labels[("memory_claim", str(row.id))] = label
+            labels[("memory_reading", str(row.id))] = label
+    semantic_ran = bool(retrieval_stats.get("semantic_ran"))
     return {
         "scope_coverage": scope_coverage(None if whole_life and area_id is None
                                          else [area_id] if area_id else []),
         "truncated": bool(retrieval_stats.get("candidates_truncated")),
         "candidates_considered": retrieval_stats.get("candidates_considered", 0),
+        "retrieval": {
+            "lexical_ran": True,
+            "semantic_ran": semantic_ran,
+            "semantic_skip_reason": retrieval_stats.get(
+                "semantic_skip_reason"),
+            "candidates_truncated": bool(
+                retrieval_stats.get("candidates_truncated")),
+            "empty_meaning": (
+                "no matching records in scope"
+                if semantic_ran else
+                "no lexical match in scope; semantic search did not "
+                "run, so paraphrases may exist unmatched -- reformulate "
+                "with other words before concluding absence"),
+        },
         "hits": [
             {
                 "source_type": hit.source_type,
@@ -477,14 +557,11 @@ async def _search_memories(session, args: SearchMemoriesArgs, *, user_id, area_i
                 "citation_line": citation_line(hit.content or ""),
                 "occurred_at": _iso(hit.occurred_at),
                 "score": round(hit.score, 4),
+                **labels.get(
+                    (hit.source_type, str(hit.source_id)),
+                    generic_label(hit.source_type)),
             }
             for hit in hits
-            # Lemons guard: "stop mentioning X" binds agent recall too. The
-            # memory is untouched; deleting the suppression restores it.
-            if not (
-                matches_suppression(hit.title, patterns)
-                or matches_suppression(hit.content, patterns)
-            )
         ]
     }
 
@@ -688,6 +765,8 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id,
             or str(data.get("date_status") or "") in {"ambiguous", "conflict", "past"}
         )
 
+    from app.services.epistemics import commitment_label
+
     deadlines = []
     for _boundary, _title, _id, item, due in matched[:args.limit]:
         data = item.data or {}
@@ -696,6 +775,11 @@ async def _list_deadlines(session, args: ListDeadlinesArgs, *, user_id, area_id,
             "id": str(item.id),
             "title": item.title,
             "status": item.status,
+            # FE: suggested rows are inferred, not owner-confirmed;
+            # the label lets an agent hedge instead of asserting.
+            **commitment_label(
+                status=item.status, confidence=item.confidence,
+                data=data, created_at=item.created_at, now=_now()),
             "due_at": _iso(item.due_at),
             "due_date": due.isoformat() if due else None,
             "deadline_timezone": data.get("deadline_timezone"),
@@ -1383,15 +1467,25 @@ async def _inspect_user_context(session, args: UserContextArgs, *, user_id, area
         targets=[("memory_claim", claim.id) for claim in observations],
         area_ids=[area_id] if area_id is not None else None,
     )
+    from app.services.epistemics import claim_label, declaration_label
+
     return {"declarations": [{"id": str(record.id), "kind": record.kind, "key": record.key,
         "content": record.content[:2000], "content_truncated": len(record.content) > 2000,
         "revision": record.revision, "source_capture_id": str(record.source_capture_id),
-        "declared_at": record.observed_at.isoformat(), "learned_at": record.created_at.isoformat()}
+        "declared_at": record.observed_at.isoformat(), "learned_at": record.created_at.isoformat(),
+        **declaration_label(observed_at=record.observed_at, now=_now())}
         for record in records],
         "observations": [{"claim_id": str(claim.id), "kind": claim.data.get("observation_kind"),
                           "statement": claim.data.get("statement"), "quote": claim.data.get("quote"),
                           "observed_at": claim.data.get("observed_at"), "polarity": claim.polarity,
-                          "modality": claim.modality} for claim in observations
+                          "modality": claim.modality,
+                          **claim_label(
+                              reconciliation_status=claim.reconciliation_status,
+                              authority_class=claim.authority_class,
+                              conclusion_confidence=claim.conclusion_confidence,
+                              extraction_confidence=claim.extraction_confidence,
+                              learned_at=claim.learned_at, now=_now())}
+                         for claim in observations
                          if ("memory_claim", claim.id) in visible_observations
                          and not (matches_suppression(str(claim.data.get("statement") or ""), _patterns)
                                   or matches_suppression(str(claim.data.get("quote") or ""), _patterns))],

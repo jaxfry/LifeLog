@@ -36,8 +36,9 @@ import re
 import uuid
 from datetime import UTC, date, datetime, timedelta
 
+from sqlalchemy import or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import col, select
 
 from app.models.captures import Capture
 from app.models.files import Commitment
@@ -424,13 +425,21 @@ async def pending_attribution_labels(
     card, structure card, bulk, corroboration) cannot settle it.
     """
     labels: dict[str, str] = {}
-    captures = list((await session.execute(select(Capture).where(
-        Capture.user_id == user_id))).scalars())
+    # FE volume: SQL-prefiltered, column-only. This used to load every
+    # owner capture as a full ORM row, and held_commitment_ids called
+    # it per commitment title -- O(commitments x captures) row loads
+    # made brief/deadlines take ~30s at 1k captures/100 commitments.
+    # The filter is exactly the old Python predicate (subject_id null
+    # + not explicit + quarantined); semantics unchanged.
+    captures = (await session.execute(select(
+        Capture.context_hints, Capture.actor_label,
+        Capture.subject_label).where(
+        Capture.user_id == user_id,
+        col(Capture.subject_id).is_(None),
+        Capture.attribution_source != "explicit",
+        or_(Capture.actor_kind != "owner",
+            Capture.subject_kind != "self")))).all()
     for capture in captures:
-        if capture.subject_id is not None \
-                or capture.attribution_source == "explicit" \
-                or not capture_quarantined(capture):
-            continue
         proposal = (capture.context_hints or {}).get(
             "attribution_proposal") or {}
         for raw in (proposal.get("guessed_label"),
@@ -440,10 +449,10 @@ async def pending_attribution_labels(
                 labels.setdefault(label.casefold(), label)
     from app.models.context import ReviewItem
 
-    cards = list((await session.execute(select(ReviewItem).where(
+    cards = (await session.execute(select(ReviewItem.payload).where(
         ReviewItem.user_id == user_id,
         ReviewItem.kind == "attribution_correction",
-        ReviewItem.status == "pending"))).scalars())
+        ReviewItem.status == "pending"))).all()
     for card in cards:
         label = str((card.payload or {}).get("guessed_label")
                     or "").strip()
@@ -468,25 +477,27 @@ async def decided_other_labels(
     ``commitment_link_quarantined``).
     """
     labels: dict[str, str] = {}
-    captures = list((await session.execute(select(Capture).where(
+    # FE volume: same SQL-prefilter/column-only treatment as
+    # pending_attribution_labels; predicate identical to the old
+    # Python filter.
+    captures = (await session.execute(select(
+        Capture.actor_label, Capture.subject_label).where(
         Capture.user_id == user_id,
-        Capture.attribution_source == "explicit"))).scalars())
+        Capture.attribution_source == "explicit",
+        col(Capture.subject_id).is_(None),
+        or_(Capture.actor_kind == "other",
+            Capture.subject_kind == "other")))).all()
     for capture in captures:
-        if capture.subject_id is not None:
-            continue
-        if capture.actor_kind != "other" \
-                and (capture.subject_kind or "self") != "other":
-            continue
         for raw in (capture.actor_label, capture.subject_label):
             label = str(raw or "").strip()
             if label:
                 labels.setdefault(label.casefold(), label)
     from app.models.context import ReviewItem
 
-    cards = list((await session.execute(select(ReviewItem).where(
+    cards = (await session.execute(select(ReviewItem.payload).where(
         ReviewItem.user_id == user_id,
         ReviewItem.kind == "attribution_correction",
-        ReviewItem.status == "rejected"))).scalars())
+        ReviewItem.status == "rejected"))).all()
     for card in cards:
         payload = card.payload or {}
         if payload.get("resolved_by") not in (None, "attribution_other"):
@@ -532,7 +543,9 @@ async def attribution_wall_label(
 async def commitment_link_quarantined(
         session: AsyncSession, owner_user_id, data: dict | None,
         mapping_key: str | None = None,
-        title: str | None = None) -> bool:
+        title: str | None = None,
+        pending_labels: list[str] | None = None,
+        decided_labels: list[str] | None = None) -> bool:
     """Flags OR a quarantined linked capture (integration-14).
 
     A commitment minted after its capture was quarantined may carry
@@ -544,9 +557,13 @@ async def commitment_link_quarantined(
     # c29 "Pay Robin Ashford..." corroboration row, minted from a
     # non-quarantined capture with no held flags) is quarantined
     # for brief/push until owner attribution, flags or not.
-    if title and await attribution_wall_label(
-            session, owner_user_id, [title]):
-        return True
+    if title:
+        labels = pending_labels
+        if labels is None:
+            labels = await pending_attribution_labels(
+                session, owner_user_id)
+        if any(text_names_label(title, label) for label in labels):
+            return True
     # ET (c31): the wall survives the not-mine decision. A twin
     # minted after the decision, naming the decided-other person
     # with no held flags, is still not the owner's to surface --
@@ -555,7 +572,10 @@ async def commitment_link_quarantined(
     data = data or {}
     if title and not _commitment_explicit(data) \
             and not data.get("attribution_confirmed"):
-        for label in await decided_other_labels(session, owner_user_id):
+        labels = decided_labels
+        if labels is None:
+            labels = await decided_other_labels(session, owner_user_id)
+        for label in labels:
             if text_names_label(title, label):
                 return True
     raw_ids = {str(raw) for raw in (data.get("capture_ids") or [])}
@@ -591,11 +611,17 @@ async def held_commitment_ids(
     """
     rows = list(rows)
     held = set()
+    # FE volume: label sets once per bulk call, not once per row.
+    pending_labels = await pending_attribution_labels(
+        session, owner_user_id)
+    decided_labels = await decided_other_labels(session, owner_user_id)
     for row in rows:
         if await commitment_link_quarantined(
                 session, owner_user_id, row.data,
                 getattr(row, "mapping_key", None),
-                title=getattr(row, "title", None)):
+                title=getattr(row, "title", None),
+                pending_labels=pending_labels,
+                decided_labels=decided_labels):
             held.add(row.id)
     # Integration-32 union: EV's identity-twin wall (plain copy of a
     # held obligation under a non-naming title) applies on ET
@@ -1225,11 +1251,16 @@ async def held_due_signal(
     ))).scalars())
     rows.sort(key=lambda r: (r.created_at, str(r.id)))
     kept: list[tuple[str, date, bool]] = []
+    # FE volume: wall label sets once, not per row.
+    _pending_labels = await pending_attribution_labels(session, user_id)
+    _decided_labels = await decided_other_labels(session, user_id)
     for row in rows:
         data = row.data or {}
         if not await commitment_link_quarantined(
                 session, user_id, data, row.mapping_key,
-                title=row.title):
+                title=row.title,
+                pending_labels=_pending_labels,
+                decided_labels=_decided_labels):
             continue
         title = str(row.title or "").strip()
         if not title:
@@ -1579,12 +1610,15 @@ async def surface_held_commitment_ids(
     # excluded -- "Feed the baby" naming its subject is the owner's
     # own work, not a plain twin of held work.
     labels: dict[str, str] = {}
-    for capture in (await session.execute(select(Capture).where(
-            Capture.user_id == owner_user_id))).scalars():
-        if capture.subject_id is not None \
-                or capture.attribution_source == "explicit" \
-                or not capture_quarantined(capture):
-            continue
+    # FE volume: SQL-prefiltered/column-only (see
+    # pending_attribution_labels); predicate identical.
+    for capture in (await session.execute(select(
+            Capture.context_hints, Capture.actor_label).where(
+            Capture.user_id == owner_user_id,
+            col(Capture.subject_id).is_(None),
+            Capture.attribution_source != "explicit",
+            or_(Capture.actor_kind != "owner",
+                Capture.subject_kind != "self")))).all():
         proposal = (capture.context_hints or {}).get(
             "attribution_proposal") or {}
         for raw in (proposal.get("guessed_label"), capture.actor_label):
@@ -1593,10 +1627,10 @@ async def surface_held_commitment_ids(
                 labels.setdefault(label.casefold(), label)
     from app.models.context import ReviewItem
 
-    for card in (await session.execute(select(ReviewItem).where(
+    for card in (await session.execute(select(ReviewItem.payload).where(
             ReviewItem.user_id == owner_user_id,
             ReviewItem.kind == "attribution_correction",
-            ReviewItem.status == "pending"))).scalars():
+            ReviewItem.status == "pending"))).all():
         label = str((card.payload or {}).get("guessed_label")
                     or "").strip()
         if label:
