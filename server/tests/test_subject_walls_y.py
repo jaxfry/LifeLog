@@ -261,7 +261,8 @@ async def test_revoke_and_end_seal_partition_but_export_survives(
         exported = json.loads(archive.read("subject.json"))
     assert exported["manifest"]["counts"] == {
         "captures": 1, "events": 0, "commitments": 1,
-        "claims": 0, "readings": 0, "open_loops": 0}  # AY derived
+        "claims": 0, "readings": 0, "open_loops": 0,
+        "egress_ledger_entries": 0}  # AY derived; GB egress rows
     assert "selftoken" not in json.dumps(exported)
     assert "babytoken" in json.dumps(exported)
 
