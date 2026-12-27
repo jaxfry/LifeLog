@@ -686,7 +686,10 @@ async def _suggested_commitment_entries(
     Unknown confidence (extraction word only) may digest/brief
     hedged but cannot lead: lead eligibility still requires
     consequential-as-proposed + confidence >= 0.70, checked by the
-    caller. Nothing here ratifies or charges an ask.
+    caller. DE: a title+due-matched s1_metadata conclusion stamp
+    >= 0.70 proves that gate for rows with no interpretation score
+    (c21 shape); a weaker stamp leaves confidence unknown instead
+    of excluding the row. Nothing here ratifies or charges an ask.
     """
     from app.models.files import Commitment
     from app.services.amendments import sensitive_category_for
@@ -774,11 +777,39 @@ async def _suggested_commitment_entries(
                 data.get("extraction"), dict):
             interpretation = data["extraction"].get(
                 "interpretation_confidence")
-        confidence = (
-            float(interpretation) if interpretation is not None
-            else row.confidence)
-        if confidence is not None and confidence < PROVISIONAL_MIN_CONFIDENCE:
-            continue
+        # DE (c21 ignorer row shape): confirmed-source rows carry no
+        # interpretation score and column confidence None / 0.55
+        # (the weak attribution cap), with consequential + a
+        # conclusion confidence only in s1_metadata. A stamp for
+        # this exact title+due with conclusion >= 0.70 proves the
+        # reading gate (conclusion = interpretation x factors <= 1,
+        # so interpretation >= conclusion) and earns lead
+        # eligibility; a weaker stamp proves nothing either way, so
+        # confidence stays unknown (digest hedged, no lead) rather
+        # than excluding the row on a quantity that is not the
+        # reading. A known weak interpretation still holds the row.
+        meta = data.get("s1_metadata") or {}
+        from app.services.amendments import obligation_title
+
+        meta_matches = bool(
+            isinstance(meta, dict)
+            and obligation_title(str(meta.get("title") or ""))
+            .casefold() == title.casefold()
+            and str(meta.get("due_date") or "")[:10]
+            == due_date.isoformat())
+        if interpretation is not None:
+            confidence = float(interpretation)
+            if confidence < PROVISIONAL_MIN_CONFIDENCE:
+                continue
+        elif meta_matches and isinstance(
+                meta.get("confidence"), (int, float)) \
+                and float(meta["confidence"]) >= PROVISIONAL_MIN_CONFIDENCE:
+            confidence = float(meta["confidence"])
+        elif row.confidence is not None \
+                and float(row.confidence) >= PROVISIONAL_MIN_CONFIDENCE:
+            confidence = float(row.confidence)
+        else:
+            confidence = None
         subject_id = row.subject_id
         if subject_id is not None:
             subject = subjects.get(subject_id)
@@ -812,9 +843,9 @@ async def _suggested_commitment_entries(
                 subject_kind=subject_kind, capture_ids=capture_id_set,
                 exclude_id=row.id):
             continue
-        meta = data.get("s1_metadata") or {}
         consequential = bool(
-            data.get("consequential") or meta.get("consequential"))
+            data.get("consequential")
+            or (meta_matches and meta.get("consequential")))
         capture_ids = data.get("capture_ids") or []
         entries.append({
             "review_item_id": f"commitment:{row.id}",
@@ -841,6 +872,10 @@ async def _suggested_commitment_entries(
             "subject_kind": subject_kind,
             "subject_open": subject_open,
             "attribution_quarantined": False,
+            # DE: carry the row's own stamp (title+due matched) so
+            # lead allocation can order/displace by tier; direct
+            # entries have no card row to stamp from.
+            **({"s1_metadata": meta} if meta_matches else {}),
         })
     return entries
 
@@ -1418,10 +1453,18 @@ async def sweep_inbox_escalations(
     # DC: count-only held-due hedge rides the same digest -- same
     # proactive caps, quiet/night clamp, and attention-off wall as
     # named provisional entries; never a held title/label.
-    # DD (smoke c20): it appends to a named digest only, never
-    # standalone -- 3 standalone count-only pushes cost p1 push
-    # precision 1.0 -> 0.727. The brief hedge carries the signal
-    # when no named digest exists to append to.
+    # DD (smoke c20): append-only, because 3 standalone count-only
+    # pushes cost p1 push precision 1.0 -> 0.727.
+    # DE (smoke c21 ignorer): append-only starves the never-deciding
+    # user -- p4 had no named digest all run, so held S1s pushed
+    # nothing (push S1 0/3). A count-only urgent push may now stand
+    # alone when attribution is still undecided, the held due window
+    # is <=48h (the signal window is overdue..tomorrow), and no
+    # pending digest exists to append to. It takes the day's digest
+    # slot (idempotency key below), so it is bounded 1/day and a
+    # delivered/dismissed digest is never resurrected or doubled;
+    # caps/quiet/night/attention walls are the digest's own.
+    # Post-reject still-held piles never stand alone.
     from app.services.brief_quality import load_suppression_patterns
     from app.services.personal_day import owner_anchor, resolve_personal_day
     from app.services.shared_device import held_due_signal
@@ -1489,9 +1532,17 @@ async def sweep_inbox_escalations(
         Notification.idempotency_key == idempotency_key,
     ))).scalars().first()
 
-    # DD: held-due alone never creates a push and never spends
-    # proactive cap -- it only appends to today's pending digest.
-    if not entries and held_due and (
+    # DE: held-due appends to today's pending digest when one
+    # exists; with none to append to, an undecided pile due <=48h
+    # earns one standalone count-only push in today's digest slot
+    # (cap-checked below like any digest). Anything else -- a
+    # post-reject still-held pile, or a digest already delivered/
+    # dismissed today (1/day bound) -- never pushes standalone.
+    held_standalone = bool(
+        not entries and held_due
+        and held_due.get("undecided_count", 0) > 0
+        and existing is None)
+    if not entries and held_due and not held_standalone and (
             existing is None or existing.status != "pending"):
         result["suppressed_reason"] = "held_due_no_digest"
         return result
@@ -1610,6 +1661,14 @@ async def sweep_inbox_escalations(
     payload = escalation_payload(entries, now=moment)
     if held_due:
         payload["held_due"] = held_due
+    if held_standalone:
+        # Count-only by construction: no items, no titles/labels.
+        # Silence ratifies nothing -- the pile stays held until the
+        # owner decides attribution.
+        payload["standalone_held_due"] = True
+        body = (
+            f"{held_due['message']}. Held until you say whose they "
+            "are; nothing is tracked yet. Open LifeLog to decide.")
     # AR+AT: title names the top deadline, its due date, and the hedge
     # (AT's _digest_title supersets AR's inline title).
     # DD append-only: held-only appends to the existing digest,

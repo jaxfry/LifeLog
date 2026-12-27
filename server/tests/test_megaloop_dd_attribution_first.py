@@ -15,8 +15,10 @@ Fix semantics pinned here:
 2. Held hedge window includes due-tomorrow in deadline-local time
    (never the UTC date), continues count-only after a pile is
    rejected (still-held, no titles), sensitive/conditional excluded.
-3. Held-due push appends to a named digest only -- never standalone
-   (push precision), caps/quiet/night intact.
+3. Held-due push appends to a named digest when one exists;
+   DE (c21 ignorer) allows one standalone count-only urgent push
+   per day when undecided, due <=48h, and no digest to append to.
+   Caps/quiet/night intact either way.
 Synthetic only; ``now`` injected.
 """
 
@@ -314,10 +316,11 @@ async def test_held_hedge_due_tomorrow_local_and_post_reject(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_held_push_appends_to_digest_never_standalone(
+async def test_held_push_appends_to_digest_standalone_bounded(
     session, mock_user,
 ):
-    """Count-only held push rides a named digest; alone it never pushes."""
+    """Count-only held push rides a named digest; DE: alone, an
+    undecided pile due <=48h earns one standalone count push/day."""
     await _profile(session, mock_user)
     due = date(2027, 1, 7)
     session.add_all([
@@ -326,17 +329,27 @@ async def test_held_push_appends_to_digest_never_standalone(
     ])
     await session.commit()
 
-    # Held-only, daytime and night: no standalone push either way.
-    for moment in (BASE, datetime(2027, 1, 7, 7, 0)):  # 10:00 / 23:00 local
-        result = await sweep_inbox_escalations(
-            session, mock_user.id, now=moment)
-        await session.commit()
-        assert result["held_due"]["count"] == 2, result
-        assert result["notification_id"] is None, result
-        assert result["suppressed_reason"] == "held_due_no_digest", result
+    # Held-only: one standalone count push; a same-day re-sweep
+    # updates it, never a second push (1/day bound).
+    result = await sweep_inbox_escalations(session, mock_user.id, now=BASE)
+    await session.commit()
+    assert result["held_due"]["count"] == 2, result
+    assert result["notification_id"] is not None, result
+    standalone = await session.get(
+        Notification, uuid.UUID(result["notification_id"]))
+    assert "2 held items due tomorrow" in (standalone.title or "")
+    blob = json.dumps({"title": standalone.title,
+                       "body": standalone.body,
+                       "payload": standalone.payload})
+    for secret in ("Physics lab", "Calculus"):
+        assert secret not in blob, secret
+    again = await sweep_inbox_escalations(
+        session, mock_user.id, now=BASE + timedelta(hours=1))
+    await session.commit()
+    assert again["notification_id"] == result["notification_id"], again
     notices = list((await session.execute(select(Notification).where(
         Notification.owner_user_id == mock_user.id))).scalars())
-    assert notices == [], notices
+    assert len(notices) == 1, notices
 
     # A named provisional digest exists: held count appends to it.
     session.add(Commitment(
