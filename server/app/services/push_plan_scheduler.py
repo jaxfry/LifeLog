@@ -231,9 +231,11 @@ async def _apply_owner_plan(
         if digest_planned:
             # FS: a coalesced sensitive count line riding an
             # already-allocated push is materialized allocation,
-            # not a delivery deferral.
+            # not a delivery deferral. FX: same for a named
+            # digest coalesced onto an allocated push.
             if sweep.get("notification_id") or sweep.get(
-                    "sensitive_count_appended_to"):
+                    "sensitive_count_appended_to") or sweep.get(
+                    "digest_coalesced_onto"):
                 materialized += 1
             else:
                 delivery_deferred.append({

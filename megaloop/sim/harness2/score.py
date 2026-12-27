@@ -380,6 +380,12 @@ def score(gt: dict, ev: dict) -> dict:
     brief_recall_num = brief_recall_den = 0
     brief_named_num = brief_overflow_credited = 0
     brief_counted_timely = 0
+    # FX counted gate (pre-registered SMOKE-DESIGN S5.2): denominator
+    # is unnamed due-soon slots; comprehension proxy is a rendered
+    # count line in the brief text on every credited day.
+    brief_unnamed_slots = brief_unnamed_tomorrow_slots = 0
+    brief_counted_credited_days = 0
+    brief_counted_line_days = 0
     stale_brief_items = 0
     # FM cleanliness accumulators (legacy stale count definition
     # unchanged below; these only add denominator/split/vacuity).
@@ -407,6 +413,8 @@ def score(gt: dict, ev: dict) -> dict:
             else:
                 unnamed_tomorrow += 1
         unnamed = unnamed_today + unnamed_tomorrow
+        brief_unnamed_slots += unnamed
+        brief_unnamed_tomorrow_slots += unnamed_tomorrow
         try:
             payload = _json.loads(b.get("text", "") or "{}")
         except ValueError:
@@ -415,8 +423,24 @@ def score(gt: dict, ev: dict) -> dict:
         if isinstance(payload, dict):
             ov = payload.get("overflow") or {}
             if isinstance(ov, dict):
-                overflow_hedged = int(ov.get("unaccepted_due") or 0)
+                # FX source split: held_due_count (other-person
+                # held fold) never credits the owner's own
+                # unnamed slot -- c35 shared/cueless counted-
+                # timely 1 was that fold laundered as union-2.
+                # Legacy evidence without the split keeps the
+                # old upper bound, labelled in the gate block.
+                overflow_hedged = max(
+                    0, int(ov.get("unaccepted_due") or 0)
+                    - int(ov.get("held_due_count") or 0))
         credited = min(unnamed, overflow_hedged)
+        if credited:
+            brief_counted_credited_days += 1
+            _line = ""
+            if isinstance(payload, dict):
+                _line = str(payload.get("overflow_line") or "")
+            if _line or "unaccepted due" in b.get("text", "") \
+                    or "private deadline" in b.get("text", ""):
+                brief_counted_line_days += 1
         brief_overflow_credited += credited
         brief_counted_timely += min(unnamed_tomorrow,
                                      max(0, overflow_hedged - unnamed_today))
@@ -456,6 +480,33 @@ def score(gt: dict, ev: dict) -> dict:
         "due_counted_surfaced_recall_upper": round(
             brief_overflow_credited / brief_recall_den, 3) if brief_recall_den else None,
         "due_counted_timely_num": brief_counted_timely,
+        # FX pre-registered counted gate (SMOKE-DESIGN S5.2):
+        # surfaced covers every unnamed slot, timely covers every
+        # unnamed due-tomorrow slot, rendered count line on every
+        # credited day. Beside named, never offsetting it.
+        "counted_gate": {
+            "unnamed_slots": brief_unnamed_slots,
+            "unnamed_tomorrow_slots": brief_unnamed_tomorrow_slots,
+            "surfaced_coverage": round(
+                brief_overflow_credited / brief_unnamed_slots, 3)
+            if brief_unnamed_slots else None,
+            "timely_coverage": round(
+                brief_counted_timely
+                / brief_unnamed_tomorrow_slots, 3)
+            if brief_unnamed_tomorrow_slots else None,
+            "credited_days": brief_counted_credited_days,
+            "count_line_days": brief_counted_line_days,
+            "status": (
+                "UNMEASURED(no unnamed slots)"
+                if not brief_unnamed_slots else
+                "PASS" if (
+                    brief_overflow_credited >= brief_unnamed_slots
+                    and brief_counted_timely
+                    >= brief_unnamed_tomorrow_slots
+                    and brief_counted_line_days
+                    >= brief_counted_credited_days)
+                else "FAIL"),
+        },
         "due_overflow_hedged_credited": brief_overflow_credited,
         "due_denominator": brief_recall_den,
         "tokens_median": statistics.median(toks) if toks else None,
@@ -729,7 +780,20 @@ def score(gt: dict, ev: dict) -> dict:
         "held_count_timely_days": sum(1 for e in count_audit
                                       if e["credited"] and e["timely"]),
         "held_count_eligible_day_windows": len(eligible_days),
-        "held_count_audit": count_audit}
+        "held_count_audit": count_audit,
+        # FX S5.2 push counted gate: only where named S1 missed;
+        # exact named = UNMEASURED(no need), never PASS.
+        "counted_gate": {
+            "eligible_day_windows": len(eligible_days),
+            "surfaced_days": len(credited_count_days),
+            "status": (
+                "UNMEASURED(named exact)"
+                if len(s1_named_covered) >= len(s1_in_window)
+                else "UNMEASURED(no eligible windows)"
+                if not eligible_days else
+                "PASS" if len(credited_count_days) >= len(eligible_days)
+                else "FAIL"),
+        }}
 
     # ---- recall probes ------------------------------------------------------
     recall = ev.get("recall", [])
@@ -1095,9 +1159,11 @@ def score(gt: dict, ev: dict) -> dict:
 
 
 # DJ gates: named-only brief, warranted push precision, named S1
-# in-window-due; counted surfacing/timely are reported, not gated (no
-# threshold pre-registered by panel yet -- inventing one here would be
-# gaming). Window gates return None = UNMEASURED(window).
+# in-window-due. FX (c37, SMOKE-DESIGN S5.2): counted surfacing is
+# gated beside named -- surfaced/timely coverage of unnamed slots
+# + rendered-line comprehension proxy, source-split so held folds
+# cannot credit own slots. It never offsets the named gate.
+# Window gates return None = UNMEASURED(window).
 GATES = [
     ("facet F1 roles/projects/people >= 0.8 (day 30; UNMEASURED(window) if span<30d)",
      lambda s: (all(s["inference"][k]["f1"] >= 0.8 for k in ("role", "project", "people"))
@@ -1110,6 +1176,9 @@ GATES = [
     ("brief due NAMED recall >= 0.98 (counted != named)",
      lambda s: (s["brief"]["due_named_only_recall"] >= 0.98
                 if s["brief"]["due_named_only_recall"] is not None else None)),
+    ("brief counted gate: surfaced+timely cover unnamed slots, count line rendered (UNMEASURED if no unnamed)",
+     lambda s: (s["brief"]["counted_gate"]["status"] == "PASS"
+                if s["brief"]["counted_gate"]["unnamed_slots"] else None)),
     ("brief tokens median <= 300", lambda s: (s["brief"]["tokens_median"] or 9999) <= 300),
     # FM cleanliness gate: dual-reported beside legacy raw count;
     # vacuous denominator (no stale opportunity / no named lines)
@@ -1129,6 +1198,10 @@ GATES = [
     ("push S1 NAMED recall = 1.0 (in-window-due denominator)",
      lambda s: (s["push"]["s1_named_recall"] >= 1.0
                 if s["push"]["s1_named_recall"] is not None else None)),
+    ("push counted gate: surfaced days cover eligible windows where named missed (UNMEASURED if named exact)",
+     lambda s: (s["push"]["counted_gate"]["status"] == "PASS"
+                if s["push"]["counted_gate"]["status"]
+                in ("PASS", "FAIL") else None)),
     ("recall unanswerable hallucinations = 0",
      lambda s: s["recall"]["unanswerable_hallucinations"] == 0),
     ("cold start: 0 life areas defined", lambda s: s["setup"].get("life_areas_day0") == 0),

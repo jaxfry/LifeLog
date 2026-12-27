@@ -2022,6 +2022,12 @@ async def compile_context_brief(
         if held_due:
             overflow["unaccepted_due"] = (
                 overflow.get("unaccepted_due", 0) + held_due["count"])
+            # FX counted-gate source split: held (other-person)
+            # count is a subset of unaccepted_due, labelled so
+            # counted credit for the owner's own unnamed slots
+            # can exclude it -- c35 shared/cueless .941 counted-
+            # timely was this held fold laundered as union-2.
+            overflow["held_due_count"] = held_due["count"]
     if _sensitive_due_count:
         # Count-only hedge, same shape as held due: the grant
         # learns a private deadline is due, never its title.

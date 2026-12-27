@@ -1156,3 +1156,38 @@ def test_fo_cueless_provenance_shared_context_no_name():
     assert media and all(
         b["events"][0]["data"]["shared_account_suspect"] is True
         for b in media)
+
+
+def test_fx_counted_gate_source_split_and_line_proxy():
+    import json as _j
+    # c35 shared/cueless .941 shape: unnamed due-tomorrow slot,
+    # overflow is only the held fold -> no counted credit, FAIL.
+    obs = [_dj_ob("Alpha report bundle", 5)]
+    brief = {"day": 4, "tokens_est": 10, "text": _j.dumps({
+        "overflow": {"unaccepted_due": 1, "held_due_count": 1},
+        "overflow_line": "+1 more unaccepted due soon"})}
+    s = score.score(_dj_gt(obligations=obs), _dj_ev(briefs=[brief]))
+    assert s["brief"]["due_counted_surfaced_num"] == 0
+    assert s["brief"]["counted_gate"]["status"] == "FAIL"
+    assert s["brief"]["counted_gate"]["unnamed_slots"] == 1
+    # Cold shape: sensitive count covers the slot, line rendered.
+    brief2 = {"day": 4, "tokens_est": 10, "text": _j.dumps({
+        "overflow": {"unaccepted_due": 1, "sensitive_due_count": 1},
+        "overflow_line": "+1 more unaccepted due soon"})}
+    s2 = score.score(_dj_gt(obligations=obs), _dj_ev(briefs=[brief2]))
+    assert s2["brief"]["due_counted_surfaced_num"] == 1
+    assert s2["brief"]["due_counted_timely_num"] == 1
+    assert s2["brief"]["counted_gate"]["status"] == "PASS"
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s2])}
+    assert gates["brief due NAMED recall >= 0.98 (counted != named)"] is False
+    # Payload-only count, no rendered line: comprehension proxy fails.
+    brief3 = {"day": 4, "tokens_est": 10, "text": _j.dumps({
+        "overflow": {"unaccepted_due": 1, "sensitive_due_count": 1}})}
+    s3 = score.score(_dj_gt(obligations=obs), _dj_ev(briefs=[brief3]))
+    assert s3["brief"]["counted_gate"]["status"] == "FAIL"
+    # No unnamed slots: UNMEASURED, never PASS.
+    brief4 = {"day": 4, "tokens_est": 10,
+              "text": "Alpha report bundle 2027-01-09"}
+    s4 = score.score(_dj_gt(obligations=obs), _dj_ev(briefs=[brief4]))
+    assert s4["brief"]["counted_gate"]["status"].startswith("UNMEASURED")
