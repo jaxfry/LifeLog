@@ -1682,9 +1682,22 @@ async def charge_commitment_digest_ask(
     return entry, None, batch_id
 
 
+def _deferred_at(item, moment: datetime) -> str:
+    """First-deferral timestamp (integration-20, DC x DB).
+
+    The bounded attribution reserve expires from when the card first
+    deferred; ensure/sweep retries re-charge on every trigger, so
+    rewriting ``at`` on each denial would refresh the 10-day bound
+    forever and structure would starve unboundedly.
+    """
+    prior = ((getattr(item, "payload", None) or {}).get("ask_deferred")
+             or {})
+    return str(prior.get("at") or moment.isoformat())
+
+
 async def _displace_pending_structure_ask(
     session: AsyncSession, owner_user_id: uuid.UUID, *, moment: datetime,
-) -> bool:
+) -> tuple | None:
     """Withdraw one pending inferred-structure ask for attribution (DC).
 
     Smoke c19 diagnosis: DB's reserve only blocked *future* structure
@@ -1731,25 +1744,27 @@ async def _displace_pending_structure_ask(
             ))).scalars().first()
         else:
             continue
+        prior_snapshot = dict(entry.snapshot or {})
+        prior_payload = dict(card.payload or {}) if card is not None else None
         entry.verdict = "deferred"
         entry.verdict_at = moment
         entry.snapshot = {
-            **(entry.snapshot or {}),
+            **prior_snapshot,
             "attribution_displaced": True,
             "displaced_at": moment.isoformat(),
         }
         session.add(entry)
         if card is not None:
             card.payload = {
-                **(card.payload or {}),
+                **prior_payload,
                 "ask_deferred": {"reason": "attribution_displaced",
                                  "at": moment.isoformat()},
             }
             card.updated_at = moment
             session.add(card)
         await session.flush()
-        return True
-    return False
+        return entry, card, prior_snapshot, prior_payload
+    return None
 
 
 async def charge_review_item_ask(
@@ -1781,14 +1796,61 @@ async def charge_review_item_ask(
             **(item.payload or {}),
             "attribution_quarantined": True,
             "ask_deferred": {"reason": "attribution_quarantined",
-                             "at": moment.isoformat()},
+                             "at": _deferred_at(item, moment)},
         }
         session.add(item)
         await session.flush()
         return None, "attribution_quarantined"
     ask_class = review_ask_class(item)
     if ask_class is None:
-        return None, None
+        # Integration-20 (DC x BW): inferred_structure cards charge
+        # outside REVIEW_ASK_CLASSES (subject inferred_structure /
+        # review_item for model_layer), so a displaced/deferred card
+        # would otherwise sail through this gate and stay visible in
+        # the Inbox list while its ledger row no longer consumes cap
+        # -- visible cards would exceed the exact BW caps by one.
+        # A deferred non-ask card re-charges here: outstanding row
+        # reuses, budget denial keeps it invisible, window roll
+        # re-surfaces it charged exactly once.
+        if not (item.payload or {}).get("ask_deferred"):
+            return None, None
+        existing = await outstanding_ask(
+            session, item.user_id, subject_type="review_item",
+            subject_id=item.id, surface="inbox")
+        if existing is None and item.source_type and item.source_id:
+            existing = await outstanding_ask(
+                session, item.user_id, subject_type=item.source_type,
+                subject_id=item.source_id, surface="inbox")
+        if existing is not None:
+            _clear_ask_deferred(item)
+            session.add(item)
+            await session.flush()
+            return existing, None
+        deferred_class = str(
+            (item.payload or {}).get("ask_class") or "structure")
+        if item.source_type == "inferred_structure" and item.source_id:
+            subject_type, subject_id = "inferred_structure", item.source_id
+        else:
+            subject_type, subject_id = "review_item", item.id
+        entry, reason = await check_and_record_ask(
+            session, item.user_id, ask_class=deferred_class,
+            subject_type=subject_type, subject_id=subject_id,
+            surface="inbox",
+            value_score=float(getattr(item, "confidence", None) or 0.0),
+            now=moment)
+        if entry is None:
+            item.payload = {
+                **(item.payload or {}),
+                "ask_deferred": {"reason": reason,
+                                 "at": _deferred_at(item, moment)},
+            }
+            session.add(item)
+            await session.flush()
+            return None, reason
+        _clear_ask_deferred(item)
+        session.add(item)
+        await session.flush()
+        return entry, None
     if ask_class == "commitment":
         # CA: stamp tier/consequential/confidence/title/due from the
         # linked commitment/claim/preview before any exemption or
@@ -1837,7 +1899,8 @@ async def charge_review_item_ask(
         if entry is None:
             item.payload = {
                 **(item.payload or {}),
-                "ask_deferred": {"reason": reason, "at": moment.isoformat()},
+                "ask_deferred": {"reason": reason,
+                                 "at": _deferred_at(item, moment)},
             }
             session.add(item)
             await session.flush()
@@ -1864,21 +1927,41 @@ async def charge_review_item_ask(
     # DC: attribution surfaces when the pile forms, not when the
     # rolling window expires -- displace pending inferred-structure
     # asks (bounded retries; caps themselves never move).
-    attempts = 0
+    displaced: list[tuple] = []
     while entry is None and item.kind == "attribution_correction" \
-            and attempts < 3 and await _displace_pending_structure_ask(
-                session, item.user_id, moment=moment):
-        attempts += 1
+            and len(displaced) < 3:
+        victim = await _displace_pending_structure_ask(
+            session, item.user_id, moment=moment)
+        if victim is None:
+            break
+        displaced.append(victim)
         entry, reason = await check_and_record_ask(
             session, item.user_id, ask_class=ask_class,
             subject_type="review_item", subject_id=item.id,
             surface="inbox", value_score=value_score, now=moment,
             attribution_exempt=True,
         )
+    if entry is None and displaced:
+        # Integration-20 (DC x BW): displacement that cannot admit
+        # the attribution card (cap spent by decided asks/digests,
+        # batch charge shared with siblings, ...) hides nothing --
+        # restore every victim exactly, ledger and card alike, so
+        # caps and visibility stay as they were.
+        for victim_entry, victim_card, prior_snapshot, prior_payload \
+                in displaced:
+            victim_entry.verdict = None
+            victim_entry.verdict_at = None
+            victim_entry.snapshot = prior_snapshot
+            session.add(victim_entry)
+            if victim_card is not None:
+                victim_card.payload = prior_payload
+                session.add(victim_card)
+        await session.flush()
     if entry is None:
         item.payload = {
             **(item.payload or {}),
-            "ask_deferred": {"reason": reason, "at": moment.isoformat()},
+            "ask_deferred": {"reason": reason,
+                             "at": _deferred_at(item, moment)},
         }
         session.add(item)
         await session.flush()

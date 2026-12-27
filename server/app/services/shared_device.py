@@ -848,6 +848,18 @@ async def held_due_signal(
             continue
         if str(data.get("polarity") or "").casefold() == "negative":
             continue
+        # Integration-20 (DC x CZ2): weak readings are not even
+        # counted, mirroring the escalation provisional gate.
+        interpretation = data.get("interpretation_confidence")
+        if interpretation is None and isinstance(
+                data.get("extraction"), dict):
+            interpretation = data["extraction"].get(
+                "interpretation_confidence")
+        confidence = (
+            float(interpretation) if interpretation is not None
+            else row.confidence)
+        if confidence is not None and confidence < 0.70:
+            continue
         raw_due = data.get("due_local_date") or data.get("due_date")
         due: date | None = None
         if raw_due:

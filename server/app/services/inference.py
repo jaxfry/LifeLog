@@ -3422,6 +3422,15 @@ async def surface_proposals(
             item.updated_at = now
             session.add(item)
             continue
+        if (item.payload or {}).get("ask_deferred"):
+            # Integration-20 (DC x BW): a displaced/deferred card is
+            # not live and must not be charge-free backfilled by
+            # record_existing_ask (that resurrects an invisible ask
+            # inside the caps and inflates member_rows). Excluding it
+            # from live_pending puts its structure back in `waiting`,
+            # where check_and_record_ask re-charges it only when
+            # budget actually allows.
+            continue
         live_pending.append(item)
         # Legacy cards surfaced before the ledger: backfill the row so
         # every visible ask is auditable (no retroactive budget denial).
