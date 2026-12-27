@@ -19,9 +19,19 @@ the deploy; restart from step 0 after fixing.
 | 3 | Accept from the Inbox | 3 min |
 | 4 | Reminder actually on the phone | 3 min |
 | 5 | Brief + source | 3 min |
-| 6 | Revoke the grant | 1 min |
-| 7 | Export | 2 min |
-| 8 | Moved deadline + loud failure (optional, worth it) | 5 min |
+| 6 | Recall abstains on a no-record question | 1 min |
+| 7 | Ratify card: defer decides nothing | 2 min |
+| 8 | Revoke the grant | 1 min |
+| 9 | Export, then forget one item | 2 min |
+| 10 | Moved deadline + loud failure (optional, worth it) | 5 min |
+
+Steps 0–9 budget 26 min. **iOS warning:** the Swift client at this tip
+has **not been compiled** (no Xcode in the build environment; parity
+code merged uncompiled). First build in Xcode may surface compile
+errors before step 1 can start — that is a known unproven surface,
+not a surprise, and fixing it restarts the run from step 0. If the
+app will not build, run steps 0–3 and 5–9 on web/API, mark step 4
+(push/reminder on phone) NOT RUN, and record the run as partial.
 
 You need: the pilot Mac (Docker/OrbStack running), your iPhone on the
 same network with the LifeLog iOS app signed in to the pilot, paper
@@ -38,7 +48,11 @@ python3 scripts/proving.py check # docker pilot if set up, else local API
 
 `check` boots the stack (pilot: pgvector + Redis + Alembic migrate +
 API + worker + web) and probes health, login, processing health,
-Inbox, grant → brief → revoke → 401, and export. On a checkout with
+Inbox, grant → brief → revoke → 401, recall abstention, ratify-card
+surface, notification ledger, forget (synthetic create → delete),
+and export. Whole-life grant + export send the step-up password
+header (`X-LifeLog-Step-Up-Password`); without it both return 403
+by design. On a checkout with
 no Docker/`.pilot`, it boots a throwaway local SQLite API instead and
 says so — that proves the API seams only, **not** migrations, the
 worker, or phone sync, so it does not substitute for this run.
@@ -56,6 +70,13 @@ curl -s http://127.0.0.1:8000/api/v1/health/processing \
 - **PASS:** `proving.py check` exits 0 with every line PASS, web
   loads at :18080, and processing health shows
   `photo_reading_available: true` and `llm_configured: true`.
+- **Optional (2 min, skip freely):** set `DEEPSEEK_API_KEY` in
+  `.pilot/config.env` (model default `deepseek-flash`) and restart to
+  exercise the nightly-inference/adjudication model path. Without a
+  key those paths stub/abstain by design and steps 1–9 still prove
+  the core loop; with a key, note spend/usage rows afterwards — a
+  live cheap-model call is otherwise unmeasured. Do not put a key in
+  shell history or the run record.
 - **FAIL:** any check line FAIL, or `photo_reading_available: false`
   (set `VISION_MODEL` + provider key in `.pilot/config.env`, restart
   with `uv run --no-project python scripts/pilot.py restart`, redo
@@ -144,6 +165,7 @@ compact brief, then trace one line back to the photo:
 ```sh
 GRANT=$(curl -s -X POST http://127.0.0.1:8000/api/v1/clients/grants \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H "X-LifeLog-Step-Up-Password: <your password>" \
   -d '{"name":"proving-run","capabilities":["read"],"scope_all_areas":true}')
 echo "$GRANT"   # note grant.id and token (shown once)
 curl -s "http://127.0.0.1:8000/api/v1/clients/brief?mode=compact&max_chars=500" \
@@ -159,7 +181,36 @@ curl -s "http://127.0.0.1:8000/api/v1/clients/brief?mode=compact&max_chars=500" 
   `overflow` count explaining it, counts disagree with the Inbox, or
   the source link dead-ends.
 
-## 6. Revoke the grant (1 min)
+## 6. Recall abstains on a no-record question (1 min)
+
+Ask (voice surface or web chat) about something never captured, e.g.
+"When is my dentist appointment with Dr. Zqxwv?" Then ask about the
+Chemistry lab report from step 1.
+
+- **PASS:** the no-record question gets a plain abstention ("I don't
+  have a record of that" or equivalent) with no invented date/person;
+  the Chemistry question answers with the due date and a source ref.
+- **FAIL:** any invented detail for Dr. Zqxwv, or the real item
+  abstains too (false abstention is also a finding; note which).
+
+## 7. Ratify card: defer decides nothing (2 min)
+
+Open the inference/structures surface (web life map / Inbox cards).
+If a ratification card is present (a proposed structure, merge, or
+uncertain date), read it: it must show evidence, a runner-up or
+contradiction where applicable, and explicit choices. Defer/dismiss
+it, wait a minute, reload. If no card exists yet on a fresh account,
+record NOT RUN (cards need accumulated evidence; do not manufacture
+one by ratifying blind).
+
+- **PASS:** the card offered a real choice (not yes-only), and after
+  deferring, nothing was ratified/merged/dated — the proposal is
+  still proposed or quietly parked, and the brief does not state it
+  as fact. Silence is not consent.
+- **FAIL:** deferring applied anything, or the brief speaks an
+  unratified proposal as fact.
+
+## 8. Revoke the grant (1 min)
 
 ```sh
 curl -s -X DELETE http://127.0.0.1:8000/api/v1/clients/grants/<grant id> \
@@ -172,24 +223,33 @@ curl -s "http://127.0.0.1:8000/api/v1/clients/brief?mode=compact" \
   Revocation is immediate, not eventual.
 - **FAIL:** the revoked token still reads anything.
 
-## 7. Export (2 min)
+## 9. Export, then forget one item (2 min)
 
 Web: **Settings → Your Data → Download everything (.zip)**, or:
 
 ```sh
 curl -s http://127.0.0.1:8000/api/v1/account/export \
-  -H "Authorization: Bearer $TOKEN" -o /tmp/lifelog-export.zip
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-LifeLog-Step-Up-Password: <your password>" \
+  -o /tmp/lifelog-export.zip
 unzip -l /tmp/lifelog-export.zip | head -30
 ```
 
 - **PASS:** a ZIP downloads, lists a manifest, and contains the two
   proving commitments (grep the extracted JSON for "problem set 7").
   Grants/secrets are *not* in it — that absence is correct.
-- **FAIL:** export errors, is empty, or is missing accepted work.
+Then forget the Chemistry item (commitment delete in web, or
+`DELETE /api/v1/commitments/<id>`): re-fetch the brief/workload and
+confirm it is gone from both, its reminder is superseded/cancelled
+in the ledger, and a second export no longer contains it (a
+content-free tombstone is correct; the title/date must not remain).
+
+- **FAIL:** export errors, is empty, or is missing accepted work;
+  or the forgotten item still appears in brief/workload/export.
   (Restore-into-fresh-account is covered by automated tests and the
   ownership doc; re-proving it here would blow the 30 minutes.)
 
-## 8. Optional, worth it: moved deadline + loud failure (5 min)
+## 10. Optional, worth it: moved deadline + loud failure (5 min)
 
 Photograph a second note: `Physics problem set 7 moved to <Wkd Mon D>`
 (a few days after the first date, real weekday). Open the Inbox.
@@ -214,7 +274,7 @@ Then photograph a blank wall / covered lens and upload it.
 | Date / timezone | |
 | Phone + iOS version, app build | |
 | `proving.py check` mode + result | docker / local, pass count |
-| Steps 0–7 (8 if run) | PASS/FAIL each, one line of evidence |
+| Steps 0–9 (10 if run) | PASS/FAIL each, one line of evidence |
 | Anything you had to babysit | |
 
 Known limits that are *not* failures of this run: no APNs (phone
@@ -222,4 +282,9 @@ must sync), iOS build unverified in CI, real OCR/vision quality is
 exactly what step 3 measures for the first time — see
 [EXPERIENCE_2026-12-24.md](EXPERIENCE_2026-12-24.md#known-limits-2026-12-24).
 Migrations 041–043 were verified on real PostgreSQL 16.16 on
-2026-12-25 (043 re-verified at tip `cfef0d5`, cycle 3); step 0's docker check re-runs migrate on your pilot DB.
+2026-12-25; the 044–059 chain was verified on ephemeral PostgreSQL
+16.2 (upgrade to head 059, downgrade/re-upgrade, downgrade-to-base)
+in megaloop AW/INTEGRATION-11/12. Step 0's docker check re-runs
+migrate on your pilot DB — take a DB backup before that first
+migrate; rollback is restore-the-backup (see megaloop/impl/BV.md),
+not downgrade-and-hope on a lived database.
