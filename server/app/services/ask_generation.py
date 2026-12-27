@@ -160,6 +160,8 @@ async def generate_ask_candidates(
             why_checked="Checked your records; nothing confirms it yet",
             p=p, unlocks=float(len(set(kinds))), cost_of_wrong=cost,
             kind=2, form="ratify", state="tentative",
+            subject_type="inferred_structure", subject_id=str(row.id),
+            subject_label=str(row.label), subject_kind=str(row.kind),
             provenance={
                 "p": "inferred_structure.existence_confidence",
                 "unlocks": "distinct source_kinds settled by ratification",
@@ -213,6 +215,9 @@ async def generate_ask_candidates(
             p=float(rate), unlocks=float(1 + reminders),
             cost_of_wrong=cost, kind=2, form="ratify",
             state="tentative",
+            subject_type="commitment", subject_id=str(row.id),
+            subject_label=str(row.title),
+            subject_value=str(candidates_dates[0]),
             provenance={
                 "p": f"fitted confidence-word rate ({word}, "
                      f"n={(fit or {}).get('n')})",
@@ -312,6 +317,88 @@ async def _withdraw_stale_asks(
     return withdrawn
 
 
+async def _pending_subject_asks(
+        session: AsyncSession, owner_id: uuid.UUID) -> list[ReviewItem]:
+    return list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.status == "pending"))).scalars())
+
+
+def _asks_about(item: ReviewItem, candidate: AskCandidate) -> bool:
+    """Does this pending card already ask the candidate's subject?
+
+    ED (c28 volume): the ask lane minted a second card for every
+    structure the deterministic surface already asked about (and a
+    third beside the LLM card), roughly doubling the pile. One
+    subject, one live ask -- whoever surfaced first owns it.
+    """
+    if not candidate.subject_id:
+        return False
+    payload = item.payload or {}
+    if candidate.subject_type == "inferred_structure":
+        if item.kind == "inferred_structure" and \
+                str(item.source_id) == candidate.subject_id:
+            return True
+        if str(payload.get("structure_id") or "") == candidate.subject_id:
+            return True
+        # LLM proposal card for the same (kind, label).
+        return bool(
+            payload.get("label") and payload.get("structure_kind")
+            and str(payload["structure_kind"]) == candidate.subject_kind
+            and str(payload["label"]).casefold()
+            == candidate.subject_label.casefold())
+    if candidate.subject_type == "commitment":
+        return str(payload.get("commitment_id") or "") == candidate.subject_id
+    return False
+
+
+async def _retire_stale_ask_cards(
+        session: AsyncSession, owner_id: uuid.UUID,
+        pending: list[ReviewItem], *, now: datetime) -> int:
+    """Retire pending ask_pipeline cards whose subject is settled.
+
+    A structure ratified/rejected through its deterministic card
+    (or a commitment closed) leaves the ask-lane twin pending
+    forever, re-asked daily and 409ing on decide (c28). Retire it
+    as auto-dismissed with the reason named; the owner's verdict
+    already happened on the sibling card.
+    """
+    retired = 0
+    for item in pending:
+        if item.kind != "ask_pipeline":
+            continue
+        payload = item.payload or {}
+        subject_type = str(payload.get("subject_type") or "")
+        subject_id = str(payload.get("subject_id") or "")
+        reason = None
+        try:
+            subject_uuid = uuid.UUID(subject_id)
+        except (ValueError, TypeError):
+            continue  # legacy card, no subject: decidable as-is
+        if subject_type == "inferred_structure":
+            row = await session.get(InferredStructure, subject_uuid)
+            if row is None or row.owner_user_id != owner_id:
+                reason = "subject_gone"
+            elif row.state not in {"candidate", "proposed"}:
+                reason = f"subject_already_{row.state}"
+        elif subject_type == "commitment":
+            row = await session.get(Commitment, subject_uuid)
+            if row is None or row.owner_user_id != owner_id:
+                reason = "subject_gone"
+            elif row.status in {"completed", "cancelled"}:
+                reason = f"subject_already_{row.status}"
+        if reason:
+            item.status = "dismissed"
+            item.decided_at = now
+            item.updated_at = now
+            item.payload = {**payload, "resolved_by": reason}
+            session.add(item)
+            retired += 1
+    if retired:
+        await session.flush()
+    return retired
+
+
 async def run_ask_generation_for_owner(
         session: AsyncSession, owner_id: uuid.UUID, *,
         checker: Any | None = None,
@@ -401,7 +488,11 @@ async def run_ask_generation_for_owner(
             reason=queue_reason, target_type="ask_pipeline",
             now=moment)
     by_id = {c.id: c for c in candidates}
-    created = deferred = 0
+    created = deferred = skipped_duplicate = 0
+    pending = await _pending_subject_asks(session, owner_id)
+    retired = await _retire_stale_ask_cards(
+        session, owner_id, pending, now=moment)
+    pending = [i for i in pending if i.status == "pending"]
     for ask in result.selected:
         candidate = by_id[ask.candidate_id]
         source_id = uuid.uuid5(
@@ -412,23 +503,53 @@ async def run_ask_generation_for_owner(
             ReviewItem.source_id == source_id))).scalars().first()
         if existing is not None:
             continue
+        # ED: a pending card already asks this subject (det/LLM
+        # structure card, obligation card) -- a second card is pure
+        # admin, not a second decision. Counted, never silent.
+        if any(_asks_about(i, candidate) for i in pending):
+            skipped_duplicate += 1
+            continue
+        payload = {
+            "ask_text": ask.text, "options": list(ask.options),
+            "value": ask.value,
+            "candidate_id": candidate.id,
+            "subject_type": candidate.subject_type,
+            "subject_id": candidate.subject_id,
+            "subject_label": candidate.subject_label,
+            "subject_value": candidate.subject_value,
+            "metadata": {
+                "p": candidate.p, "unlocks": candidate.unlocks,
+                "cost_of_wrong": candidate.cost_of_wrong,
+                "provenance": provenance_of(candidate),
+            },
+            "auto_apply": False,
+        }
+        if candidate.subject_type == "inferred_structure":
+            # Proposal identity so the planner groups this with the
+            # subject's det/LLM cards instead of a second card.
+            payload.update({
+                "structure_id": candidate.subject_id,
+                "label": candidate.subject_label,
+                "structure_kind": candidate.subject_kind,
+            })
+        elif candidate.subject_type == "commitment":
+            payload["commitment_id"] = candidate.subject_id
+            payload["claimed_date"] = candidate.subject_value
+        # ED: choice ids are the decision vocabulary every other
+        # card uses (accept/reject); yes/no ids made accept-style
+        # triage fall through to the first choice and then 409 on
+        # the unsupported kind. Labels stay Yes/Not quite/No.
+        choice_ids = {"yes": "accept", "no": "reject",
+                      "not_quite": "not_quite"}
         item = ReviewItem(
             user_id=owner_id, kind="ask_pipeline",
             source_type="ask_pipeline", source_id=source_id,
             title=candidate.claim, summary=ask.text,
             consequential=False, priority="normal",
-            payload={
-                "candidate_id": candidate.id,
-                "ask_text": ask.text, "options": list(ask.options),
-                "value": ask.value,
-                "metadata": {
-                    "p": candidate.p, "unlocks": candidate.unlocks,
-                    "cost_of_wrong": candidate.cost_of_wrong,
-                    "provenance": provenance_of(candidate),
-                },
-                "auto_apply": False,
-            },
-            choices=[{"id": option.casefold().replace(" ", "_"),
+            payload=payload,
+            choices=[{"id": choice_ids.get(
+                          option.casefold().replace(" ", "_"),
+                          option.casefold().replace(" ", "_")),
                       "label": option} for option in ask.options])
         session.add(item)
         await session.flush()
@@ -445,6 +566,7 @@ async def run_ask_generation_for_owner(
             await session.flush()
             deferred += 1
         created += 1
+        pending.append(item)
     # Integration-13 per-purpose banner: a run whose answered-checker
     # was unavailable queued above; recording model_run_complete in
     # the same run cleared that queue instantly, so the ask lane
@@ -468,6 +590,8 @@ async def run_ask_generation_for_owner(
             "generated": len(candidates),
             "abstained": abstained, "selected": len(result.selected),
             "created": created, "deferred": deferred,
+            "skipped_duplicate_subject": skipped_duplicate,
+            "retired_stale": retired,
             "dropped": result.dropped, "metrics": result.metrics}
 
 

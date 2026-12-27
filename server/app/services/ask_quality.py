@@ -247,6 +247,18 @@ def _proposal_key(item) -> tuple[str, frozenset[str]] | None:
         payload.get("kind")
         if getattr(item, "kind", None) == "inferred_structure"
         else None)
+    if (not label or not kind) \
+            and getattr(item, "kind", None) == "ask_pipeline":
+        # ED legacy ask-lane cards carried no label/kind (EA
+        # residual); their title is our own claim template
+        # "<label> is a real <kind> in your life", so the proposal
+        # identity is recoverable and the card groups with the
+        # det/LLM card instead of standing as a second decision.
+        match = re.match(
+            r"^(?P<label>.+?) is a real (?P<kind>[a-z_]+) in your life\.?$",
+            str(getattr(item, "title", "") or "").strip())
+        if match:
+            label, kind = match.group("label"), match.group("kind")
     if not label or not kind:
         return None
     tokens = title_tokens(str(label))
