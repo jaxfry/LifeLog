@@ -83,7 +83,7 @@ class Event(Base):
     end_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     payload_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     details: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
-    local_day: Mapped[date] = mapped_column(Date, nullable=False)  # Generated column in SQL
+    local_day: Mapped[date] = mapped_column(Date, nullable=False)  # Computed using LOCAL_TZ
     
     # Relationships
     digital_activity = relationship("DigitalActivityData", back_populates="event", uselist=False)
@@ -107,7 +107,7 @@ class TimelineEntry(Base):
         ForeignKey("projects.id", ondelete="SET NULL"), 
         nullable=True
     )
-    local_day: Mapped[date] = mapped_column(Date, nullable=False)  # Generated column in SQL
+    local_day: Mapped[date] = mapped_column(Date, nullable=False)  # Computed using LOCAL_TZ
     
     # Relationships
     project = relationship("Project", back_populates="timeline_entries")

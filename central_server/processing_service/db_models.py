@@ -4,7 +4,7 @@ import enum
 from sqlalchemy import (
     Column, DateTime, ForeignKey, Text, String, Enum as SQLAlchemyEnum,
     PrimaryKeyConstraint, JSON, Date, Double, LargeBinary, Table, Index, Float,
-    Boolean, Computed
+    Boolean
 )
 from sqlalchemy.dialects.postgresql import UUID, CITEXT
 from sqlalchemy.orm import relationship, declarative_base
@@ -44,7 +44,7 @@ class Event(Base):
     end_time = Column(DateTime(timezone=True), nullable=True)
     payload_hash = Column(Text, unique=True, nullable=False)
     details = Column(JSON, nullable=True)
-    local_day = Column(Date, Computed("(start_time AT TIME ZONE 'America/Vancouver')::date", persisted=True))
+    local_day = Column(Date, nullable=False, index=True)
 
     digital_activity = relationship("DigitalActivityData", back_populates="event", uselist=False, cascade="all, delete-orphan")
     # Add other relationships (photo_data, location_data) here as you implement them
@@ -99,7 +99,7 @@ class TimelineEntryOrm(Base):
     title = Column(Text, nullable=False)
     summary = Column(Text)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
-    local_day = Column(Date, Computed("(start_time AT TIME ZONE 'America/Vancouver')::date", persisted=True))
+    local_day = Column(Date, nullable=False, index=True)
 
     project = relationship("Project", back_populates="timeline_entries")
     source_events = relationship(

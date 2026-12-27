@@ -15,9 +15,12 @@ import logging
 import asyncio
 
 # Local imports for this service
-from central_server.processing_service.logic.settings import Settings as ServiceSettingsType
+from central_server.processing_service.logic.settings import (
+    Settings as ServiceSettingsType,
+    resolve_local_timezone,
+)
 from central_server.processing_service.logic.event_aggregation import EventAggregator
-from central_server.processing_service.logic.llm_processing import LLMProcessor
+from central_server.processing_service.logic.llm_processing import LLMProcessor, LLMEnrichmentError
 from central_server.processing_service.models import TimelineEntry, ProcessingEventData
 
 log = logging.getLogger(__name__)
@@ -47,11 +50,7 @@ class TimelineProcessorService:
         # Remove project_resolver from here; project resolution is a fallback only
 
     def get_local_timezone(self) -> ZoneInfo:
-        try:
-            return ZoneInfo(self.settings.LOCAL_TZ)
-        except Exception as e:
-            log.warning(f"Failed to get timezone {self.settings.LOCAL_TZ}: {e}, using UTC")
-            return ZoneInfo("UTC")
+        return resolve_local_timezone(getattr(self.settings, "LOCAL_TZ", None))
 
     def merge_consecutive_entries(self, entries: List[TimelineEntry]) -> List[TimelineEntry]:
         if not entries: return []
@@ -151,34 +150,36 @@ class TimelineProcessorService:
                 notes=f"Limited activity recorded ({len(source_events_data)} events). Day processed without full analysis."
             )]
         events_df = self.aggregator.aggregate_events_from_data(source_events_data)
-        
-        all_entries = []
-        if not events_df.is_empty():
-            if events_df.height > PROCESSING_CHUNK_SIZE:
-                log.info(f"Large day detected ({events_df.height} events), processing in chunks of {PROCESSING_CHUNK_SIZE}.")
-                
-                tasks = []
-                for i in range(0, events_df.height, PROCESSING_CHUNK_SIZE):
-                    chunk_df = events_df.slice(i, PROCESSING_CHUNK_SIZE)
-                    tasks.append(
-                        self.llm_processor.process_chunk_with_llm(chunk_df, batch_local_day, known_project_names or [])
-                    )
-                
-                chunk_results = await asyncio.gather(*tasks)
-                for entry_list in chunk_results:
-                    all_entries.extend(entry_list)
-            else:
-                log.info(f"Processing {events_df.height} events in a single call.")
-                all_entries = await self.llm_processor.process_chunk_with_llm(events_df, batch_local_day, known_project_names or [])
-        
+        if events_df.is_empty():
+            log.info(f"No qualifying non-AFK activity events for {batch_local_day}. Marking day as idle.")
+            return self.fill_gaps([], current_processing_window)
+
+        all_entries: List[TimelineEntry] = []
+        if events_df.height > PROCESSING_CHUNK_SIZE:
+            log.info(f"Large day detected ({events_df.height} events), processing in chunks of {PROCESSING_CHUNK_SIZE}.")
+
+            tasks = []
+            for i in range(0, events_df.height, PROCESSING_CHUNK_SIZE):
+                chunk_df = events_df.slice(i, PROCESSING_CHUNK_SIZE)
+                tasks.append(
+                    self.llm_processor.process_chunk_with_llm(chunk_df, batch_local_day, known_project_names or [])
+                )
+
+            chunk_results = await asyncio.gather(*tasks)
+            for entry_list in chunk_results:
+                all_entries.extend(entry_list)
+        else:
+            log.info(f"Processing {events_df.height} events in a single call.")
+            all_entries = await self.llm_processor.process_chunk_with_llm(events_df, batch_local_day, known_project_names or [])
+
         if all_entries:
             log.info(f"LLM returned a total of {len(all_entries)} entries for the day.")
             processed_entries = self.merge_consecutive_entries(all_entries)
             filled_entries = self.fill_gaps(processed_entries, current_processing_window)
             final_entries = filled_entries
         else:
-            log.warning(f"LLM returned no entries. The day will be marked as idle.")
-            final_entries = self.fill_gaps([], current_processing_window)
+            log.warning(f"LLM returned no entries for {batch_local_day}. Raising LLMEnrichmentError to preserve existing timeline.")
+            raise LLMEnrichmentError(f"LLM returned no entries for non-empty event batch on {batch_local_day}.")
         log.info(f"Successfully processed batch, resulting in {len(final_entries)} timeline entries for {batch_local_day}.")
         return final_entries
 

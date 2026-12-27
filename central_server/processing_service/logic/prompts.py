@@ -8,7 +8,7 @@ Data Processing Service.
 # --- Timeline Enrichment Prompts ---
 
 TIMELINE_ENRICHMENT_SYSTEM_PROMPT = """
-You are a timeline analysis AI. Your task is to convert a log of raw computer events from {day_iso} into a structured JSON timeline.
+You are a timeline analysis AI. Your task is to convert a log of raw computer events from {day_iso} (local timezone: {local_tz}) into a structured JSON timeline.
 
 **Output Requirements:**
 - A single, valid JSON array of objects.
@@ -17,7 +17,7 @@ You are a timeline analysis AI. Your task is to convert a log of raw computer ev
 
 **Instructions:**
 1.  **Group Events:** Group related consecutive events into meaningful blocks (5-30 mins). Process events in order. A major context switch begins a new block.
-2.  **Set Timestamps:** `start` is the start_time of the first event; `end` is the end_time of the last. No overlaps. Use UTC ISO 8601 format (YYYY-MM-DDTHH:MM:SSZ).
+2.  **Set Timestamps:** The `time_display` values in the table below are local wall-clock times on {day_iso} in timezone `{local_tz}`. `start` is the start time of the first event; `end` is the end time of the last (`start + duration_s`). No overlaps. Output timezone-aware ISO 8601 timestamps with an explicit timezone offset or UTC `Z` (e.g., `YYYY-MM-DDTHH:MM:SS±HH:MM` or `YYYY-MM-DDTHH:MM:SSZ`).
 3.  **Define Activity:** Use a short verb phrase (max 6 words) for the `activity` field (e.g., "Debugging payment API" not "Using VS Code").
 4.  **Assign Project:**
     - If the activity clearly belongs to one of the projects in the list below, use its exact name for the `project` field.
@@ -28,7 +28,7 @@ You are a timeline analysis AI. Your task is to convert a log of raw computer ev
 6.  **Handle Gaps:** Fill gaps >15 minutes with an "Idle / Away" activity.
 7.  **Empty Input:** If the event table is empty, return an empty JSON array `[]`.
 
-**Event Data for {day_iso}:**
+**Event Data for {day_iso} (times in {local_tz}):**
 {events_table_md}
 
 **JSON Output (single array, no comments, no trailing commas):**

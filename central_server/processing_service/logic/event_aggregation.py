@@ -10,7 +10,10 @@ from typing import List
 
 import polars as pl
 
-from central_server.processing_service.logic.settings import Settings as ServiceSettingsType
+from central_server.processing_service.logic.settings import (
+    Settings as ServiceSettingsType,
+    resolve_local_timezone,
+)
 from central_server.processing_service.models import ProcessingEventData
 
 log = logging.getLogger(__name__)
@@ -57,9 +60,14 @@ class EventAggregator:
 
         truncate_limit = self.settings.ENRICHMENT_PROMPT_TRUNCATE_LIMIT
         ellipsis_suffix = "…"
+        local_tz = resolve_local_timezone(getattr(self.settings, "LOCAL_TZ", None))
+        start_time_expr = pl.col("start_time")
+        if df_activities.schema["start_time"].time_zone is None:
+            start_time_expr = start_time_expr.dt.replace_time_zone("UTC")
+        local_start_time_expr = start_time_expr.dt.convert_time_zone(local_tz.key)
 
         df_for_prompt = df_activities.sort("start_time").with_columns([
-            pl.col("start_time").dt.strftime("%H:%M:%S").alias("time_display"),
+            local_start_time_expr.dt.strftime("%H:%M:%S").alias("time_display"),
             pl.col("duration_s").round(0).cast(pl.Int32),
             pl.when(pl.col("title").fill_null("").str.len_chars() > truncate_limit)
               .then(pl.col("title").fill_null("").str.slice(0, truncate_limit) + pl.lit(ellipsis_suffix))

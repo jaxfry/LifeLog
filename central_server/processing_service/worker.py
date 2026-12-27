@@ -22,6 +22,10 @@ if PROJECT_ROOT not in sys.path:
 # --- Pydantic Model Imports ---
 from central_server.processing_service.models import InputLogPayload, ProcessingRequestPayload
 from central_server.processing_service.batch_processor import run_batch_processing
+from central_server.processing_service.logic.settings import (
+    settings as service_settings,
+    compute_local_day,
+)
 
 # --- Database Imports ---
 from central_server.processing_service.db_session import get_db_session, check_db_connection
@@ -46,6 +50,24 @@ RECONNECT_DELAY = int(os.getenv("RECONNECT_DELAY_SECONDS", 5))
 RABBITMQ_USER = os.getenv("RABBITMQ_USER", "user")
 RABBITMQ_PASS = os.getenv("RABBITMQ_PASS", "password")
 
+
+
+def _is_duplicate_payload_hash_error(exc: IntegrityError) -> bool:
+    """Return True only if the IntegrityError is a duplicate payload_hash unique violation."""
+    orig = getattr(exc, "orig", None)
+    pgcode = getattr(orig, "pgcode", None)
+    diag = getattr(orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    err_msg = str(orig or exc).lower()
+
+    if pgcode is not None:
+        if pgcode != "23505":
+            return False
+        if constraint_name:
+            return "payload_hash" in constraint_name.lower()
+        return "payload_hash" in err_msg
+
+    return ("unique constraint failed" in err_msg or "duplicate key" in err_msg) and "payload_hash" in err_msg
 
 
 def store_raw_events(db_session: SQLAlchemySession, payload: InputLogPayload) -> List[EventOrm]:
@@ -86,7 +108,8 @@ def store_raw_events(db_session: SQLAlchemySession, payload: InputLogPayload) ->
             start_time=raw_event.timestamp,
             end_time=raw_event.timestamp + timedelta(seconds=raw_event.data.get("duration_seconds", 1)),
             payload_hash=payload_hash,
-            details=raw_event.data
+            details=raw_event.data,
+            local_day=compute_local_day(raw_event.timestamp, service_settings.LOCAL_TZ),
         )
 
         event.digital_activity = DigitalActivityData(
@@ -96,21 +119,26 @@ def store_raw_events(db_session: SQLAlchemySession, payload: InputLogPayload) ->
             url=raw_event.data.get("url")
         )
         logger.debug(f"Adding event with hash {payload_hash[:8]} to session.")
-        db_session.add(event)
-        newly_created_events.append(event)
+        try:
+            with db_session.begin_nested():
+                db_session.add(event)
+                db_session.flush()
+            newly_created_events.append(event)
+        except IntegrityError as e:
+            if _is_duplicate_payload_hash_error(e):
+                logger.debug(
+                    f"Skipping duplicate event with hash {payload_hash[:8]} after concurrent insert conflict."
+                )
+                continue
+            logger.error(f"Non-duplicate integrity error while storing event {payload_hash[:8]}: {e}")
+            raise
 
     if not newly_created_events:
         logger.info("No new events to insert after deduplication and DB check.")
         return []
 
-    try:
-        db_session.flush() # Flush to check for errors and assign IDs
-        logger.info(f"Stored {len(newly_created_events)} new raw events in the database.")
-        return newly_created_events
-    except IntegrityError as e:
-        logger.error(f"Integrity error while storing raw events. Rolling back this batch. Error: {e}")
-        db_session.rollback()
-        return []
+    logger.info(f"Stored {len(newly_created_events)} new raw events in the database.")
+    return newly_created_events
 
 
 

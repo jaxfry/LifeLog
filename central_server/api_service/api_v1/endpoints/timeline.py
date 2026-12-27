@@ -2,15 +2,32 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_
 from sqlalchemy.orm import selectinload
-from datetime import date
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
+import logging
 import uuid
 
 from central_server.api_service.core.database import get_db
 from central_server.api_service.core.models import TimelineEntry as TimelineEntryModel, Project as ProjectModel
+from central_server.api_service.core.settings import settings
 from central_server.api_service.auth import require_auth
 from central_server.api_service import schemas
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _compute_local_day(dt: datetime) -> date:
+    """Compute local_day from start_time using configured LOCAL_TZ, falling back to UTC."""
+    tz_name = getattr(settings, "LOCAL_TZ", None)
+    try:
+        local_tz = ZoneInfo(tz_name) if isinstance(tz_name, str) and tz_name.strip() else ZoneInfo("UTC")
+    except Exception as e:
+        logger.warning(f"Invalid LOCAL_TZ '{tz_name}': {e}, falling back to UTC.")
+        local_tz = ZoneInfo("UTC")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(local_tz).date()
 
 async def get_timeline_entry_by_id(db: AsyncSession, entry_id: uuid.UUID) -> TimelineEntryModel:
     result = await db.execute(
@@ -45,7 +62,7 @@ async def create_timeline_entry(
         title=entry_in.title,
         summary=entry_in.summary,
         project_id=entry_in.project_id,
-        local_day=entry_in.start_time.date()
+        local_day=_compute_local_day(entry_in.start_time)
     )
     db.add(db_entry)
     await db.commit()
@@ -111,7 +128,7 @@ async def update_timeline_entry(
             )
     if entry_update.start_time is not None:
         entry.start_time = entry_update.start_time
-        entry.local_day = entry_update.start_time.date()
+        entry.local_day = _compute_local_day(entry_update.start_time)
     if entry_update.end_time is not None:
         entry.end_time = entry_update.end_time
     if entry_update.title is not None:

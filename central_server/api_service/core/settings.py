@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     
     # AI Configuration
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
+
+    # Timezone Configuration
+    LOCAL_TZ: str = os.getenv("LOCAL_TZ", "America/Vancouver")
     
     # CORS Configuration
     ALLOWED_ORIGINS_STR: str = os.getenv(
