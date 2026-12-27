@@ -322,3 +322,32 @@ async def test_failed_stage_cancels_dependent_stages(async_client, session, mock
         "memory_enrichment": "cancelled",
     }
     assert detail.json()["capture"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_welcome_photo_draft_replay_is_exactly_once(async_client, session, mock_user):
+    """CJ: a /welcome photo draft sent after sign-in, then retried after a
+    crash/reload with the same idempotency key, lands as ONE capture with
+    ONE artifact — the receipt the retiree sees is the only copy."""
+    await _persist_user(session, mock_user)
+    payload = {
+        "kind": "photo",
+        "captured_at": "2026-12-26T09:00:00-08:00",
+        "caption": "Clinic letter",
+        "context_hints": '{"welcome_draft": true, "input": "photo+text", "helper_assisted": true}',
+        "idempotency_key": "welcome-test-key-1",
+    }
+    first = await async_client.post(
+        "/api/v1/captures", data=payload,
+        files=[("files", ("letter.jpg", b"fake-jpeg-bytes", "image/jpeg"))],
+    )
+    assert first.status_code == 201
+    replay = await async_client.post(
+        "/api/v1/captures", data=payload,
+        files=[("files", ("letter.jpg", b"fake-jpeg-bytes", "image/jpeg"))],
+    )
+    assert replay.status_code == 201
+    assert replay.json()["capture"]["id"] == first.json()["capture"]["id"]
+    assert len((await session.execute(select(Capture))).scalars().all()) == 1
+    assert len((await session.execute(select(CaptureArtifact))).scalars().all()) == 1
