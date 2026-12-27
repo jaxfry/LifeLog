@@ -250,6 +250,16 @@ class Settings(BaseSettings):
     # reopens the cue-less-before-detection brief window.
     SHARED_SOURCE_SWEEP_ENABLED: bool = True
     SHARED_SOURCE_SWEEP_INTERVAL_MINUTES: int = Field(default=30, ge=5, le=1440)
+    # CM push-plan scheduler: applies the CA whole-cap plan
+    # (plan_owner_pushes + displacements) on a timer through the
+    # existing delivery paths. Deterministic, no model egress,
+    # cap/quiet/night rules enforced by the plan and re-checked at
+    # minting, so it ships ON; disabling it returns displacement
+    # and provisional/digest minting to owner-activity-only.
+    PUSH_PLAN_SCHEDULER_ENABLED: bool = True
+    PUSH_PLAN_INTERVAL_MINUTES: int = Field(default=15, ge=5, le=1440)
+    PUSH_PLAN_OWNER_LIMIT: int = Field(default=100, ge=1, le=10000)
+    PUSH_PLAN_PER_OWNER_LIMIT: int = Field(default=50, ge=1, le=1000)
     SUMMARY_CRON_HOUR: int = 1
     SUMMARY_CRON_MINUTE: int = 0
     # Structure inference (impl J): nightly detector pass + dirty-scope
