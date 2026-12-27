@@ -45,6 +45,21 @@ carries -- never whether an ask may exist:
   >14d mechanism by design -- not lowered to manufacture sim
   suppressions; answered/already-decided fire in-window.
 
+- EY (c32, structure volume restored, pile back: typ p1 pending
+  17 = merge 8 + inferred 5 + missed 4, shared doubling 7/11):
+  merge asks were pairwise -- 3 variant rows made 3 cards, an
+  entity_merge twin stood beside its structure_merge pair, and
+  the proposal card for a merge side stood beside both. Now one
+  card per merge cluster (union over shared side ids and the
+  unordered label pair across kinds; a proposal card for a side
+  row joins its cluster), members individually decidable. Same
+  subject label batches across proposal kinds (model role vs det
+  education "Westbrook Secondary"). Ranking reads evidence
+  strength -- confidence_word, evidence_refs, merge similarity --
+  instead of treating every model/merge card as neutral 0.5.
+  Batching/ranking only: every row still accounted, nothing
+  capped, silence ratifies nothing.
+
 Pure functions over duck-typed review items; no DB, no model.
 """
 
@@ -120,13 +135,51 @@ def title_tokens(title: str | None) -> frozenset[str]:
     )
 
 
+# EY evidence-strength ranking: the model's own confidence word
+# and cited-evidence count, and a merge pair's similarity, are
+# ranking inputs -- a "possible" one-ref proposal must not rank
+# like a "certain" four-ref one just because both carry
+# confidence=None. Words map to the same scale det cards use.
+_CONFIDENCE_WORDS = {
+    "certain": 0.85, "likely": 0.65, "possible": 0.35,
+    "guessing": 0.2, "uncertain": 0.35,
+}
+_MERGE_KINDS = frozenset({
+    "structure_merge", "entity_merge", "commitment_merge",
+    "identity_conflict",
+})
+
+
 def _confidence(item) -> float:
+    payload = _payload(item)
     value = getattr(item, "confidence", None)
     if not isinstance(value, (int, float)):
-        value = (_payload(item).get("s1_metadata") or {}).get("confidence")
+        value = (payload.get("s1_metadata") or {}).get("confidence")
+    if not isinstance(value, (int, float)) \
+            and getattr(item, "kind", None) in _MERGE_KINDS:
+        # Merge cards carry pair similarity (0.5 weak same-label ..
+        # 1.0 contained) and/or the adjudicator's confidence word;
+        # either beats neutral for every pair alike.
+        similarity = payload.get("similarity")
+        if isinstance(similarity, (int, float)):
+            value = float(similarity)
+        else:
+            word = str((payload.get("adjudication") or {}).get(
+                "confidence_word") or "").casefold()
+            value = _CONFIDENCE_WORDS.get(word)
+    if not isinstance(value, (int, float)):
+        word = str(payload.get("confidence_word") or "").casefold()
+        value = _CONFIDENCE_WORDS.get(word)
     if not isinstance(value, (int, float)):
         return 0.5  # unknown is neutral, never zero-buried
-    return max(0.0, min(1.0, float(value)))
+    value = max(0.0, min(1.0, float(value)))
+    refs = payload.get("evidence_refs")
+    if isinstance(refs, list):
+        # Cited evidence corroborates: one ref discounts, several
+        # lift slightly. Ranking only, never a visibility gate.
+        factor = {0: 0.85, 1: 0.9, 2: 1.0}.get(len(refs), 1.05)
+        value = min(0.98, value * factor)
+    return value
 
 
 def unlock_score(item) -> float:
@@ -140,13 +193,21 @@ def unlock_score(item) -> float:
         return 1.0 + min(float(held) if isinstance(
             held, (int, float)) else 1.0, 10.0)
     if kind == "inferred_structure":
-        structure_kind = str(payload.get("kind") or "")
+        # EY: model_layer cards carry structure_kind, det cards
+        # kind -- same unlock either generator.
+        structure_kind = str(payload.get("kind")
+                             or payload.get("structure_kind") or "")
         unlocks = 3.0 if structure_kind in _LIFE_AREA_KINDS else 1.5
         return max(unlocks, 2.0) if getattr(
             item, "consequential", False) else unlocks
     if kind in {"entity_merge", "entity_resolution", "structure_merge",
                 "commitment_merge", "identity_conflict"}:
-        return 2.0
+        # A cluster card also carries the pairs converged onto it
+        # (EY minting); deciding it unblocks those decisions.
+        clustered = payload.get("cluster_pairs")
+        extra = min(len(clustered), 3) * 0.5 \
+            if isinstance(clustered, list) else 0.0
+        return 2.0 + extra
     unlocks = 1.0
     if getattr(item, "consequential", False):
         unlocks += 1.0
@@ -353,6 +414,108 @@ def _groupable(item, *, now: datetime) -> bool:
     return not is_named_s1(item, now=now)
 
 
+def _merge_side_ids(item) -> set[str]:
+    payload = _payload(item)
+    return {str(payload[key]) for key in
+            ("left_id", "right_id", "survivor_id", "merged_id")
+            if payload.get(key)}
+
+
+def _merge_label_pair(item) -> frozenset | None:
+    """Unordered side-label identity across merge kinds (EY).
+
+    The entity_merge twin of a structure_merge pair shares no ids
+    with it (entity ids vs structure ids) but names the same two
+    labels; that is the same subject in different clothing.
+    """
+    payload = _payload(item)
+    left = payload.get("left_label") or payload.get("merged_name")
+    right = payload.get("right_label") or payload.get("survivor_name")
+    if not left or not right:
+        return None
+    pair = frozenset({title_tokens(str(left)),
+                      title_tokens(str(right))})
+    return pair if all(pair) else None
+
+
+def _merge_clusters(live: list, *, now: datetime) -> dict:
+    """{item_id: cluster_key} for merge-cluster members (EY).
+
+    Union-find over groupable merge/conflict cards sharing a side
+    id or the unordered label pair; a proposal card whose
+    structure is a merge side joins that cluster (ratify-vs-merge
+    for one subject is one card, decisions listed). Singletons
+    are omitted -- they keep the ordinary path.
+    """
+    merges = [i for i in live
+              if getattr(i, "kind", None) in _MERGE_KINDS
+              and _groupable(i, now=now)]
+    if not merges:
+        return {}
+    parent = {str(i.id): str(i.id) for i in merges}
+
+    def find(node: str) -> str:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(a: str, b: str) -> None:
+        root_a, root_b = find(a), find(b)
+        if root_a != root_b:
+            parent[root_b] = root_a
+
+    by_side: dict[str, str] = {}
+    by_pair: dict[frozenset, str] = {}
+    for item in merges:
+        for side in _merge_side_ids(item):
+            prior = by_side.setdefault(side, str(item.id))
+            union(prior, str(item.id))
+        pair = _merge_label_pair(item)
+        if pair is not None:
+            prior = by_pair.setdefault(pair, str(item.id))
+            union(prior, str(item.id))
+    side_owner = {side: find(owner) for side, owner in by_side.items()}
+    clusters: dict[str, list] = {}
+    for item in merges:
+        clusters.setdefault(find(str(item.id)), []).append(item)
+    assignment: dict[str, str] = {}
+    for item in live:
+        if getattr(item, "kind", None) in _MERGE_KINDS:
+            continue
+        structure = _structure_key(item)
+        if structure and structure in side_owner \
+                and _groupable(item, now=now):
+            root = side_owner[structure]
+            clusters[root].append(item)
+            assignment[str(item.id)] = root
+    for root, members in clusters.items():
+        if len(members) < 2:
+            assignment.pop(str(members[0].id), None)
+            continue
+        for member in members:
+            assignment[str(member.id)] = root
+    return assignment
+
+
+def _label_tokens(item) -> frozenset[str] | None:
+    """Subject-label identity for proposal cards (EY).
+
+    Kind vocabulary shifts between generators (model role vs det
+    education); the same label is the same subject to batch --
+    members stay individually decidable, so distinct same-name
+    things lose nothing but a second card slot.
+    """
+    if getattr(item, "kind", None) not in {
+            "inferred_structure", "ask_pipeline"}:
+        return None
+    label = _payload(item).get("label")
+    if not label:
+        return None
+    tokens = title_tokens(str(label))
+    return tokens or None
+
+
 def _near_duplicate(a, b) -> bool:
     if getattr(a, "kind", None) != getattr(b, "kind", None):
         return False
@@ -527,7 +690,26 @@ def plan_asks(items, *, now: datetime | None = None,
     by_structure: dict[str, AskCard] = {}
     by_proposal: dict[tuple, AskCard] = {}
     by_pair: dict[tuple, AskCard] = {}
+    by_label: dict[frozenset, AskCard] = {}
+    # EY: one card per merge cluster. Pre-create cluster cards
+    # with the best-ranked merge member as representative (live
+    # is rank-sorted); members join in the loop below.
+    cluster_of = _merge_clusters(live, now=moment)
+    by_cluster: dict[str, AskCard] = {}
     for item in live:
+        root = cluster_of.get(str(getattr(item, "id", "")))
+        if root is None or root in by_cluster:
+            continue
+        if getattr(item, "kind", None) not in _MERGE_KINDS:
+            continue  # representative is a merge decision
+        card = AskCard(item, [], "merge_cluster")
+        by_cluster[root] = card
+        cards.append(card)
+    for item in live:
+        root = cluster_of.get(str(getattr(item, "id", "")))
+        if root is not None and root in by_cluster:
+            by_cluster[root].members.append(item)
+            continue
         batch = _digest_batch(item)
         if batch is not None and _groupable(item, now=moment):
             card = by_digest.get(batch)
@@ -550,12 +732,21 @@ def plan_asks(items, *, now: datetime | None = None,
                 card = by_proposal.get(proposal)
                 if card is not None:
                     by_structure[structure] = card
+            label = _label_tokens(item)
+            if card is None and label is not None:
+                # EY: same subject label, kind vocabulary shifted
+                # between generators -- one batched card.
+                card = by_label.get(label)
+                if card is not None:
+                    by_structure[structure] = card
             if card is None:
                 card = AskCard(item, [item], "same_structure")
                 by_structure[structure] = card
                 cards.append(card)
                 if proposal is not None:
                     by_proposal.setdefault(proposal, card)
+                if label is not None:
+                    by_label.setdefault(label, card)
             else:
                 card.members.append(item)
                 if card.reason == "single":
@@ -580,6 +771,9 @@ def plan_asks(items, *, now: datetime | None = None,
         proposal = _proposal_key(item)
         if proposal is not None and _groupable(item, now=moment):
             card = by_proposal.get(proposal)
+            label = _label_tokens(item)
+            if card is None and label is not None:
+                card = by_label.get(label)  # EY subject batching
             if card is not None:
                 card.members.append(item)
                 if card.reason == "single":
@@ -589,6 +783,8 @@ def plan_asks(items, *, now: datetime | None = None,
             duplicate = None
             cards.append(AskCard(item, [item]))
             by_proposal[proposal] = cards[-1]
+            if label is not None:
+                by_label.setdefault(label, cards[-1])
             continue
         duplicate = None
         if _groupable(item, now=moment):

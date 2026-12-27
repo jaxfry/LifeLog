@@ -1211,6 +1211,22 @@ async def run_nightly(
                     for (_kind, label), verdict in known_before.items()}
     if known_before:
         kept_props = []
+        # EY quality gate by evidence strength: a "possible"
+        # proposal that merely rephrases an already-asked subject
+        # ("Monthly call with Aunt Rosa" beside pending "Aunt
+        # Rosa") is accounted as demoted, not a second card.
+        # Likely/certain variants still card -- the model may be
+        # naming a genuinely distinct thing; only weak evidence
+        # loses to subject convergence.
+        def _tokens(text: str) -> set[str]:
+            import re as _re
+
+            return {t for t in _re.findall(
+                r"[a-z0-9]+", text.casefold()) if len(t) > 1}
+
+        known_token_sets = [
+            _tokens(label) for label in known_labels
+            if len(_tokens(label)) >= 2]
         for prop in validated.accepted:
             verdict = known_before.get(
                 (prop.kind, prop.label.casefold())) or known_labels.get(
@@ -1219,6 +1235,14 @@ async def run_nightly(
                 validated.demoted.append(
                     {"kind": prop.kind, "label": prop.label,
                      "reason": f"already_known_{verdict}"})
+            elif not prop.user_only and prop.confidence == "possible" \
+                    and any(
+                        known <= _tokens(prop.label)
+                        or _tokens(prop.label) <= known
+                        for known in known_token_sets):
+                validated.demoted.append(
+                    {"kind": prop.kind, "label": prop.label,
+                     "reason": "already_known_subject"})
             else:
                 kept_props.append(prop)
         validated.accepted = kept_props

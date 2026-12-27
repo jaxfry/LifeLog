@@ -16,6 +16,15 @@ last-write-wins silently picking a due date or a status.
 A "different" verdict (model, certain/likely) or a user rejection
 writes a durable known-different constraint so the pair is never
 re-flagged; abstain / possible / guessing change nothing.
+
+EY (c32 ask pile): pairs are minted one card per merge cluster,
+not one per variant pair. A pair sharing a side (or the unordered
+label pair, entity twin vs structure pair) with a pending merge
+card is accounted on that owning card (``cluster_pairs``) instead
+of minting a twin; candidate generation skips clustered sides so
+the model does not re-adjudicate what is already asked. Deciding
+the owning card re-opens the next pair on the next nightly --
+sequential batching, never a cap, silence merges nothing.
 """
 
 import hashlib
@@ -78,6 +87,71 @@ async def known_different_keys(
         for c in cards if (c.payload or {}).get("pair_key")
     }
     return keys
+
+
+MERGE_CARD_KIND_SET = frozenset({
+    "structure_merge", "commitment_merge", "entity_merge",
+    "identity_conflict",
+})
+
+
+def _card_side_ids(card: ReviewItem) -> set[str]:
+    payload = card.payload or {}
+    return {str(payload[key]) for key in
+            ("left_id", "right_id", "survivor_id", "merged_id")
+            if payload.get(key)}
+
+
+def _card_label_pair(card: ReviewItem) -> frozenset | None:
+    payload = card.payload or {}
+    left = payload.get("left_label") or payload.get("merged_name")
+    right = payload.get("right_label") or payload.get("survivor_name")
+    if not left or not right:
+        return None
+    return frozenset({str(left).strip().casefold(),
+                      str(right).strip().casefold()})
+
+
+async def pending_merge_cards(
+        session: AsyncSession, owner_id: uuid.UUID,
+) -> list[ReviewItem]:
+    return list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        col(ReviewItem.kind).in_(list(MERGE_CARD_KIND_SET)),
+        ReviewItem.status == "pending",
+    ))).scalars())
+
+
+async def clustered_pair_keys(
+        session: AsyncSession, owner_id: uuid.UUID,
+) -> set[str]:
+    """Pair keys already accounted on a pending cluster card (EY)."""
+    keys: set[str] = set()
+    for card in await pending_merge_cards(session, owner_id):
+        for entry in (card.payload or {}).get("cluster_pairs") or []:
+            if isinstance(entry, dict) and entry.get("pair_key"):
+                keys.add(str(entry["pair_key"]))
+    return keys
+
+
+def stamp_cluster_pair(
+        card: ReviewItem, *, key: str, payload: dict) -> None:
+    """Account a converged pair on its owning card (EY)."""
+    existing = list((card.payload or {}).get("cluster_pairs") or [])
+    if any(isinstance(e, dict) and e.get("pair_key") == key
+           for e in existing):
+        return
+    existing.append({
+        "pair_key": key,
+        "left_id": payload.get("left_id"),
+        "right_id": payload.get("right_id"),
+        "left_label": payload.get("left_label"),
+        "right_label": payload.get("right_label"),
+        "reason": payload.get("reason"),
+        "similarity": payload.get("similarity"),
+    })
+    card.payload = {**(card.payload or {}), "cluster_pairs": existing}
+    card.updated_at = _now()
 
 
 async def record_known_different(
@@ -225,6 +299,16 @@ async def structure_candidate_pairs(
             ["candidate", "proposed", "dormant", "ratified", "withdrawn"]),
     ))).scalars())
     known = await known_different_keys(session, owner_id)
+    # EY: sides already in a pending merge card are asked; do not
+    # re-adjudicate the cluster pair by pair every night.
+    pending_cards = await pending_merge_cards(session, owner_id)
+    asked_sides = set().union(
+        *(_card_side_ids(c) for c in pending_cards)) \
+        if pending_cards else set()
+    clustered = {
+        str(e["pair_key"]) for c in pending_cards
+        for e in (c.payload or {}).get("cluster_pairs") or []
+        if isinstance(e, dict) and e.get("pair_key")}
     out: list[tuple[str, MergePair, tuple]] = []
     for i, a in enumerate(rows):
         for b in rows[i + 1:]:
@@ -243,8 +327,10 @@ async def structure_candidate_pairs(
                      "person_circle": "circle"}.get(a.detector, "structure")
                     if a.detector == b.detector else "structure")
             key = pair_key(kind, a.id, b.id)
-            if key in known:
+            if key in known or key in clustered:
                 continue
+            if asked_sides & {str(a.id), str(b.id)}:
+                continue  # EY: cluster already asked, sequential
             out.append((key, MergePair(
                 pair_id=_pair_id(key), pair_kind=kind,
                 left=_structure_side(a), right=_structure_side(b),
@@ -289,6 +375,16 @@ async def commitment_candidate_pairs(
             if not (r.data or {}).get("merged_into")
             and not (r.data or {}).get("source_withdrawn")]
     known = await known_different_keys(session, owner_id)
+    # EY: sides already in a pending merge card are asked; do not
+    # re-adjudicate the cluster pair by pair every night.
+    pending_cards = await pending_merge_cards(session, owner_id)
+    asked_sides = set().union(
+        *(_card_side_ids(c) for c in pending_cards)) \
+        if pending_cards else set()
+    clustered = {
+        str(e["pair_key"]) for c in pending_cards
+        for e in (c.payload or {}).get("cluster_pairs") or []
+        if isinstance(e, dict) and e.get("pair_key")}
     out: list[tuple[str, MergePair, tuple]] = []
     for i, a in enumerate(rows):
         for b in rows[i + 1:]:
@@ -330,8 +426,10 @@ async def commitment_candidate_pairs(
             else:
                 continue
             key = pair_key("commitment", a.id, b.id)
-            if key in known:
+            if key in known or key in clustered:
                 continue
+            if asked_sides & {str(a.id), str(b.id)}:
+                continue  # EY: cluster already asked, sequential
             timeline = tuple(sorted(
                 [{**e, "side": "left"} for e in status_history(a)]
                 + [{**e, "side": "right"} for e in status_history(b)],
@@ -364,6 +462,16 @@ async def entity_candidate_pairs(
         col(Entity.is_superseded).is_(False),
     ).limit(2000))).scalars())
     known = await known_different_keys(session, owner_id)
+    # EY: sides already in a pending merge card are asked; do not
+    # re-adjudicate the cluster pair by pair every night.
+    pending_cards = await pending_merge_cards(session, owner_id)
+    asked_sides = set().union(
+        *(_card_side_ids(c) for c in pending_cards)) \
+        if pending_cards else set()
+    clustered = {
+        str(e["pair_key"]) for c in pending_cards
+        for e in (c.payload or {}).get("cluster_pairs") or []
+        if isinstance(e, dict) and e.get("pair_key")}
     out: list[tuple[str, MergePair, tuple]] = []
     for i, a in enumerate(rows):
         for b in rows[i + 1:]:
@@ -379,8 +487,10 @@ async def entity_candidate_pairs(
             if not containment and ratio < 0.82:
                 continue
             key = pair_key("entity", a.id, b.id)
-            if key in known:
+            if key in known or key in clustered:
                 continue
+            if asked_sides & {str(a.id), str(b.id)}:
+                continue  # EY: cluster already asked, sequential
             out.append((key, MergePair(
                 pair_id=_pair_id(key), pair_kind="entity",
                 left={"label": a.name, "kind": a.entity_type},
@@ -438,6 +548,24 @@ async def _card(
                 str((c.payload or {}).get("right_id"))} == pair_ids
                for c in siblings):
             return None
+        # EY cluster convergence: a pending merge card already
+        # asks about one of these sides (or names the same label
+        # pair across kinds). Account this pair on the owning
+        # card instead of minting the next pairwise twin; it
+        # re-opens as its own card once the owner is decided.
+        label_pair = frozenset({
+            str(payload.get("left_label") or "").strip().casefold(),
+            str(payload.get("right_label") or "").strip().casefold()})
+        for sibling in siblings:
+            if sibling.status != "pending":
+                continue
+            if _card_side_ids(sibling) & pair_ids or (
+                    all(label_pair)
+                    and _card_label_pair(sibling) == label_pair):
+                stamp_cluster_pair(sibling, key=key, payload=payload)
+                session.add(sibling)
+                await session.flush()
+                return None
     item = ReviewItem(
         user_id=owner_id, kind=kind, source_type="merge_adjudication",
         source_id=source_id, title=title, summary=summary,
