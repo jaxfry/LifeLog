@@ -5,11 +5,15 @@ import RatificationCard from './RatificationCard';
 import { useRatificationProposals } from './useRatificationProposals';
 
 // Container for the one ratification card (CI). Today shows at most one
-// ask (the one-card budget); Inbox shows them all. Answers go to the
+// ask (the one-card budget); Inbox shows them all, with attribution
+// capped server-side so it can't bury roster/timetable/school (CV).
+// A roster photographed like anything else auto-proposes a card; the
+// door below is the manual fallback, compact on Today so it surfaces
+// without becoming a second ask. Answers go to the
 // owning lane server-side, so Right/Wrong stick exactly as that lane
 // already guarantees, and Not now snoozes without applying anything.
-// An empty or failed load renders nothing on Today rather than
-// assigning homework; Inbox still offers the roster door.
+// Today with no ask still shows the compact door (one line, not a
+// form); Inbox offers the full door under the cards.
 function RosterDoor({ onProposed }) {
   const [text, setText] = useState('');
   const [captureId, setCaptureId] = useState('');
@@ -31,8 +35,9 @@ function RosterDoor({ onProposed }) {
         Got a work roster?
       </h2>
       <p className="text-base sm:text-lg text-stone-700">
-        Paste it, or pick a roster photo you already saved. LifeLog reads
-        the shifts and asks before adding any of them — times it
+        Photograph it like anything else and LifeLog will ask here once
+        it has read it. Or paste it, or pick a roster photo you already
+        saved. Either way it asks before adding any shifts — times it
         can&apos;t read are never invented.
       </p>
       <label className="block text-base font-medium text-stone-800">
@@ -79,6 +84,20 @@ function RosterDoor({ onProposed }) {
   );
 }
 
+function CompactRosterDoor({ onProposed }) {
+  const [open, setOpen] = useState(false);
+  if (!open) {
+    return (
+      <button type="button" onClick={() => setOpen(true)}
+        className="min-h-14 w-full rounded-2xl border border-stone-200 bg-white px-5 py-3 text-left text-base sm:text-lg font-medium text-stone-800 hover:bg-stone-50 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-teal-600/50">
+        Got a work roster? Photograph it, or tap to paste it — LifeLog
+        asks before adding any shifts.
+      </button>
+    );
+  }
+  return <RosterDoor onProposed={onProposed} />;
+}
+
 export default function RatificationCards({ mode = 'today' }) {
   const client = useQueryClient();
   const [answered, setAnswered] = useState({});
@@ -107,7 +126,11 @@ export default function RatificationCards({ mode = 'today' }) {
   const proposals = (query.data?.proposals || [])
     .filter(p => !answered[`${p.kind}:${p.proposal_id}`]);
   const visible = mode === 'today' ? proposals.slice(0, 1) : proposals;
-  if (mode === 'today' && !visible.length && !note) return null;
+  const attributionWaiting = query.data?.attribution_waiting || 0;
+  const attributionShown = query.data?.attribution_shown || 0;
+  const rosterCardVisible = visible.some(p => p.kind === 'roster');
+  const refresh = () => client.invalidateQueries(
+    { queryKey: ['ratification-proposals'] });
   return (
     <div className="space-y-4">
       {visible.map(proposal => (
@@ -120,9 +143,17 @@ export default function RatificationCards({ mode = 'today' }) {
             { proposal: p, decision, value })} />
       ))}
       {note && <p role="status" className="text-base text-teal-800">{note}</p>}
-      {mode === 'inbox' && (
-        <RosterDoor onProposed={() => client.invalidateQueries(
-          { queryKey: ['ratification-proposals'] })} />
+      {mode === 'inbox' && attributionWaiting > attributionShown && (
+        <p className="text-base text-stone-600">
+          {attributionWaiting - attributionShown} more
+          {' '}whose-is-this question{attributionWaiting - attributionShown === 1 ? '' : 's'}
+          {' '}waiting — they surface a few at a time as you answer,
+          so they never bury the cards above.
+        </p>
+      )}
+      {mode === 'inbox' && <RosterDoor onProposed={refresh} />}
+      {mode === 'today' && !query.isPending && !rosterCardVisible && (
+        <CompactRosterDoor onProposed={refresh} />
       )}
     </div>
   );

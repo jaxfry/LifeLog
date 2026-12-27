@@ -232,6 +232,60 @@ def _detect_cycle(shifts: list[dict], off_days: list[str] | None = None) -> list
     return None
 
 
+def roster_shape_evidence(proposal: dict) -> list[str] | None:
+    """Evidence lines if a parsed document is roster-*shaped*, else None (CV).
+
+    Auto-discovery gate for photographed/read captures. Structural only --
+    no job/employer/shift vocabulary, the document must teach its own
+    shape one of three ways:
+
+    * a multi-person grid: >=2 named rows of dated codes (row pick is
+      still the ratification; nothing is applied by noticing);
+    * its own legend: >=2 dated shifts using codes the document itself
+      defines ("N = 19:00-07:00");
+    * explicit time ranges that repeat like shifts: >=4 dated ranges on
+      >=4 days with one window recurring >=3 times.
+
+    Bare codes with no legend are NOT enough: a homework list parses as
+    dated "shifts" with invented-looking codes, so that shape stays
+    manual-door only. A few one-off appointments fail the repeat bar.
+    This only ever justifies a *proposal card*; Wrong drops it and the
+    rejection sticks (ratification lane).
+    """
+    rows = proposal.get("rows") or {}
+    if len(rows) >= 2:
+        total = sum(len(shifts) for shifts in rows.values())
+        if total >= 3 and all(rows.values()):
+            return [
+                f"It reads as a grid: {len(rows)} named rows of dated "
+                f"codes, {total} shifts in all.",
+            ]
+    shifts = proposal.get("shifts") or []
+    legend = set(proposal.get("legend_codes") or [])
+    legend_shifts = [s for s in shifts if s.get("code") in legend]
+    if len(legend_shifts) >= 2 and \
+            len({s["date"] for s in legend_shifts}) >= 2:
+        codes = ", ".join(sorted({s["code"] for s in legend_shifts}))
+        return [
+            f"The document defines its own codes ({codes}) and uses "
+            f"them on {len(legend_shifts)} dated shifts.",
+        ]
+    ranged = [s for s in shifts if s.get("times_known") and s.get("start_at")]
+    if len(ranged) >= 4 and len({s["date"] for s in ranged}) >= 4:
+        windows: dict[tuple[str, str], int] = {}
+        for shift in ranged:
+            key = (str(shift["start_at"])[11:16],
+                   str(shift.get("end_at") or "")[11:16])
+            windows[key] = windows.get(key, 0) + 1
+        (start, end), repeats = max(windows.items(), key=lambda kv: kv[1])
+        if repeats >= 3:
+            return [
+                f"{len(ranged)} dated time ranges, and {start}-{end} "
+                f"repeats {repeats} times like a shift pattern.",
+            ]
+    return None
+
+
 def rotation_change(proposal: dict, ratified: dict | None,
                     today: date | None = None) -> dict:
     """How a proposal disagrees with the ratified roster (future only)."""
@@ -263,10 +317,16 @@ async def _profile(session: AsyncSession, user_id: uuid.UUID) -> PlanningProfile
 
 
 async def propose_roster(session: AsyncSession, user_id: uuid.UUID, text: str,
-                         *, owner_labels=None, source_capture_id=None) -> dict:
+                         *, owner_labels=None, source_capture_id=None,
+                         discovered_from: str | None = None,
+                         discovery_evidence: list[str] | None = None) -> dict:
     profile = await _profile(session, user_id)
     proposal = parse_roster_text(text, owner_labels=owner_labels)
     proposal["source_capture_id"] = str(source_capture_id) if source_capture_id else None
+    # CV auto-discovery provenance: how LifeLog noticed, in plain words
+    # for the card. Still proposal-only; ratify is the only apply path.
+    proposal["discovered_from"] = discovered_from
+    proposal["discovery_evidence"] = discovery_evidence or []
     proposal["rotation_change"] = rotation_change(
         proposal, (profile.data or {}).get("roster"))
     proposal["applied"] = False
