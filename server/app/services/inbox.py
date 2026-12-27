@@ -1864,6 +1864,14 @@ async def _maybe_corroboration_track(
         }
         session.add(row)
         await _mark_obligation_decision(session, row, "accepted")
+    # DA: sibling cards resolved here never pass decide_review_item,
+    # so their provisional leads would keep naming the obligation
+    # (even after a later quarantine hold). Prune them now.
+    from app.services.escalation import prune_escalation_digests
+
+    await prune_escalation_digests(
+        session, item.user_id,
+        remove_review_item_ids={str(row.id) for row in candidates})
     await session.flush()
     return True
 
@@ -2401,6 +2409,41 @@ async def decide_review_item(
         else:
             raise ValueError(
                 "Shape proposals must be accepted, rejected, or dismissed")
+    elif item.kind == "attribution_correction":
+        # DA: the one explicit attribution decision for a held pile.
+        # Accept releases it to the owner (held suggested promotes
+        # to planned + reminder re-armed, greeting alias learned);
+        # reject keeps it held as someone else's; dismiss leaves it
+        # held and the pile is not re-asked until new captures join.
+        from app.services.shared_device import batch_correct
+
+        payload = item.payload or {}
+        capture_ids = []
+        for raw in payload.get("capture_ids") or []:
+            try:
+                capture_ids.append(uuid.UUID(str(raw)))
+            except (ValueError, TypeError):
+                continue
+        if decision == "accept":
+            result = await batch_correct(
+                session, item.user_id, capture_ids, actor_kind="owner")
+            item.payload = {**payload, "resolved_by": "attribution_owner",
+                            "batch_result": result}
+            item.status = "accepted"
+        elif decision == "reject":
+            label = payload.get("guessed_label")
+            result = await batch_correct(
+                session, item.user_id, capture_ids, actor_kind="other",
+                actor_label=label, subject_kind="other",
+                subject_label=label)
+            item.payload = {**payload, "resolved_by": "attribution_other",
+                            "batch_result": result}
+            item.status = "rejected"
+        elif decision == "dismiss":
+            item.status = "dismissed"
+        else:
+            raise ValueError(
+                "Attribution cards are accepted, rejected, or dismissed")
     elif decision == "dismiss":
         if item.kind == "source_obligation" and value:
             raise ValueError("Corrections only apply when accepting an obligation")
@@ -2433,9 +2476,19 @@ async def decide_review_item(
                     } else field)
             if record.due_at and record.not_before and record.due_at < record.not_before:
                 raise ValueError("Due time must be on or after the available time")
-            if item.kind == "commitment_acceptance":
-                record.status = "planned"
-            record.data = {**record.data, "user_confirmed": True, "confirmed_via": str(item.id)}
+            from app.services.commitments import commitment_held
+
+            if commitment_held(record):
+                # DA/BX: held never promotes by an obligation-card
+                # accept and is not stamped user-confirmed; only an
+                # explicit attribution decision releases it. The
+                # card closes, the row stays suggested + held, and
+                # brief/push keep excluding it.
+                pass
+            else:
+                if item.kind == "commitment_acceptance":
+                    record.status = "planned"
+                record.data = {**record.data, "user_confirmed": True, "confirmed_via": str(item.id)}
             await record_schedule_change(session, record, old_due, old_before)
             item.status = "accepted"
         elif decision == "reject":
