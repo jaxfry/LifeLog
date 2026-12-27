@@ -84,12 +84,17 @@ def test_suppression_derived_from_row_data_with_reasons():
     reasons = plan.suppressed_reasons
     assert reasons[str(expired.id)] == "expired"
     assert reasons[str(decided.id)] == "already_ratified"
-    assert reasons[str(stale_weak.id)] == "stale_low_value"
+    # GH: stale tier is the decay tier -- decay-eligible rows wait
+    # visibly in the decayed bucket, not suppressed (aged A5).
+    assert str(stale_weak.id) not in reasons
+    assert [c.bucket_reason for c in plan.waiting
+            if c.representative.id == stale_weak.id] == ["decayed"]
     assert reasons[str(answered.id)] == "answered_by_data"
     live_ids = {c.representative.id for c in plan.cards + plan.waiting}
     assert expired_important.id in live_ids and fresh.id in live_ids
     acct = plan.accounting()
-    assert acct["suppressed_rows"] == 4
+    assert acct["suppressed_rows"] == 3
+    assert acct["decay_fired_rows"] == 1
     assert acct["accounted_rows"] == acct["pending_rows"] == 6
 
 

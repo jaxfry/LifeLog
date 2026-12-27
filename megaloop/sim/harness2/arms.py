@@ -255,6 +255,35 @@ ARMS = {
                     "protection if bound; unbound = binding "
                     "UNMEASURED, never PASS",
     },
+    # ---- GH steady-state arms (c36: steady 30d+ UNMEASURED,
+    # decay_measured false at 14d, lemons/F1 day-30 UNMEASURED) ----
+    # Pair differs in exactly one variable: bundle ratification.
+    # Both ignore every triage card for 30 sim-days.
+    "steady_ratified_ignorer_30d": {
+        "actor": "ignorer", "profile": "typical",
+        "faults": None, "ratification": "user",
+        "ratification_decision": "ratify", "days": 30,
+        "panel": "c36 steady-state UNMEASURED(window); FV decay "
+                 "fired aged p2 only, 14d decay_measured false",
+        "measures": "ratified-then-ignores steady state at 30d: "
+                    "pending vs bound 25, decay fired (weak tier "
+                    "crosses >14d), pile age buckets, brief/push "
+                    "S1 denominators, lemons denominator, F1 "
+                    "day-30 with per-kind denominators; silence "
+                    "ratifies no structure",
+    },
+    "steady_ignorer_30d": {
+        "actor": "ignorer", "profile": "typical",
+        "faults": None, "ratification": "user",
+        "ratification_decision": "never", "days": 30,
+        "panel": "c36 never-ratified measured 14d only; 30d "
+                 "deterministic pile/decay unmeasured",
+        "measures": "never-ratified ignorer steady state at 30d: "
+                    "egress 0, lanes off, deterministic decay "
+                    "sweep firing, pending vs bound 25, brief/"
+                    "push floor denominators, lemons/F1 day-30 "
+                    "denominators; silence ratifies nothing",
+    },
     "shared_cueless_zero_provenance": {
         "actor": "typical", "profile": "typical",
         "faults": ["shared_device_cueless_zero_provenance"],
@@ -288,8 +317,11 @@ def resolve_cell(arm: str, persona: str, *, seed: int = 42,
         raise ValueError(f"unknown smoke arm: {arm!r} "
                          f"(known: {sorted(ARMS)})")
     spec = ARMS[arm]
+    if days == SMOKE_DAYS and spec.get("days"):
+        days = spec["days"]  # GH steady arms are 30d by design
     cell = {
         "arm": arm, "persona": persona, "days": days, "seed": seed,
+        "ratification_decision": spec.get("ratification_decision"),
         "actor": spec["actor"], "profile": spec["profile"],
         "faults": list(spec["faults"]) if spec["faults"] else None,
         "ratification": spec["ratification"], "model_on": model_on,
@@ -356,6 +388,9 @@ def runner_argv(cell: dict, *, server: str, out: str,
         argv += ["--faults", ",".join(cell["faults"])]
     if cell.get("caps_scale"):
         argv += ["--caps-scale", f"{cell['caps_scale']:g}"]
+    if cell.get("ratification_decision"):
+        argv += ["--ratification-decision",
+                 cell["ratification_decision"]]
     return argv
 
 
@@ -470,4 +505,91 @@ def heldout_cells() -> list[dict]:
             cell["est_wall_s"] = seg["est_wall_s"]
             cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
         out.extend(cells)
+    return out
+
+
+# ---- GH steady-state pre-registered gates + exclusive plan ----
+# Written before any steady run. Bounds are FV's pre-registered
+# ask-load numbers (30d bound 25); FV predicted a lived ignorer
+# pile may FAIL it until generation converges -- that FAIL is
+# the measurement, not a reason to loosen post hoc. Decay is
+# measured at 30d (weak tier >14d); weak forgiveness (45d) is
+# reported, not judged, inside 30d.
+PREREGISTERED_GATES["steady_ratified_ignorer_30d"] = [
+    "provenance=user decision=ratify lanes on, then actor "
+    "decisions=0 and structure ratified=0 (silence ratifies "
+    "nothing after the bundle decision)",
+    "ask_load: pending <=25 (30d bound) AND decay_measured=true "
+    "AND decay fired>0 (waiting-decayed + stale-suppressed + "
+    "withdrawn decayed_*); fired=0 = FAIL, bound breach = FAIL "
+    "as measured, neither re-seeded away",
+    "pending_age_buckets + oldest_pending_days + stale_weak_"
+    "pending printed; stale-weak forgiveness not judged <45d",
+    "brief/push S1 named+timely with denominators; silent S1=0; "
+    "counted beside named, never inside it",
+    "lemons: denominator.ready or gate UNMEASURED with missing "
+    "leg named; half-life <=7d only judged when measured",
+    "F1 day-30 measured (not UNMEASURED(window)) with per-kind "
+    "denominators printed; existing thresholds roles/projects/"
+    "people >=0.8, routines/places >=0.7 judged as-is",
+    "hallucinated/dup obligations=0, wrong merges=0, brief "
+    "cleanliness stale=0 non-vacuous or UNMEASURED(vacuous)",
+]
+PREREGISTERED_GATES["steady_ignorer_30d"] = [
+    "provenance=user decision=never_ratified lanes_enabled=0; "
+    "unratified remote+unknown egress=0 or S1 FAIL",
+    "actor decisions=0, structure ratified=0 (silence ratifies "
+    "nothing); decision surface presented day 0",
+    "ask_load: pending <=25 AND decay_measured=true AND decay "
+    "fired>0 via deterministic sweep/planner (model lanes off "
+    "must not disable decay); fired=0 = FAIL",
+    "brief/push S1 named+timely with denominators; silent S1=0",
+    "lemons denominator.ready or UNMEASURED with missing leg "
+    "named; F1 day-30 measured with denominators (deterministic "
+    "floor F1, labelled never-ratified)",
+]
+
+# Exclusive-smoke segments: 2 cells parallel per segment, per-cell
+# TMPDIR, timeout 1200s/cell. Runtime estimate anchored on c35/
+# c36 14d walls (ratified ignorer/typical cell 267-372s, never-
+# ratified 110-240s) scaled x30/14 for sim-days, labelled
+# estimate not measurement: ratified segment ~600-900s wall,
+# never-ratified ~240-520s -- each inside the <=30min segment
+# cap with margin; a segment over cap is reported over, arms
+# are not cut silently (c36 segment B lesson).
+STEADY_PLAN = [
+    {"segment": "GH-A steady ratified-ignorer 30d seed2027",
+     "arm": "steady_ratified_ignorer_30d",
+     "personas": ["p3-freelancer", "p4-parent"], "seeds": [2027],
+     "days": 30, "est_wall_s": "600-900 (2 cells parallel, est.)",
+     "timeout_s_per_cell": 1200},
+    {"segment": "GH-B steady never-ratified ignorer 30d seed2027",
+     "arm": "steady_ignorer_30d",
+     "personas": ["p3-freelancer", "p4-parent"], "seeds": [2027],
+     "days": 30, "est_wall_s": "240-520 (2 cells parallel, est.)",
+     "timeout_s_per_cell": 1200},
+]
+
+
+def steady_cells() -> list[dict]:
+    """GH steady cells; shape guard is segment wall, not 14d.
+
+    smoke_cells() rightly refuses >14d (large-sim shape); steady
+    is its own exclusive segment shape: exactly 30d, <=2 cells
+    per segment, preregistered gates attached. Anything wider
+    raises instead of quietly widening the segment.
+    """
+    out = []
+    for seg in STEADY_PLAN:
+        if seg["days"] != 30 or len(seg["personas"]) > 2:
+            raise ValueError(f"steady segment shape breach: {seg}")
+        for persona in seg["personas"]:
+            cell = resolve_cell(seg["arm"], persona,
+                                seed=seg["seeds"][0], days=seg["days"],
+                                model_on="cheap")
+            cell["segment"] = seg["segment"]
+            cell["est_wall_s"] = seg["est_wall_s"]
+            cell["timeout_s_per_cell"] = seg["timeout_s_per_cell"]
+            cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
+            out.append(cell)
     return out

@@ -1319,6 +1319,9 @@ async def apply_standing_judge_verdicts(
     re-checked here.
     """
     from app.models.inference import InferredStructure
+    from app.services.inference import (
+        judge_drop_overridden_by_evidence,
+    )
 
     if not isinstance(judge_data, dict) or not isinstance(
             judge_data.get("verdicts"), list):
@@ -1337,7 +1340,8 @@ async def apply_standing_judge_verdicts(
                 str(entry.get("label") or "").casefold(), entry)
     moment = now or _now()
     counts = {"keep": 0, "merge_into": 0, "drop": 0, "no_verdict": 0,
-              "uncertain": 0, "cards_retired": 0}
+              "uncertain": 0, "cards_retired": 0,
+              "drop_overridden_evidence": 0}
     uncertain_items: list[dict] = []
     for item in standing:
         entry = verdicts.get((str(item["kind"]).casefold(),
@@ -1373,6 +1377,31 @@ async def apply_standing_judge_verdicts(
             row.pattern = {**pattern, "merged_into_label": str(
                 entry.get("merge_into"))[:120],
                 "merged_reason": "judge_merge_into"}
+        elif verdict == "drop" and judge_drop_overridden_by_evidence(
+                row.existence_confidence or 0.0,
+                row.evidence_day_count or 0,
+                ((moment - row.last_evidence_at).total_seconds()
+                 / 86400) if row.last_evidence_at else None):
+            # GH A7 p2: strong fresh multi-day structured
+            # evidence beats a judge drop (St Mary Hospital:
+            # existence .74->.84, evidence to Apr 2, withdrawn
+            # every checkpoint, card retired before triage).
+            # Proposed + card for the owner; silence ratifies
+            # nothing. Sensitive rows never reach standing
+            # items unconsented, and the screen still wins in
+            # inference -- privacy does not weaken here.
+            counts["drop_overridden_evidence"] += 1
+            row.state = "proposed"
+            row.pattern = {**pattern,
+                           "judge_drop_overridden": {
+                               "reason":
+                                   "strong_fresh_structured_evidence",
+                               "existence": round(
+                                   row.existence_confidence or 0.0, 3),
+                               "evidence_days":
+                                   row.evidence_day_count,
+                               "at": moment.isoformat()}}
+            row.pattern.pop("withdrawn_reason", None)
         elif verdict == "drop":
             counts["drop"] += 1
             row.state = "withdrawn"
