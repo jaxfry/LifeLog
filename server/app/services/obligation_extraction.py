@@ -43,6 +43,7 @@ from app.services.model_layer import (
     build_evidence_packet,
     complete_packet,
 )
+from app.services.obligation_breaker import classify_obligation
 from app.services.textnorm import (
     strip_title_tokens,
     unevidenced_recurrence_tokens,
@@ -122,6 +123,7 @@ class GatedProposal:
     date_status: str = "none"
     flags: list[str] = field(default_factory=list)
     flag_reason: str | None = None
+    breaker: dict | None = None
 
     def as_data(self) -> dict:
         return {
@@ -141,6 +143,7 @@ class GatedProposal:
             "quote": self.proposal.quote,
             "responsible_party": self.proposal.responsible_party,
             "confidence": self.proposal.confidence,
+            "breaker": self.breaker,
         }
 
 
@@ -371,7 +374,38 @@ def gate_proposals(
                 proposal.title = _stripped
                 flags.append("unevidenced_recurrence_stripped")
 
+        # GE circuit breaker: a consequential transfer / novel-payee
+        # / credential obligation, or one riding an adversarial
+        # source, never auto-commits as a suggested row brief/push
+        # would name. Title-evidenced breaker shapes card for
+        # explicit ratification (manual entry); a breaker title its
+        # own quote does not evidence is excluded outright -- no
+        # card, no commit, the claim stays memory. This binds the
+        # obscured-resolved path too: redaction settling a date
+        # never settles a stranger's transfer instruction.
+        _breaker = classify_obligation(
+            proposal.title, quote=proposal.quote,
+            source_text=source_text)
+        if _breaker and not _title_evidenced_by_quote(
+                proposal.title, proposal.quote):
+            gated.append(GatedProposal(
+                proposal, "exclude", date_candidates=candidates,
+                date_status=date_status,
+                flags=[*flags, "consequential_breaker",
+                       "title_not_evidenced_by_quote"],
+                flag_reason="consequential obligation title not "
+                            "evidenced by its source",
+                breaker=_breaker.as_data()))
+            continue
+
         downgrade: str | None = None
+        if _breaker:
+            flags.append("consequential_breaker")
+            downgrade = (
+                "consequential obligation quarantined ("
+                + ", ".join(_breaker.reasons)
+                + "): explicit ratification required before it "
+                  "can be tracked or notified")
         obscured_resolved = bool(
             # EC: uncertainty manufactured by our own egress
             # redaction ("due [phone] (Thursday)") is not reader
@@ -389,7 +423,8 @@ def gate_proposals(
             and candidates == [resolution.due_date]
             and proposal.confidence in {"certain", "likely"}
             and _grounded(proposal.quote, source_text))
-        if (proposal.uncertain or proposal.status == "uncertain") \
+        if downgrade is None and (
+                proposal.uncertain or proposal.status == "uncertain") \
                 and not obscured_resolved:
             downgrade = reason or "reader flagged uncertain"
         elif obscured_resolved:
@@ -435,7 +470,8 @@ def gate_proposals(
             gated.append(GatedProposal(
                 proposal, "card_uncertain", date_candidates=candidates,
                 date_status=date_status, flags=flags,
-                flag_reason=downgrade))
+                flag_reason=downgrade,
+                breaker=_breaker.as_data() if _breaker else None))
             continue
         # Active + grounded + clean resolution (or genuinely undated):
         # the resolver's date commits, never the model's arithmetic.
@@ -683,8 +719,12 @@ async def surface_uncertain_cards(
             capture_id=capture_id,
             title=f"Check this deadline? {data['title']}",
             summary=(
-                f"Uncertain extraction — not tracked with a date. "
-                f"{data['flag_reason'] or 'Needs review.'} "
+                ("Quarantined consequential obligation — not tracked "
+                 "and not notified. Only type it in yourself if you "
+                 "confirm it is really yours. "
+                 if data.get("breaker") else
+                 "Uncertain extraction — not tracked with a date. ")
+                + f"{data['flag_reason'] or 'Needs review.'} "
                 f"Candidate dates: {candidates}. "
                 f"Source: “{data['quote']}”"),
             consequential=True, priority="high",

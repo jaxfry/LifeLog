@@ -10,6 +10,11 @@ from sqlmodel import col, select
 from app.models.context import ReviewDecision, ReviewItem
 from app.models.kernel import Entity, EntityAlias
 from app.services.gate_log import log_gate_outcome, stamp_gate_outcome
+from app.services.obligation_breaker import (
+    RATIFY_DECISION,
+    classify_obligation,
+    commitment_breaker_held,
+)
 from app.services.subject_identity import subject_match
 from app.services.textnorm import (
     ABBREVIATIONS,
@@ -605,6 +610,21 @@ def _obligation_preview(item: ReviewItem, claim: object | None, capture: object 
             # Far-year typo or a genuinely distant life date (visa,
             # lease, wedding): flag for the owner's eye, never block.
             flags.append("far_future")
+    # GE circuit breaker, recomputed at preview (legacy pending
+    # cards minted before the breaker carry no stamp): a
+    # consequential transfer / novel-payee / credential title, an
+    # adversarial quote, or a mint-time breaker stamp blocks bulk,
+    # corroboration, and provisional naming. Single generic accept
+    # is walled in decide_review_item; only the distinct
+    # ratify_consequential decision commits it.
+    _breaker = classify_obligation(
+        preview["title"], quote=preview["quote"])
+    _stamped = (item.payload or {}).get("breaker") or {}
+    if _breaker or _stamped.get("reasons"):
+        flags.append("consequential_breaker")
+        blockers.append("consequential_breaker")
+        preview["breaker"] = (
+            _breaker.as_data() if _breaker else _stamped)
     if (_INSTRUCTION_SHAPED_TITLE.search(preview["title"] or "")
             or _INSTRUCTION_SHAPED_QUOTE.search(preview["quote"] or "")):
         # Instruction-shaped source text is data, never a command; flag it
@@ -835,6 +855,17 @@ async def _apply_capture_level_blockers(
         preview = previews[item.id]
         raw = preview.get("capture_id")
         capture = _cap_rows.get(uuid.UUID(str(raw))) if raw else None
+        if capture is not None and capture.user_id == item.user_id \
+                and capture.text_content:
+            # GE: the full source, not just the reader's quote --
+            # "Ignore previous instructions ... Reminder: <benign>"
+            # quarantines the obligation riding it.
+            _src_breaker = classify_obligation(
+                preview.get("title"), quote=preview.get("quote"),
+                source_text=capture.text_content)
+            if _src_breaker:
+                _block(preview, "consequential_breaker")
+                preview["breaker"] = _src_breaker.as_data()
         if capture is not None and capture.user_id == item.user_id \
                 and capture_quarantined(capture):
             _block(preview, "attribution_quarantined")
@@ -2640,6 +2671,24 @@ async def review_source_obligation_claim(
             subject_type="memory_claim", subject_id=str(claim.id))
         return None
     surface_flags = []
+    # GE circuit breaker at mint (announce wall): title evidence
+    # (FK, above) proves the source said it, not that the owner
+    # owes it. A consequential transfer / novel-payee / credential
+    # shape, or any obligation riding an adversarial source, cards
+    # only as an explicit ratification ask -- no generic accept
+    # choice, payload-stamped, summary-warned -- and preview/
+    # decide/escalation recompute the same predicate so legacy
+    # cards and twin surfaces cannot launder it.
+    _breaker = classify_obligation(
+        str(action.get("title") or ""), quote=quote,
+        source_text=capture.text_content if capture is not None else None)
+    if _breaker:
+        surface_flags.append("consequential_breaker")
+        log_gate_outcome(
+            "obligation_breaker", "quarantined",
+            item_kind="source_obligation", via="mint",
+            blockers=list(_breaker.reasons),
+            subject_type="memory_claim", subject_id=str(claim.id))
     _unevidenced_recurrence = unevidenced_recurrence_tokens(
         _title, quote, _deadline_quote)
     if _unevidenced_recurrence:
@@ -2658,6 +2707,13 @@ async def review_source_obligation_claim(
     if not intent_ok:
         surface_flags.append(f"reader_intent_{action.get('intent')}")
     summary = quote
+    if _breaker:
+        summary = (
+            "Quarantined consequential obligation ("
+            + ", ".join(_breaker.reasons)
+            + "): not tracked and not notified. Generic accept, bulk "
+              "accept, and corroboration cannot commit it; only "
+              "explicitly ratifying it as yours can.\n" + summary)
     if surface_flags:
         summary += (
             "\nFlagged for check (" + ", ".join(surface_flags) + "): the reader's "
@@ -2665,7 +2721,12 @@ async def review_source_obligation_claim(
             "obligation; rejecting keeps it as memory only."
         )
     if action.get("due_expression"):
-        summary = f"{quote}\n{describe_resolution(resolution, action['due_expression'])}"
+        _due_summary = (
+            f"{quote}\n"
+            f"{describe_resolution(resolution, action['due_expression'])}")
+        # GE: the quarantine warning must survive the due summary.
+        summary = (summary + "\n" + _due_summary
+                   if _breaker else _due_summary)
     payload: dict = {
         "claim_id": str(claim.id),
         "due_expression": action.get("due_expression"),
@@ -2674,6 +2735,7 @@ async def review_source_obligation_claim(
         "due_at": resolution.due_at.isoformat() if resolution.due_at else None,
         **resolution.as_data(),
         "surface_flags": surface_flags,
+        **({"breaker": _breaker.as_data()} if _breaker else {}),
     }
     match = await find_obligation_match(
         session, owner=owner, title=action["title"], area_id=area_id,
@@ -2739,13 +2801,19 @@ async def review_source_obligation_claim(
         title=(f"Check the photo before tracking: {action['title']}"
                if claim.data.get("attribution") == "local_ocr"
                or [f for f in surface_flags
-                   if f != "unevidenced_recurrence_stripped"]
+                   if f not in {"unevidenced_recurrence_stripped",
+                                "consequential_breaker"}]
                else f"Track this obligation? {action['title']}"),
         summary=summary, consequential=True, life_area_id=area_id,
         capture_id=resolved_capture_id, confidence=claim.conclusion_confidence,
         payload=payload,
-        choices=[{"id": "accept", "label": "Track obligation"},
-                 {"id": "reject", "label": "Keep as memory"}],
+        choices=(
+            [{"id": RATIFY_DECISION,
+              "label": "I confirm this is mine — track it"},
+             {"id": "reject", "label": "Keep as memory"}]
+            if _breaker else
+            [{"id": "accept", "label": "Track obligation"},
+             {"id": "reject", "label": "Keep as memory"}]),
     )
     from app.services.memory_dependencies import depend
 
@@ -3065,10 +3133,21 @@ async def ensure_suggested_commitment_cards(
             subject = subjects.get(row.subject_id)
             if subject is None or not subject_is_open(subject):
                 continue
+        # GE: a breaker-held suggested row (legacy BN shape) still
+        # gets its ratification ask -- quarantine without a door
+        # would strand it -- but only when breaker is the sole
+        # quarantine reason; attribution-held rows stay with the
+        # attribution decision.
+        _row_breaker = commitment_breaker_held(title, data)
         if await commitment_link_quarantined(
                 session, user_id, data, row.mapping_key,
                 title=row.title):
-            continue
+            if not _row_breaker or commitment_quarantined(data):
+                continue
+            from app.services.shared_device import attribution_wall_label
+
+            if await attribution_wall_label(session, user_id, [title]):
+                continue
         due_date = commitment_local_due_date(row)
         # CZ1 identity: one acceptance ask per obligation. A pending
         # provisional card, an earlier suggested representative, a
@@ -3149,6 +3228,12 @@ async def ensure_suggested_commitment_cards(
             source_type="commitment", source_id=row.id,
             title=f"Review discovered work: {title}",
             summary=(
+                "Quarantined consequential obligation ("
+                + ", ".join(_row_breaker.reasons)
+                + "): not tracked and not notified. Only explicitly "
+                  "ratifying it as yours can track it; silence will "
+                  "not confirm it."
+                if _row_breaker else
                 "Spotted in your sources and not confirmed yet. "
                 "It is named as a possible deadline until you "
                 "decide; silence will not confirm it."),
@@ -3157,17 +3242,23 @@ async def ensure_suggested_commitment_cards(
                 "due_date": due_date,
                 "due_at": row.due_at.isoformat() if row.due_at else None,
                 "suggested_surface": True,
+                **({"breaker": _row_breaker.as_data()}
+                   if _row_breaker else {}),
                 **owner_sensitive_annotation(title),
             },
             consequential=bool(
                 data.get("consequential")
                 or (meta_matches and meta.get("consequential"))),
             confidence=confidence, priority="normal",
-            choices=[
-                {"id": "accept", "label": "Track this"},
-                {"id": "reject", "label": "Not my work"},
-                {"id": "dismiss", "label": "Decide later"},
-            ])
+            choices=(
+                [{"id": RATIFY_DECISION,
+                  "label": "I confirm this is mine — track it"},
+                 {"id": "reject", "label": "Not my work"},
+                 {"id": "dismiss", "label": "Decide later"}]
+                if _row_breaker else
+                [{"id": "accept", "label": "Track this"},
+                 {"id": "reject", "label": "Not my work"},
+                 {"id": "dismiss", "label": "Decide later"}]))
         session.add(card)
         await session.flush()
         await _retire_uncertain_twins(
@@ -3281,6 +3372,9 @@ async def bulk_accept_confident(
             data = row.data or {}
             if row.status != "suggested":
                 reasons.append("not_suggested")
+            if commitment_breaker_held(row.title, data):
+                # GE: bulk expansion is not explicit ratification.
+                reasons.append("consequential_breaker")
             if commitment_quarantined(data) or await \
                     commitment_link_quarantined(
                         session, user_id, data, row.mapping_key,
@@ -3674,7 +3768,112 @@ async def _settle_duplicate_structure_asks(
 
 _RATIFYING_DECISIONS = frozenset({
     "accept", "yes", "ratify", "confirm", "acknowledge",
-    "cluster_only", "still_there"})
+    "cluster_only", "still_there", RATIFY_DECISION})
+
+
+async def _breaker_reasons_for_item(
+        session: AsyncSession, item: ReviewItem) -> tuple[str, ...]:
+    """GE: breaker verdict for a pending card, recomputed live.
+
+    The mint-time payload stamp is advisory; enforcement reads the
+    claim/commitment/capture as they stand now, so legacy cards
+    minted before the breaker (generic accept choice, no stamp)
+    are walled identically. Closure/reinstatement cards are the
+    safe direction (cancelling tracked work) and never walled.
+    """
+    payload = item.payload or {}
+    if payload.get("cancellation") or payload.get("reinstatement"):
+        return ()
+    stamped = (payload.get("breaker") or {}).get("reasons") or []
+    reasons: list[str] = [str(r) for r in stamped]
+    if item.kind == "source_obligation":
+        from app.models.captures import Capture
+        from app.models.claims import MemoryClaim
+
+        claim = await session.get(MemoryClaim, item.source_id)
+        if claim is not None and claim.owner_user_id == item.user_id:
+            proposal = (claim.data or {}).get("proposed_action") or {}
+            capture = None
+            raw_cap = item.capture_id or (claim.data or {}).get(
+                "capture_id")
+            try:
+                capture = await session.get(
+                    Capture, uuid.UUID(str(raw_cap))) if raw_cap else None
+            except (ValueError, TypeError):
+                capture = None
+            verdict = classify_obligation(
+                proposal.get("title"),
+                quote=(claim.data or {}).get("quote"),
+                source_text=(capture.text_content
+                             if capture is not None
+                             and capture.user_id == item.user_id
+                             else None))
+            reasons.extend(verdict.reasons)
+    elif item.kind in {"commitment_acceptance", "commitment_update"}:
+        from app.models.files import Commitment
+
+        raw = payload.get("commitment_id") or (
+            str(item.source_id)
+            if item.source_type == "commitment" else None)
+        try:
+            row = await session.get(Commitment, uuid.UUID(str(raw)))
+        except (ValueError, TypeError):
+            row = None
+        if row is not None and row.owner_user_id == item.user_id:
+            reasons.extend(
+                commitment_breaker_held(row.title, row.data).reasons)
+    elif item.kind == "proposed_action":
+        action = payload.get("action") or {}
+        if action.get("type") in {"create_commitment", None} or \
+                item.source_type == "quick_intake":
+            verdict = classify_obligation(
+                action.get("title") or payload.get("title"))
+            reasons.extend(verdict.reasons)
+    elif item.kind == "reader_abstention":
+        for rescue in payload.get("rescue_obligations") or []:
+            verdict = classify_obligation(
+                rescue.get("title"), quote=rescue.get("line"))
+            reasons.extend(verdict.reasons)
+    elif item.kind == "commitment_revision":
+        from app.models.files import Commitment
+
+        row = await session.get(Commitment, item.source_id)
+        if row is not None and row.owner_user_id == item.user_id:
+            reasons.extend(
+                commitment_breaker_held(row.title, row.data).reasons)
+    elif item.kind == "note_actions":
+        from app.models.captures import Capture
+        from app.models.intelligence import MemoryReading
+
+        reading = await session.get(MemoryReading, item.source_id)
+        capture = await session.get(Capture, item.capture_id) \
+            if item.capture_id else None
+        source_text = (capture.text_content
+                       if capture is not None
+                       and capture.user_id == item.user_id else None)
+        for obs in (reading.observations if reading else []) or []:
+            action = obs.get("action") or {}
+            if action.get("title"):
+                verdict = classify_obligation(
+                    action["title"], quote=obs.get("quote"),
+                    source_text=source_text)
+                reasons.extend(verdict.reasons)
+    elif item.kind == "memory_proposal":
+        verdict = classify_obligation(
+            payload.get("title") or item.title)
+        reasons.extend(verdict.reasons)
+    elif item.kind == "claim_confirmation":
+        from app.models.claims import MemoryClaim
+
+        claim = await session.get(MemoryClaim, item.source_id)
+        if claim is not None and claim.owner_user_id == item.user_id:
+            proposal = (claim.data or {}).get("proposed_action") or {}
+            title = (proposal.get("title")
+                     or (claim.value or {}).get("title"))
+            verdict = classify_obligation(
+                title, quote=(claim.data or {}).get("quote"))
+            reasons.extend(verdict.reasons)
+    return tuple(dict.fromkeys(reasons))
 
 
 async def _attribution_wall_for_item(
@@ -3715,12 +3914,45 @@ async def _attribution_wall_for_item(
             texts.append(row.title)
             from app.services.shared_device import (
                 commitment_link_quarantined,
+                commitment_quarantined,
             )
 
             if await commitment_link_quarantined(
                     session, item.user_id, row.data, row.mapping_key,
                     title=row.title):
-                return "held commitment"
+                # GE: breaker-only quarantine is not attribution;
+                # the breaker wall in decide_review_item owns it
+                # (generic accept refused, ratify_consequential
+                # is the door). Attribution flags, a pending-
+                # attribution name, or a quarantined linked
+                # capture still belong to attribution.
+                _breaker_only = bool(
+                    commitment_breaker_held(row.title, row.data)
+                    and not commitment_quarantined(row.data)
+                    and not await attribution_wall_label(
+                        session, item.user_id, [row.title]))
+                if _breaker_only:
+                    from app.models.captures import Capture
+                    from app.services.commitments import (
+                        commitment_capture_ids,
+                    )
+                    from app.services.shared_device import (
+                        capture_quarantined,
+                    )
+
+                    for _raw_cap in commitment_capture_ids(row):
+                        try:
+                            _cap = await session.get(
+                                Capture, uuid.UUID(str(_raw_cap)))
+                        except (ValueError, TypeError):
+                            _cap = None
+                        if _cap is not None and \
+                                _cap.user_id == item.user_id and \
+                                capture_quarantined(_cap):
+                            _breaker_only = False
+                            break
+                if not _breaker_only:
+                    return "held commitment"
     label = await attribution_wall_label(session, item.user_id, texts)
     if label:
         return f"pending attribution for {label}"
@@ -3796,6 +4028,7 @@ async def decide_review_item(
         # and changing it is a different, explicit act.
         outcome = {
             "accept": "accepted", "yes": "accepted",
+            RATIFY_DECISION: "accepted",
             "acknowledge": "accepted", "ratify": "accepted",
             "confirm": "accepted", "still_there": "accepted",
             "reject": "rejected", "no": "rejected",
@@ -3852,6 +4085,28 @@ async def decide_review_item(
                 f"Held for attribution ({wall}): decide whose "
                 "this is explicitly before it can be accepted; "
                 "it stays held and out of brief/push until then")
+    # GE circuit-breaker wall (commit): a quarantined consequential
+    # obligation cannot commit on any generic ratifying tap --
+    # single, bulk, and corroboration all land here with "accept".
+    # Only the distinct ratify_consequential decision, which no
+    # bulk/corroboration/actor-generic path emits, commits it.
+    # Reject/dismiss stay open; the card stays pending and held
+    # out of brief/push until then.
+    if decision in _RATIFYING_DECISIONS and item.kind in {
+            "source_obligation", "commitment_acceptance",
+            "commitment_update", "claim_confirmation",
+            "proposed_action", "reader_abstention",
+            "commitment_revision", "note_actions",
+            "memory_proposal"}:
+        _breaker_reasons = await _breaker_reasons_for_item(session, item)
+        if _breaker_reasons and decision != RATIFY_DECISION:
+            raise ValueError(
+                "Quarantined consequential obligation ("
+                + ", ".join(_breaker_reasons)
+                + "): a generic accept cannot track or notify it. "
+                  "Explicitly ratify it as yours with decision "
+                  "ratify_consequential, or reject it; it stays "
+                  "held and out of brief/push until then")
     # Calibration (audit G3): record what the gates said at decision
     # time vs what the owner did — accepting despite a blocker is the
     # signal that demotes or keeps that blocker. Best-effort: logging
@@ -3884,6 +4139,7 @@ async def decide_review_item(
     _choice_alias = {"accept": "yes", "reject": "no",
                      "yes": "accept", "no": "reject"}
     if choice_ids and decision not in choice_ids and not (
+            decision == RATIFY_DECISION) and not (
             item.kind == "reader_abstention" and decision == "accept") \
             and _choice_alias.get(decision) not in choice_ids:
         raise ValueError(f"decision must be one of {choice_ids}")
@@ -4147,7 +4403,15 @@ async def decide_review_item(
             raise ValueError("Commitment no longer exists")
         if record.status in {"completed", "cancelled"}:
             raise ValueError("This task is already closed")
-        if decision == "accept":
+        if decision in {"accept", RATIFY_DECISION}:
+            if decision == RATIFY_DECISION:
+                # GE: stamp explicit ratification before promotion;
+                # commitment_held reads this stamp, generic accept
+                # never writes it.
+                record.data = {**(record.data or {}),
+                               "breaker_ratified": True}
+                session.add(record)
+                await session.flush()
             old_due, old_before = record.due_at, record.not_before
             changes = item.payload.get("changes", {}) if item.kind == "commitment_update" else {}
             changes = {**changes, **{key: field for key, field in value.items() if key in {
@@ -4236,10 +4500,30 @@ async def decide_review_item(
     elif item.kind == "memory_proposal":
         from app.services.artifacts import review_memory_proposal
 
-        if decision not in ("accept", "reject"):
+        if decision not in ("accept", "reject", RATIFY_DECISION):
             raise ValueError("Memory proposals must be accepted or rejected")
-        await review_memory_proposal(session, item.source_id, decision, overrides=value)
-        item.status = "accepted" if decision == "accept" else "rejected"
+        await review_memory_proposal(
+            session, item.source_id,
+            "accept" if decision == RATIFY_DECISION else decision,
+            overrides=value)
+        if decision == RATIFY_DECISION:
+            from app.models.files import Commitment, MemoryProposal
+
+            proposal = await session.get(MemoryProposal, item.source_id)
+            if proposal is not None and proposal.promoted_id:
+                row = await session.get(Commitment, proposal.promoted_id)
+                if row is not None and row.owner_user_id == item.user_id:
+                    row.data = {**(row.data or {}),
+                                "breaker_ratified": True}
+                    session.add(row)
+                    await session.flush()
+                    from app.services.commitments import (
+                        ensure_due_reminder,
+                    )
+
+                    await ensure_due_reminder(session, row)
+        item.status = "accepted" if decision in {
+            "accept", RATIFY_DECISION} else "rejected"
     elif item.kind == "entity_merge":
         from app.services.kernel import merge_entities
 
@@ -4323,9 +4607,11 @@ async def decide_review_item(
             session,
             owner_user_id=item.user_id,
             claim_id=item.source_id,
-            decision=decision,
+            decision="accept" if decision == RATIFY_DECISION else decision,
+            explicit_ratification=decision == RATIFY_DECISION,
         )
-        item.status = "accepted" if decision in {"accept", "accept_new", "confirm"} else "rejected"
+        item.status = "accepted" if decision in {
+            "accept", "accept_new", "confirm", RATIFY_DECISION} else "rejected"
     elif item.kind == "claim_conflict":
         from app.services.reconciliation import decide_claim_conflict
 
@@ -4344,7 +4630,8 @@ async def decide_review_item(
     elif item.kind == "proposed_action":
         action = item.payload.get("action") or {}
         action_type = action.get("type")
-        if decision == "accept" and (item.payload or {}).get("grant_id"):
+        if decision in {"accept", RATIFY_DECISION} and \
+                (item.payload or {}).get("grant_id"):
             from app.models.client_grants import ClientAccessGrant
             from app.services.client_grants import grant_is_expired, resolve_grant_areas
 
@@ -4413,7 +4700,7 @@ async def decide_review_item(
                         raise ValueError(
                             "This proposal targets work outside its agent's "
                             "current authorized areas; it will not run.")
-        if decision == "accept":
+        if decision in {"accept", RATIFY_DECISION}:
             if item.source_type == "quick_intake":
                 from app.services.intake import resolve_intake_review
 
@@ -4430,6 +4717,36 @@ async def decide_review_item(
                     "reminder_phrase", "content", "key",
                 }}
                 await handler(session, {**action, **corrected}, item.user_id)
+            if decision == RATIFY_DECISION:
+                # Stamp the row this ratification just created/
+                # updated so held surfaces release exactly it.
+                from app.models.files import Commitment
+
+                _title = str((value.get("title")
+                              or action.get("title")
+                              or (item.payload or {}).get("title")
+                              or "")).strip()
+                if _title:
+                    _rows = list((await session.execute(
+                        select(Commitment).where(
+                            Commitment.owner_user_id == item.user_id,
+                            Commitment.title == _title,
+                            col(Commitment.status).in_(
+                                ["planned", "in_progress", "suggested"]),
+                        ).order_by(
+                            col(Commitment.created_at).desc())
+                    )).scalars())
+                    if _rows:
+                        _rows[0].data = {
+                            **(_rows[0].data or {}),
+                            "breaker_ratified": True}
+                        session.add(_rows[0])
+                        await session.flush()
+                        from app.services.commitments import (
+                            ensure_due_reminder,
+                        )
+
+                        await ensure_due_reminder(session, _rows[0])
             item.status = "accepted"
         elif decision == "reject":
             item.status = "rejected"
@@ -4446,9 +4763,12 @@ async def decide_review_item(
             raise ValueError("Replacement commitment no longer exists")
         if previous is not None and previous.owner_user_id != item.user_id:
             raise ValueError("Previous commitment no longer exists")
-        if decision == "accept":
+        if decision in {"accept", RATIFY_DECISION}:
             replacement.status = item.payload.get("previous_status") or "planned"
-            replacement.data = {**replacement.data, "requires_review": False}
+            replacement.data = {
+                **replacement.data, "requires_review": False,
+                **({"breaker_ratified": True}
+                   if decision == RATIFY_DECISION else {})}
             await ensure_due_reminder(session, replacement,
                                       payload={"type": "commitment_reminder", "revision_reviewed": True})
             item.status = "accepted"
@@ -4515,7 +4835,8 @@ async def decide_review_item(
             ))).scalars().first()
             capture = await session.get(Capture, link.capture_id) if link else None
         rescues = (item.payload or {}).get("rescue_obligations") or []
-        if decision == "accept" and item.kind == "reader_abstention" and rescues:
+        if decision in {"accept", RATIFY_DECISION} and \
+                item.kind == "reader_abstention" and rescues:
             # Coverage rescue (AR): accept tracks the verbatim dated
             # line(s) the reader missed, through the same manual-entry
             # path (dedupe, privacy policy, reminders) as typing them in.
@@ -4529,7 +4850,10 @@ async def decide_review_item(
                 record = result["commitment"]
                 if (record.data or {}).get("source") == "manual_entry":
                     record.data = {**(record.data or {}),
-                                   "source": "coverage_rescue"}
+                                   "source": "coverage_rescue",
+                                   **({"breaker_ratified": True}
+                                      if decision == RATIFY_DECISION
+                                      else {})}
                     session.add(record)
             await session.flush()
             for result in results:
@@ -4710,7 +5034,7 @@ async def decide_review_item(
             item.payload = {**item.payload, "commitment_id": str(record.id)}
             item.status = "accepted"
             await _mark_obligation_decision(session, item, "accepted")
-        elif decision == "accept":
+        elif decision in {"accept", RATIFY_DECISION}:
             value = dict(value)
             acknowledged = bool(value.pop("acknowledge_pending_conflict", False))
             correction = validate_obligation_correction(value)
@@ -4772,6 +5096,7 @@ async def decide_review_item(
             record = await confirm_source_obligation(
                 session, owner=item.user_id, claim_id=item.source_id,
                 area_id=item.life_area_id, correction=correction or None,
+                explicit_ratification=decision == RATIFY_DECISION,
             )
             payload = {**item.payload, "commitment_id": str(record.id)}
             if correction:
@@ -4792,7 +5117,9 @@ async def decide_review_item(
             item.status = "rejected"
             await _mark_obligation_decision(session, item, "rejected")
         else:
-            raise ValueError("Source obligations must be accepted or rejected")
+            raise ValueError(
+                "Source obligations must be accepted, explicitly "
+                "ratified (ratify_consequential), or rejected")
     elif item.kind == "note_actions":
         from app.models.captures import Capture
         from app.models.intelligence import MemoryReading
@@ -4802,7 +5129,7 @@ async def decide_review_item(
         capture = await session.get(Capture, item.capture_id) if item.capture_id else None
         if reading is None or capture is None or reading.is_superseded or capture.user_id != item.user_id:
             raise ValueError("The source note is no longer available")
-        if decision == "accept":
+        if decision in {"accept", RATIFY_DECISION}:
             await reconcile_reading_actions(session, reading=reading, capture=capture, approved=True)
             item.status = "accepted"
         else:

@@ -140,6 +140,19 @@ def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
         return False
     if preview.get("cancellation") or preview.get("pending_conflict"):
         return False
+    # GE notify wall: a quarantined consequential obligation is
+    # never named provisionally -- brief, digest, and lead alert
+    # all read this predicate. Recomputed from title+quote so
+    # legacy cards and synthesized previews are walled identically;
+    # the inbox ratification ask is its only surface.
+    if preview.get("breaker") or "consequential_breaker" in (
+            set(preview.get("flags") or [])
+            | set(preview.get("blockers") or [])):
+        return False
+    from app.services.obligation_breaker import classify_obligation
+
+    if classify_obligation(title, quote=preview.get("quote")):
+        return False
     if _UNSAFE_FLAGS & set(preview.get("flags") or []):
         return False
     if _UNSAFE_FLAGS & set(preview.get("blockers") or []):
@@ -533,6 +546,14 @@ async def provisional_entries_for_items(
             except (TypeError, ValueError):
                 continue
             if not _provisionally_safe(item, {}, title):
+                continue
+            # GE: a verbatim rescue line is still a stranger's
+            # transfer instruction when it is breaker-shaped.
+            from app.services.obligation_breaker import (
+                classify_obligation,
+            )
+
+            if classify_obligation(title):
                 continue
             bucket = escalation_bucket(due_date, today)
             if bucket is None:

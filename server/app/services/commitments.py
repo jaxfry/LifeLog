@@ -1203,7 +1203,16 @@ def commitment_capture_ids(record: Commitment) -> set[str]:
 
 def commitment_held(record: Commitment) -> bool:
     data = record.data or {}
-    return bool(data.get("attribution_pending") or data.get("quarantined"))
+    if data.get("attribution_pending") or data.get("quarantined"):
+        return True
+    # GE: an unratified consequential-transfer row is held exactly
+    # like attribution quarantine -- never promotes, briefs, or
+    # pushes on a generic accept/corroboration/restatement. Only
+    # the breaker_ratified stamp (ratify_consequential) or an
+    # owner-typed source releases it.
+    from app.services.obligation_breaker import commitment_breaker_held
+
+    return bool(commitment_breaker_held(record.title, data))
 
 
 async def promote_accepted_commitment(
@@ -1456,6 +1465,7 @@ async def find_obligation_match(
 async def confirm_source_obligation(
     session: AsyncSession, *, owner: uuid.UUID, claim_id: uuid.UUID,
     area_id: uuid.UUID | None = None, correction: dict | None = None,
+    explicit_ratification: bool = False,
 ) -> Commitment:
     """Explicit Inbox confirmation of a grounded third-party obligation.
 
@@ -1483,6 +1493,40 @@ async def confirm_source_obligation(
         raise ValueError("This proposal cannot authorize a state change")
     if proposal.status == "cancelled":
         raise ValueError("Cancelled work cannot be tracked as active")
+    # GE defense in depth at the commit door itself: decide_review_item
+    # walls generic accept, but any direct caller lands here too.
+    # A breaker-shaped obligation (or one riding an adversarial
+    # source capture) commits only on explicit ratification, and
+    # the ratification stamp is what later surfaces read.
+    from app.models.captures import Capture as _Capture
+    from app.services.obligation_breaker import classify_obligation
+
+    _breaker_capture = None
+    try:
+        _raw_cap = (claim.data or {}).get("capture_id")
+        _breaker_capture = await session.get(
+            _Capture, uuid.UUID(str(_raw_cap))) if _raw_cap else None
+    except (ValueError, TypeError):
+        _breaker_capture = None
+    _breaker = classify_obligation(
+        (correction or {}).get("title") or proposal.title,
+        quote=(claim.data or {}).get("quote"),
+        source_text=(_breaker_capture.text_content
+                     if _breaker_capture is not None
+                     and _breaker_capture.user_id == owner else None))
+    if _breaker and not explicit_ratification:
+        raise ValueError(
+            "Quarantined consequential obligation ("
+            + ", ".join(_breaker.reasons)
+            + "): explicit ratification (ratify_consequential) is "
+              "required before it can be tracked or notified")
+
+    def _stamp_breaker_ratified(record: Commitment) -> None:
+        if _breaker and explicit_ratification:
+            record.data = {**(record.data or {}),
+                           "breaker_ratified": True,
+                           "breaker_reasons": list(_breaker.reasons)}
+            session.add(record)
     observed_at = datetime.fromisoformat(claim.data["observed_at"])
     timezone_name = claim.data.get("timezone") or "UTC"
     resolution = resolve_obligation_deadline_detailed(
@@ -1515,6 +1559,7 @@ async def confirm_source_obligation(
             session, record, previous_due_at, previous_not_before,
             previous_due_date=previous_due_date,
         )
+        _stamp_breaker_ratified(record)
         await apply_deadline_default(session, record)
         await ensure_due_reminder(session, record)
         from app.services.planning import regenerate_current_plan
@@ -1531,6 +1576,8 @@ async def confirm_source_obligation(
             # promote to planned and gain its due reminder here, not
             # stay provisional/unreminded because the date did not
             # change (DA). A held twin never promotes (BX).
+            _stamp_breaker_ratified(existing)
+            await session.flush()
             await promote_accepted_commitment(
                 session, existing, via=f"claim:{claim.id}")
             return existing
@@ -1559,6 +1606,8 @@ async def confirm_source_obligation(
     record = confident_match["record"] if confident_match else Commitment(
         owner_user_id=owner, title=proposal.title,
         status="planned", data={"auto_activated": True, "user_confirmed": True, "source": "confirmed_source"})
+    # GE: stamp before any reminder/promotion branch reads held-ness.
+    _stamp_breaker_ratified(record)
     if created and match is not None:
         # Uncertain resemblance: keep both, visibly. False merge is worse.
         record.data = {**record.data, "possible_duplicate_of": str(match["record"].id),
@@ -1694,6 +1743,7 @@ async def confirm_source_obligation(
     # hash-valid BQ cache already judged this title+due.
     from app.services.amendments import stamp_commitment_s1_metadata
 
+    _stamp_breaker_ratified(record)
     stamp_commitment_s1_metadata(
         record, consequential=True,
         confidence=claim.conclusion_confidence,
@@ -1836,8 +1886,19 @@ async def reconcile_reading_commitment(
     older = bool(existing_observed and capture.captured_at < datetime.fromisoformat(existing_observed))
     if older and changed_deadline:
         return record
+    # GE: a breaker-shaped proposal (or one riding an adversarial
+    # capture) never auto-plans from a reading, however clear the
+    # reader found it; it cards for explicit ratification. The
+    # approved path is walled in decide_review_item, so approved
+    # here means ratify_consequential was the decision.
+    from app.services.obligation_breaker import classify_obligation
+
+    _reading_breaker = classify_obligation(
+        title, quote=claim.data.get("quote") if claim is not None else None,
+        source_text=getattr(capture, "text_content", None))
     requires_review = (
-        reader_uncertain
+        bool(_reading_breaker)
+        or reader_uncertain
         or "recently_past_year_roll" in resolution.flags
         or force_review or outcome_requested or resolved_again or policy == "review" or len(matches) > 1
         or (bool(proposal.get("due_expression")) and resolution.status in {"conflict", "unknown"})
@@ -2006,6 +2067,9 @@ async def reconcile_reading_commitment(
         data["evidence_span_id"] = str(reading.evidence_span_id)
     if approved:
         data["user_confirmed"] = True
+        if _reading_breaker:
+            data["breaker_ratified"] = True
+            data["breaker_reasons"] = list(_reading_breaker.reasons)
     direct_reminder = not older and proposal.get("reminder_quote") and not data.get("reminder_disabled")
     if direct_reminder:
         for field in ("reminder_at", "reminder_default", "reminder_instruction_id", "reminder_lead_days",
