@@ -120,6 +120,11 @@ def _held_duplicate(row: InferredStructure,
     ignorer pile re-carded here (p3: 4/4 ask_pipeline pending
     were held routines). A hold whose keeper has left the live
     states is stale and does not block: the subject re-asks.
+
+    FR (c34): same identity rule as inference -- the keeper
+    resolves by identity key when the mark carries one; a
+    same-label place is not a project keeper and must not hold
+    the facet proposed with both cards retired.
     """
     pattern = row.pattern or {}
     if "duplicate_of_live_structure" not in (
@@ -127,17 +132,31 @@ def _held_duplicate(row: InferredStructure,
         return False
     mark = pattern.get("merge_candidate") or {}
     keeper_id = str(mark.get("with_structure_id") or "")
+    keeper_key = str(mark.get("with_identity_key") or "")
     keeper_label = " ".join(
         str(mark.get("with_label") or "").casefold().split())
+    adjudication = pattern.get("merge_adjudication") or {}
     for other in structures:
         if other.id == row.id or other.state not in (
                 "proposed", "dormant", "ratified"):
             continue
         if keeper_id and str(other.id) == keeper_id:
-            return True
-        if keeper_label and " ".join(
+            keeper = other
+        elif keeper_key:
+            from app.services.inference import _structure_identity_keys
+
+            if keeper_key not in _structure_identity_keys(other):
+                continue
+            keeper = other
+        elif keeper_label and " ".join(
                 str(other.label).casefold().split()) == keeper_label:
-            return True
+            keeper = other
+        else:
+            continue
+        if adjudication.get("verdict") == "different" and str(
+                keeper.id) in str(adjudication.get("pair_key") or ""):
+            return False
+        return True
     return False
 
 

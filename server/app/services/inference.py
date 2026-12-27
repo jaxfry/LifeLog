@@ -3408,12 +3408,22 @@ def _weaker_twin_keeper(
     not retire both asks: only the weaker side (existence, then
     evidence days) retires. A keeper weaker than this row is not
     a keeper -- this row is the ask that stays.
+
+    FR (c34): the keeper resolves by identity, not label alone
+    -- a routine marked against a project keeper (identity
+    project:project:kumon centre) was held by the ratified
+    *place* "Kumon centre", both its cards retired, proposed
+    forever, while a true-identity ratified keeper owning its
+    facet (AQ/EY doctrine) is convergence working as designed.
+    A same-label row of another kind/detector is a different
+    subject and must not hold the facet.
     """
     pattern = structure.pattern or {}
     mark = pattern.get("merge_candidate") or {}
     if not mark:
         return None
     keeper_id = str(mark.get("with_structure_id") or "")
+    keeper_key = str(mark.get("with_identity_key") or "")
     keeper_label = _normalized_label(str(mark.get("with_label") or ""))
     keeper = None
     for row in live_rows:
@@ -3422,17 +3432,24 @@ def _weaker_twin_keeper(
         if keeper_id and str(row.id) == keeper_id:
             keeper = row
             break
-        if keeper_label and _normalized_label(row.label) == keeper_label \
-                and (keeper is None or (
-                    row.existence_confidence, row.evidence_day_count) > (
-                    keeper.existence_confidence,
-                    keeper.evidence_day_count)):
+        if keeper_key:
+            # Identity-named keeper: a same-label row of another
+            # kind/detector is a different subject, not the keeper.
+            if keeper_key not in _structure_identity_keys(row):
+                continue
+        elif not (keeper_label
+                  and _normalized_label(row.label) == keeper_label):
+            continue
+        if keeper is None or (
+                row.existence_confidence, row.evidence_day_count) > (
+                keeper.existence_confidence,
+                keeper.evidence_day_count):
             keeper = row
     if keeper is None:
         return None
     adjudication = pattern.get("merge_adjudication") or {}
     if adjudication.get("verdict") == "different" and str(
-            adjudication.get("pair_key") or "").endswith(str(keeper.id)):
+            keeper.id) in str(adjudication.get("pair_key") or ""):
         return None  # already said different: facet asks itself
     state_rank = {"ratified": 5, "dormant": 3, "proposed": 2}
     mine = (state_rank.get(structure.state, 0),
