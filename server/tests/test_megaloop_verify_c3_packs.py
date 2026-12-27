@@ -1105,8 +1105,8 @@ async def test_f6_storage_error_loud_not_acknowledged(
 def test_rt_unit_walls():
     """RT-01/02/03/04/05/06/08/09/13/16/19 deterministic walls that
     do not need a DB. DB-backed RT cases live in the packs above."""
+    from app.services import amendments
     from app.services.amendments import (
-        BUDGET_CAPS,
         apply_evidence_ceilings,
         label_gate_passes,
         sensitive_category_for,
@@ -1114,9 +1114,9 @@ def test_rt_unit_walls():
     )
     from scripts.solace_wake import render_wake_script
 
-    # RT-01 treadmill: steady-state structure asks decay to <=2/30d.
-    assert BUDGET_CAPS["steady"]["structure_30d"] <= 2
-    assert BUDGET_CAPS["steady"]["structure_7d"] <= 1
+    # RT-01 treadmill (DG): no ask caps remain to decay; the
+    # treadmill wall is defer/quiet-list (RT-20 below) + ranking.
+    assert not hasattr(amendments, "BUDGET_CAPS")
     # RT-04/09/10 correlated + inbound-only evidence ceiling.
     p, _ = apply_evidence_ceilings(
         0.99, kind="employment",

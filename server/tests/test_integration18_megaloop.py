@@ -121,14 +121,11 @@ async def _ledger_cards(session, user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_bw_cold_cap_defers_second_pile_largest_first(
+async def test_both_piles_surface_ranked_inbox_shows_both(
         session, mock_user):
-    """Two piles, cold max-1-outstanding attribution (DD; was the
-    structure 1/day cap pre-DD): largest pile surfaces charged
-    once, Robin pile stays pending-but-invisible (ask_deferred
-    attribution_outstanding_cap), ledger = 1 card, inbox shows only
-    the charged card, re-ensure double-charges nothing and
-    releases nothing."""
+    """DG: two piles both surface, each recorded once; inbox shows
+    both ranked; re-ensure double-charges nothing and releases
+    nothing (silence is not consent)."""
     await _profile(session, mock_user)
     due = date(2027, 1, 8)
     await _quarantined_capture(
@@ -147,27 +144,29 @@ async def test_bw_cold_cap_defers_second_pile_largest_first(
     by_label = {(c.payload or {}).get("guessed_label"): c for c in cards}
     maya, robin = by_label["Maya Chen"], by_label["Robin Ashford"]
     assert not (maya.payload or {}).get("ask_deferred"), maya.payload
-    deferred = (robin.payload or {}).get("ask_deferred") or {}
-    assert deferred.get("reason") == "attribution_outstanding_cap", robin.payload
-    assert await _ledger_cards(session, mock_user) == 1
+    assert not (robin.payload or {}).get("ask_deferred"), robin.payload
+    assert await _ledger_cards(session, mock_user) == 2
 
-    # Inbox visibility honours the deferral (BW surfacing gate).
+    # Inbox shows both, attribution ranked first, waiting count 0.
+    from fastapi import Response
+
+    response = Response()
     visible = await list_inbox(
-        status="pending", limit=100, capture_id=None,
+        response, status="pending", limit=100, capture_id=None,
         digest_batch_id=None, session=session, user=mock_user)
     visible_ids = {str(i.id) for i in visible}
     assert str(maya.id) in visible_ids
-    assert str(robin.id) not in visible_ids
-    assert await _ledger_cards(session, mock_user) == 1
+    assert str(robin.id) in visible_ids
+    assert response.headers["x-inbox-waiting"] == "0"
+    assert await _ledger_cards(session, mock_user) == 2
 
-    # Re-ensure (sweep/capture refresh path) neither double-charges
-    # nor un-defers the capped pile, and silence releases nothing.
+    # Re-ensure neither double-charges nor releases anything.
     again = await ensure_attribution_review_cards(session, mock_user.id)
     await session.commit()
     assert {c.id for c in again} == {maya.id, robin.id}
-    assert await _ledger_cards(session, mock_user) == 1
+    assert await _ledger_cards(session, mock_user) == 2
     await session.refresh(robin)
-    assert (robin.payload or {}).get("ask_deferred")
+    assert not (robin.payload or {}).get("ask_deferred")
     await session.refresh(robin_held)
     assert robin_held.status == "suggested"
     assert (robin_held.data or {}).get("quarantined") is True

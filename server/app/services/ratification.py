@@ -31,11 +31,11 @@ that is roster-shaped (structural gate in ``roster.roster_shape_evidence``)
 auto-proposes here — proposal only, evidence on the card, row pick still
 the ratification — instead of waiting for the nurse to find the Inbox
 paste/pick door. Priority is school > roster > timetable > attribution >
-structure, and attribution is capped per list with genuine quarantine
-ahead of legacy default-self captures, so the attribution flood CI
-flagged can no longer bury roster/timetable/school. Ask budget: Today
-still shows one card; Inbox shows at most ``_ATTRIBUTION_CARD_LIMIT``
-attribution asks and says how many more are waiting.
+structure, and attribution lists genuine quarantine ahead of legacy
+default-self captures, so the attribution flood CI flagged can no
+longer bury roster/timetable/school. DG: no per-list truncation --
+Today still shows one card (presentation); Inbox shows the ranked
+list and the waiting count.
 """
 
 import hashlib
@@ -53,12 +53,8 @@ from app.models.inference import InferredStructure
 from app.models.planning import PlanningProfile
 
 DEFER_DAYS = 7
-# CV: was 10, and legacy default-self captures filled it ahead of
-# roster/timetable. Three attribution asks per list is the budget;
-# the rest wait (counted honestly in the payload) instead of burying
-# higher-priority cards. Legacy default-self fills at most one slot.
-_ATTRIBUTION_CARD_LIMIT = 3
-_ATTRIBUTION_LEGACY_LIMIT = 1
+# DG: attribution cards are uncapped; genuine quarantine ranks ahead
+# of legacy default-self, oldest first within each class.
 _ROSTER_DISCOVERY_SCAN = 50
 _ROSTER_DISCOVERY_KINDS = ("photo", "scan", "file")
 _WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
@@ -291,7 +287,7 @@ async def _discover_roster_proposal(session: AsyncSession,
         checked[str(capture.id)] = {"hash": text_hash, "verdict": verdict}
         marks_changed = True
         if verdict == "proposed":
-            break  # one roster ask at a time (ask budget)
+            break  # one roster proposal at a time (single stored proposal)
     if marks_changed:
         # propose_roster may have created/committed the profile; reload
         # so marks land beside (never over) the stored proposal.
@@ -408,7 +404,7 @@ def _attribution_is_legacy(capture: Capture) -> bool:
 
 async def _attribution_cards(session: AsyncSession,
                              user: User) -> tuple[list[dict], int]:
-    """(cards, waiting) — capped, genuine-first, oldest first (CV)."""
+    """(cards, waiting) — uncapped, genuine-first, oldest first."""
     from app.services.shared_device import (
         load_owner_labels,
         needs_attribution_check,
@@ -419,8 +415,8 @@ async def _attribution_cards(session: AsyncSession,
         select(Capture).where(Capture.user_id == user.id)
         .order_by(col(Capture.captured_at).asc()).limit(1000)
     )).scalars())
-    # Classify first, card second: the cap must never let whichever
-    # captures happen to be newest starve genuine quarantine or the
+    # Classify first, card second: ordering must never let whichever
+    # captures happen to be newest bury genuine quarantine or the
     # higher-priority kinds ordered ahead of attribution.
     genuine: list[Capture] = []
     legacy: list[Capture] = []
@@ -436,11 +432,7 @@ async def _attribution_cards(session: AsyncSession,
         waiting += 1
         (legacy if _attribution_is_legacy(capture)
          else genuine).append(capture)
-    chosen = genuine[:_ATTRIBUTION_CARD_LIMIT]
-    room = min(_ATTRIBUTION_CARD_LIMIT - len(chosen),
-               _ATTRIBUTION_LEGACY_LIMIT)
-    if room > 0:
-        chosen += legacy[:room]
+    chosen = genuine + legacy
     cards = []
     for capture in chosen:
         proposal = (capture.context_hints or {}).get(
@@ -513,10 +505,8 @@ async def list_ratification_proposals(
     """All pending asks, one shape. Order = Today priority.
 
     School first (the c15 dead end: nav is hidden until ratified, so the
-    card is the only door), then roster, timetable, capped attribution,
-    structures (CV: attribution used to sit second with a 10-card cap,
-    so legacy captures buried roster/timetable in Inbox and could take
-    Today's one card). Today shows the first; Inbox shows them all.
+    card is the only door), then roster, timetable, attribution,
+    structures. Today shows the first; Inbox shows them all ranked.
     Listing applies nothing — roster discovery, like the school and
     timetable checks, only ever creates a proposal to answer.
     """

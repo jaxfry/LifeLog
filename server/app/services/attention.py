@@ -387,13 +387,16 @@ async def surface_discovery(
 
     # Hard proactive bound: at most ``proactive_daily_cap`` NEW proactive
     # notifications per owner-local day (default 1) and the rolling weekly
-    # ceiling. Appending to today's existing digest is not a new action.
+    # ceiling. DG: the weekly ceiling binds non-P1 proactive only -- it
+    # must never block a named due-S1 (P1); the daily cap still binds
+    # every priority (P1 preempts a pending digest within the day).
+    # Appending to today's existing digest is not a new action.
     created = existing is None
     if created:
         daily_full = await _proactive_created_today(session, owner_user_id) >= (
             settings.proactive_daily_cap
         )
-        weekly_full = await _proactive_created_since(
+        weekly_full = priority != "P1" and await _proactive_created_since(
             session, owner_user_id, _now() - timedelta(days=7),
         ) >= weekly_cap_for(settings.proactive_daily_cap)
         if daily_full or weekly_full:

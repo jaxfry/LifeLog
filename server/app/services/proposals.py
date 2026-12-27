@@ -10,7 +10,9 @@ permanent rejection. Sensitive-tier items never enter a voice payload.
 
 Discipline enforced server-side:
 - one ask ledger across surfaces; at most one spoken question per wake
-  brief and one per day total, charged to the same ledger as Inbox asks;
+  brief / proactive wake per day (interruption-adjacent), recorded in
+  the same ledger as Inbox asks; a user-started voice session is pull
+  and uncapped, one question at a time conversationally (DG);
 - timeout/skip is never consent; two skips suppress the question to pull;
 - defer once, then suppress; "never" creates a SuppressedTopic;
 - every answer is audited with a feedback label and why-now snapshot.
@@ -62,7 +64,7 @@ _KIND_VIEW = {
     "shape_proposal": "obligation",
 }
 WAKE_WINDOW = timedelta(hours=3)
-MAX_QUESTIONS_PER_DAY = 1  # AMENDMENTS-1 §1.3, supersedes three/day
+MAX_QUESTIONS_PER_DAY = 1  # proactive wake only (DG); session uncapped
 
 
 def _now() -> datetime:
@@ -128,6 +130,8 @@ async def question_budget_reason(
     now = _now()
     if moment == "wake" and answers and answers[0].created_at > now - WAKE_WINDOW:
         return "one_question_per_wake"
+    if moment != "wake":
+        return None  # user-started session: pull, uncapped (DG)
     zone = await _owner_zone(session, grant.owner_user_id)
     local_today = now.replace(tzinfo=UTC).astimezone(zone).date()
     today_count = sum(
@@ -226,7 +230,7 @@ async def _candidates(
         if _item_suppressed_for_voice(item, now=now):
             continue
         if (item.payload or {}).get("ask_deferred"):
-            continue  # over ask budget: invisible on every surface (§1)
+            continue  # quarantined: invisible on every surface
         choice_ids = {
             str(choice.get("id")) for choice in (item.choices or []) if choice.get("id")
         }
@@ -361,8 +365,9 @@ async def next_proposal(
     view = views[0]
     view.pop("_rank_due", None)
     chosen = by_id[uuid.UUID(view["review_item_id"])]
-    # One ledger (§1): the spoken question is charged before it is
-    # surfaced, exactly like an Inbox card. Over budget = not asked.
+    # One ledger: the spoken question is recorded before it is
+    # surfaced, exactly like an Inbox card. A second proactive wake
+    # question today is the only denial.
     from app.services.amendments import check_and_record_ask
 
     entry, reason = await check_and_record_ask(

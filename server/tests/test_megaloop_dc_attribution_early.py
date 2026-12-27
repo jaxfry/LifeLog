@@ -8,10 +8,9 @@ structure asks) -- the cold all-cap (3/7d) was already spent by one
 structure ask + two commitment digests, so surfacing waited for the
 rolling 7d window to expire plus the next ensure trigger.
 
-Fix policy: an attribution card displaces a pending undecided
-inferred-structure ask (never a commitment digest / named S1) inside
-the exact BW caps; the reserve expires on decision or after a bounded
-window so structure asks resume; brief/push carry a count-only
+DG fix policy: attribution and structure asks both surface
+immediately, uncapped and ranked (attribution first); nothing is
+displaced or reserved. Brief/push carry a count-only
 held-due hedge (count + due window, never a held title/label), with
 the count in overflow.unaccepted_due for scorer overflow credit.
 Synthetic only; ``now`` injected.
@@ -99,16 +98,11 @@ def _held_row(user, title, due, **data):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_attribution_displaces_pending_structure_day_one(
+async def test_attribution_surfaces_without_displacing_structure(
     session, mock_user,
 ):
-    """Caps spent by structure+digests: pile surfaces same day anyway.
-
-    Forming phase (DD's cold exemption does not apply): the pending
-    inferred-structure ask is displaced/deferred (its ledger row
-    stays as a measured deferred/displaced row); the two commitment
-    digest charges are never displaced; net visible cards stay
-    inside the caps.
+    """DG: pile surfaces same day and the pending structure ask
+    stays visible beside it -- no displacement, no cap arithmetic.
     """
     await _profile(session, mock_user, age_days=20)
     structure_id = uuid.uuid4()
@@ -145,20 +139,15 @@ async def test_attribution_displaces_pending_structure_day_one(
     assert "Physics lab" not in (pending[0].title or "")
 
     await session.refresh(structure_card)
-    deferred = (structure_card.payload or {}).get("ask_deferred") or {}
-    assert deferred.get("reason") == "attribution_displaced", deferred
+    assert not (structure_card.payload or {}).get("ask_deferred")
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     summary = ask_load_summary(ledger)
-    # Net visible cards inside caps; displaced row still in the
-    # ledger as a measured member row, verdict deferred.
-    assert summary["cards"] == 3, summary
+    # Honest accounting: structure + 2 digests + attribution = 4.
+    assert summary["cards"] == 4, summary
     assert summary["member_rows"] == 4, summary
-    displaced = [e for e in ledger
-                 if (e.snapshot or {}).get("attribution_displaced")]
-    assert len(displaced) == 1
-    assert displaced[0].verdict == "deferred"
-    assert displaced[0].ask_class == "structure"
+    assert not [e for e in ledger
+                if (e.snapshot or {}).get("attribution_displaced")]
     commitment = [e for e in ledger if e.ask_class == "commitment"]
     assert len(commitment) == 2
     assert all(e.verdict is None for e in commitment)
@@ -166,16 +155,12 @@ async def test_attribution_displaces_pending_structure_day_one(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_reserve_expires_bounded_structure_resumes(
+async def test_structure_surfaces_while_attribution_pending(
     session, mock_user,
 ):
-    """DD: attribution surfaces exempt; reserve blocks, then expires.
-
-    Decided structure + 2 digests spent the cold cap, yet the pile
-    surfaces day 0 (cold exemption). Inferred structure is denied
-    while the attribution decision is pending; after the bounded
-    reserve window structure asks resume even though the pile is
-    still undecided (starvation bound).
+    """DG: attribution surfaces day 0 and inferred structure is
+    never blocked by the pending attribution decision (no reserve).
+    Attribution ranks first; exclusivity is gone.
     """
     await _profile(session, mock_user)
     decided_id = uuid.uuid4()
@@ -207,18 +192,13 @@ async def test_reserve_expires_bounded_structure_resumes(
     assert len(pending) == 1
     assert not (pending[0].payload or {}).get("ask_deferred"), pending[0].payload
 
-    # Reserve live: inferred structure may not jump the decision.
+    # No reserve: structure surfaces while attribution is pending.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=3))
     await session.commit()
-    assert entry is None and reason == "attribution_reserve", reason
-
-    # Bounded expiry: structure resumes by day 11 (reserve max 10d
-    # from first ask) even though the pile is undecided. Decide the
-    # digest cards first: outstanding depth is exact too, and the
-    # exempt attribution charge honestly occupies one slot.
+    assert entry is not None and reason is None
     for digest in list((await session.execute(select(AskLedgerEntry).where(
             AskLedgerEntry.owner_user_id == mock_user.id,
             AskLedgerEntry.ask_class == "commitment"))).scalars()):

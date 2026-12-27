@@ -101,10 +101,10 @@ async def _ledger_cards(session, user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_reserve_blocks_structure_not_commitment_caps_exact(
+async def test_attribution_first_ranking_nothing_blocked(
     session, mock_user,
 ):
-    """DB x BW: reserve priority without breaking caps or digests."""
+    """DG: attribution ranks first; commitment + structure surface."""
     await _profile(session, mock_user, cold=True)
     await _held_capture(
         session, mock_user, title="Submit Physics lab report 1",
@@ -116,8 +116,7 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     await decide_review_item(session, cards[0], "reject")
     await session.commit()
 
-    # Second pile same day: DD cold exemption surfaces it (the
-    # first pile is decided, so max-1-outstanding is satisfied).
+    # Second pile same day surfaces beside the decided first.
     _cap, held2 = await _held_capture(
         session, mock_user, title="Finish Calculus problem set 2",
         due=date(2027, 1, 14), greeting="Maya Chen", at=BASE)
@@ -128,8 +127,7 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     assert len(pending) == 1
     assert not (pending[0].payload or {}).get("ask_deferred")
 
-    # Commitment digest is not reserve-blocked and cannot steal the
-    # reserved structure slot (AB partition): it surfaces charged.
+    # Commitment digest surfaces recorded beside attribution.
     row = _suggested(mock_user, "Return library book bundle 4",
                      date(2027, 1, 12), interpretation_confidence=0.85)
     session.add(row)
@@ -141,17 +139,14 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     assert not (accept_cards[0].payload or {}).get("ask_deferred")
     assert await _ledger_cards(session, mock_user) == 3
 
-    # Inferred structure waits behind the pending attribution card.
+    # Inferred structure surfaces beside the pending attribution.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=1))
     await session.commit()
-    assert entry is None and reason == "attribution_reserve", reason
+    assert entry is not None and reason is None
 
-    # Decision lifts the reserve; structure resumes next day (the
-    # attribution charge counts against the structure daily cap on
-    # decision day -- caps exact).
     at = BASE + timedelta(days=8)
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=at)
@@ -159,7 +154,7 @@ async def test_reserve_blocks_structure_not_commitment_caps_exact(
     pending = [c for c in cards if c.status == "pending"]
     assert len(pending) == 1
     assert not (pending[0].payload or {}).get("ask_deferred")
-    assert await _ledger_cards(session, mock_user) == 3
+    assert await _ledger_cards(session, mock_user) == 4
     await decide_review_item(session, pending[0], "dismiss")
     await session.commit()
     entry, reason = await check_and_record_ask(
@@ -204,8 +199,7 @@ async def test_stale_deferred_card_reserve_lifts_after_correction(
     session.add(capture2)
     await session.commit()
 
-    # Reserve lifted (denial is the ordinary structure weekly cap
-    # from the two attribution charges, not attribution_reserve).
+    # Structure surfaces; nothing reserves against it.
     _entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -319,13 +313,13 @@ async def test_cz1_paraphrase_twins_one_card_accept_no_reask(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_deferred_acceptance_card_surfaces_on_later_sweep(
+async def test_acceptance_card_surfaces_immediately_and_on_sweep(
     session, mock_user,
 ):
-    """DB x BW: deferred digest member retries when window rolls."""
+    """DG: acceptance card surfaces at once; sweep re-ensure is
+    idempotent and ratifies nothing."""
     await _profile(session, mock_user, cold=True)
-    # Spend cold commitment <=2/7d with two earlier digest charges
-    # (answered, so the outstanding-depth cap is not what binds).
+    # Two earlier digest charges, answered.
     from app.services.amendments import record_ask_verdict
 
     for offset in (0, 2):
@@ -350,9 +344,9 @@ async def test_deferred_acceptance_card_surfaces_on_later_sweep(
         session, mock_user.id, now=BASE + timedelta(days=4))
     await session.commit()
     assert len(cards) == 1
-    assert (cards[0].payload or {}).get("ask_deferred"), cards[0].payload
+    assert not (cards[0].payload or {}).get("ask_deferred"), cards[0].payload
 
-    # Sweep trigger after the window rolls surfaces it, charged once.
+    # Later sweep keeps it visible, recorded exactly once.
     await sweep_inbox_escalations(
         session, mock_user.id, now=BASE + timedelta(days=8))
     await session.commit()

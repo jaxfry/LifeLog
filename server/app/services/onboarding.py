@@ -4,8 +4,8 @@ The life map is a *view* over inference that already exists
 (``InferredStructure``), user-authored context the user already gave
 (``UserContext``), and legacy manual Life Areas. It defines nothing and
 defines no taxonomy: sentences are system-written, confidence is words,
-proposals are capped at the day-1 budget of 3 and charged to the one
-AskLedger before they show, and sensitive-category
+proposals are uncapped, ranked, recorded in the one AskLedger
+before they show, and sensitive-category
 structures are withheld from the payload entirely (onboarding spec
 section 6: never proposed/briefed/pushed/granted by default).
 
@@ -35,8 +35,6 @@ from app.models.pairing import PairingSession
 from app.models.sources import SourceConnection
 from app.services.inference import serialize_structure
 
-# Onboarding spec 3.3: at most 3 ratification asks on day 1, one ledger.
-DAY1_PROPOSAL_BUDGET = 3
 # Onboarding spec 3.4: below 0.40 invisible; >= 0.70 proposal-eligible.
 VISIBLE_THRESHOLD = 0.40
 PROPOSAL_THRESHOLD = 0.70
@@ -126,9 +124,9 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
 
     Canonical payload for ``GET /lifemap``: K claims/clusters/proposals
     plus the former J groups/evidence/stream-coverage, over one
-    sensitive-gated visible set. Proposal asks shown here charge the
-    one AskLedger (structure class, map surface) before visibility;
-    over budget a proposal stays a hedged claim with no ask attached.
+    sensitive-gated visible set. Proposal asks shown here record in
+    the one AskLedger (structure class, map surface) before
+    visibility; uncapped and confidence-ranked (DG).
     """
     structures = list((
         await session.execute(
@@ -158,10 +156,9 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
     # Only state=proposed is an ask: a candidate is below its H propose
     # threshold (0.70, consequential 0.80) and stays a hedged guess in
     # claims, never a ratification ask. Quiet-list/snoozed stay unasked.
-    # Each ask shown charges the AskLedger first (H wins over the K
-    # day-1 cap of 3: cold structure budget is <=1/day, <=2/7d). An
+    # Each ask shown records in the AskLedger first. An
     # already-outstanding Inbox ask for the same structure is the same
-    # ask and is not charged twice.
+    # ask and is not recorded twice.
     from app.services.amendments import charge_subject_ask
 
     # CI: a deferred ("Not now") structure is snoozed, not re-asked on
@@ -174,19 +171,15 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
         and s.existence_confidence >= PROPOSAL_THRESHOLD
         and not (s.pattern or {}).get("quiet_list_only")
         and str((s.pattern or {}).get("snooze_until") or "") <= _now_iso
-    ][:DAY1_PROPOSAL_BUDGET]
+    ]
     proposals = []
-    proposal_denials: list[str] = []
     for structure in eligible_proposals:
-        _entry, reason = await charge_subject_ask(
+        _entry, _reason = await charge_subject_ask(
             session, owner_user_id, ask_class="structure",
             subject_type="inferred_structure", subject_id=structure.id,
             surface="map",
             value_score=float(structure.existence_confidence or 0.0),
         )
-        if reason is not None:
-            proposal_denials.append(reason)
-            continue
         payload = _claim_payload(structure)
         payload["choices"] = [
             "ratify", "wrong_kind", "rename", "not_real", "defer",
@@ -271,11 +264,13 @@ async def build_life_map(session: AsyncSession, owner_user_id: uuid.UUID) -> dic
         "claims": claims,
         "proposals": proposals,
         "proposal_budget": {
-            "max_asks": DAY1_PROPOSAL_BUDGET,
+            # DG: no cap; ranked list + honest count. Key kept for
+            # client compatibility.
+            "max_asks": None,
             "shown": len(proposals),
-            "withheld_by_ask_budget": len(proposal_denials),
-            "denial_reasons": sorted(set(proposal_denials)),
-            "note": "That's all I'll ask today. Ignoring is fine.",
+            "withheld_by_ask_budget": 0,
+            "denial_reasons": [],
+            "note": "Ranked by confidence. Ignoring is fine.",
         },
         "clusters": sorted(clusters.values(), key=lambda c: c["label"]),
         # Legacy authored areas: shown, demoted, never silently deleted.

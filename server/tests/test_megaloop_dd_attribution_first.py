@@ -6,12 +6,10 @@ never fired because the cold all-cap was spent by *decided* asks +
 commitment digests, nothing pending to displace; structure ratified 0.
 
 Fix semantics pinned here:
-1. Attribution is exempt from the cold all-cap (max 1 outstanding
-   attribution card), charged and counted exactly in the ledger /
-   member_rows, so net visible cards stay bounded (+1) and honest.
-   Steady phase has no exemption: attribution counts inside <=4/30d.
-   Non-attribution structure asks wait while an attribution card is
-   pending (visible or deferred) and resume on decision/expiry.
+1. DG: attribution surfaces immediately in every phase, recorded
+   exactly in the ledger/member_rows, ranked first. Sequential
+   piles each surface; structure asks are never blocked by a
+   pending attribution decision. No exemption/reserve machinery.
 2. Held hedge window includes due-tomorrow in deadline-local time
    (never the UTC date), continues count-only after a pile is
    rejected (still-held, no titles), sensitive/conditional excluded.
@@ -104,7 +102,7 @@ def _held_row(user, title, due, **data):
 
 
 async def _spend_decided_plus_digests(session, user, *, digests=2):
-    """c20 shape: cold all-cap spent, nothing pending to displace."""
+    """c20 shape: decided structure + digests already recorded."""
     decided_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
         session, user.id, ask_class="structure",
@@ -126,15 +124,12 @@ async def _spend_decided_plus_digests(session, user, *, digests=2):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_attribution_surfaces_day0_cap_spent_decided_digests(
+async def test_attribution_surfaces_day0_and_sequential_piles(
     session, mock_user,
 ):
-    """Decided + digests spent the cold cap: pile still surfaces day 0.
-
-    Bounded honesty: exactly one outstanding attribution card, its
-    charge is in the ledger/member_rows (cards = cap 3 + 1 exempt),
-    a second pile defers until the first is decided, structure asks
-    wait while attribution is pending and resume after decision.
+    """DG: pile surfaces day 0, a second pile surfaces beside it,
+    structure asks surface while attribution is pending, and every
+    charge is counted exactly in ledger/member_rows.
     """
     await _profile(session, mock_user)
     await _spend_decided_plus_digests(session, mock_user)
@@ -154,13 +149,15 @@ async def test_attribution_surfaces_day0_cap_spent_decided_digests(
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     summary = ask_load_summary(ledger)
-    assert summary["cards"] == 4, summary  # cold cap 3 + 1 exempt
+    assert summary["cards"] == 4, summary
     assert summary["member_rows"] == 4, summary
-    exempt = [e for e in ledger
-              if (e.snapshot or {}).get("attribution_cold_exempt")]
-    assert len(exempt) == 1 and exempt[0].verdict is None
+    stamped = [e for e in ledger
+               if (e.snapshot or {}).get("attribution")]
+    assert len(stamped) == 1 and stamped[0].verdict is None
+    assert not [e for e in ledger
+                if (e.snapshot or {}).get("attribution_cold_exempt")]
 
-    # Max 1 outstanding: a second pile defers, invisibly, meanwhile.
+    # Sequential piles: the second surfaces beside the first.
     await _held_capture(
         session, mock_user, title="Finish Calculus problem set 3",
         due=date(2027, 1, 12), greeting="Robin Ashford",
@@ -171,22 +168,18 @@ async def test_attribution_surfaces_day0_cap_spent_decided_digests(
     by_label = {(c.payload or {}).get("guessed_label"): c for c in cards
                 if c.status == "pending"}
     assert not (by_label["Maya Chen"].payload or {}).get("ask_deferred")
-    deferred = (by_label["Robin Ashford"].payload or {}).get(
-        "ask_deferred") or {}
-    assert deferred.get("reason") == "attribution_outstanding_cap", deferred
+    assert not (by_label["Robin Ashford"].payload or {}).get("ask_deferred")
 
-    # Structure waits while attribution is pending (even after the
-    # rolling window frees cap room), resumes once decided.
+    # Structure surfaces while attribution is pending (no reserve).
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=8))
     await session.commit()
-    assert entry is None and reason == "attribution_reserve", reason
+    assert entry is not None and reason is None
 
     await decide_review_item(session, by_label["Maya Chen"], "accept")
     await session.commit()
-    # Second pile now surfaces on the next ensure trigger.
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=BASE + timedelta(days=8))
     await session.commit()
@@ -196,8 +189,7 @@ async def test_attribution_surfaces_day0_cap_spent_decided_digests(
     await decide_review_item(session, robin[0], "accept")
     await session.commit()
 
-    # Next day: the attribution charge itself counts against the
-    # structure daily cap on decision day; reserve lifted, caps exact.
+    # Structure keeps surfacing after decisions, recorded exactly.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -208,10 +200,10 @@ async def test_attribution_surfaces_day0_cap_spent_decided_digests(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_attribution_steady_counts_inside_cap_no_exemption(
+async def test_attribution_steady_surfaces_uncapped(
     session, mock_user,
 ):
-    """Steady <=4/30d is exact: no cold exemption leaks into steady."""
+    """DG: steady phase attribution surfaces like every phase."""
     await _profile(session, mock_user, age_days=120)
     decided_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
@@ -245,12 +237,12 @@ async def test_attribution_steady_counts_inside_cap_no_exemption(
     await session.commit()
     pending = [c for c in cards if c.status == "pending"]
     assert len(pending) == 1
-    assert (pending[0].payload or {}).get("ask_deferred"), pending[0].payload
+    assert not (pending[0].payload or {}).get("ask_deferred"), pending[0].payload
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     summary = ask_load_summary(ledger)
-    assert summary["cards"] == 4, summary
-    assert summary["member_rows"] == 4, summary
+    assert summary["cards"] == 5, summary
+    assert summary["member_rows"] == 5, summary
 
 
 @pytest.mark.asyncio

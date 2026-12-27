@@ -835,8 +835,7 @@ async def run_nightly(
             choices=[{"id": "accept"}, {"id": "reject"}, {"id": "defer"}])
         session.add(item)
         await session.flush()
-        # Ledger-charged before visible; one batch = one charge. Over
-        # budget the card stays invisible (ask_deferred), never dropped.
+        # Ledger-recorded before visible; one batch = one charge.
         entry, reason = await check_and_record_ask(
             session, owner_id,
             ask_class="merge_split" if prop.user_only else "structure",

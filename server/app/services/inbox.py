@@ -71,18 +71,15 @@ async def upsert_review_item(
     item.updated_at = _now()
     session.add(item)
     await session.flush()
-    # AMENDMENTS-1 §1 (megaloop O, BW): commitment/conflict/merge asks
-    # charge the one AskLedger before they are visible; commitment asks
-    # coalesce into the budgeted digest card. Over budget the item stays
-    # pending but ask_deferred, invisible until a digest can open (the
-    # AT ladder still names due items provisionally).
+    # DG: commitment/conflict/merge asks record in the one AskLedger
+    # before they are visible; commitment asks coalesce into the
+    # digest card (presentation). Only attribution quarantine keeps
+    # an item pending-but-invisible (ask_deferred).
     from app.services.amendments import charge_review_item_ask
 
     await charge_review_item_ask(session, item)
-    # DC: a structure card displaced for attribution re-surfaces when
-    # a later proposal run charges it again (inferred_structure kinds
-    # charge via check_and_record_ask before upsert, so
-    # charge_review_item_ask above does not clear the deferral).
+    # Legacy pre-DG displacement stamp: clear it when the ask is
+    # recorded/outstanding again.
     _deferred = (item.payload or {}).get("ask_deferred") or {}
     if _deferred.get("reason") == "attribution_displaced":
         from app.services.amendments import outstanding_ask

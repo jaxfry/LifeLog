@@ -1363,6 +1363,8 @@ async def compile_context_brief(
             ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
             ReviewItem.source_id, ReviewItem.capture_id,
             ReviewItem.life_area_id, ReviewItem.title,
+            ReviewItem.priority, ReviewItem.consequential,
+            ReviewItem.confidence, ReviewItem.created_at,
             # c8 crash (CZ1/CZ2): loop below reads row.payload
             # (rescue_obligations); omitting it raises AttributeError
             # on PG / silently reads no-rescue on SQLite.
@@ -1424,6 +1426,8 @@ async def compile_context_brief(
         include_selected_areas=whole_life,
     )
     pending_inbox_count = 0
+    inbox_top: dict[str, Any] | None = None
+    _inbox_top_key: tuple | None = None
     abstention_count = 0
     unreadable_captures = 0
     scoped_obligation_ids: list[uuid.UUID] = []
@@ -1465,6 +1469,29 @@ async def compile_context_brief(
             abstention_count += 1
             continue
         pending_inbox_count += 1
+        # DG brief count + top item: rank the same scope-filtered
+        # pending asks the count covers. Quarantined/deferred,
+        # sensitive, and unratified-structure titles are never named
+        # here (privacy walls unchanged); attribution's own card
+        # title names only the guessed addressee + count.
+        _payload = row.payload or {}
+        if not _payload.get("ask_deferred") \
+                and not _payload.get("attribution_quarantined") \
+                and not _payload.get("sensitive_category") \
+                and row.kind != "inferred_structure":
+            from app.services.amendments import (
+                ask_rank_key,
+                review_ask_class,
+            )
+
+            if review_ask_class(row) is not None:
+                _key = ask_rank_key(row, now=now)
+                if _inbox_top_key is None or _key < _inbox_top_key:
+                    _inbox_top_key = _key
+                    inbox_top = {
+                        "id": str(row.id), "kind": row.kind,
+                        "title": str(row.title)[:140],
+                    }
         if row.kind in {"capture_processing_failure", "processing_quality"}:
             unreadable_captures += 1
         if row.kind in {"source_obligation", "claim_confirmation",
@@ -1707,6 +1734,17 @@ async def compile_context_brief(
             1 for row in missed_visible
             if row.id not in surfaced_ids and row.commitment_id not in closed_ids
         )
+    # DG: "N to review, top: X" -- count is the exact scoped
+    # pending count above; top is the best-ranked nameable ask.
+    inbox_review = {
+        "count": pending_inbox_count,
+        "top": inbox_top,
+        "line": (
+            f"{pending_inbox_count} to review in your Inbox"
+            + (f", top: {inbox_top['title']}" if inbox_top else "")
+            if pending_inbox_count else None
+        ),
+    }
     sync_state = await client_sync_state(session, grant.owner_user_id)
     reminder_sync = {
         # Phone sync/fetch times are whole-device activity metadata; a
@@ -1745,6 +1783,7 @@ async def compile_context_brief(
             language=language,
             scope=scope_label,
             held_due=held_due,
+            inbox_review=inbox_review,
         )
 
     # 8. Deterministic, zero-LLM headline & highlights for ambient clients
@@ -1856,12 +1895,12 @@ async def compile_context_brief(
     if more_q > 0:
         highlights.append(msg(language, "more_answered", n=more_q))
 
-    # Inbox pending is not loud (AB): the exact count stays in
-    # pending_inbox_count/summary for honesty, but a pile of unopened
-    # cards is not a headline/highlight/spoken line. What is loud is a
-    # named provisional deadline above (and its digest reminder);
-    # counting pending as "loud" is how an ignorer looked covered
-    # while getting no value (RESULTS-c2 #1).
+    # DG (supersedes AB not-loud): the brief surfaces the review
+    # count + top ranked ask as one line. It is a pull surface;
+    # naming the top ask is how ratification stops starving. The
+    # pile beyond the top item stays a count, not a list.
+    if inbox_review["line"]:
+        highlights.append(inbox_review["line"])
 
     if not today_lines:
         if upcoming_items:
@@ -1998,6 +2037,7 @@ async def compile_context_brief(
         "connector_headlines": connector_headlines,
         "connector_digests": connector_digests,
         "pending_inbox_count": pending_inbox_count,
+        "inbox_review": inbox_review,
         "abstention_count": abstention_count,
         "unaccepted_due": unaccepted_shown,
         "unaccepted_due_count": unaccepted_due_count,
@@ -2066,6 +2106,7 @@ async def compile_context_brief(
                 language=language,
                 scope=scope_label,
                 held_due=held_due,
+            inbox_review=inbox_review,
             )
             if (
                 len(compact.get("open_commitments", []))
@@ -2105,6 +2146,7 @@ async def compile_context_brief(
         language=language,
         scope=scope_label,
         held_due=held_due,
+            inbox_review=inbox_review,
     )
 
 async def _call_tool(

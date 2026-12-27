@@ -689,6 +689,7 @@ def render_compact(
     scope: str | None = None,
     scope_coverage: dict[str, Any] | None = None,
     held_due: dict[str, Any] | None = None,
+    inbox_review: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Speakable wake shape: structured due lines a clock can read aloud.
 
@@ -818,6 +819,12 @@ def render_compact(
             for entry in due
         ],
         "pending_inbox_count": pending_inbox_count,
+        # DG: brief surfaces the review count + top ranked ask
+        # (compact keeps the structured form; the spoken line is
+        # the full brief's highlight, not duplicated here).
+        **({"inbox_review": {"count": inbox_review.get("count"),
+                             "top": inbox_review.get("top")}}
+           if inbox_review and inbox_review.get("count") else {}),
         **({"truncated": True} if truncated else {}),
         **({"timezone": timezone} if timezone else {}),
         **({"calendar_today": [dict(ev) for ev in calendar_today]}
@@ -983,6 +990,11 @@ def render_compact(
             brief.pop("needs_review_count", None)
         if _trim_size() > limit and pending_inbox_count >= unreadable_captures:
             brief.pop("unreadable_captures", None)
+    if _trim_size() > limit and brief.get("inbox_review"):
+        # Count stays in pending_inbox_count; the top title yields
+        # only after ambient detail and redundant counts, before
+        # protected due names do.
+        brief["inbox_review"] = {"count": pending_inbox_count, "top": None}
     if _trim_size() > limit:
         # The zone name yields before any protected title shortens.
         brief.pop("timezone", None)

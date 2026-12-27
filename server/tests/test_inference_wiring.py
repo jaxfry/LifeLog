@@ -288,7 +288,7 @@ async def test_nightly_dormant_ask_budget_and_still_there(session, mock_user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dormant_ask_shares_outstanding_cap(session, mock_user):
+async def test_dormant_ask_surfaces_beside_pending_proposals(session, mock_user):
     entity = Entity(owner_user_id=mock_user.id, entity_type="organization",
                     name="Acme", canonical_key="acme")
     session.add(entity)
@@ -305,10 +305,12 @@ async def test_dormant_ask_shares_outstanding_cap(session, mock_user):
             title=f"Proposal {index}", status="pending",
             payload={"ask_class": "structure_proposal"}))
     await session.commit()
+    # DG: no outstanding cap -- dormant ask surfaces beside the
+    # three pending proposals; silence still ends nothing.
     assert await surface_dormant_asks(
         session, mock_user.id,
-        reference_time=BASE + timedelta(days=90)) == 0
-    assert dormant.state == "dormant"  # waits; silence ends nothing
+        reference_time=BASE + timedelta(days=90)) == 1
+    assert dormant.state == "dormant"
 
 
 @pytest.mark.asyncio

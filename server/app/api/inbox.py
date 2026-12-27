@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -127,11 +127,12 @@ def _digest_batch_id(item: ReviewItem) -> str | None:
 
 @router.get("/inbox", response_model=list[InboxItemOut])
 async def list_inbox(
+    response: Response,
     status: Literal["pending", "accepted", "rejected", "dismissed"] | None = "pending",
     limit: int = Query(default=100, ge=1, le=500),
     capture_id: uuid.UUID | None = None,
-    # Explicit expansion of one commitment digest card (BW): returns its
-    # members individually. User-initiated, already charged as one card.
+    # Explicit expansion of one commitment digest card: returns its
+    # members individually. User-initiated, already recorded as one card.
     digest_batch_id: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
@@ -164,8 +165,6 @@ async def list_inbox(
         (
             await session.execute(
                 statement.order_by(
-                    # Escalated (high-priority) items first: priority is a
-                    # ranking signal, not decoration.
                     case(
                         (ReviewItem.priority == "high", 0),
                         (ReviewItem.priority == "normal", 1),
@@ -173,61 +172,72 @@ async def list_inbox(
                     ),
                     col(ReviewItem.consequential).desc(),
                     col(ReviewItem.created_at).asc(),
-                ).limit(limit)
+                )
             )
         ).scalars().all()
     )
-    if status == "pending":
-        # Ask-ledger surfacing gate (§1, BW): a commitment ask coalesces
-        # into the open digest card or opens a budgeted one; over budget
-        # it stays invisible (the AT ladder still names due items
-        # provisionally). Only a named S1 escalation is cap-exempt.
-        # Legacy uncharged asks charge here, before visibility.
-        from app.services.amendments import charge_review_item_ask
+    if status != "pending":
+        return await _serialize(session, items[:limit])
+    # Ask-ledger recording gate (DG): every pending ask records
+    # before visibility and surfaces -- uncapped, ranked, batched.
+    # The only invisible pending cards are attribution-quarantined
+    # (privacy wall). Legacy unrecorded asks record here.
+    from app.services.amendments import ask_rank_key, charge_review_item_ask
 
-        visible = []
-        for item in items:
-            _entry, reason = await charge_review_item_ask(session, item)
-            if reason is None:
-                visible.append(item)
-        await session.commit()
-        items = visible
-        if digest_batch_id is not None:
-            items = [i for i in items
-                     if _digest_batch_id(i) == str(digest_batch_id)]
-            return await _serialize(session, items)
-        if capture_id is None:
-            # Honest ask load (BW): a digest batch is ONE card the user
-            # sees, members named in its payload -- not N cards sharing
-            # one ledger charge. Explicit capture/digest views above
-            # expand members on request, already charged.
-            collapsed: list[ReviewItem] = []
-            overrides: dict[uuid.UUID, dict] = {}
-            representatives: dict[str, ReviewItem] = {}
-            members: dict[str, list[ReviewItem]] = {}
-            for item in items:
-                batch = _digest_batch_id(item)
-                if batch is None:
-                    collapsed.append(item)
-                    continue
-                members.setdefault(batch, []).append(item)
-                if batch not in representatives:
-                    representatives[batch] = item
-                    collapsed.append(item)
-            for batch, representative in representatives.items():
-                group = members[batch]
-                if len(group) > 1:
-                    overrides[representative.id] = {
-                        **(representative.payload or {}),
-                        "digest_card": {
-                            "batch_id": batch,
-                            "member_count": len(group),
-                            "member_ids": [str(i.id) for i in group],
-                            "member_titles": [i.title for i in group],
-                        },
-                    }
-            return await _serialize(session, collapsed, overrides)
-    return await _serialize(session, items)
+    visible = []
+    for item in items:
+        _entry, reason = await charge_review_item_ask(session, item)
+        if reason is None:
+            visible.append(item)
+    await session.commit()
+    visible.sort(key=ask_rank_key)
+    if digest_batch_id is not None:
+        members = [i for i in visible
+                   if _digest_batch_id(i) == str(digest_batch_id)]
+        response.headers["X-Inbox-Total"] = str(len(members))
+        response.headers["X-Inbox-Waiting"] = "0"
+        return await _serialize(session, members)
+    if capture_id is not None:
+        response.headers["X-Inbox-Total"] = str(len(visible))
+        response.headers["X-Inbox-Waiting"] = "0"
+        return await _serialize(session, visible)
+    # Honest ask load: a digest batch is ONE card the user sees,
+    # members named in its payload -- not N cards sharing one ledger
+    # record. The representative is the best-ranked member, and the
+    # batch ranks by that member. Explicit capture/digest views
+    # above expand members on request.
+    collapsed: list[ReviewItem] = []
+    overrides: dict[uuid.UUID, dict] = {}
+    representatives: dict[str, ReviewItem] = {}
+    members_by_batch: dict[str, list[ReviewItem]] = {}
+    for item in visible:
+        batch = _digest_batch_id(item)
+        if batch is None:
+            collapsed.append(item)
+            continue
+        members_by_batch.setdefault(batch, []).append(item)
+        if batch not in representatives:
+            representatives[batch] = item
+            collapsed.append(item)
+    for batch, representative in representatives.items():
+        group = members_by_batch[batch]
+        if len(group) > 1:
+            overrides[representative.id] = {
+                **(representative.payload or {}),
+                "digest_card": {
+                    "batch_id": batch,
+                    "member_count": len(group),
+                    "member_ids": [str(i.id) for i in group],
+                    "member_titles": [i.title for i in group],
+                },
+            }
+    # Top-N presentation + honest waiting count (DG): limit slices
+    # the ranked list; nothing is hidden by a budget, and the
+    # headers say exactly how many more are waiting.
+    shown = collapsed[:limit]
+    response.headers["X-Inbox-Total"] = str(len(collapsed))
+    response.headers["X-Inbox-Waiting"] = str(len(collapsed) - len(shown))
+    return await _serialize(session, shown, overrides)
 
 
 class BulkAcceptRequest(BaseModel):

@@ -222,15 +222,13 @@ async def _held_capture(session, user, *, title, due, greeting, at):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_attribution_reask_reserves_structure_slot(session, mock_user):
+async def test_attribution_reask_surfaces_structure_unblocked(session, mock_user):
     """Smoke c18 shape: caps spent, held pile grows, re-ask starves.
 
-    Cold account: first attribution card (structure) + two commitment
-    digest cards fill all<=3/7d. DD: a new held pile's card surfaces
-    anyway (cold attribution exemption, max 1 outstanding, charged
-    exactly); an inferred-structure ask must not jump ahead of the
-    pending attribution decision; its accept releases the pile.
-    Held titles never name meanwhile.
+    DG: a new held pile's card surfaces the same day, recorded
+    exactly; inferred structure surfaces beside the pending
+    attribution decision; its accept releases the pile. Held
+    titles never name meanwhile.
     """
     await _profile(session, mock_user)
     mock_user.created_at = BASE - timedelta(days=2)
@@ -247,7 +245,7 @@ async def test_attribution_reask_reserves_structure_slot(session, mock_user):
     await decide_review_item(session, cards[0], "reject")
     await session.commit()
 
-    # Two commitment digest cards on later days spend the all-cap.
+    # Two commitment digest cards on later days.
     for offset in (2, 4):
         at = BASE + timedelta(days=offset)
         item = ReviewItem(
@@ -266,8 +264,7 @@ async def test_attribution_reask_reserves_structure_slot(session, mock_user):
             now=at + timedelta(hours=1))
         await session.commit()
 
-    # New held pile arrives while caps are spent: DD surfaces it
-    # the same day instead of the c18 deferred/invisible starvation.
+    # New held pile surfaces the same day (c18 starvation gone).
     _cap2, held2 = await _held_capture(
         session, mock_user, title="Finish Calculus problem set 2",
         due=date(2027, 1, 14), greeting="Maya Chen",
@@ -284,15 +281,15 @@ async def test_attribution_reask_reserves_structure_slot(session, mock_user):
         window_days=14)
     assert all("Calculus" not in e["title"] for e in entries)
 
-    # Day 8: inferred structure may not jump ahead of the pending
-    # attribution decision (DD reserve covers visible cards).
+    # Day 8: inferred structure surfaces beside the pending
+    # attribution decision (no reserve).
     at = BASE + timedelta(days=8)
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=at)
     await session.commit()
-    assert entry is None and reason == "attribution_reserve", reason
+    assert entry is not None and reason is None
 
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=at)
@@ -302,9 +299,9 @@ async def test_attribution_reask_reserves_structure_slot(session, mock_user):
     assert not (pending[0].payload or {}).get("ask_deferred")
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
-    # Charges measured exactly: 2 structure + 2 commitment cards
-    # (the second attribution charge is the named cold exemption).
-    assert ask_load_summary(ledger)["cards"] == 4
+    # Charges measured exactly: 2 attribution + 1 structure +
+    # 2 commitment cards.
+    assert ask_load_summary(ledger)["cards"] == 5
 
     await decide_review_item(session, pending[0], "accept")
     await session.commit()

@@ -13,10 +13,10 @@ this order, and no stage is a prompt instruction:
 3. value ranking ``P x unlocks x cost_of_wrong`` (PRINCIPLES §4.4),
 4. templated one-tap phrasing + deterministic compound lint.
 
-The cap comes from policy, not prompt convenience: §4.4 budgets
-<=3 proposal asks/week, further bounded by the AMENDMENTS-1 decaying
-budget caps in ``amendments.BUDGET_CAPS``. Workers fill whatever cap
-they are given (BK), so the cap *is* the policy.
+DG: there is no selection cap. The old §4.4 <=3/week budget
+rationed a pull surface (Inbox) with interruption evidence and
+starved ratification; quality stages above are the gate, value
+ranking decides order, and the Inbox presents top-N + waiting.
 """
 
 import json
@@ -25,13 +25,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from typing import Awaitable, Callable, Literal
 
-from app.services.amendments import BUDGET_CAPS
 from app.services.brief_quality import matches_suppression
 from app.services.stakes_gate import GateCandidate, Moment, lemons_gate
-
-# PRINCIPLES §4.4: proposal budget <= 3/week. The PROTOCOL 5-per-30d
-# one-shot cap is retired as policy (BK spec-tension note).
-PRINCIPLES_WEEKLY_ASK_CAP = 3
 
 AskForm = Literal["ratify", "identity", "choice"]
 
@@ -114,15 +109,6 @@ class AskPipelineResult:
 AnsweredChecker = Callable[[str, list[AskCandidate]], Awaitable[dict[str, bool]]]
 
 
-def ask_cap(phase: str = "cold", *, already_asked_7d: int = 0) -> int:
-    """Remaining ask slots this week, from principles + budget policy."""
-    policy_cap = min(
-        PRINCIPLES_WEEKLY_ASK_CAP,
-        BUDGET_CAPS.get(phase, BUDGET_CAPS["cold"])["all_7d"],
-    )
-    return max(0, policy_cap - max(0, already_asked_7d))
-
-
 def _clean(text: str, limit: int = 240) -> str:
     return " ".join(str(text or "").split())[:limit].strip()
 
@@ -192,12 +178,14 @@ async def run_ask_pipeline(
     evidence_summary: str,
     suppression_patterns: list[str],
     answered_checker: AnsweredChecker,
-    phase: str = "cold",
-    already_asked_7d: int = 0,
     moment_day: date | None = None,
     moment_at: time | None = None,
 ) -> AskPipelineResult:
-    """Run lemons/suppression -> answered-check -> rank -> lint -> cap."""
+    """Run lemons/suppression -> answered-check -> rank -> lint.
+
+    Every survivor that passes the quality stages is selected, in
+    value order (DG: uncapped ranked Inbox)."""
+
     result = AskPipelineResult()
 
     # Stage 1: deterministic suppression + kind gate, before any model
@@ -265,22 +253,14 @@ async def run_ask_pipeline(
                 checked.append(candidate)
         survivors = checked
 
-    # Stage 3+4: value rank, template phrasing, compound lint. Lint
-    # runs before the cap so a malformed top candidate does not burn
-    # a slot a well-formed lower candidate could use.
+    # Stage 3+4: value rank, template phrasing, compound lint.
     survivors.sort(key=lambda c: (-c.value, c.id))
-    cap = ask_cap(phase, already_asked_7d=already_asked_7d)
     for candidate in survivors:
         phrased = phrase_ask(candidate)
         errors = lint_ask(candidate, phrased)
         if errors:
             result.dropped.append(
                 {"id": candidate.id, "stage": "lint", "reason": ",".join(errors)}
-            )
-            continue
-        if len(result.selected) >= cap:
-            result.dropped.append(
-                {"id": candidate.id, "stage": "cap", "reason": "weekly_cap"}
             )
             continue
         result.selected.append(phrased)

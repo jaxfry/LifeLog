@@ -98,7 +98,7 @@ async def _ledger(session, user):
 
 
 async def _spend_cold_cap(session, user):
-    """c20 shape: decided structure + 2 digests spend cold all-cap 3."""
+    """c20 shape: decided structure + 2 digests recorded."""
     decided_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
         session, user.id, ask_class="structure",
@@ -120,10 +120,9 @@ async def _spend_cold_cap(session, user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dd_stamp_honest_inside_caps(session, mock_user):
-    """DD x BW honesty: inside the cold caps there is no exemption
-    to stamp -- attribution charge named, cold_exempt absent from
-    ledger snapshot and card payload alike."""
+async def test_dd_attribution_stamp_no_exemption_stamp(session, mock_user):
+    """DG honesty: attribution charge named; no exemption stamp
+    exists in ledger snapshot or card payload."""
     await _profile(session, mock_user)
     await _held_capture(
         session, mock_user, title="Submit Physics lab report 1",
@@ -147,12 +146,10 @@ async def test_dd_stamp_honest_inside_caps(session, mock_user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dd_sequential_exempt_each_stamped_counted(session, mock_user):
-    """DD x BW cap+1 honesty across sequential piles: each decided
-    pile frees the single outstanding slot, the next pile surfaces
-    exempt again -- every exempt card stamped (ledger + payload),
-    counted in cards/member_rows, never two outstanding, and the
-    exempt charge consumes room for later non-attribution asks."""
+async def test_dd_sequential_piles_each_stamped_counted(session, mock_user):
+    """DG honesty across sequential piles: each pile surfaces
+    stamped attribution, counted in cards/member_rows, and later
+    asks surface beside them uncapped."""
     await _profile(session, mock_user)
     await _spend_cold_cap(session, mock_user)
     await _held_capture(
@@ -163,8 +160,8 @@ async def test_dd_sequential_exempt_each_stamped_counted(session, mock_user):
         session, mock_user.id, now=BASE + timedelta(hours=2))
     await session.commit()
     first = [c for c in cards if c.status == "pending"][0]
-    assert ((first.payload or {}).get("ask_ledger") or {}).get(
-        "attribution_cold_exempt") is True
+    assert "attribution_cold_exempt" not in (
+        (first.payload or {}).get("ask_ledger") or {})
     summary = ask_load_summary(await _ledger(session, mock_user))
     assert summary["cards"] == 4 and summary["member_rows"] == 4, summary
 
@@ -180,33 +177,30 @@ async def test_dd_sequential_exempt_each_stamped_counted(session, mock_user):
     second = [c for c in cards if c.status == "pending"
               and (c.payload or {}).get("guessed_label") == "Robin Ashford"]
     assert second and not (second[0].payload or {}).get("ask_deferred")
-    assert ((second[0].payload or {}).get("ask_ledger") or {}).get(
-        "attribution_cold_exempt") is True
+    assert "attribution_cold_exempt" not in (
+        (second[0].payload or {}).get("ask_ledger") or {})
     ledger = await _ledger(session, mock_user)
-    exempt = [e for e in ledger
-              if (e.snapshot or {}).get("attribution_cold_exempt")]
-    assert len(exempt) == 2, [(e.ask_class, e.snapshot) for e in ledger]
-    assert len([e for e in exempt if e.verdict is None]) == 1
+    stamped = [e for e in ledger
+               if (e.snapshot or {}).get("attribution")]
+    assert len(stamped) == 2, [(e.ask_class, e.snapshot) for e in ledger]
+    assert len([e for e in stamped if e.verdict is None]) == 1
     summary = ask_load_summary(ledger)
-    # Cold cap 3 + 2 sequential decided-pile exemptions, all counted.
     assert summary["cards"] == 5 and summary["member_rows"] == 5, summary
-    # The exempt charges are real cap consumption, not free cards.
+    # Later asks surface beside them, recorded.
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="commitment",
         subject_type="review_item", subject_id=uuid.uuid4(),
         surface="inbox", batch_id=uuid.uuid4(),
         now=BASE + timedelta(hours=4))
     await session.commit()
-    assert entry is None and reason is not None, reason
+    assert entry is not None and reason is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dd_steady_displacement_exact_no_cold_stamp(session, mock_user):
-    """DD x DC/BW steady exact: no cold exemption in steady; the
-    attribution card displaces a pending structure ask and net
-    cards stay at the all-30 cap 4, member_rows 5, attribution
-    stamped but never cold_exempt."""
+async def test_dd_steady_attribution_no_displacement(session, mock_user):
+    """DG steady: attribution surfaces beside the pending structure
+    ask; cards/member_rows count both, no displacement stamp."""
     await _profile(session, mock_user, age_days=120)
     structure_id = uuid.uuid4()
     entry, reason = await check_and_record_ask(
@@ -246,7 +240,7 @@ async def test_dd_steady_displacement_exact_no_cold_stamp(session, mock_user):
         pending[0].payload)
     ledger = await _ledger(session, mock_user)
     summary = ask_load_summary(ledger)
-    assert summary["cards"] == 4, summary  # steady all-30 exact
+    assert summary["cards"] == 5, summary
     assert summary["member_rows"] == 5, summary
     attribution = [e for e in ledger
                    if (e.snapshot or {}).get("attribution")]
@@ -256,7 +250,7 @@ async def test_dd_steady_displacement_exact_no_cold_stamp(session, mock_user):
     assert attribution[0].budget_phase == "steady"
     displaced = [e for e in ledger
                  if (e.snapshot or {}).get("attribution_displaced")]
-    assert len(displaced) == 1 and displaced[0].verdict == "deferred"
+    assert displaced == []
 
 
 @pytest.mark.asyncio
@@ -316,12 +310,10 @@ async def test_dd_held_exclusions_and_scoped_no_leak(session, mock_user):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dd_structure_resume_expiry_and_stale_visible(
+async def test_dd_structure_surfaces_attribution_since_stable(
         session, mock_user):
-    """DD x DB/DC structure resume: a visible pending card reserves
-    structure until 10d from its first ask (ensure retries at day 5
-    never refresh the clock), then structure resumes undecided;
-    a visible card whose pile was decided elsewhere never reserves."""
+    """DG: structure surfaces while attribution is pending at any
+    age; attribution_since never refreshes on ensure retries."""
     await _profile(session, mock_user)
     await _held_capture(
         session, mock_user, title="Submit Physics lab report 1",
@@ -345,23 +337,23 @@ async def test_dd_structure_resume_expiry_and_stale_visible(
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=8))
     await session.commit()
-    assert entry is None and reason == "attribution_reserve", reason
+    assert entry is not None and reason is None
 
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
         surface="inbox", value_score=0.8, now=BASE + timedelta(days=11))
     await session.commit()
-    assert entry is not None, reason  # expiry: resume, card undecided
+    assert entry is not None, reason
     await session.refresh(card)
     assert card.status == "pending"
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_dd_stale_visible_card_never_reserves(session, mock_user):
-    """DD x DB/CV: pile decided on another door while its card is
-    still pending/visible -- structure asks are not reserved."""
+async def test_dd_stale_visible_card_structure_surfaces(session, mock_user):
+    """Pile decided on another door while its card is still
+    pending/visible -- structure asks surface regardless."""
     await _profile(session, mock_user)
     capture, _held = await _held_capture(
         session, mock_user, title="Submit Physics lab report 1",

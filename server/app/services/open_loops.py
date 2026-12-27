@@ -1037,11 +1037,11 @@ async def brief_open_loops(
     AMENDMENTS-1 (megaloop O): a proposed loop is never briefed as a
     tracked fact. It may appear only as a clearly proposal-only ask --
     ``proposal_only`` true, title hedged, next step keep-or-drop -- and
-    only after charging the one AskLedger (commitment class, brief
-    surface); over budget it is withheld and survives only in the
-    neutral ``proposal_pending_count``. BW: due-soon proposals are
-    budgeted/coalesced into the commitment digest like every other
-    commitment ask -- no due-escalation exemption. Tracked (explicit /
+    only after recording in the one AskLedger (commitment class,
+    brief surface); quarantined proposals are withheld and survive
+    only in the neutral ``proposal_pending_count``. Due-soon
+    proposals coalesce into the commitment digest like every other
+    commitment ask. Tracked (explicit /
     auto-applied mechanical / structured) loops are statements, not
     asks, and carry their ratification provenance.
     """
