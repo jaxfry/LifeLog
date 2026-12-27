@@ -456,7 +456,8 @@ async def _check_via_fireworks(
         sensitive_categories=detected)
     packet = EvidencePacket(scope_subject_id=None, items=[],
                             candidates=[], corrections=[], excluded={})
-    response = await client.complete(packet, prompt=prompt)
+    response = await client.complete(
+        packet, prompt=prompt, purpose="ask_pipeline")
     if session is not None and owner_user_id is not None:
         from app.services.model_lanes import record_lane_usage
 

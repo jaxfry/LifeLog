@@ -173,7 +173,9 @@ async def _synthesize_via_fireworks(
                                 candidates=[], corrections=[],
                                 excluded={})
         try:
-            response = await client.complete(packet, prompt=prompt)
+            response = await client.complete(
+                packet, prompt=prompt,
+                purpose="longitudinal_synthesis")
         except Exception as exc:
             await record_usage(session, AIUsage(
                 owner_user_id=owner, operation="longitudinal_synthesis",

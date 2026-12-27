@@ -430,6 +430,8 @@ PURPOSE_MAX_TOKENS: dict[str, int] = {
     "structure_labelling": 768,      # <=12 labels, one call
     "stakes_tier": 768,              # <=40 tier verdicts
     "brief_phrasing": 1024,          # admitted lines only
+    "longitudinal_synthesis": 2048,  # DW insights JSON (cap est. 2000)
+    "ask_pipeline": 512,             # DW answered-check verdicts
 }
 DEFAULT_MAX_TOKENS = 2048
 
