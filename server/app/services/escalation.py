@@ -604,6 +604,62 @@ async def _annotate_partitions(session, items, entries) -> None:
         entry["attribution_quarantined"] = quarantined
 
 
+def _entries_identity_twin(left: dict[str, Any],
+                           right: dict[str, Any]) -> bool:
+    """CZ1 identity between two provisional entries (title core +
+    same due + same subject partition, or shared source capture)."""
+    from app.services.commitments import (
+        obligation_identity_match,
+        same_subject_partition,
+    )
+
+    if not same_subject_partition(
+            left.get("subject_id"), left.get("subject_kind"),
+            right.get("subject_id"), right.get("subject_kind")):
+        return False
+    shared = bool(left.get("capture_id")) and \
+        left.get("capture_id") == right.get("capture_id")
+    return obligation_identity_match(
+        left["title"], left["due_date"], right["title"],
+        right["due_date"], shared_source=shared)
+
+
+async def _twin_suppresses_entry(
+    session: AsyncSession, owner_user_id: uuid.UUID, *,
+    title: str, due_date: str, subject_id: uuid.UUID | None,
+    subject_kind: str | None = None,
+    capture_ids: set[str] | None = None,
+    exclude_id: uuid.UUID | None = None,
+) -> bool:
+    """A held identity twin suppresses naming; a planned twin owns
+    the push rung. Integration-17: CZ2 direct reading must not
+    double-push beside CZ1's planned/held twin, and naming the
+    plain copy of a quarantined obligation leaks it."""
+    if subject_id is None and (subject_kind or "self") != "self":
+        return True  # unknown/other partition: fail closed
+    from app.models.files import Commitment
+    from app.services.commitments import open_identity_twins
+    from app.services.shared_device import commitment_link_quarantined
+
+    if exclude_id is not None:
+        own = await session.get(Commitment, exclude_id)
+        if own is not None and own.owner_user_id == owner_user_id \
+                and own.status in {"planned", "in_progress"}:
+            return True  # promoted already; planned reminder owns it
+    for twin in await open_identity_twins(
+            session, owner=owner_user_id, title=title, due_date=due_date,
+            subject_id=subject_id, capture_ids=capture_ids,
+            exclude_id=exclude_id):
+        if twin.status in {"planned", "in_progress"}:
+            # Planned owns push -- unless the planned row itself is
+            # held, in which case it suppresses for quarantine too.
+            return True
+        if await commitment_link_quarantined(
+                session, owner_user_id, twin.data, twin.mapping_key):
+            return True
+    return False
+
+
 async def _suggested_commitment_entries(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -644,6 +700,9 @@ async def _suggested_commitment_entries(
         Commitment.owner_user_id == owner_user_id,
         Commitment.status == "suggested",
     ))).scalars())
+    # Deterministic representative when identity twins both survive
+    # as rows (legacy duplicates): earliest mint names, rest dedupe.
+    rows.sort(key=lambda r: (r.created_at, str(r.id)))
     if not rows:
         return []
     # BY closure wall, push side: work a source announced done/
@@ -668,11 +727,6 @@ async def _suggested_commitment_entries(
     seen_commitments = {
         str(entry["commitment_id"]) for entry in existing
         if entry.get("commitment_id")
-    }
-    seen_named = {
-        (entry["title"].casefold(), entry["due_date"],
-         str(entry.get("subject_id")))
-        for entry in existing
     }
     entries: list[dict[str, Any]] = []
     for row in rows:
@@ -734,10 +788,30 @@ async def _suggested_commitment_entries(
             subject_open = subject is not None and subject_is_open(subject)
         else:
             subject_kind, subject_open = "self", True
-        key = (title.casefold(), due_date.isoformat(), str(subject_id))
-        if key in seen_named:
+        # Integration-17 identity dedupe: paraphrase twins (CZ1
+        # identity, not exact title) name once across card entries,
+        # earlier suggested twins, planned twins (planned owns push)
+        # and held twins (quarantine suppresses the plain copy).
+        capture_id_set = {
+            str(raw) for raw in (data.get("capture_ids") or [])}
+        for _key in ("capture_id", "source_capture_id"):
+            if data.get(_key):
+                capture_id_set.add(str(data[_key]))
+        candidate = {
+            "title": title, "due_date": due_date.isoformat(),
+            "subject_id": str(subject_id) if subject_id else None,
+            "subject_kind": subject_kind,
+            "capture_id": next(iter(capture_id_set), None),
+        }
+        if any(_entries_identity_twin(candidate, entry)
+               for entry in existing + entries):
             continue
-        seen_named.add(key)
+        if await _twin_suppresses_entry(
+                session, owner_user_id, title=title,
+                due_date=due_date.isoformat(), subject_id=subject_id,
+                subject_kind=subject_kind, capture_ids=capture_id_set,
+                exclude_id=row.id):
+            continue
         meta = data.get("s1_metadata") or {}
         consequential = bool(
             data.get("consequential") or meta.get("consequential"))
@@ -805,6 +879,33 @@ async def pending_escalations(
         session, items, now=moment, today=today, due_label=due_label,
         window_days=window_days,
     ) if items else []
+    # Integration-17: card entries dedupe by CZ1 identity among
+    # themselves and against planned/held twins (planned owns push,
+    # held suppresses) before direct suggested entries join.
+    deduped: list[dict[str, Any]] = []
+    for entry in entries:
+        try:
+            entry_subject = uuid.UUID(str(entry["subject_id"])) \
+                if entry.get("subject_id") else None
+        except (ValueError, TypeError):
+            entry_subject = None
+        try:
+            entry_commitment = uuid.UUID(str(entry["commitment_id"])) \
+                if entry.get("commitment_id") else None
+        except (ValueError, TypeError):
+            entry_commitment = None
+        if await _twin_suppresses_entry(
+                session, owner_user_id, title=entry["title"],
+                due_date=entry["due_date"], subject_id=entry_subject,
+                subject_kind=entry.get("subject_kind"),
+                capture_ids={str(entry["capture_id"])}
+                if entry.get("capture_id") else None,
+                exclude_id=entry_commitment):
+            continue
+        if any(_entries_identity_twin(entry, kept) for kept in deduped):
+            continue
+        deduped.append(entry)
+    entries = deduped
     # CZ2: suggested commitments are provisional obligations in
     # their own right, not only via an ask card (see
     # _suggested_commitment_entries). Deduped against card entries.

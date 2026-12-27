@@ -69,8 +69,10 @@ async def _relevant_owner_ids(
 ) -> tuple[list[uuid.UUID], bool]:
     """Owners with plannable work, deterministic order, bounded.
 
-    Relevant = a planned/in-progress commitment, a pending review
-    card, or a pending push already spending the budget. Returns
+    Relevant = a planned/in-progress or suggested commitment (CZ2
+    direct suggested entries have no card; integration-17), a
+    pending review card, or a pending push already spending the
+    budget. Returns
     (ids, truncated) so a bound hit is reported, never silent.
     """
     from app.models.context import ReviewItem
@@ -80,7 +82,8 @@ async def _relevant_owner_ids(
     owners: set[uuid.UUID] = set()
     for stmt in (
         select(Commitment.owner_user_id).where(
-            Commitment.status.in_(["planned", "in_progress"])).distinct(),
+            Commitment.status.in_(
+                ["planned", "in_progress", "suggested"])).distinct(),
         select(ReviewItem.user_id).where(
             ReviewItem.status == "pending").distinct(),
         select(Notification.owner_user_id).where(

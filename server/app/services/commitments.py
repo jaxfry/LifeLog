@@ -588,6 +588,23 @@ async def ensure_due_reminder(
 
     quarantined = await commitment_link_quarantined(
         session, commitment.owner_user_id, data, commitment.mapping_key)
+    if not quarantined:
+        # Integration-17 (CZ1 x CZ2): a plain twin of a held copy
+        # must not push the quarantined obligation under its own
+        # title. Held twins suppress; attribution correction (which
+        # releases the held row) is the only way back to naming.
+        for twin in await open_identity_twins(
+                session, owner=commitment.owner_user_id,
+                title=commitment.title,
+                due_date=commitment_local_due_date(commitment),
+                subject_id=commitment.subject_id,
+                capture_ids=commitment_capture_ids(commitment),
+                exclude_id=commitment.id):
+            if await commitment_link_quarantined(
+                    session, commitment.owner_user_id, twin.data,
+                    twin.mapping_key):
+                quarantined = True
+                break
     if (
         scheduled is None or terminal or commitment.status == "suggested"
         # BX: held/quarantined attribution never pushes (flags or a
@@ -1155,6 +1172,64 @@ def commitment_capture_ids(record: Commitment) -> set[str]:
 def commitment_held(record: Commitment) -> bool:
     data = record.data or {}
     return bool(data.get("attribution_pending") or data.get("quarantined"))
+
+
+def same_subject_partition(
+    left_id: uuid.UUID | str | None, left_kind: str | None,
+    right_id: uuid.UUID | str | None, right_kind: str | None,
+) -> bool:
+    """Identity twins must share a subject partition (CZ1 x CZ2).
+
+    NULL and the self subject are one partition; an other-person
+    partition only matches itself. Unknown kind with an id is
+    treated as other (fail closed: never merge across partitions
+    on a guess)."""
+    left_self = left_id is None or (left_kind or "self") == "self"
+    right_self = right_id is None or (right_kind or "self") == "self"
+    if left_self or right_self:
+        return left_self and right_self
+    return str(left_id) == str(right_id)
+
+
+async def open_identity_twins(
+    session: AsyncSession, *, owner: uuid.UUID, title: str,
+    due_date: str | None, subject_id: uuid.UUID | None = None,
+    capture_ids: set[str] | None = None,
+    exclude_id: uuid.UUID | None = None,
+) -> list[Commitment]:
+    """Open commitments that are the same obligation by CZ1 identity.
+
+    Display/push dedupe for twins minted before identity dedupe (or
+    by a racing path): callers name/push one, never both, and a held
+    twin suppresses its plain twin instead of leaking through it."""
+    from app.services.subjects import list_subjects
+
+    kinds = {
+        subject.id: subject.kind
+        for subject in await list_subjects(session, owner)
+    }
+    subject_kind = kinds.get(subject_id) if subject_id else "self"
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner,
+        Commitment.status.in_(["suggested", "planned", "in_progress"]),
+    ))).scalars())
+    twins = []
+    for row in rows:
+        if exclude_id is not None and row.id == exclude_id:
+            continue
+        if (row.data or {}).get("source_withdrawn"):
+            continue
+        row_kind = kinds.get(row.subject_id) if row.subject_id else "self"
+        if not same_subject_partition(
+                subject_id, subject_kind, row.subject_id, row_kind):
+            continue
+        shared = bool(capture_ids) and bool(
+            capture_ids & commitment_capture_ids(row))
+        if obligation_identity_match(
+                row.title, commitment_local_due_date(row), title, due_date,
+                shared_source=shared):
+            twins.append(row)
+    return twins
 
 
 async def find_obligation_match(

@@ -713,6 +713,7 @@ async def compile_context_brief(
         Commitment.id, Commitment.title, Commitment.description,
         Commitment.status, Commitment.due_at, Commitment.not_before,
         Commitment.data, Commitment.mapping_key,
+        Commitment.subject_id, Commitment.created_at,
     ).where(
         Commitment.owner_user_id == owner,
         Commitment.status.in_(["suggested", "planned", "in_progress"]),
@@ -724,15 +725,78 @@ async def compile_context_brief(
         include_selected_areas=whole_life,
     )
 
+    # Integration-17 identity dedupe: twins minted before CZ1 (or by
+    # a racing path) name once in the brief; a held twin suppresses
+    # its plain twin instead of leaking through it. Held identities
+    # are collected up front so order cannot matter.
+    from app.services.commitments import (
+        obligation_identity_match as _identity_match,
+    )
+    from app.services.commitments import (
+        same_subject_partition as _same_partition,
+    )
+    from app.services.shared_device import commitment_link_quarantined
+    from app.services.subjects import list_subjects as _list_subjects
+
+    _subject_kinds = {
+        s.id: s.kind for s in await _list_subjects(session, owner)}
+
+    def _row_due(row: Any) -> str | None:
+        data = row.data or {}
+        if data.get("due_local_date") or data.get("due_date"):
+            return str(data.get("due_local_date") or data["due_date"])[:10]
+        if row.due_at is not None:
+            try:
+                tz = ZoneInfo(str(data.get("deadline_timezone") or "UTC"))
+            except Exception:
+                tz = ZoneInfo("UTC")
+            return row.due_at.replace(tzinfo=UTC).astimezone(tz)\
+                .date().isoformat()
+        return None
+
+    def _row_captures(row: Any) -> set[str]:
+        data = row.data or {}
+        ids = {str(raw) for raw in (data.get("capture_ids") or [])}
+        for key in ("capture_id", "source_capture_id"):
+            if data.get(key):
+                ids.add(str(data[key]))
+        if row.mapping_key and row.mapping_key.startswith("shared-device:"):
+            ids.add(row.mapping_key.split(":", 1)[1])
+        return ids
+
+    def _identity_of(title: Any, due: Any, subject_id: Any,
+                     subject_kind: Any, captures: Any) -> dict[str, Any]:
+        return {"title": str(title or ""), "due": due,
+                "subject_id": subject_id, "subject_kind": subject_kind,
+                "captures": set(captures or set())}
+
+    def _is_identity_twin(left: dict[str, Any],
+                          right: dict[str, Any]) -> bool:
+        return _same_partition(
+            left["subject_id"], left["subject_kind"],
+            right["subject_id"], right["subject_kind"]) and _identity_match(
+            left["title"], left["due"], right["title"], right["due"],
+            shared_source=bool(left["captures"] & right["captures"]))
+
+    _quarantined_ids: set[Any] = set()
+    _held_identities: list[dict[str, Any]] = []
+    for _row in commitment_rows:
+        if await commitment_link_quarantined(
+                session, owner, _row.data, _row.mapping_key):
+            _quarantined_ids.add(_row.id)
+            _held_identities.append(_identity_of(
+                _row.title, _row_due(_row), _row.subject_id,
+                _subject_kinds.get(_row.subject_id)
+                if _row.subject_id else "self",
+                _row_captures(_row)) | {"id": str(_row.id)})
+    _named_identities: list[dict[str, Any]] = []
+
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
     for item in commitment_rows:
         # BX: quarantined/held attribution is tracked, never briefed
         # (flags or a quarantined linked capture, integration-14).
-        from app.services.shared_device import commitment_link_quarantined
-
-        if await commitment_link_quarantined(
-                session, owner, item.data, item.mapping_key):
+        if item.id in _quarantined_ids:
             continue
         if (matches_suppression(item.title, patterns)
                 or matches_suppression(item.description, patterns)
@@ -824,6 +888,13 @@ async def compile_context_brief(
                if shaped is not None and shaped.get("cadence") else {}),
             **({"subject": data["subject"]} if isinstance(data.get("subject"), dict) else {}),
         }
+        entry["_identity"] = _identity_of(
+            item.title, due_date.isoformat() if due_date else None,
+            item.subject_id,
+            _subject_kinds.get(item.subject_id) if item.subject_id
+            else "self",
+            _row_captures(item)) | {"id": str(item.id)}
+        entry["_created_at"] = item.created_at
         # Cached stakes tier (BQ nightly, hash-checked): admission
         # tiebreak/overflow only. Absent/stale cache = unknown tier =
         # legacy naming, never silence.
@@ -858,6 +929,35 @@ async def compile_context_brief(
             needs_review.append({k: v for k, v in entry.items() if k != "protected"} | {"reason": reason})
         else:
             open_commitments.append(entry)
+    # Identity dedupe + held-twin suppression (integration-17):
+    # planned/confirmed representative wins over suggested; a plain
+    # twin of a held row is dropped, never named.
+    _candidates = [(entry, False) for entry in open_commitments] + [
+        (entry, True) for entry in needs_review]
+    _candidates = [
+        pair for pair in _candidates
+        if not any(
+            held["id"] != pair[0]["_identity"]["id"]
+            and _is_identity_twin(pair[0]["_identity"], held)
+            for held in _held_identities)]
+    _status_rank = {"planned": 0, "in_progress": 1, "suggested": 2}
+    _candidates.sort(key=lambda pair: (
+        _status_rank.get(pair[0].get("status"), 3),
+        0 if pair[0].get("user_confirmed") else 1,
+        pair[0].get("_created_at"), pair[0].get("id") or ""))
+    _kept: list[tuple[dict[str, Any], bool]] = []
+    for pair in _candidates:
+        if any(_is_identity_twin(pair[0]["_identity"], kept[0]["_identity"])
+               for kept in _kept):
+            continue
+        _kept.append(pair)
+    open_commitments = [e for e, review in _kept if not review]
+    needs_review = [e for e, review in _kept if review]
+    _named_identities = [e["_identity"] for e, _review in _kept]
+    for entry, _review in _kept:
+        entry.pop("_identity", None)
+        entry.pop("_created_at", None)
+
     # Obligations-first admission (megaloop c2): today, tomorrow, and
     # recent overdue are named before anything else; ancient overdue
     # (>7d) decays to a counted overflow line in the wake shape and at
@@ -1379,7 +1479,7 @@ async def compile_context_brief(
         # without ratification -- no commitment is created and silence
         # ratifies nothing, least of all identity/structure items,
         # which are never in this set.
-        unaccepted_due = [
+        _provisional = [
             entry for entry in await provisional_entries_for_items(
                 session, obligation_items, now=now, today=today,
             )
@@ -1390,6 +1490,29 @@ async def compile_context_brief(
             and entry.get("subject_open", True)
             and not entry.get("attribution_quarantined")
         ]
+        # Integration-17: a card twin of an already-named commitment
+        # (or of a held row) must not name the obligation a second
+        # time in unaccepted_due; card twins dedupe among themselves.
+        unaccepted_due = []
+        for entry in _provisional:
+            _entry_identity = _identity_of(
+                entry["title"], entry.get("due_date"),
+                entry.get("subject_id"), entry.get("subject_kind"),
+                {str(entry["capture_id"])} if entry.get("capture_id")
+                else set())
+            if any(_is_identity_twin(_entry_identity, named)
+                   for named in _named_identities + _held_identities):
+                continue
+            if any(_is_identity_twin(
+                    _entry_identity,
+                    _identity_of(
+                        kept["title"], kept.get("due_date"),
+                        kept.get("subject_id"), kept.get("subject_kind"),
+                        {str(kept["capture_id"])}
+                        if kept.get("capture_id") else set()))
+                   for kept in unaccepted_due):
+                continue
+            unaccepted_due.append(entry)
     unaccepted_due_count = len(unaccepted_due)
     counts["unaccepted_due"] = unaccepted_due_count
     # AB x AD admission: provisional items obey the same
