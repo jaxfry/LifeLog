@@ -152,30 +152,54 @@ struct ConnectionStatus: View {
 
 /// Right / Wrong / Not now, in the user's words, large enough to tap
 /// standing in a hallway. Stacks vertically at accessibility type sizes
-/// instead of squeezing or truncating.
+/// instead of squeezing or truncating. Extra choices only where the
+/// lane needs them: a roster row pick IS the Right tap, attribution
+/// adds "Not sure". Accessibility labels carry the consequence.
 struct RatificationButtons: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let proposal: RatificationProposal
     let disabled: Bool
-    let answer: (ProposalAnswer) -> Void
+    let answer: (String, [String: RatificationValue]) -> Void
 
     var body: some View {
         let buttons = Group {
-            Button { answer(.right) } label: {
-                Label("Right", systemImage: "checkmark")
-                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+            ForEach(proposal.rightChoices, id: \.label) { choice in
+                Button { answer("right", choice.value) } label: {
+                    Label(choice.label, systemImage: "checkmark")
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel(choice.means.map { "\(choice.label). \($0)" } ?? choice.label)
             }
-            .buttonStyle(.borderedProminent)
-            Button { answer(.wrong) } label: {
+            if proposal.rightChoices.isEmpty {
+                Button { answer("right", [:]) } label: {
+                    Label("Right", systemImage: "checkmark")
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel(proposal.rightMeans.isEmpty
+                    ? "Right" : "Right. \(proposal.rightMeans)")
+            }
+            Button { answer("wrong", [:]) } label: {
                 Label("Wrong", systemImage: "xmark")
                     .frame(maxWidth: .infinity).padding(.vertical, 6)
             }
             .buttonStyle(.bordered)
-            Button("Not now") { answer(.notNow) }
+            .accessibilityLabel(proposal.wrongMeans.isEmpty
+                ? "Wrong" : "Wrong. \(proposal.wrongMeans)")
+            ForEach(proposal.otherChoices, id: \.id) { choice in
+                Button(choice.label) { answer(choice.id, choice.value) }
+                    .frame(maxWidth: .infinity).padding(.vertical, 6)
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(choice.means.map { "\(choice.label). \($0)" } ?? choice.label)
+            }
+            Button("Not now") { answer("not_now", [:]) }
                 .frame(maxWidth: .infinity).padding(.vertical, 6)
+                .accessibilityLabel("Not now. Nothing changes; LifeLog will ask again later.")
         }
         .controlSize(.large)
         .disabled(disabled)
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize.isAccessibilitySize || !proposal.extraChoices.isEmpty {
             VStack(spacing: 10) { buttons }
         } else {
             HStack(spacing: 10) { buttons }
@@ -183,112 +207,387 @@ struct RatificationButtons: View {
     }
 }
 
-/// One ratification ask. Silence is a valid answer; ignoring the card
+/// The ONE ratification card (CI parity): school, timetable, roster,
+/// attribution and structure proposals all render through this shape —
+/// plain-words sentence, evidence, detail lines (shifts, snippet),
+/// what Right/Wrong will do, and the silence line. Ignoring it
 /// changes nothing.
 struct RatificationCard: View {
-    let heading: String
-    let sentence: String
-    let evidence: String?
+    let proposal: RatificationProposal
     let saving: Bool
     let failed: Bool
-    let answer: (ProposalAnswer) -> Void
+    let answer: (String, [String: RatificationValue]) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(heading, systemImage: "sparkles")
+            Label("Worth a quick check"
+                    + (proposal.confidenceWords.map { " · \($0)" } ?? ""),
+                  systemImage: "sparkles")
                 .font(.subheadline.bold()).foregroundStyle(.teal)
-            Text(sentence).font(.title3.bold())
+            Text(proposal.sentence).font(.title3.bold())
                 .fixedSize(horizontal: false, vertical: true)
-            if let evidence, !evidence.isEmpty {
-                Text(evidence).font(.body).foregroundStyle(.secondary)
+            ForEach(proposal.evidence, id: \.self) { line in
+                Text(line).font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !proposal.details.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(proposal.details, id: \.self) { line in
+                        Text(line).font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+            if !proposal.rightMeans.isEmpty {
+                Text("Right: \(proposal.rightMeans)").font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !proposal.wrongMeans.isEmpty {
+                Text("Wrong: \(proposal.wrongMeans)").font(.body)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if failed {
-                Text("That answer didn't save. Try again.")
+                Text("That answer didn't save. Nothing changed — try again.")
                     .font(.body).foregroundStyle(.orange)
             }
-            RatificationButtons(disabled: saving, answer: answer)
+            RatificationButtons(proposal: proposal, disabled: saving, answer: answer)
+            Text(proposal.silenceMeans).font(.footnote).foregroundStyle(.secondary)
         }
         .memoryPaper()
         .accessibilityElement(children: .contain)
     }
 }
 
-/// The life-map proposal card (web parity): at most one ask on Today,
-/// loaded quietly — an empty or failed load renders nothing rather
-/// than assigning homework.
-struct LifeMapProposalCard: View {
+/// Loads the unified ask list quietly: an empty or failed load renders
+/// nothing on Today rather than assigning homework. Today shows at
+/// most one card (server priority: school first, so a student sees the
+/// school ask while School is still hidden); Inbox shows them all.
+struct RatificationCards: View {
+    enum Scope { case today, inbox, school }
     @EnvironmentObject private var life: LifeLogExperience
-    @State private var proposals: [LifeMapProposal] = []
-    @State private var answered: Set<UUID> = []
-    @State private var saving = false
-    @State private var failed = false
+    @EnvironmentObject private var model: AppModel
+    let scope: Scope
+    @State private var proposals: [RatificationProposal] = []
+    @State private var answered: Set<String> = []
+    @State private var savingID: String?
+    @State private var failedID: String?
+    @State private var loadFailed = false
 
-    private var proposal: LifeMapProposal? {
-        proposals.first { !answered.contains($0.structureID) }
+    private var shown: [RatificationProposal] {
+        let pending = proposals.filter { !answered.contains($0.id) }
+        switch scope {
+        case .today: return Array(pending.prefix(1))
+        case .inbox: return pending
+        case .school:
+            // Timetable card lives with School too, one ask at a time.
+            return Array(pending.filter {
+                $0.kind == "school_activation" || $0.kind == "timetable"
+            }.prefix(1))
+        }
     }
 
     var body: some View {
-        Group {
-            if let proposal {
+        VStack(alignment: .leading, spacing: 16) {
+            if scope == .inbox && loadFailed {
+                Text("LifeLog couldn't load its questions just now. Nothing was changed.")
+                    .font(.body).foregroundStyle(.orange)
+            }
+            ForEach(shown) { proposal in
                 RatificationCard(
-                    heading: "Worth a quick check"
-                        + (proposal.confidenceWords.map { " · \($0)" } ?? ""),
-                    sentence: proposal.sentence,
-                    evidence: proposal.evidenceSummary,
-                    saving: saving,
-                    failed: failed
-                ) { answer in
-                    Task { await decide(proposal, answer: answer) }
+                    proposal: proposal,
+                    saving: savingID == proposal.id,
+                    failed: failedID == proposal.id
+                ) { decision, value in
+                    Task { await decide(proposal, decision: decision, value: value) }
                 }
             }
         }
-        .task(id: life.connectionID) {
-            guard life.signedIn else { proposals = []; return }
-            proposals = (try? await life.api.lifeMap())?.proposals ?? []
+        .task(id: life.connectionID) { await load() }
+    }
+
+    private func load() async {
+        guard life.signedIn else { proposals = []; return }
+        do {
+            proposals = try await life.api.ratificationProposals().proposals
+            loadFailed = false
+        } catch {
+            if scope == .inbox { loadFailed = true }
         }
     }
 
-    private func decide(_ proposal: LifeMapProposal, answer: ProposalAnswer) async {
-        saving = true
-        defer { saving = false }
+    private func decide(
+        _ proposal: RatificationProposal, decision: String,
+        value: [String: RatificationValue]
+    ) async {
+        savingID = proposal.id
+        defer { savingID = nil }
         do {
-            try await life.api.decideStructure(proposal.structureID, answer: answer)
-            answered.insert(proposal.structureID)
-            failed = false
+            try await life.api.decideRatification(
+                proposal, decision: decision, value: value)
+            answered.insert(proposal.id)
+            failedID = nil
+            // School/timetable answers change what School shows.
+            await model.refreshSchool()
             await life.refresh()
+            await load()
         } catch {
-            failed = true
+            failedID = proposal.id
         }
     }
 }
 
-/// School proposal on Today (AU): shown instead of the life-map card so
-/// there is never more than one ask competing for the hallway moment.
-struct SchoolProposalCard: View {
-    @EnvironmentObject private var model: AppModel
-    let activation: SchoolActivation
-    @State private var saving = false
-    @State private var failed = false
+/// Roster door (CI/AZ parity): paste roster text or pick a saved,
+/// already-read capture. Proposing applies nothing; the card above
+/// is where shifts are ratified. Unreadable rosters are said plainly.
+struct RosterDoor: View {
+    @EnvironmentObject private var life: LifeLogExperience
+    @State private var text = ""
+    @State private var captureID: UUID?
+    @State private var notice: String?
+    @State private var working = false
 
     var body: some View {
-        RatificationCard(
-            heading: "Worth a quick check",
-            sentence: activation.proposalSentence,
-            evidence: "Saying no is fine. Nothing changes until you say yes.",
-            saving: saving,
-            failed: failed
-        ) { answer in
-            switch answer {
-            case .notNow:
-                model.schoolProposalSnoozed = true
-            case .right, .wrong:
-                saving = true
-                Task {
-                    failed = !(await model.decideSchoolActivation(ratify: answer == .right))
-                    saving = false
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Work roster").font(.headline)
+            Text("Paste a roster, or pick a saved photo LifeLog has read. LifeLog will propose your shifts for you to check — nothing is added until you say Right.")
+                .font(.body).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .frame(minHeight: 90)
+                .accessibilityLabel("Paste roster text")
+            if !life.captures.isEmpty {
+                Picker("Or a saved capture", selection: $captureID) {
+                    Text("None").tag(UUID?.none)
+                    ForEach(life.captures.prefix(20)) { capture in
+                        Text(capture.title).tag(Optional(capture.id))
+                    }
                 }
             }
+            Button(working ? "Reading…" : "Read this roster") {
+                Task { await propose() }
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(working || (text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty && captureID == nil))
+            if let notice {
+                Text(notice).font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .memoryPaper()
+    }
+
+    private func propose() async {
+        working = true
+        defer { working = false }
+        let pasted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            notice = try await life.api.proposeRoster(
+                text: pasted.isEmpty ? nil : pasted,
+                captureID: pasted.isEmpty ? captureID : nil)
+            text = ""
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+}
+
+/// Guest/welcome door (CJ parity): one thing, big type, kept on this
+/// iPhone before any receipt, honestly not sent yet, ingested exactly
+/// once after sign-in by the vault sync. Helper boundaries stated;
+/// discard is explicit two-step and the only unsaved exit.
+struct WelcomeCard: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var life: LifeLogExperience
+    @State private var camera = false
+    @State private var words = ""
+    @State private var writing = false
+    @State private var helper = false
+    @State private var working = false
+    @State private var notice: String?
+    @State private var confirmingDiscard = false
+    @StateObject private var spoken = SpokenAskController()
+    @AppStorage("welcomeReceiptDismissed") private var receiptDismissed = ""
+
+    private var receiptID: String {
+        (model.welcomeArtifacts.map { $0.id.uuidString }
+            + model.welcomeNotes.map { $0.id.uuidString })
+            .sorted().joined(separator: ",")
+    }
+
+    var body: some View {
+        Group {
+            switch model.welcomeState {
+            case .none:
+                if !life.captureConnected { door }
+            case .waiting, .failed:
+                waiting
+            case .saved:
+                if receiptDismissed != receiptID { saved }
+            }
+        }
+        #if os(iOS)
+        .sheet(isPresented: $camera) {
+            PhotoCamera { data in Task { await stage(data) } }
+                .ignoresSafeArea()
+        }
+        #endif
+    }
+
+    private var door: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Start with one thing").font(.largeTitle.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Photograph a letter, a board, a roster — or write the words down. No account needed yet.")
+                .font(.title3).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Someone is helping me", isOn: $helper).font(.title3)
+            if helper {
+                Text("A helper only taps or types what you tell them, and only saves when you say yes. They get no account, no password and none of your memories, and nothing is sent to them. Take the phone back any time to cut them off.")
+                    .font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            #if os(iOS)
+            Button { camera = true } label: {
+                Label("Photograph it", systemImage: "camera.fill")
+                    .font(.title3.bold()).frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(working)
+            #endif
+            if writing {
+                TextEditor(text: $words)
+                    .frame(minHeight: 110).font(.title3)
+                    .accessibilityLabel("Your words")
+                Button(working ? "Keeping…" : "Keep these words") {
+                    Task { await keepWords() }
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+                .disabled(working || words.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                Button("Write the words instead") { writing = true }
+                    .font(.title3.bold()).frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .buttonStyle(.bordered).controlSize(.large)
+            }
+            readAloud("Start with one thing. Photograph a letter, a board, or a roster, or write the words down. No account is needed yet. It is kept on this iPhone, not sent anywhere, until you sign in.")
+            if let notice {
+                Text(notice).font(.body).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .memoryPaper()
+    }
+
+    private var waiting: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Kept on this iPhone", systemImage: "checkmark.shield")
+                .font(.title2.bold()).foregroundStyle(.teal)
+            Text(model.welcomeState == .failed
+                ? "It could not be added yet, but it is still kept here. Nothing was dropped."
+                : "Not sent yet, and not in your LifeLog yet. Sign in and it will be added once, as itself. If you stop or close the app, it will still be here. If this iPhone is lost before you sign in, it is lost with it.")
+                .font(.title3).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if helper {
+                Text("Sign-in is for you alone. Your helper should look away and never type or keep your password.")
+                    .font(.body).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(life.captureConnected ? "Try adding it now" : "Sign in to add it") {
+                if life.captureConnected {
+                    Task { await model.syncEngine.syncNow(); await model.refreshSnapshot() }
+                } else {
+                    model.showingSettings = true
+                }
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            readAloud("Kept on this iPhone. Not sent yet. Sign in and it will be added once. It will still be here if you stop.")
+            if !life.captureConnected {
+                if confirmingDiscard {
+                    Button("Yes, throw it away for good", role: .destructive) {
+                        Task {
+                            if await model.discardWelcomeDrafts() {
+                                confirmingDiscard = false
+                                words = ""; writing = false
+                            } else {
+                                notice = "This iPhone could not throw that away. It is still kept here."
+                            }
+                        }
+                    }
+                    .controlSize(.large)
+                    Button("Keep it") { confirmingDiscard = false }
+                        .controlSize(.large)
+                } else {
+                    Button("Throw it away", role: .destructive) {
+                        confirmingDiscard = true
+                    }
+                    .controlSize(.large)
+                }
+            }
+            if let notice {
+                Text(notice).font(.body).foregroundStyle(.orange)
+            }
+        }
+        .memoryPaper()
+    }
+
+    private var saved: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Saved in your LifeLog", systemImage: "checkmark.circle.fill")
+                .font(.title2.bold()).foregroundStyle(.teal)
+            Text("You can put it out of your mind.")
+                .font(.title3).foregroundStyle(.secondary)
+            readAloud("Saved in your LifeLog. You can put it out of your mind.")
+            Button("Done") { receiptDismissed = receiptID }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+        }
+        .memoryPaper()
+    }
+
+    private func readAloud(_ text: String) -> some View {
+        Button {
+            if spoken.speaking { spoken.stopSpeaking() } else { spoken.speak(text) }
+        } label: {
+            Label(spoken.speaking ? "Stop" : "Read this aloud",
+                  systemImage: "speaker.wave.2")
+                .font(.title3.bold())
+        }
+        .controlSize(.large)
+    }
+
+    private func keepWords() async {
+        working = true
+        defer { working = false }
+        if await model.saveNote(words, welcome: true, helperAssisted: helper) {
+            words = ""; writing = false; notice = nil
+        } else {
+            notice = "NOT saved yet. Your words are still on this screen — try again before leaving."
+        }
+    }
+
+    private func stage(_ data: Data) async {
+        working = true
+        defer { working = false }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("welcome-\(UUID()).jpg")
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            notice = "NOT saved yet. This photo could not be kept safely — try again."
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: url) }
+        if await model.preserveImportedFile(
+            url, kind: .photo, mimeType: "image/jpeg",
+            welcome: true, helperAssisted: helper) != nil {
+            notice = nil
+        } else {
+            notice = "NOT saved yet. Try again before leaving."
         }
     }
 }
@@ -393,14 +692,14 @@ struct TodayView: View {
                         Text("Today").font(.largeTitle.bold()).fixedSize(horizontal: false, vertical: true)
                         ConnectionStatus()
                     }.padding(.top, 8)
-                    HeroCaptureCard()
+                    WelcomeCard()
+                    // The welcome door is the guest front door; the hero
+                    // returns once connected or a first thing is kept.
+                    if life.captureConnected || model.welcomeState != .none {
+                        HeroCaptureCard()
+                    }
                     if life.signedIn {
-                        if let activation = model.schoolActivation,
-                           activation.isProposed, !model.schoolProposalSnoozed {
-                            SchoolProposalCard(activation: activation)
-                        } else {
-                            LifeMapProposalCard()
-                        }
+                        RatificationCards(scope: .today)
                     }
                     if model.audio.isRecording { ActiveRecordingCard() }
                     if let reminderWarning = model.reminderWarning {
@@ -979,7 +1278,18 @@ struct InboxView: View {
                 if let error = error ?? life.failures["Inbox"] { Text(error).foregroundStyle(.orange) }
                 if !life.signedIn { Text("Sign in to see your Inbox.").foregroundStyle(.secondary) }
                 else if captureID != nil && scopedReviews == nil && error == nil { ProgressView("Checking this capture…") }
-                else if items.isEmpty && error == nil && life.failures["Inbox"] == nil { ContentUnavailableView("All clear", systemImage: "tray", description: Text("No pending reviews in the information LifeLog has processed.")) }
+                if life.signedIn && captureID == nil {
+                    Section {
+                        RatificationCards(scope: .inbox)
+                        RosterDoor()
+                    }
+                }
+                if life.signedIn && items.isEmpty && error == nil && life.failures["Inbox"] == nil && captureID == nil {
+                    Section {
+                        Text("No other reviews waiting. Any quick-check cards are above.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(items) { item in
                     Section {
                         Text(item.title).font(.headline)

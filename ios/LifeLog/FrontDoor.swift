@@ -227,3 +227,170 @@ enum LiveSearch {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
+
+/// One ratification card (CI parity): every existing proposal — school
+/// activation, timetable, roster row/shifts, shared-device attribution,
+/// life-map/model structures — arrives in this one shape from
+/// `GET /ratification/proposals`, already in Today priority order
+/// (school > attribution > roster > timetable > structure). Listing
+/// applies nothing; silence never ratifies; "Not now" snoozes
+/// server-side. Owner JWT only: cards carry snippets and roster rows,
+/// so they never ride a scoped grant or device key.
+struct RatificationProposal: Decodable, Identifiable, Sendable, Equatable {
+    struct Choice: Decodable, Sendable, Equatable {
+        /// Decision id: "right" for a roster row pick (picking your row
+        /// IS the Right tap), "not_sure" for attribution.
+        let id: String
+        let label: String
+        let means: String?
+        let value: [String: RatificationValue]
+
+        enum CodingKeys: String, CodingKey { case id, label, means, value }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(String.self, forKey: .id)
+            label = try values.decode(String.self, forKey: .label)
+            means = try values.decodeIfPresent(String.self, forKey: .means)
+            value = try values.decodeIfPresent(
+                [String: RatificationValue].self, forKey: .value) ?? [:]
+        }
+    }
+
+    /// school_activation | timetable | roster | attribution | structure
+    let kind: String
+    let proposalID: String
+    let sentence: String
+    let evidence: [String]
+    let details: [String]
+    let rightMeans: String
+    let wrongMeans: String
+    let silenceMeans: String
+    let confidenceWords: String?
+    let extraChoices: [Choice]
+
+    var id: String { kind + ":" + proposalID }
+    /// Roster row picks replace the generic Right tap; the generic
+    /// Right is only offered when no choice already is one.
+    var rightChoices: [Choice] { extraChoices.filter { $0.id == "right" } }
+    var otherChoices: [Choice] { extraChoices.filter { $0.id != "right" } }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, sentence, evidence, details
+        case proposalID = "proposal_id"
+        case rightMeans = "right_means"
+        case wrongMeans = "wrong_means"
+        case silenceMeans = "silence_means"
+        case confidenceWords = "confidence_words"
+        case extraChoices = "extra_choices"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try values.decode(String.self, forKey: .kind)
+        proposalID = try values.decode(String.self, forKey: .proposalID)
+        sentence = try values.decode(String.self, forKey: .sentence)
+        evidence = try values.decodeIfPresent([String].self, forKey: .evidence) ?? []
+        details = try values.decodeIfPresent([String].self, forKey: .details) ?? []
+        rightMeans = try values.decodeIfPresent(String.self, forKey: .rightMeans) ?? ""
+        wrongMeans = try values.decodeIfPresent(String.self, forKey: .wrongMeans) ?? ""
+        silenceMeans = try values.decodeIfPresent(String.self, forKey: .silenceMeans)
+            ?? "Nothing changes if you ignore this."
+        confidenceWords = try values.decodeIfPresent(String.self, forKey: .confidenceWords)
+        extraChoices = try values.decodeIfPresent([Choice].self, forKey: .extraChoices) ?? []
+    }
+}
+
+/// JSON value carried back verbatim in a decision (e.g. a roster
+/// `row_label`). The server recomputes guesses; the client only echoes
+/// the choice it was offered, never invents one.
+enum RatificationValue: Codable, Sendable, Equatable {
+    case string(String)
+    case bool(Bool)
+    case number(Double)
+    case object([String: RatificationValue])
+    case array([RatificationValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if value.decodeNil() { self = .null }
+        else if let string = try? value.decode(String.self) { self = .string(string) }
+        else if let bool = try? value.decode(Bool.self) { self = .bool(bool) }
+        else if let number = try? value.decode(Double.self) { self = .number(number) }
+        else if let object = try? value.decode([String: RatificationValue].self) {
+            self = .object(object)
+        } else {
+            self = .array(try value.decode([RatificationValue].self))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .string(let string): try value.encode(string)
+        case .bool(let bool): try value.encode(bool)
+        case .number(let number): try value.encode(number)
+        case .object(let object): try value.encode(object)
+        case .array(let array): try value.encode(array)
+        case .null: try value.encodeNil()
+        }
+    }
+}
+
+struct RatificationProposals: Decodable, Sendable {
+    let proposals: [RatificationProposal]
+    let schoolState: String?
+
+    enum CodingKeys: String, CodingKey {
+        case proposals
+        case schoolState = "school_state"
+    }
+}
+
+/// `POST /ratification/proposals/decision` body. Decision vocabulary is
+/// the server's: right | wrong | not_now | not_sure.
+struct RatificationDecision: Encodable, Sendable {
+    let kind: String
+    let proposalID: String
+    let decision: String
+    let value: [String: RatificationValue]
+
+    enum CodingKeys: String, CodingKey {
+        case kind, decision, value
+        case proposalID = "proposal_id"
+    }
+
+    init(proposal: RatificationProposal, decision: String,
+         value: [String: RatificationValue] = [:]) {
+        kind = proposal.kind
+        proposalID = proposal.proposalID
+        self.decision = decision
+        self.value = value
+    }
+}
+
+/// Guest/welcome draft state (CJ parity over the encrypted vault):
+/// the first thing is retained on this iPhone before any receipt,
+/// ingested exactly once after sign-in by the normal sync path
+/// (stable capture/note ids are the idempotency keys), and only then
+/// shown as saved. Pure derivation so CoreTests can pin it.
+enum WelcomeDraftState: Equatable, Sendable {
+    /// Nothing kept yet: offer the one-thing door.
+    case none
+    /// Kept on this iPhone, not sent yet (pre-sign-in or uploading).
+    case waiting
+    /// Server confirmed; receipt until dismissed.
+    case saved
+    /// Send failed; still kept, retry offered, never dropped quietly.
+    case failed
+
+    static func derive(
+        hasWaiting: Bool, hasSaved: Bool, hasFailed: Bool
+    ) -> WelcomeDraftState {
+        if hasFailed && hasWaiting { return .failed }
+        if hasWaiting { return .waiting }
+        if hasSaved { return .saved }
+        return .none
+    }
+}

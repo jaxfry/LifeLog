@@ -112,4 +112,100 @@ struct FrontDoorTests {
         expect(rules.redactEmailAddresses)
         expect(rules.customPatterns.isEmpty)
     }
+
+    // CI parity (cycle 16): one card shape for every proposal kind.
+    // Written, not run — no Swift toolchain on the build VM.
+    @Test func test_ratificationProposalsDecodeAllKinds() throws {
+        let json = """
+        {"school_state":"proposed","proposals":[
+         {"kind":"school_activation","proposal_id":"school",
+          "sentence":"It looks like school is part of your life. Right?",
+          "evidence":["Saved school-looking things on 3 different days."],
+          "details":[],"right_means":"School turns on.",
+          "wrong_means":"School stays off.","extra_choices":[],
+          "confidence_words":null,
+          "silence_means":"Nothing changes if you ignore this."},
+         {"kind":"attribution","proposal_id":"cap-1",
+          "sentence":"This looks like it came from Robin, not from you. Right?",
+          "evidence":["Kept out of your brief until you say."],
+          "details":["\u201cDentist moved to Friday\u201d"],
+          "right_means":"Mark it as Robin's.","wrong_means":"Mark it as mine.",
+          "extra_choices":[{"id":"not_sure","label":"Not sure","value":{},
+                            "means":"Keep it out of my brief until I know."}],
+          "confidence_words":null,
+          "silence_means":"Nothing changes if you ignore this."},
+         {"kind":"roster","proposal_id":"roster-1",
+          "sentence":"This looks like a work roster.",
+          "evidence":[],"details":["Robin Ashford: 4 shift(s)"],
+          "right_means":"Pick your row above.",
+          "wrong_means":"No shifts are added.",
+          "extra_choices":[{"id":"right","label":"I'm Robin Ashford",
+                            "value":{"row_label":"Robin Ashford"},
+                            "means":"Apply 4 shift(s) from Robin Ashford's row."}],
+          "confidence_words":null,
+          "silence_means":"Nothing changes if you ignore this."},
+         {"kind":"timetable","proposal_id":"tt-1",
+          "sentence":"Physics usually meets Mondays at 9:00. Right?",
+          "evidence":["Seen 4 times."],"details":[],
+          "right_means":"That weekly class time is added.",
+          "wrong_means":"No class time is added.","extra_choices":[],
+          "confidence_words":null,
+          "silence_means":"Nothing changes if you ignore this."},
+         {"kind":"structure","proposal_id":"st-1",
+          "sentence":"Physics — a course in your life. Right?",
+          "evidence":["Seen on 4 days."],"details":[],
+          "right_means":"LifeLog treats this as real.",
+          "wrong_means":"LifeLog drops it.","extra_choices":[],
+          "confidence_words":"looks like",
+          "silence_means":"Nothing changes if you ignore this."}]}
+        """
+        let page = try LifeLogDates.decoder.decode(
+            RatificationProposals.self, from: Data(json.utf8))
+        assertEqual(page.proposals.map(\.kind),
+                    ["school_activation", "attribution", "roster",
+                     "timetable", "structure"])
+        assertEqual(page.schoolState, "proposed")
+        // Roster row pick IS the Right tap; no generic Right beside it.
+        let roster = page.proposals[2]
+        assertEqual(roster.rightChoices.map(\.label), ["I'm Robin Ashford"])
+        expect(roster.otherChoices.isEmpty)
+        // Attribution adds Not sure beside Right/Wrong/Not now.
+        assertEqual(page.proposals[1].otherChoices.map(\.id), ["not_sure"])
+        expect(page.proposals[1].rightChoices.isEmpty)
+    }
+
+    @Test func test_ratificationDecisionEncodesServerVocabulary() throws {
+        let json = """
+        {"kind":"roster","proposal_id":"roster-1","sentence":"Roster?",
+         "evidence":[],"details":[],"right_means":"","wrong_means":"",
+         "extra_choices":[{"id":"right","label":"I'm Robin Ashford",
+                           "value":{"row_label":"Robin Ashford"}}],
+         "silence_means":"Nothing changes if you ignore this."}
+        """
+        let proposal = try LifeLogDates.decoder.decode(
+            RatificationProposal.self, from: Data(json.utf8))
+        let choice = try require(proposal.rightChoices.first)
+        let body = try JSONEncoder().encode(RatificationDecision(
+            proposal: proposal, decision: choice.id, value: choice.value))
+        let object = try require(
+            JSONSerialization.jsonObject(with: body) as? [String: Any])
+        assertEqual(object["kind"] as? String, "roster")
+        assertEqual(object["proposal_id"] as? String, "roster-1")
+        assertEqual(object["decision"] as? String, "right")
+        assertEqual((object["value"] as? [String: Any])?["row_label"] as? String,
+                    "Robin Ashford")
+    }
+
+    @Test func test_welcomeDraftStateDerivation() {
+        // CJ parity: retained first, honest waiting, saved only on
+        // server confirmation, failure never drops the draft.
+        assertEqual(WelcomeDraftState.derive(
+            hasWaiting: false, hasSaved: false, hasFailed: false), .none)
+        assertEqual(WelcomeDraftState.derive(
+            hasWaiting: true, hasSaved: false, hasFailed: false), .waiting)
+        assertEqual(WelcomeDraftState.derive(
+            hasWaiting: true, hasSaved: false, hasFailed: true), .failed)
+        assertEqual(WelcomeDraftState.derive(
+            hasWaiting: false, hasSaved: true, hasFailed: false), .saved)
+    }
 }

@@ -33,13 +33,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var schoolTerms: [SchoolTerm] = []
     @Published private(set) var schoolReviews: [SchoolReviewItem] = []
     @Published private(set) var schoolActivation: SchoolActivation?
-    /// "Not now" on the school proposal: quiet for this session only.
-    @Published var schoolProposalSnoozed = false
     @Published var pendingPairing: PairingInvite?
     @Published var pairingError: String?
     @Published private(set) var schoolLoading = false
-    @Published private(set) var activeFocus: SchoolFocusSession?
-    @Published private(set) var activeFocusItem: SchoolWorkItem?
 
     private let vault = LocalVault.shared
     private var vaultObserver: AnyCancellable?
@@ -203,7 +199,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func saveNote(_ text: String) async -> Bool {
+    func saveNote(_ text: String, welcome: Bool = false, helperAssisted: Bool = false) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         do {
@@ -231,7 +227,10 @@ final class AppModel: ObservableObject {
             } else {
                 try await vault.append(
                     kind: .note,
-                    payload: ["text": trimmed, "source": "ios_quick_note", "timezone": TimeZone.current.identifier],
+                    payload: ["text": trimmed, "source": welcome ? "welcome" : "ios_quick_note",
+                          "welcome_draft": welcome ? "true" : "false",
+                          "helper_assisted": helperAssisted ? "true" : "false",
+                          "timezone": TimeZone.current.identifier],
                     origin: "lifelog-note",
                     privacyRules: configurationStore.privacyRules
                 )
@@ -246,14 +245,19 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func preserveImportedFile(_ url: URL, kind: SignalKind, mimeType: String) async -> UUID? {
+    func preserveImportedFile(_ url: URL, kind: SignalKind, mimeType: String,
+                              welcome: Bool = false, helperAssisted: Bool = false) async -> UUID? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
             try await vault.validateAccount(configurationStore.configuration.accountScope)
-            var context: [String: String] = [:]
+            var context: [String: String] = welcome
+                ? ["welcome_draft": "true",
+                   "helper_assisted": helperAssisted ? "true" : "false",
+                   "input": kind == .photo ? "photo" : "file"]
+                : [:]
             var captureID = UUID()
-            var intent = "user_import"
+            var intent = welcome ? "welcome_draft" : "user_import"
             if let activeClassCapture {
                 captureID = activeClassCapture.bundleID
                 intent = "class_capture"
@@ -365,6 +369,47 @@ final class AppModel: ObservableObject {
         snapshot = await vault.snapshot()
     }
 
+    /// Guest/welcome drafts kept in the vault (CJ parity): tagged at
+    /// capture, retained encrypted before any receipt, ingested by the
+    /// normal exactly-once sync once sign-in binds the vault.
+    var welcomeArtifacts: [BufferedArtifact] {
+        snapshot.artifacts.filter { $0.context["welcome_draft"] == "true" }
+    }
+    var welcomeNotes: [BufferedSignal] {
+        snapshot.signals.filter { $0.payload["welcome_draft"] == "true" }
+    }
+    var welcomeState: WelcomeDraftState {
+        let pending: Set<QueueState> = [.locallyCommitted, .redacted, .queued,
+                                        .uploading, .processing, .retrying, .failed]
+        let waiting = welcomeArtifacts.contains { pending.contains($0.state) }
+            || welcomeNotes.contains { pending.contains($0.state) }
+        let failed = welcomeArtifacts.contains { $0.state == .failed }
+            || welcomeNotes.contains { $0.state == .failed }
+        let saved = welcomeArtifacts.contains { $0.state == .serverVerified }
+            || welcomeNotes.contains { $0.state == .serverVerified }
+        return WelcomeDraftState.derive(
+            hasWaiting: waiting, hasSaved: saved, hasFailed: failed)
+    }
+
+    /// The only unsaved exit, and only before connect: two-step in UI,
+    /// removes tagged bytes/words from the vault for good. Refused
+    /// once anything may have reached the server.
+    @discardableResult
+    func discardWelcomeDrafts() async -> Bool {
+        guard !experience.captureConnected,
+              welcomeArtifacts.allSatisfy({ $0.serverCaptureID == nil }) else {
+            return false
+        }
+        do {
+            try await vault.discardWelcomeDrafts()
+            await refreshSnapshot()
+            return true
+        } catch {
+            lastCaptureError = "This iPhone could not throw that away. It is still kept here."
+            return false
+        }
+    }
+
     func reportCaptureError(_ message: String) {
         lastCaptureError = message
     }
@@ -391,20 +436,6 @@ final class AppModel: ObservableObject {
         schoolActivation?.isActive == true
             || !schoolTerms.isEmpty || !schoolCourses.isEmpty
             || !(schoolToday?.openWork.isEmpty ?? true)
-    }
-
-    @discardableResult
-    func decideSchoolActivation(ratify: Bool) async -> Bool {
-        do {
-            schoolActivation = try await LifeLogAPI(
-                configuration: configurationStore.configuration
-            ).decideSchoolActivation(ratify: ratify)
-            schoolProposalSnoozed = false
-            await refreshSchool()
-            return true
-        } catch {
-            return false
-        }
     }
 
     func addSchoolCourse(name: String, code: String, room: String) async -> Bool {
@@ -523,33 +554,6 @@ final class AppModel: ObservableObject {
             await refreshSchool()
         } catch {
             lastCaptureError = "Schoolwork could not be completed: \(error.localizedDescription)"
-        }
-    }
-
-    func startFocus(_ item: SchoolWorkItem, minutes: Int? = nil) async {
-        do {
-            let api = LifeLogAPI(configuration: configurationStore.configuration)
-            activeFocus = try await api.startSchoolFocus(commitmentID: item.commitment.id, plannedMinutes: minutes)
-            activeFocusItem = item
-        } catch {
-            lastCaptureError = "Focus could not start: \(error.localizedDescription)"
-        }
-    }
-
-    func finishFocus(status: String = "completed", completeCommitment: Bool = false) async {
-        guard let activeFocus else { return }
-        do {
-            let api = LifeLogAPI(configuration: configurationStore.configuration)
-            _ = try await api.finishSchoolFocus(
-                activeFocus.id,
-                status: status,
-                completeCommitment: completeCommitment
-            )
-            self.activeFocus = nil
-            activeFocusItem = nil
-            await refreshSchool()
-        } catch {
-            lastCaptureError = "Focus could not finish: \(error.localizedDescription)"
         }
     }
 
