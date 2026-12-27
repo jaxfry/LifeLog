@@ -1,4 +1,10 @@
-"""Exit proof drill: export -> restore -> continue + forget + revoke.
+"""Exit proof drill: export -> destroy -> restore -> continue + forget.
+
+EG extension: consent (DI ratification/lane switch, DL sensitive
+consent), the ask ledger and the egress ledger are seeded, snapshotted,
+and must come back *equivalent* after the original account is
+destroyed and the archive restored into a fresh one; a grant revoked
+before export must stay dead, and no grant may resurrect.
 
 Cycle-2 extension: inferred structures/evidence/memberships/constraints,
 open loops and forget tombstones round-trip the restore; forget cascades
@@ -24,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import col, select
 
 from app.models.auth import User
 from app.models.captures import Capture
@@ -51,6 +57,112 @@ async def _mcp_call(session: AsyncSession, grant: Any, name: str,
     _check("mcp_rpc", code == 200 and body is not None, f"code={code}")
     result = (body or {}).get("result") or {}
     return result.get("structuredContent") or {}, bool(result.get("isError"))
+
+
+async def _consent_ledger_snapshot(
+        session: AsyncSession, owner_id: uuid.UUID) -> dict[str, Any]:
+    """Consent + ledger surfaces, keyed by stable names not row ids."""
+    from app.models.ask_ledger import AskLedgerEntry
+    from app.models.ownership import AgentAuditEvent
+    from app.services.amendments import sensitive_consent
+    from app.services.egress_ledger import EGRESS_LEDGER_ACTIONS
+    from app.services.model_lanes import resolve_lanes
+
+    lanes = await resolve_lanes(session, owner_id)
+    ask_rows = list((await session.execute(
+        select(AskLedgerEntry)
+        .where(AskLedgerEntry.owner_user_id == owner_id)
+        .order_by(col(AskLedgerEntry.surfaced_at)))).scalars())
+    egress_rows = list((await session.execute(
+        select(AgentAuditEvent)
+        .where(
+            AgentAuditEvent.owner_user_id == owner_id,
+            col(AgentAuditEvent.action).in_(list(EGRESS_LEDGER_ACTIONS)),
+        )
+        .order_by(col(AgentAuditEvent.created_at)))).scalars())
+    return {
+        "ratified": lanes["ratified"],
+        "ratified_lanes": sorted(lanes["ratified_lanes"]),
+        "switches": {lane: state["switch"]
+                     for lane, state in lanes["lanes"].items()
+                     if state["switch"] is not None},
+        "sensitive_consent": await sensitive_consent(session, owner_id),
+        "ask_ledger": sorted(
+            (r.ask_class, r.surface, r.budget_phase, r.verdict)
+            for r in ask_rows),
+        "egress_ledger": sorted(
+            (r.action, str((r.detail or {}).get("purpose")),
+             str((r.detail or {}).get("packet_hash")),
+             int((r.detail or {}).get("payload_bytes") or 0),
+             tuple(sorted((r.detail or {}).get(
+                 "sensitive_categories") or [])),
+             int((r.detail or {}).get("aggregated_count") or 0))
+            for r in egress_rows),
+    }
+
+
+async def _destroy_account(
+        session: AsyncSession, owner_id: uuid.UUID) -> int:
+    """Delete every row the account owns, then the account itself.
+
+    FK-closure over the metadata: seed with owner-scoped rows, then
+    repeatedly absorb child rows (evidence, artifacts, turns...)
+    whose foreign keys point at already-doomed rows, and delete
+    children-first. Plus the owner-labels config row. This is the
+    drill's stand-in for deleting the original deployment: restore
+    afterwards can only be leaning on the archive.
+    """
+    from sqlalchemy import delete as sa_delete
+    from sqlalchemy import select as sa_select
+    from sqlmodel import SQLModel
+
+    from app.models.config import SystemConfig
+
+    tables = [t for t in SQLModel.metadata.sorted_tables
+              if "id" in t.c and t.name != "users"]
+    doomed: dict[str, set[Any]] = {}
+    for table in tables:
+        for column_name in ("owner_user_id", "user_id"):
+            if column_name in table.c:
+                ids = set((await session.execute(
+                    sa_select(table.c.id).where(
+                        table.c[column_name] == owner_id))).scalars())
+                if ids:
+                    doomed[table.name] = ids
+                break
+    changed = True
+    while changed:
+        changed = False
+        for table in tables:
+            for column in table.c:
+                for fk in column.foreign_keys:
+                    target_ids = doomed.get(fk.column.table.name)
+                    if not target_ids:
+                        continue
+                    ids = set((await session.execute(
+                        sa_select(table.c.id).where(
+                            column.in_(target_ids)))).scalars())
+                    fresh = ids - doomed.get(table.name, set())
+                    if fresh:
+                        doomed.setdefault(table.name, set()).update(fresh)
+                        changed = True
+    deleted = 0
+    for table in reversed(tables):
+        ids = doomed.get(table.name)
+        if ids:
+            result = await session.execute(
+                sa_delete(table).where(table.c.id.in_(ids)))
+            deleted += int(result.rowcount or 0)
+    labels = await session.get(SystemConfig, f"owner_labels:{owner_id}")
+    if labels is not None:
+        await session.delete(labels)
+        deleted += 1
+    owner = await session.get(User, owner_id)
+    _check("destroy_owner_present", owner is not None)
+    await session.delete(owner)
+    await session.commit()
+    session.expire_all()
+    return deleted
 
 
 async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
@@ -141,11 +253,82 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         marker in row["title"] for row in data.get("deadlines", [])), str(data)[:300])
     steps["pre_exit_mcp"] = True
 
+    # 1b. Consent + ledgers (EG): ratify the bundle, switch one lane
+    # off, consent one sensitive category on and one explicitly off,
+    # and leave ask + egress ledger history behind. A second grant is
+    # revoked before export: revocation must survive the round trip
+    # by never resurrecting.
+    from app.models.ask_ledger import AskLedgerEntry
+    from app.services.amendments import set_sensitive_consent
+    from app.services.egress_ledger import (
+        record_model_egress,
+        record_model_withheld,
+    )
+    from app.services.model_lanes import set_lane_switch, set_ratification
+
+    await set_ratification(session, owner.id, ratified=True)
+    await set_lane_switch(session, owner.id, lane="brief_phrasing",
+                          enabled=False)
+    await set_sensitive_consent(
+        session, owner.id, {"health": True, "finances": False})
+    session.add(AskLedgerEntry(
+        owner_user_id=owner.id, ask_class="structure",
+        subject_type="structure", subject_id=structure.id,
+        surface="inbox", budget_phase="steady", value_score=0.5,
+        surfaced_at=now, verdict="ratified", verdict_at=now,
+        snapshot={"drill": True}))
+    await session.commit()
+    await record_model_egress(
+        session, owner.id, purpose="nightly_inference",
+        provider="drill-provider", model="drill-model", remote=True,
+        payload=f"{marker} packet".encode(), evidence_items=1,
+        sensitive_screening="consent_checked",
+        sensitive_categories=["health"],
+        target_type="capture", target_id=capture.id)
+    await record_model_withheld(
+        session, owner.id, purpose="nightly_inference",
+        provider="drill-provider", model="drill-model", remote=True,
+        sensitive_categories=["finances"], fallback="local",
+        aggregate_window_hours=24)
+    await session.commit()
+    revoked_grant, revoked_token = await issue_grant(
+        session, owner_user_id=owner.id, name="drill-revoked-client",
+        scope_all_areas=True, capabilities=["read"], mode="read",
+        expires_in_days=7)
+    await revoke_grant(session, owner.id, revoked_grant.id)
+    _check("pre_exit_revoke",
+           await authenticate_grant(session, revoked_token) is None)
+    before = await _consent_ledger_snapshot(session, owner.id)
+    _check("seed_consent_ledger",
+           before["ratified"] is True
+           and before["switches"].get("brief_phrasing") is False
+           and before["sensitive_consent"]["health"] is True
+           and before["sensitive_consent"]["finances"] is False
+           and len(before["ask_ledger"]) == 1
+           and len(before["egress_ledger"]) == 2, str(before))
+    steps["consent_ledger_seeded"] = True
+
     # 2. Export.
     archive = await build_account_export_zip(session, owner)
-    _check("export", len(archive) > 0 and token.encode() not in archive,
+    _check("export", len(archive) > 0 and token.encode() not in archive
+           and revoked_token.encode() not in archive,
            "archive empty or leaked grant token")
     steps["export_bytes"] = len(archive)
+
+    # 2b. Destroy the original account entirely. From here the
+    # archive is the only copy of the life; both grant tokens must
+    # be dead and the marker capture gone.
+    owner_id = owner.id
+    steps["destroyed_rows"] = await _destroy_account(session, owner_id)
+    _check("destroy_owner_gone",
+           await session.get(User, owner_id) is None)
+    _check("destroy_capture_gone", await session.scalar(
+        select(Capture).where(Capture.intent == marker)) is None)
+    _check("destroy_grant_dead",
+           await authenticate_grant(session, token) is None)
+    _check("destroy_revoked_grant_dead",
+           await authenticate_grant(session, revoked_token) is None)
+    steps["destroy"] = True
 
     # 3. Restore into a fresh account. Grants must NOT come back.
     restored = User(username=f"drill-restored-{suffix}", hashed_password="x",
@@ -156,8 +339,18 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
     await session.commit()
     _check("restore", summary["captures"] >= 1 and summary["commitments"] >= 1,
            str(summary))
-    _check("grants_not_restored", summary["grants_not_restored"] >= 1, str(summary))
+    _check("grants_not_restored", summary["grants_not_restored"] >= 2, str(summary))
     steps["restore"] = {k: v for k, v in summary.items() if isinstance(v, int)}
+
+    # 3b. Consent/ledger equivalence: restored surfaces must equal
+    # the pre-export snapshot exactly -- nothing lost, nothing
+    # reversed, no ledger history erased by exit.
+    after = await _consent_ledger_snapshot(session, restored.id)
+    _check("consent_ledger_equivalence", after == before,
+           f"before={before} after={after}")
+    _check("revoked_grant_stays_dead",
+           await authenticate_grant(session, revoked_token) is None)
+    steps["consent_ledger_equivalence"] = True
 
     # 4. Continue: originals + commitments present; life goes on under a
     #    freshly issued grant (re-grant is the documented exit path).
@@ -257,13 +450,16 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         f"inference:drill:{suffix}"))
     steps["forget_cascade"] = True
 
-    # 6. Revoke the original grant: auth and in-flight MCP both die now.
-    await revoke_grant(session, owner.id, grant.id)
-    _check("revoke_auth", await authenticate_grant(session, token) is None)
-    body, _code = await handle_mcp_rpc(session, grant, {
+    # 6. Revoke the restored life's fresh grant: auth and in-flight
+    # MCP both die now (the original grants died with the destroy
+    # and never resurrected -- checked above).
+    await revoke_grant(session, restored.id, new_grant.id)
+    _check("revoke_auth",
+           await authenticate_grant(session, token) is None
+           and await authenticate_grant(session, revoked_token) is None)
+    body, _code = await handle_mcp_rpc(session, new_grant, {
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "lifelog_commitments",
-                   "arguments": {"purpose": "exit-drill"}},
+        "params": {"name": "lifelog_commitments", "arguments": {}},
     })
     _check("revoke_mcp", bool(body and body.get("error")), str(body)[:300])
     steps["revoke"] = True
@@ -283,7 +479,7 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
     source_marker = f"source-erase-{suffix}"
     extension = Extension(id=f"com.drill.{suffix}", version="1")
     connection = SourceConnection(
-        user_id=owner.id, extension_id=extension.id, name="drill source",
+        user_id=restored.id, extension_id=extension.id, name="drill source",
         config={"endpoint": "https://example.invalid"})
     session.add_all([extension, connection])
     await session.flush()
@@ -291,7 +487,7 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
         connection_id=connection.id, external_key=f"{source_marker}-1",
         current_revision="1")
     raw = RawLog(
-        owner_user_id=owner.id, device_id="drill", extension_id=extension.id,
+        owner_user_id=restored.id, device_id="drill", extension_id=extension.id,
         source_connection_id=connection.id, external_key=f"{source_marker}-1",
         payload={"text": source_marker}, payload_hash=source_marker)
     session.add_all([record, raw, SourceCheckpoint(
@@ -300,12 +496,12 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
     record.current_raw_log_id = raw.id
     session.add(record)
     session.add(Event(
-        owner_user_id=owner.id, source_log_id=raw.id, event_type="note",
+        owner_user_id=restored.id, source_log_id=raw.id, event_type="note",
         start_time=now, end_time=now, data={"text": source_marker}))
     await set_source_secret(session, connection.id, "api_token", "drill-secret")
     await session.commit()
     receipt, _paths = await disconnect_and_erase_source(
-        session, owner_user_id=owner.id, connection=connection)
+        session, owner_user_id=restored.id, connection=connection)
     await session.commit()
     _check("source_erase_verified", receipt["verified"] is True, str(receipt))
     _check("source_erase_counts",
@@ -313,7 +509,7 @@ async def run_exit_drill(session: AsyncSession) -> dict[str, Any]:
            and receipt["counts"].get("source_records_deleted") == 1
            and receipt["counts"].get("raw_logs_deleted") == 1
            and receipt["counts"].get("events_deleted") == 1, str(receipt))
-    archive_after = await build_account_export_zip(session, owner)
+    archive_after = await build_account_export_zip(session, restored)
     _check("source_erase_export_clean",
            source_marker.encode() not in archive_after
            and b"drill-secret" not in archive_after)

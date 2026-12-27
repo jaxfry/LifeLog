@@ -13,6 +13,9 @@ large media vaults never OOM the API worker):
   user constraints: the learned structure, not just raw originals)
 - forget_tombstones.json (content-free hashes; a forget survives restore)
 - ask_ledger.json (content-free ask history; budget/verdicts survive restore)
+- egress_ledger.json (EG: content-free model egress/withheld/queue audit
+  rows, detail whitelisted; the record of what left the machine survives
+  exit instead of being erased by it)
 - subjects.json (subject partitions + consent records; capture/commitment
   subject_id rides their payloads so restore never un-partitions a proxy
   record into the self partition)
@@ -173,6 +176,7 @@ def _write_export_zip_sync(
     inferred_payload: dict,
     tombstones_payload: list[dict],
     ask_ledger_payload: list[dict],
+    egress_ledger_payload: list[dict],
     subjects_payload: list[dict],
     consent_payload: dict,
     truncated: dict[str, bool],
@@ -253,6 +257,7 @@ def _write_export_zip_sync(
         write_json(archive, "inferred_structures.json", inferred_payload)
         write_json(archive, "forget_tombstones.json", tombstones_payload)
         write_json(archive, "ask_ledger.json", ask_ledger_payload)
+        write_json(archive, "egress_ledger.json", egress_ledger_payload)
         write_json(archive, "subjects.json", subjects_payload)
         write_json(archive, "consent_state.json", consent_payload)
 
@@ -280,6 +285,7 @@ def _write_export_zip_sync(
                 "user_constraints": len(inferred_payload["constraints"]),
                 "forget_tombstones": len(tombstones_payload),
                 "ask_ledger_entries": len(ask_ledger_payload),
+                "egress_ledger_entries": len(egress_ledger_payload),
                 "subjects": len(subjects_payload),
                 "consent_decisions": len(
                     consent_payload["model_lanes"]["decisions"]),
@@ -814,6 +820,36 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
         for row in ask_rows
     ]
 
+    # EG egress ledger: the owner-visible audit of what left the
+    # machine (and what was withheld/queued). Content-free by
+    # construction; detail is re-whitelisted here so a legacy row
+    # carrying an extra key cannot smuggle content into the archive.
+    # Without this, export->destroy->restore erased the ledger --
+    # exit must not be a way to lose the egress record.
+    from app.services.egress_ledger import (
+        EGRESS_LEDGER_ACTIONS,
+        safe_egress_detail,
+    )
+
+    egress_rows = list((await session.execute(
+        select(AgentAuditEvent)
+        .where(
+            AgentAuditEvent.owner_user_id == user.id,
+            col(AgentAuditEvent.action).in_(list(EGRESS_LEDGER_ACTIONS)),
+        )
+        .order_by(col(AgentAuditEvent.created_at))
+    )).scalars())
+    egress_ledger_payload = [
+        {
+            "action": row.action,
+            "target_type": row.target_type,
+            "target_id": row.target_id,
+            "detail": safe_egress_detail(row.detail),
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in egress_rows
+    ]
+
     life_md = await render_life_markdown(session, user.id)
     commitments_md = _render_commitments_markdown(commitments)
 
@@ -1108,6 +1144,7 @@ async def build_account_export_file(session: AsyncSession, user: User) -> Path:
             inferred_payload=inferred_payload,
             tombstones_payload=tombstones_payload,
             ask_ledger_payload=ask_ledger_payload,
+            egress_ledger_payload=egress_ledger_payload,
             subjects_payload=subjects_payload,
             consent_payload=consent_payload,
             truncated={"claims": claims_truncated},

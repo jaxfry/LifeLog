@@ -64,6 +64,12 @@ _SAFE_DETAIL_KEYS = (
     "aggregated_count", "excluded_items", "withheld_reason",
 )
 
+# EG: the ledger actions that make up the owner-visible egress record.
+# Account export carries exactly these rows (detail re-whitelisted via
+# safe_egress_detail) so exit/restore cannot erase the audit history
+# of what left the machine; import replays them under the same rules.
+EGRESS_LEDGER_ACTIONS = ("model_egress", "model_withheld", "model_queue")
+
 _COVERAGE = {
     "packet_ledgered": [
         "nightly_inference", "obligation_extraction", "stakes_gate",
@@ -417,9 +423,13 @@ async def record_model_egress(
         target_type=target_type, target_id=target_id)
 
 
-def _safe_detail(detail: dict | None) -> dict[str, Any]:
+def safe_egress_detail(detail: dict | None) -> dict[str, Any]:
+    """Whitelist a ledger detail dict to owner-safe keys (EG export)."""
     detail = detail or {}
     return {k: detail[k] for k in _SAFE_DETAIL_KEYS if k in detail}
+
+
+_safe_detail = safe_egress_detail
 
 
 async def egress_summary(
