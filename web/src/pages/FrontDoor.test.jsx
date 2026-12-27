@@ -64,6 +64,7 @@ vi.mock('../services/api', () => ({
   schedulerAPI: { getJobs: vi.fn() },
   attentionAPI: { getPolicy: vi.fn(), savePolicy: vi.fn() },
   accountAPI: { exportZip: vi.fn() },
+  modelAPI: { status: vi.fn(async () => ({})) },
 }));
 
 function mount(node, entry = '/') {

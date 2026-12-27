@@ -39,6 +39,7 @@ vi.mock('../services/api', () => ({
     reminderDefault: vi.fn(), saveReminderDefault: vi.fn(),
   },
   accountAPI: { exportZip: vi.fn() },
+  modelAPI: { status: vi.fn(async () => ({})) },
 }));
 
 function mount(node, entry = '/') {
