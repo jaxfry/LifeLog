@@ -236,6 +236,17 @@ def entry_tier(entry: dict[str, Any]) -> str | None:
 
 
 def is_closed_entry(entry: dict[str, Any]) -> bool:
+    # BY (c7 stale mentions): a pending closure card ("Done? Stop
+    # tracking: X") means a source announced this work finished or
+    # cancelled and only the owner's verdict is outstanding. State
+    # still waits for that verdict -- silence never closes tracked
+    # work -- but unprompted present-tense naming stops immediately,
+    # the same rule structures already follow for ended_announced_at.
+    # Rejecting the card ("keep tracking") removes the flag at the
+    # next brief and naming resumes; the ignorer's stale pile was
+    # exactly closure-pending work named daily for a week.
+    if entry.get("closure_announced"):
+        return True
     return str(entry.get("status") or "").casefold() in CLOSED_ENTRY_STATUSES
 
 

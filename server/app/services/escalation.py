@@ -94,6 +94,32 @@ def _provisional_title(item: ReviewItem, preview: dict) -> str:
     return title.strip()
 
 
+def _effective_confidence(item: ReviewItem, preview: dict) -> float | None:
+    """Reading confidence for the provisional gate (megaloop BY, c7).
+
+    ``item.confidence`` / ``preview["confidence"]`` are *conclusion*
+    confidence: interpretation x authority (0.83 reported-third-party)
+    x modality. Gating hedged naming at 0.70 on that quantity silently
+    demanded interpretation >= 0.843 for every source obligation, so
+    cleanly-read S1s (interpretation 0.78-0.79, conclusion 0.647-0.656:
+    c7 ignorer nurse daycare/overtime 4, freelancer retainer 3) got no
+    lead, no digest, no brief naming and died unseen. Hedged naming
+    ("possible deadline, not confirmed") is exactly the surface that
+    already prices in third-party authority -- the question it must
+    answer is "did we read the words right", i.e. interpretation
+    confidence, the same correction bulk-accept already made
+    (inbox preview). Threshold unchanged; quantity corrected.
+    Synthesized previews without an interpretation score keep the
+    legacy conclusion-confidence floor.
+    """
+    interpretation = preview.get("interpretation_confidence")
+    if interpretation is not None:
+        return float(interpretation)
+    confidences = [float(c) for c in
+                   (preview.get("confidence"), item.confidence) if c is not None]
+    return min(confidences) if confidences else None
+
+
 def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
     """Where safe: hedged surfacing must not launder a guess into fact."""
     if not title:
@@ -113,9 +139,17 @@ def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
         return False
     if preview.get("date_status") in {"conflict", "unknown"}:
         return False
-    confidences = [float(c) for c in
-                   (preview.get("confidence"), item.confidence) if c is not None]
-    if confidences and min(confidences) < PROVISIONAL_MIN_CONFIDENCE:
+    # BY: interpretation confidence no longer carries the modality
+    # weight, so conditional/negated readings must be excluded
+    # explicitly -- "possible deadline" naming of work the source
+    # itself hedged or negated would launder it into a deadline.
+    if str(preview.get("modality") or "").casefold() in {
+            "possible", "uncertain"}:
+        return False
+    if str(preview.get("polarity") or "").casefold() == "negative":
+        return False
+    confidence = _effective_confidence(item, preview)
+    if confidence is not None and confidence < PROVISIONAL_MIN_CONFIDENCE:
         return False
     from app.services.amendments import sensitive_category_for
 
@@ -235,12 +269,9 @@ def escalation_entries(
             # launder a low-stakes item into lead-alert eligibility.
             "consequential": bool(item.consequential) and not (
                 item.payload or {}).get("escalation_consequential"),
-            "confidence": min(
-                [float(c) for c in
-                 (preview.get("confidence"), item.confidence)
-                 if c is not None],
-                default=None,
-            ),
+            # BY: interpretation confidence when known (see
+            # _effective_confidence); lead eligibility reads this.
+            "confidence": _effective_confidence(item, preview),
             "capture_id": preview.get("capture_id")
             or (str(item.capture_id) if item.capture_id else None),
             "date_status": preview.get("date_status"),
@@ -643,22 +674,19 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
 
 
 
-def _lead_fire_time(
-    due: date, offset_days: int, *, zone: ZoneInfo, quiet_hours: dict,
-    now: datetime,
-) -> datetime | None:
-    """09:00 owner-local ``offset_days`` before due, as naive UTC.
+def _clamp_provisional_fire(
+    fire: datetime, *, zone: ZoneInfo, quiet_hours: dict,
+) -> datetime:
+    """Quiet-hours + hard night guard for any provisional push.
 
-    Quiet hours push it later; a hard night guard (before 08:00 or
-    from 21:00 local) defers to 08:00 -- an unconfirmed item never
-    earns a night push. Returns None when that moment is already past
-    (the caller tries an earlier rung).
+    Before 08:00 or from 21:00 owner-local defers to 08:00 -- an
+    unconfirmed item never earns a night push, whichever rung fires
+    it. (BY c7: the lead had this guard, the digest did not; a sweep
+    at 23:55 local scheduled the digest for that moment and the
+    ignorer student got the run's only night push.)
     """
     from app.services.notifications import _after_quiet_hours
 
-    local = datetime.combine(
-        due - timedelta(days=offset_days), time(9, 0), tzinfo=zone)
-    fire = local.astimezone(UTC).replace(tzinfo=None)
     fire = _after_quiet_hours(
         fire, timezone_name=str(zone), quiet_hours=quiet_hours or {})
     local_fire = fire.replace(tzinfo=UTC).astimezone(zone)
@@ -670,6 +698,25 @@ def _lead_fire_time(
             .astimezone(UTC).replace(tzinfo=None)
         fire = _after_quiet_hours(
             fire, timezone_name=str(zone), quiet_hours=quiet_hours or {})
+    return fire
+
+
+def _lead_fire_time(
+    due: date, offset_days: int, *, zone: ZoneInfo, quiet_hours: dict,
+    now: datetime,
+) -> datetime | None:
+    """09:00 owner-local ``offset_days`` before due, as naive UTC.
+
+    Quiet hours push it later; a hard night guard (before 08:00 or
+    from 21:00 local) defers to 08:00 -- an unconfirmed item never
+    earns a night push. Returns None when that moment is already past
+    (the caller tries an earlier rung).
+    """
+    local = datetime.combine(
+        due - timedelta(days=offset_days), time(9, 0), tzinfo=zone)
+    fire = _clamp_provisional_fire(
+        local.astimezone(UTC).replace(tzinfo=None),
+        zone=zone, quiet_hours=quiet_hours)
     return fire if fire > now else None
 
 
@@ -981,7 +1028,22 @@ async def sweep_inbox_escalations(
                 Notification.scheduled_for >= moment - timedelta(days=7),
                 Notification.scheduled_for < day_end_utc,
             )) or 0)
-        created_today += leads_today
+        # BY: a digest created last night but night-clamped to fire
+        # this morning spends today's push budget (the user sees it
+        # today), even though its proactive_created audit row is in
+        # yesterday's window. This branch only runs when no digest
+        # carries today's idempotency key, so a digest scheduled in
+        # today's window is exactly that carry-over -- never a
+        # double-count of a same-day digest.
+        digests_carryover = int(await session.scalar(
+            select(_func.count()).select_from(Notification).where(
+                Notification.owner_user_id == owner_user_id,
+                Notification.kind == NOTIFICATION_KIND,
+                col(Notification.status).in_(["pending", "delivered"]),
+                Notification.scheduled_for >= day_start_utc,
+                Notification.scheduled_for < day_end_utc,
+            )) or 0)
+        created_today += leads_today + digests_carryover
         weekly_created += leads_week
         daily_full = created_today >= settings.proactive_daily_cap
         weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
@@ -1037,6 +1099,20 @@ async def sweep_inbox_escalations(
         result["notification_id"] = str(existing.id)
         return result
 
+    # BY: the digest rung obeys the same quiet-hours / night guard
+    # as the lead rung. A sweep triggered at 23:55 local (device
+    # sync, collect) defers to 08:00 instead of buzzing at night;
+    # the brief keeps naming the deadline meanwhile, and the
+    # deferred digest spends the firing day's budget (carry-over
+    # count above, _provisional_push_days for leads).
+    from app.models.planning import PlanningProfile
+
+    zone = await owner_timezone(session, owner_user_id)
+    profile = await session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == owner_user_id))
+    fire_at = _clamp_provisional_fire(
+        moment, zone=zone,
+        quiet_hours=profile.quiet_hours if profile else {})
     notification = Notification(
         owner_user_id=owner_user_id,
         kind=NOTIFICATION_KIND,
@@ -1045,7 +1121,7 @@ async def sweep_inbox_escalations(
         channel="local",
         title=title,
         body=body,
-        scheduled_for=moment,
+        scheduled_for=fire_at,
         deep_link="lifelog://inbox",
         payload=payload,
     )
