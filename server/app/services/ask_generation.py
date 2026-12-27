@@ -255,7 +255,7 @@ async def run_ask_generation_for_owner(
         production_checker = answered_checker
         ledgered = False
 
-        async def answered_checker(summary_text, survivors):  # noqa: F811
+        async def answered_checker(summary_text, survivors):
             nonlocal ledgered
             if not ledgered:
                 ledgered = True
