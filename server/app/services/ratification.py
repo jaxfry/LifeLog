@@ -25,8 +25,20 @@ stickiness that lane already guarantees:
 Partitions fail closed: everything is owner-scoped, and an attribution
 capture filed under a sealed (revoked/ended/pending) subject partition is
 neither carded nor decidable here — its snippet never leaves the wall.
+
+CV (c16): roster discovery + queue priority. A photographed/read capture
+that is roster-shaped (structural gate in ``roster.roster_shape_evidence``)
+auto-proposes here — proposal only, evidence on the card, row pick still
+the ratification — instead of waiting for the nurse to find the Inbox
+paste/pick door. Priority is school > roster > timetable > attribution >
+structure, and attribution is capped per list with genuine quarantine
+ahead of legacy default-self captures, so the attribution flood CI
+flagged can no longer bury roster/timetable/school. Ask budget: Today
+still shows one card; Inbox shows at most ``_ATTRIBUTION_CARD_LIMIT``
+attribution asks and says how many more are waiting.
 """
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -41,7 +53,14 @@ from app.models.inference import InferredStructure
 from app.models.planning import PlanningProfile
 
 DEFER_DAYS = 7
-_ATTRIBUTION_CARD_LIMIT = 10
+# CV: was 10, and legacy default-self captures filled it ahead of
+# roster/timetable. Three attribution asks per list is the budget;
+# the rest wait (counted honestly in the payload) instead of burying
+# higher-priority cards. Legacy default-self fills at most one slot.
+_ATTRIBUTION_CARD_LIMIT = 3
+_ATTRIBUTION_LEGACY_LIMIT = 1
+_ROSTER_DISCOVERY_SCAN = 50
+_ROSTER_DISCOVERY_KINDS = ("photo", "scan", "file")
 _WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
              "Saturday", "Sunday"]
 
@@ -189,6 +208,102 @@ def _shift_line(shift: dict) -> str:
     return f"{shift['date']}{code}: {when}"
 
 
+async def _discover_roster_proposal(session: AsyncSession,
+                                    user: User) -> None:
+    """Auto-propose a roster from a photographed/read capture (CV).
+
+    Same contract as the school/timetable checks listing already
+    triggers: noticing applies nothing. Guards, all fail-closed:
+
+    - an existing stored proposal (manual door or earlier discovery)
+      is never overwritten; a deferred proposal stays snoozed;
+    - only the owner's own document captures (photo/scan/file) with
+      read text; other-actor and sealed-partition captures are skipped
+      (someone else's roster is not proposed as yours);
+    - roster-shaped only (``roster_shape_evidence``): bare codes and
+      one-off appointments never auto-propose;
+    - a rejected proposal id, an already-ratified identical roster,
+      and a capture already checked at its current text are never
+      re-asked. Checked marks are kept (bounded) on the profile.
+    """
+    from app.services.roster import (
+        parse_roster_text,
+        propose_roster,
+        roster_shape_evidence,
+    )
+    from app.services.shared_device import load_owner_labels
+
+    profile = await _profile(session, user.id)
+    data = (profile.data or {}) if profile else {}
+    if (data.get("roster_proposal") or {}).get("proposal_id"):
+        return
+    rejected = set(data.get("roster_rejected_ids") or [])
+    checked: dict[str, Any] = dict(data.get("roster_discovery_checked") or {})
+    ratified_shifts = {
+        (s.get("date"), s.get("code"), s.get("start_at"))
+        for s in (data.get("roster") or {}).get("shifts") or []}
+    captures = list((await session.execute(
+        select(Capture).where(
+            Capture.user_id == user.id,
+            col(Capture.kind).in_(_ROSTER_DISCOVERY_KINDS),
+            Capture.actor_kind == "owner",
+            col(Capture.text_content).is_not(None),
+        ).order_by(col(Capture.captured_at).desc())
+        .limit(_ROSTER_DISCOVERY_SCAN)
+    )).scalars())
+    owner_labels = None
+    marks_changed = False
+    for capture in captures:
+        text = (capture.text_content or "").strip()
+        if len(text.splitlines()) < 3:
+            continue
+        text_hash = hashlib.sha256(text.encode()).hexdigest()[:16]
+        mark = checked.get(str(capture.id)) or {}
+        if mark.get("hash") == text_hash:
+            continue  # already decided about this exact reading
+        if not await _partition_open(session, capture):
+            continue  # sealed: neither proposed nor marked from outside
+        if owner_labels is None:
+            owner_labels = await load_owner_labels(session, user)
+        proposal = parse_roster_text(text, owner_labels=owner_labels)
+        evidence = roster_shape_evidence(proposal)
+        if evidence is None:
+            verdict = "not_roster"
+        elif proposal["proposal_id"] in rejected:
+            verdict = "rejected"
+        elif ratified_shifts and not proposal.get("needs_row_choice") and {
+                (s["date"], s["code"], s["start_at"])
+                for s in proposal.get("shifts") or []} == ratified_shifts:
+            verdict = "already_ratified"
+        else:
+            when = capture.captured_at.date().isoformat() \
+                if capture.captured_at else "an earlier day"
+            await propose_roster(
+                session, user.id, text, owner_labels=owner_labels,
+                source_capture_id=capture.id,
+                discovered_from="capture",
+                discovery_evidence=[
+                    f"LifeLog noticed this in a {capture.kind} you saved "
+                    f"on {when} and read. You didn't have to label it.",
+                    *evidence,
+                ])
+            verdict = "proposed"
+        checked[str(capture.id)] = {"hash": text_hash, "verdict": verdict}
+        marks_changed = True
+        if verdict == "proposed":
+            break  # one roster ask at a time (ask budget)
+    if marks_changed:
+        # propose_roster may have created/committed the profile; reload
+        # so marks land beside (never over) the stored proposal.
+        profile = await _profile(session, user.id)
+        if profile is not None:
+            bounded = dict(list(checked.items())[-100:])
+            profile.data = {**(profile.data or {}),
+                            "roster_discovery_checked": bounded}
+            session.add(profile)
+            await session.flush()
+
+
 async def _roster_card(session: AsyncSession, user: User) -> dict | None:
     profile = await _profile(session, user.id)
     proposal = (profile.data or {}).get("roster_proposal") if profile else None
@@ -210,7 +325,9 @@ async def _roster_card(session: AsyncSession, user: User) -> dict | None:
         details.append(
             f"{len(proposal['projected_shifts'])} further shift(s) look "
             "like a repeating pattern; they are not applied.")
-    evidence = []
+    evidence = [str(e) for e in proposal.get("discovery_evidence") or []]
+    if not evidence and proposal.get("source_capture_id"):
+        evidence.append("From the saved capture you picked.")
     rotation = proposal.get("rotation_change") or {}
     if rotation.get("sentence"):
         evidence.append(rotation["sentence"])
@@ -275,8 +392,23 @@ def _attribution_guess(capture: Capture, username: str,
     return "unknown", None
 
 
+def _attribution_is_legacy(capture: Capture) -> bool:
+    """Legacy default-self: owner/self with no proposal behind it (CV).
+
+    ``needs_attribution_check`` rightly never silently trusts these,
+    but they are the weakest ask in the queue — no guess, no
+    quarantine signal — so they fill at most one slot, behind every
+    genuine quarantine, instead of flooding the list (CI gap).
+    """
+    hints = capture.context_hints or {}
+    return (capture.actor_kind == "owner"
+            and capture.subject_kind == "self"
+            and not hints.get("attribution_proposal"))
+
+
 async def _attribution_cards(session: AsyncSession,
-                             user: User) -> list[dict]:
+                             user: User) -> tuple[list[dict], int]:
+    """(cards, waiting) — capped, genuine-first, oldest first (CV)."""
     from app.services.shared_device import (
         load_owner_labels,
         needs_attribution_check,
@@ -285,19 +417,32 @@ async def _attribution_cards(session: AsyncSession,
     owner_labels = await load_owner_labels(session, user)
     captures = list((await session.execute(
         select(Capture).where(Capture.user_id == user.id)
-        .order_by(col(Capture.captured_at).desc()).limit(1000)
+        .order_by(col(Capture.captured_at).asc()).limit(1000)
     )).scalars())
-    cards = []
+    # Classify first, card second: the cap must never let whichever
+    # captures happen to be newest starve genuine quarantine or the
+    # higher-priority kinds ordered ahead of attribution.
+    genuine: list[Capture] = []
+    legacy: list[Capture] = []
+    waiting = 0
     for capture in captures:
-        if len(cards) >= _ATTRIBUTION_CARD_LIMIT:
-            break
         if not needs_attribution_check(capture):
             continue
         if _is_deferred((capture.context_hints or {}).get(
                 "attribution_deferred_until")):
             continue
         if not await _partition_open(session, capture):
-            continue  # sealed partition: snippet stays behind the wall
+            continue  # sealed: not carded, not even counted
+        waiting += 1
+        (legacy if _attribution_is_legacy(capture)
+         else genuine).append(capture)
+    chosen = genuine[:_ATTRIBUTION_CARD_LIMIT]
+    room = min(_ATTRIBUTION_CARD_LIMIT - len(chosen),
+               _ATTRIBUTION_LEGACY_LIMIT)
+    if room > 0:
+        chosen += legacy[:room]
+    cards = []
+    for capture in chosen:
         proposal = (capture.context_hints or {}).get(
             "attribution_proposal") or {}
         guess_kind, guess_label = _attribution_guess(
@@ -333,7 +478,7 @@ async def _attribution_cards(session: AsyncSession,
                          "That answer sticks too.",
             }],
         ))
-    return cards
+    return cards, waiting
 
 
 async def _structure_cards(session: AsyncSession,
@@ -368,19 +513,26 @@ async def list_ratification_proposals(
     """All pending asks, one shape. Order = Today priority.
 
     School first (the c15 dead end: nav is hidden until ratified, so the
-    card is the only door), then quarantined attribution (held
-    obligations), roster, timetable, structures. Today shows the first;
-    Inbox shows them all. Listing applies nothing.
+    card is the only door), then roster, timetable, capped attribution,
+    structures (CV: attribution used to sit second with a 10-card cap,
+    so legacy captures buried roster/timetable in Inbox and could take
+    Today's one card). Today shows the first; Inbox shows them all.
+    Listing applies nothing — roster discovery, like the school and
+    timetable checks, only ever creates a proposal to answer.
     """
     school, school_state = await _school_card(session, user)
+    await _discover_roster_proposal(session, user)
     proposals = [c for c in [school] if c]
-    proposals += await _attribution_cards(session, user)
     roster = await _roster_card(session, user)
     if roster:
         proposals.append(roster)
     proposals += await _timetable_cards(session, user)
+    attribution, attribution_waiting = await _attribution_cards(session, user)
+    proposals += attribution
     proposals += await _structure_cards(session, user)
-    return {"proposals": proposals, "school_state": school_state}
+    return {"proposals": proposals, "school_state": school_state,
+            "attribution_waiting": attribution_waiting,
+            "attribution_shown": len(attribution)}
 
 
 # --- decisions -------------------------------------------------------------

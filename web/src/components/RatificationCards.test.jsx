@@ -131,6 +131,33 @@ describe('ratification card', () => {
     expect(screen.getByText(/Got a work roster/)).toBeTruthy();
   });
 
+  it('CV: Today surfaces a compact roster door, expanding to paste/pick', async () => {
+    ratificationAPI.list.mockResolvedValue({ proposals: [] });
+    view(<RatificationCards mode="today" />);
+    const door = await screen.findByRole('button', { name: /Got a work roster/ });
+    expect(screen.queryByLabelText(/Paste roster text/)).toBeNull();
+    await userEvent.click(door);
+    expect(await screen.findByLabelText(/Paste roster text/)).toBeTruthy();
+    expect(screen.getByText(/Photograph it like anything else/)).toBeTruthy();
+  });
+
+  it('CV: roster card on Today replaces the door; Inbox counts waiting attribution', async () => {
+    ratificationAPI.list.mockResolvedValue({
+      proposals: [ROSTER, ATTRIBUTION],
+      attribution_waiting: 14, attribution_shown: 3,
+    });
+    view(<RatificationCards mode="today" />);
+    expect(await screen.findByText(/Which row is yours/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Got a work roster/ })).toBeNull();
+    cleanup();
+    view(<RatificationCards mode="inbox" />);
+    expect(await screen.findByText(/11 more whose-is-this questions waiting/)).toBeTruthy();
+    // Roster sits above attribution in the order the server sent.
+    const text = document.body.textContent;
+    expect(text.indexOf('Which row is yours'))
+      .toBeLessThan(text.indexOf('parking permit'));
+  });
+
   it('failed answer says nothing changed', async () => {
     ratificationAPI.list.mockResolvedValue({ proposals: [SCHOOL] });
     ratificationAPI.decide.mockRejectedValue(new Error('offline'));

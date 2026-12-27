@@ -53,7 +53,7 @@ export default function CaptureComposer({ subject = null, areaId = null, today =
       setText('');
       setFiles([]);
       setSavedId(value.capture.id);
-      ['question-links', 'inbox', 'captures', 'threads', 'life-stream', 'current-work', 'day-story'].forEach(key => client.invalidateQueries({ queryKey: [key] }));
+      ['question-links', 'inbox', 'captures', 'threads', 'life-stream', 'current-work', 'day-story', 'ratification-proposals'].forEach(key => client.invalidateQueries({ queryKey: [key] }));
     },
   });
   const { isPending: pending, error } = save;
