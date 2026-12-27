@@ -122,10 +122,12 @@ def key_configured() -> bool:
         getattr(settings, "DEEPSEEK_API_KEY", None))
 
 
-# Lanes whose model is the general provider stack (call_llm /
-# _configured_model), not the DeepSeek-direct client. Their "key"
-# story is a configured general deployment, stated per lane in
-# model_status instead of collapsing into the DeepSeek flag.
+# Lanes that historically ran only on the general provider stack
+# (call_llm / _configured_model), not the DeepSeek-direct client.
+# DW: a configured Fireworks helper now serves them too (pinned
+# model, same consent/caps/ledger walls in their callers), so their
+# "key" story is helper OR a configured general deployment -- stated
+# per lane in model_status instead of collapsing into one flag.
 GENERAL_PROVIDER_LANES = frozenset({"ask_pipeline", "memory_synthesis"})
 
 
@@ -133,6 +135,10 @@ def lane_model_configured(lane: str) -> bool:
     """Is a model actually configured for this lane? (No key material.)"""
     if lane not in GENERAL_PROVIDER_LANES:
         return key_configured()
+    from app.services.fireworks_client import fireworks_configured
+
+    if fireworks_configured():
+        return True
     try:
         from app.services.model_router import ModelRole, model_router
 
@@ -141,6 +147,46 @@ def lane_model_configured(lane: str) -> bool:
         return bool(model_router.deployments_for(role))
     except Exception:
         return False
+
+
+async def record_model_queue_once(
+        session: AsyncSession, owner_id: uuid.UUID, *,
+        purpose: str, reason: str, target_type: str,
+        window_hours: float = 24.0, now: Any = None) -> bool:
+    """DW: one durable queue row per owner/purpose/reason per window.
+
+    The banner/status pending count is queue rows since last success;
+    re-queueing the same abstention every sweep (110 synthesis ERRORs
+    in the smoke) inflates that count and spams the ledger without
+    adding information. A queue row already pending (after the last
+    complete for this purpose) inside the window is the loud signal;
+    a fresh failure after a success queues again immediately.
+    Returns True when a row was written."""
+    from datetime import UTC, datetime, timedelta
+
+    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    rows = list((await session.execute(
+        select(AgentAuditEvent).where(
+            AgentAuditEvent.owner_user_id == owner_id,
+            col(AgentAuditEvent.action).in_(
+                ["model_queue", "model_run_complete"]),
+        ).order_by(col(AgentAuditEvent.created_at).desc()))).scalars())
+    for row in rows:
+        if str((row.detail or {}).get("purpose") or "") != purpose:
+            continue
+        if row.action == "model_run_complete":
+            break
+        if (str((row.detail or {}).get("reason") or "") == reason
+                and row.created_at >= moment - timedelta(
+                    hours=window_hours)):
+            return False  # already queued loudly; do not spam
+    from app.services.audit import record_audit
+
+    await record_audit(
+        session, owner_user_id=owner_id, actor_type="system",
+        action="model_queue", target_type=target_type,
+        detail={"purpose": purpose, "reason": reason})
+    return True
 
 
 async def _owner_decisions(

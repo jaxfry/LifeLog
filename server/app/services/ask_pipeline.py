@@ -89,6 +89,11 @@ class PhrasedAsk:
 class AskPipelineResult:
     selected: list[PhrasedAsk] = field(default_factory=list)
     dropped: list[dict] = field(default_factory=list)  # {id, stage, reason}
+    # DW: content-free abstention class when the checker itself
+    # failed (model_unconfigured / budget_cap / sensitive_withheld /
+    # answered_check_unavailable), so queue/status labels are honest
+    # instead of a generic unavailable for every cause.
+    checker_error: str | None = None
 
     @property
     def metrics(self) -> dict:
@@ -265,8 +270,11 @@ async def run_ask_pipeline(
     if survivors:
         try:
             verdicts = await answered_checker(evidence_summary, survivors)
-        except Exception:
+        except Exception as exc:
             verdicts = {}
+            result.checker_error = _checker_error_class(exc)
+        if result.checker_error is None and not verdicts:
+            result.checker_error = "answered_check_unavailable"
         checked: list[AskCandidate] = []
         for candidate in survivors:
             verdict = verdicts.get(candidate.id)
@@ -298,6 +306,36 @@ async def run_ask_pipeline(
     return result
 
 
+def _checker_error_class(exc: Exception) -> str:
+    """Content-free abstention class for queue/status labels."""
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, str) and reason:
+        return reason
+    name = type(exc).__name__
+    if name == "SensitiveEgressBlocked":
+        return "sensitive_withheld"
+    if name == "DailyBudgetReached":
+        return "budget_cap"
+    if name in {"ModelConfigurationError", "ModelProvidersUnavailable"}:
+        return "model_unconfigured"
+    return "answered_check_unavailable"
+
+
+class AskCheckerUnavailable(RuntimeError):
+    """Known abstention: no ask-checker transport configured."""
+
+    def __init__(self, message: str) -> None:
+        self.reason = "model_unconfigured"
+        super().__init__(message)
+
+
+def _parse_verdicts(content: str) -> dict[str, bool]:
+    value = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): bool(v) for k, v in value.items()}
+
+
 def make_llm_answered_checker(
     session,
     *,
@@ -307,6 +345,12 @@ def make_llm_answered_checker(
 
     Evidence summary + candidate claims only; suppression-filtered
     upstream, so no suppressed topic can reach the model here.
+
+    DW: a configured Fireworks helper serves the check (pinned
+    model; sensitive-consent screen, caps before ledger, egress
+    ledger before call, measured usage). Else the general provider
+    via call_llm as before. Neither configured = typed abstention,
+    queued once by the caller -- never a silent reroute.
     """
     from app.services.ai import call_llm
     from app.services.model_router import ModelRole
@@ -318,18 +362,32 @@ def make_llm_answered_checker(
             {"id": c.id, "claim": c.claim, "evidence": c.evidence}
             for c in candidates
         ]
+        user_prompt = (
+            f"Evidence summary:\n{evidence_summary[:6000]}\n\n"
+            f"Candidates:\n{json.dumps(payload)}\n\n"
+            "Return one JSON object mapping each candidate id to true "
+            "if the evidence already answers it, else false. JSON only."
+        )
+        system_prompt = (
+            "You check whether existing evidence already answers a "
+            "candidate question. Answer from the evidence only."
+        )
+        from app.services.fireworks_client import fireworks_configured
+        from app.services.model_lanes import lane_model_configured
+
+        if fireworks_configured():
+            return await _check_via_fireworks(
+                session, owner_user_id=owner_user_id,
+                system_prompt=system_prompt, user_prompt=user_prompt,
+                candidates=candidates)
+        if not lane_model_configured("ask_pipeline"):
+            raise AskCheckerUnavailable(
+                "ask checker abstains: no Fireworks helper and no "
+                "general deployment configured; nothing egressed")
         content = await call_llm(
             db_session=session,
-            system_prompt=(
-                "You check whether existing evidence already answers a "
-                "candidate question. Answer from the evidence only."
-            ),
-            user_prompt=(
-                f"Evidence summary:\n{evidence_summary[:6000]}\n\n"
-                f"Candidates:\n{json.dumps(payload)}\n\n"
-                "Return one JSON object mapping each candidate id to true "
-                "if the evidence already answers it, else false. JSON only."
-            ),
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
             session_context={
                 "operation": "ask_answered_check",
                 "owner_user_id": owner_user_id,
@@ -338,9 +396,76 @@ def make_llm_answered_checker(
             response_format={"type": "json_object"},
             role=ModelRole.GENERAL,
         )
-        value = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
-        if not isinstance(value, dict):
-            return {}
-        return {str(k): bool(v) for k, v in value.items()}
+        return _parse_verdicts(content)
 
     return check
+
+
+async def _check_via_fireworks(
+        session, *, owner_user_id, system_prompt: str,
+        user_prompt: str,
+        candidates: list[AskCandidate]) -> dict[str, bool]:
+    """Pinned-helper answered-check under the lane walls.
+
+    Consent screen first (blocked = withheld row + abstain, zero
+    helper calls), caps before the egress-ledger row, ledger before
+    the call, measured usage after. One attempt; transport failure
+    abstains loudly via ModelUnavailable."""
+    from app.services.egress_ledger import (
+        SensitiveEgressBlocked,
+        record_model_egress,
+        record_model_withheld,
+        sensitive_egress_decision,
+    )
+    from app.services.fireworks_client import FireworksHelperModelClient
+    from app.services.model_layer import EvidencePacket
+
+    client = FireworksHelperModelClient()  # pinned; router refused
+    consent = None
+    if session is not None and owner_user_id is not None:
+        from app.services.amendments import sensitive_consent
+
+        consent = await sensitive_consent(session, owner_user_id)
+    detected, blocked = sensitive_egress_decision(
+        [user_prompt], consent)
+    if blocked:
+        await record_model_withheld(
+            session, owner_user_id, purpose="ask_pipeline",
+            provider="fireworks", model=client.model, remote=True,
+            sensitive_categories=blocked,
+            fallback="no_model_asks",
+            operation="ask_answered_check")
+        raise SensitiveEgressBlocked(blocked)
+    if session is not None and owner_user_id is not None:
+        from app.services.model_lanes import lane_budget_gate
+
+        capped = await lane_budget_gate(
+            session, owner_user_id, "ask_pipeline",
+            provider="fireworks")
+        if capped is not None:
+            from app.services.cost_controls import DailyBudgetReached
+
+            raise DailyBudgetReached(str(capped.get("cap") or "daily"))
+    prompt = system_prompt + "\n\n" + user_prompt
+    await record_model_egress(
+        session, owner_user_id, purpose="ask_pipeline",
+        provider="fireworks", model=client.model, remote=True,
+        payload=prompt.encode(), evidence_items=len(candidates),
+        role="general", operation="ask_answered_check",
+        sensitive_screening="consent_checked",
+        sensitive_categories=detected)
+    packet = EvidencePacket(scope_subject_id=None, items=[],
+                            candidates=[], corrections=[], excluded={})
+    response = await client.complete(packet, prompt=prompt)
+    if session is not None and owner_user_id is not None:
+        from app.services.model_lanes import record_lane_usage
+
+        await record_lane_usage(
+            session, owner_user_id, "ask_pipeline",
+            provider="fireworks", model=client.model,
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+            cost_usd=response.cost_usd,
+            latency_ms=response.latency_ms,
+            served_model=response.served_model)
+    return _parse_verdicts(response.raw_text)

@@ -87,8 +87,10 @@ _LANES: dict[str, dict[str, str]] = {
         "purpose": "longitudinal_synthesis",
         "label": "Longitudinal memory synthesis",
         "egress": "Attributed claim observations (statement + exact "
-                  "quote) for one dirty scope, to the configured "
-                  "general provider. Sensitive text is screened at "
+                  "quote) for one dirty scope, to the pinned "
+                  "Fireworks helper model when configured, else "
+                  "the configured general provider. Sensitive text "
+                  "is screened at "
                   "the egress choke point and withheld without "
                   "per-category consent; private/withdrawn claims "
                   "never enter the scope.",
@@ -101,8 +103,10 @@ _LANES: dict[str, dict[str, str]] = {
         "purpose": "ask_pipeline",
         "label": "Nightly ask generation (answered-by-data check)",
         "egress": "Candidate claims plus a suppression-filtered evidence "
-                  "summary, one scoped batch. Suppressed candidates "
-                  "never reach the checker.",
+                  "summary, one scoped batch, to the pinned Fireworks "
+                  "helper model when configured, else the configured "
+                  "general provider. Suppressed candidates never "
+                  "reach the checker.",
         "fallback": "No model asks are generated; existing review cards "
                     "and deterministic asks are unaffected.",
     },
@@ -237,9 +241,9 @@ async def model_status(
                     "send nothing. Deterministic fallbacks are "
                     "carrying the product.")
         next_step = ("Configure a model transport in the server "
-                     "environment (FIREWORKS_HELPER_PATH or "
-                     "DEEPSEEK_API_KEY for the cheap lanes; a "
-                     "general provider for ask/synthesis) and restart. "
+                     "environment (FIREWORKS_HELPER_PATH serves every lane, "
+                     "ask/synthesis included; DEEPSEEK_API_KEY plus a "
+                     "general provider is the legacy split) and restart. "
                      "Until then this is configured intent, not a "
                      "running model.")
     elif any(lane["state"] == "on_stale" for lane in enabled_lanes):
@@ -258,8 +262,9 @@ async def model_status(
         next_step = ("It retries on schedule. If it stays paused, "
                      "check the provider/key in server logs.")
     elif any(not lane["model_configured"] for lane in enabled_lanes):
-        # DQ honest partial: DeepSeek lanes ready does not make
-        # general-provider lanes (ask/synthesis) ready.
+        # DQ/DW honest partial: DeepSeek-direct alone does not make
+        # ask/synthesis ready; a Fireworks helper serves them too,
+        # so partial_no_key now means a transport is truly missing.
         names = ", ".join(lane["label"] for lane in enabled_lanes
                           if not lane["model_configured"])
         overall = "partial_no_key"
