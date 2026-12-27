@@ -966,6 +966,13 @@ async def _project_accepted_claim(
         # staying provisional. Held rows never promote here (BX).
         if claim.canonical_target_type == "commitment" \
                 and claim.kind == "commitment":
+            # EX: a closure-shaped claim linked to its twin must
+            # not promote it -- the closure card decides state.
+            from app.services.inbox import closure_candidate
+
+            if closure_candidate(
+                    str((claim.value or {}).get("title") or "")) is not None:
+                return
             existing = await session.get(
                 Commitment, claim.canonical_target_id)
             if existing is not None \
@@ -1041,6 +1048,21 @@ async def _project_accepted_claim(
             if due_at is None and not due_date:
                 due_date = wrapper.group(2)
                 precision = "date"
+        # EX (c32 p2): a closure-shaped claim title ("cancelled
+        # and no longer required: X.") is the same wrapper gap EQ
+        # closed for reminders, one framing over. The claim
+        # asserts X is closed, not that X is new work: unwrap to
+        # X for identity so accept converges on the single
+        # tracked copy instead of minting a planned twin named
+        # after the cancellation sentence. State still belongs
+        # to the deliberate closure card -- accept here neither
+        # cancels nor promotes the twin, and with no twin it
+        # mints nothing (cancelled untracked work is not a task).
+        from app.services.inbox import closure_candidate
+
+        closure = closure_candidate(title)
+        if closure is not None:
+            title = closure[1]
         if due_at is None and due_date:
             try:
                 due_at = datetime.combine(date.fromisoformat(str(due_date)), time(23, 59))
@@ -1094,7 +1116,7 @@ async def _project_accepted_claim(
             None,
         )
         if match is not None:
-            if not commitment_held(match):
+            if closure is None and not commitment_held(match):
                 # DA: acceptance promotes the suggested twin to
                 # planned + reminder; previously only a missing
                 # due_at was filled and status stayed suggested, so
@@ -1123,6 +1145,8 @@ async def _project_accepted_claim(
                 target_id=match.id,
             )
             return
+        if closure is not None:
+            return  # EX: no twin to converge on; never mint closed work
         commitment = Commitment(
             owner_user_id=claim.owner_user_id,
             title=title,

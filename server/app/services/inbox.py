@@ -1330,6 +1330,66 @@ async def _handle_reinstatement(
     return item
 
 
+async def _retire_closure_claim_twins(
+    session: AsyncSession, *, owner: uuid.UUID, record: object,
+    closure_item: ReviewItem, closure_claim_id: uuid.UUID,
+) -> None:
+    """EX (c32 p2): retire claim_confirmation twins of a closure.
+
+    Reconciliation may card a *different* claim asserting the
+    same cancellation as a task ("Confirm this task: cancelled
+    and no longer required: X.") before the source lane surfaces
+    the deliberate closure card. EQ retirement is keyed by the
+    same claim id, so this twin survived beside the closure
+    card; the actor accepted it and minted a second planned
+    copy. One decision, the deliberate door: a pending
+    claim_confirmation whose closure candidate is exactly this
+    record (same subject partition), or the closure claim's own
+    card, is dismissed as superseded. Decides nothing -- the
+    closure card remains the owner's ask.
+    """
+    from app.models.claims import MemoryClaim
+    from app.services.commitments import commitment_identity_tokens
+
+    wanted = commitment_identity_tokens(record.title)
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        ReviewItem.kind == "claim_confirmation",
+        ReviewItem.status == "pending",
+        ReviewItem.id != closure_item.id,
+    ))).scalars())
+    retired: set[str] = set()
+    for row in rows:
+        if row.source_id != closure_claim_id:
+            text = re.sub(r"^Confirm this task:\s*", "", row.title or "")
+            closure = closure_candidate(text)
+            if closure is None or commitment_identity_tokens(
+                    closure[1]) != wanted:
+                continue
+            claim = await session.get(MemoryClaim, row.source_id) \
+                if row.source_type == "memory_claim" else None
+            if claim is not None and claim.subject_id != record.subject_id \
+                    and not (claim.subject_id is None
+                             and record.subject_id is None):
+                continue  # another partition's same-title work
+        row.status = "dismissed"
+        row.decided_at = _now()
+        row.updated_at = _now()
+        row.payload = {
+            **(row.payload or {}),
+            "superseded_reason": "superseded_by_closure_card",
+            "superseded_by_review_item": str(closure_item.id),
+        }
+        session.add(row)
+        retired.add(str(row.id))
+    if retired:
+        await session.flush()
+        from app.services.escalation import prune_escalation_digests
+
+        await prune_escalation_digests(
+            session, owner, remove_review_item_ids=retired)
+
+
 async def _surface_closure_card(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     verb: str, match: dict, quote: str,
@@ -1354,6 +1414,9 @@ async def _surface_closure_card(
         == str(record.id),
     ).order_by(ReviewItem.created_at, ReviewItem.id))).scalars())
     if pending:
+        await _retire_closure_claim_twins(
+            session, owner=owner, record=record,
+            closure_item=pending[0], closure_claim_id=claim.id)
         return pending[0]
     from_due = commitment_local_due_date(record)
     # A quarantined twin is never named on an owner surface (CZ1).
@@ -1392,6 +1455,9 @@ async def _surface_closure_card(
     from app.services.memory_dependencies import depend
 
     await depend(session, owner, "memory_claim", claim.id, "review_item", item.id)
+    await _retire_closure_claim_twins(
+        session, owner=owner, record=record,
+        closure_item=item, closure_claim_id=claim.id)
     return item
 
 
