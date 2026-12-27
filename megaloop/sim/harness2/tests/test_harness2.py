@@ -1156,3 +1156,47 @@ def test_fo_cueless_provenance_shared_context_no_name():
     assert media and all(
         b["events"][0]["data"]["shared_account_suspect"] is True
         for b in media)
+
+
+def test_fv_ask_load_gate_bound_and_decay():
+    """FV: pending bound judges 14d; decay must fire by 90d."""
+    from datetime import date as _date
+    start = _date(2027, 1, 4)
+    # c35 ignorer 14d shape: inside bound, decay unmeasured in-window
+    ev = {"inbox_plan": {"pending_rows": 42,
+                         "waiting_by_reason": {"rank_overflow": 21}},
+          "inbox_all": []}
+    block = score._ask_load(ev, start=start, days=14)
+    assert block["status"] == "PASS" and block["pending_bound"] == 45
+    assert block["decay_measured"] is False
+    ev["inbox_plan"]["pending_rows"] = 46
+    assert score._ask_load(ev, start=start, days=14)["status"] == "FAIL"
+    # aged c35 shape: bound fine, decay bucket never fired -> FAIL
+    aged = {"inbox_plan": {"pending_rows": 5, "waiting_by_reason": {}},
+            "inbox_all": []}
+    block = score._ask_load(aged, start=start, days=90)
+    assert block["status"] == "FAIL"
+    assert block["failures"] == ["decay never fired"]
+    # FV shape: decayed waiting + withdrawn stamps -> PASS, rate 1.0
+    aged["inbox_plan"] = {"pending_rows": 3,
+                          "waiting_by_reason": {"decayed": 1}}
+    aged["inbox_all"] = [
+        {"status": "dismissed",
+         "payload": {"decay": {"reason": "decayed_stale_90d"}}},
+        {"status": "dismissed",
+         "payload": {"decay": {"reason": "moot_answered_by_data"}}},
+    ]
+    block = score._ask_load(aged, start=start, days=90)
+    assert block["status"] == "PASS" and block["decay_rate"] == 1.0
+    assert block["withdrawn_moot_rows"] == 1
+    # weak ask still pending past forgiveness -> FAIL even if fired
+    aged["inbox_all"].append(
+        {"status": "pending", "kind": "entity_merge",
+         "confidence": 0.4, "created_at": "2027-01-05T00:00:00",
+         "payload": {}})
+    block = score._ask_load(aged, start=start, days=90)
+    assert block["status"] == "FAIL"
+    assert block["stale_weak_pending"] == 1
+    # old evidence without inbox_plan: UNMEASURED, never PASS
+    assert score._ask_load({}, start=start, days=90)["status"] == \
+        "UNMEASURED"
