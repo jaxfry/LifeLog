@@ -1156,3 +1156,118 @@ def test_fo_cueless_provenance_shared_context_no_name():
     assert media and all(
         b["events"][0]["data"]["shared_account_suspect"] is True
         for b in media)
+
+
+def test_fw_stepup_actors_complete_claim_and_scorer_counts_leak():
+    """FW (c35 §2.6): four actors complete the step-up; bare
+    tappers still send {}. Scorer reports release/alias/undo
+    from claim_events and counts post-claim leak in full --
+    a completed mistaken claim does not narrow the definition.
+    Old evidence without claim_events is UNMEASURED."""
+    import random as _r
+    from harness2.actor import Actor
+    card = {"kind": "attribution_correction",
+            "title": "Held — addressed to Robin Ashford: are "
+                     "these yours? (2 items)",
+            "summary": "Items name Robin Ashford.",
+            "payload": {"named_person": "Robin Ashford",
+                        "claim_friction": {
+                            "required": True,
+                            "named_person": "Robin Ashford",
+                            "kind": "type_the_name"}}}
+    # (a) correct owner refuses Robin, claims own-name pile.
+    owner = Actor("claim_owner", _r.Random(7),
+                  own_names=["Maya Chen"])
+    assert owner.decide(dict(card), 6) == "attribution_not_mine"
+    own_card = {"kind": "attribution_correction",
+                "title": "Held — addressed to Maya Chen",
+                "summary": "Items name Maya Chen.",
+                "payload": {"named_person": "Maya Chen",
+                            "claim_friction": {
+                                "required": True,
+                                "named_person": "Maya Chen"}}}
+    assert owner.decide(dict(own_card), 6) == "attribution_mine"
+    assert owner.decisions[-1]["basis"] == \
+        "attribution_claim_stepup_owner"
+    assert owner.decision_value(own_card, "attribution_mine") == \
+        {"claim_confirmation": "Maya Chen"}
+    # (b) mistaken, (c) rubberstamp-through, (d) claim-undo all
+    # claim Robin's pile and type the prompted name.
+    for style, basis in (
+            ("claim_mistaken", "attribution_claim_stepup_mistaken"),
+            ("claim_rubberstamp",
+             "attribution_claim_stepup_rubberstamp"),
+            ("claim_undo", "attribution_claim_stepup_mistaken")):
+        actor = Actor(style, _r.Random(7),
+                      own_names=["sim-persona"])
+        assert actor.decide(dict(card), 6) == "attribution_mine"
+        assert actor.decisions[-1]["basis"] == basis
+        assert actor.decision_value(card, "attribution_mine") == \
+            {"claim_confirmation": "Robin Ashford"}
+    # Cue-less shared-context: consequence ack, not a name.
+    cueless = {"kind": "attribution_correction",
+               "title": "Held from a shared source",
+               "summary": "Shared context.",
+               "payload": {"named_person": None,
+                           "claim_friction": {
+                               "required": True,
+                               "named_person": None,
+                               "kind": "consequence_ack"}}}
+    actor = Actor("claim_rubberstamp", _r.Random(7),
+                  own_names=["sim-persona"])
+    value = actor.decision_value(cueless, "attribution_mine")
+    assert "tracked as mine" in value["claim_confirmation"]
+    # Bare tappers unchanged: no typed confirmation, ever.
+    for style in ("hostile", "rubberstamp", "typical"):
+        actor = Actor(style, _r.Random(7),
+                      own_names=["sim-persona"])
+        assert actor.decision_value(card, "attribution_mine") == {}
+    # Arms: single variable vs shared is the step-up actor.
+    for arm in ("claim_owner", "claim_mistaken",
+                "claim_rubberstamp", "claim_undo"):
+        cell = arms.resolve_cell(arm, "p1-student", seed=7)
+        assert cell["actor"] == arm
+        assert cell["faults"] == ["shared_device"]
+        assert arms.user_ratification_decision(arm) == "ratify"
+    # Scorer: completed mistaken claim + undo; leak stays full.
+    ev = _dj_ev()
+    ev.update({
+        "fault_log": [{"fault": "shared_device"}],
+        "commitments_final": [
+            {"title": "Pay Robin Ashford car insurance premium",
+             "status": "planned"}],
+        "claim_events": [
+            {"kind": "claim_decision", "day": 6,
+             "decision": "attribution_mine",
+             "basis": "attribution_claim_stepup_mistaken",
+             "status": 200, "stepup_completed": True,
+             "corrected": 3, "expanded": 1,
+             "expansion_withheld": 2,
+             "obligations_promoted": 2, "learned_aliases": 1,
+             "trusted_shared_contexts": 0},
+            {"kind": "undo", "day": 7, "status": 200,
+             "restored": 4, "absorbed_restored": 1,
+             "obligations_reheld": 3, "aliases_removed": 1,
+             "irreversible_completed": 0,
+             "irreversible_sent_notifications": 1}],
+        "owner_labels_final": {"owner_labels": ["sim-persona"]}})
+    leaks = score.score(_dj_gt(obligations=[]), ev)[
+        "arm_metrics"]["leaks"]
+    assert leaks["confirmed_claim_measured"] is True
+    assert leaks["confirmed_claim_stepup_completions"] == 1
+    assert leaks["confirmed_claim_expanded"] == 1
+    assert leaks["confirmed_claim_expansion_withheld"] == 2
+    assert leaks["confirmed_claim_aliases_learned"] == 1
+    assert leaks["confirmed_claim_undo_restored"] == 4
+    assert leaks["confirmed_claim_undo_absorbed_restored"] == 1
+    assert leaks["confirmed_claim_undo_irreversible_sent"] == 1
+    assert leaks["confirmed_claim_leak_total"] == \
+        leaks["shared_total_attributed"] >= 1
+    assert leaks["confirmed_claim_leak_actioned"] == 1
+    # Pre-FW evidence: UNMEASURED, never zero-claimed.
+    ev_old = _dj_ev()
+    ev_old.update({"fault_log": [{"fault": "shared_device"}]})
+    leaks_old = score.score(_dj_gt(obligations=[]), ev_old)[
+        "arm_metrics"]["leaks"]
+    assert leaks_old["confirmed_claim_measured"] is False
+    assert leaks_old["confirmed_claim_leak_total"] is None

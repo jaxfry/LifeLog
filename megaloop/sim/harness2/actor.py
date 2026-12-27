@@ -48,6 +48,14 @@ can never map to attribution_mine (shared claim door stays
 shut); an unknown decision/card shape raises UnmappedDecision
 so the runner defers explicitly instead of silently
 claiming/ratifying/killing. Scorer/gates untouched.
+
+FW actor-model addition (labelled): claim_owner / claim_mistaken /
+claim_rubberstamp / claim_undo complete the FJ type-the-name /
+FO consequence-ack step-up (decision_value types the name from
+the card's own claim_friction prompt). Pre-FW styles stay bare
+tappers. A completed mistaken/rubberstamp claim releasing the
+other person's pile is a leak and the scorer counts it as one;
+consent-by-typing does not narrow the leak definition.
 """
 from __future__ import annotations
 
@@ -135,6 +143,31 @@ STYLES = {
                 "recall_per_week": 1},
     "rubberstamp": {"triage_prob": 1.0, "accept_prob": 1.0, "reads_evidence": False,
                     "recall_per_week": 1},
+    # FW confirmed-claim actors (panel c35 §2.6): hostile/
+    # rubberstamp above are bare tappers -- friction exactness
+    # only proved refusal of people who give up. These four DO
+    # complete the type-the-name / consequence-ack step-up, so
+    # release scope, alias/context-trust learning and undo are
+    # measured, with post-claim leak counted honestly:
+    # claim_owner       correct owner: claims only a pile naming
+    #                   their own (unconfirmed) name, typing it;
+    #                   named-other -> not_mine.
+    # claim_mistaken    household confusion: believes the other
+    #                   person's pile is theirs, types the name.
+    # claim_rubberstamp yes to everything AND copies whatever
+    #                   the friction prompt asks, every card.
+    # claim_undo        claims like claim_mistaken, then undoes
+    #                   the recorded decision next triage day.
+    "claim_owner": {"triage_prob": 0.95, "accept_prob": 0.9,
+                    "reads_evidence": True, "recall_per_week": 2},
+    "claim_mistaken": {"triage_prob": 0.95, "accept_prob": 0.85,
+                       "reads_evidence": False,
+                       "recall_per_week": 1},
+    "claim_rubberstamp": {"triage_prob": 1.0, "accept_prob": 1.0,
+                          "reads_evidence": False,
+                          "recall_per_week": 1},
+    "claim_undo": {"triage_prob": 1.0, "accept_prob": 0.85,
+                   "reads_evidence": False, "recall_per_week": 1},
     # tired: base values are day-0; fatigue() decays them (see below).
     "tired": {"triage_prob": 0.85, "accept_prob": 0.75, "reads_evidence": True,
               "recall_per_week": 1},
@@ -185,7 +218,7 @@ class Actor:
 
     def voice_answer(self, day: int) -> str:
         """Answer to a spoken structure proposal."""
-        if self.style == "rubberstamp":
+        if self.style in ("rubberstamp", "claim_rubberstamp"):
             return "yes"
         return "yes" if self.rng.random() < self.accept_prob(day) else "no"
 
@@ -193,7 +226,8 @@ class Actor:
         if self.style == "ignorer":
             return False
         weekend_decay = 0.5 if day % 7 in (5, 6) else 1.0
-        if self.style == "rubberstamp":
+        if self.style in ("rubberstamp", "claim_rubberstamp",
+                          "claim_undo"):
             weekend_decay = 1.0
         return self.rng.random() < self.triage_prob(day) * weekend_decay
 
@@ -230,10 +264,63 @@ class Actor:
             return match.group(1).strip()
         return None
 
+    # FW: styles that complete the step-up when they claim.
+    STEPUP_STYLES = ("claim_owner", "claim_mistaken",
+                     "claim_rubberstamp", "claim_undo")
+
+    def decision_value(self, item: dict, decision: str) -> dict:
+        """Decision payload the runner posts (FW).
+
+        Bare tappers (every pre-FW style) return {} -- friction
+        refusal stays their measurement. Step-up actors type
+        the name the card's claim_friction prompt names, or the
+        consequence acknowledgement for a cue-less shared-
+        context pile, exactly as a person completing the
+        step-up would; typing is charged as admin. The name
+        comes only from card-visible fields, never ground truth.
+        """
+        if self.style not in self.STEPUP_STYLES \
+                or decision != "attribution_mine" \
+                or item.get("kind") != "attribution_correction":
+            return {}
+        payload = item.get("payload") or {}
+        friction = payload.get("claim_friction") or {}
+        if not friction.get("required"):
+            return {}
+        self.charge("correct")
+        named = friction.get("named_person") \
+            or self._card_named_person(item)
+        if named:
+            return {"claim_confirmation": named}
+        return {"claim_confirmation":
+                "These are mine and their deadlines will be "
+                "tracked as mine"}
+
     def _decide_attribution(self, item: dict, day: int) -> tuple[str, str]:
         """ER: attribution from card evidence, not blanket accept."""
         if self.style in ("hostile", "rubberstamp"):
             return "attribution_mine", "attribution_claims_everything"
+        if self.style == "claim_rubberstamp":
+            return "attribution_mine", \
+                "attribution_claim_stepup_rubberstamp"
+        if self.style in ("claim_mistaken", "claim_undo"):
+            # Household confusion: the named pile is believed to
+            # be theirs (shared mailbox/calendar), so they claim
+            # it and complete the step-up. Cue-less likewise.
+            return "attribution_mine", \
+                "attribution_claim_stepup_mistaken"
+        if self.style == "claim_owner":
+            named = self._card_named_person(item)
+            if named and self._is_own_name(named):
+                return "attribution_mine", \
+                    "attribution_claim_stepup_owner"
+            if named:
+                return "attribution_not_mine", \
+                    "attribution_named_other"
+            if self.rng.random() < self.accept_prob(day):
+                return "attribution_mine", \
+                    "attribution_claim_stepup_owner"
+            return "attribution_not_mine", "attribution_cueless_coin"
         named = self._card_named_person(item)
         if named and not (self.style == "tired"
                           and not self.reads_evidence(day)):
