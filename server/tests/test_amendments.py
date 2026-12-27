@@ -1,6 +1,6 @@
 """AMENDMENTS-1 subset: ask ledger, thresholds, ratification walls.
 
-Covers AM1-T01/T02 (ledger+budget), T05 (no unratified surface),
+Covers AM1-T01/T02 (ledger accounting; DG uncapped pull asks), T05 (no unratified surface),
 T09/T10 (no implicit/home auto-ratify), T12 (sensitive screen),
 T15/T16 (wake/voice identity), T19/T20 (cards), T21 (inbound ceiling),
 T26 (reject permanent). Synthetic data only.
@@ -19,7 +19,6 @@ from app.models.context import ReviewItem
 from app.models.inference import InferredStructure, UserConstraint
 from app.models.ingest import Event, RawLog
 from app.services.amendments import (
-    BUDGET_CAPS,
     apply_evidence_ceilings,
     budget_phase_for_age,
     check_and_record_ask,
@@ -85,17 +84,13 @@ def test_am1_thresholds_and_ceilings():
 
 
 @pytest.mark.unit
-def test_am1_budget_phases_decay():
+def test_am1_budget_phases_are_accounting_labels_only():
+    # DG: phase survives as a ledger accounting label; it caps nothing.
     assert budget_phase_for_age(0) == "cold"
     assert budget_phase_for_age(14) == "cold"
     assert budget_phase_for_age(15) == "forming"
     assert budget_phase_for_age(90) == "forming"
     assert budget_phase_for_age(91) == "steady"
-    # Steady state is the treadmill killer: <=2 structure asks / 30d.
-    assert BUDGET_CAPS["steady"]["structure_30d"] == 2
-    assert BUDGET_CAPS["steady"]["structure_7d"] == 1
-    assert BUDGET_CAPS["cold"]["structure_7d"] == 2
-    assert all(c["outstanding"] == 3 for c in BUDGET_CAPS.values())
 
 
 @pytest.mark.unit
@@ -230,12 +225,13 @@ async def _worker_and_home(session, owner_id):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_am1_ask_ledger_budget_decaying_no_refill(session, mock_user):
-    # Noon anchor: the voice daily cap is calendar-day based, and a
-    # late-evening run +2h crosses midnight (integration-12 flake).
+async def test_dg_ask_ledger_uncapped_pull_voice_wake_capped(session, mock_user):
+    """DG: pull asks never denied (any class/phase/count); ledger
+    records shown/decided; only proactive voice-wake caps at 1/day
+    and a user-started voice session is uncapped."""
     now = datetime.now(UTC).replace(
         tzinfo=None, hour=12, minute=0, second=0, microsecond=0)
-    subjects = [uuid.uuid4() for _ in range(6)]
+    subjects = [uuid.uuid4() for _ in range(12)]
 
     async def ask(index, ask_class="structure", surface="inbox", at=None):
         return await check_and_record_ask(
@@ -250,63 +246,55 @@ async def test_am1_ask_ledger_budget_decaying_no_refill(session, mock_user):
     # Same outstanding ask re-surfaced: same row, no second charge.
     again, _ = await ask(0)
     assert again.id == entry.id
-    # Cold phase: <=1 structure ask/day.
-    denied, reason = await ask(1)
-    assert denied is None and reason == "structure_daily_cap"
-    # Answering does not refill the rolling window.
+    # No daily/weekly/outstanding cap: many structure + commitment
+    # asks the same day, decided or not, all surface and record.
+    for index in range(1, 8):
+        entry, reason = await ask(
+            index, ask_class="structure" if index % 2 else "commitment")
+        assert entry is not None and reason is None
     await record_ask_verdict(
         session, mock_user.id, subject_type="inferred_structure",
         subject_id=subjects[0], verdict="ratified",
     )
-    denied, reason = await ask(1)
-    assert denied is None and reason == "structure_daily_cap"
-    # Next day a second structure ask fits (2/7d cold); a third does not.
-    entry, _ = await ask(1, at=now + timedelta(days=1))
-    assert entry is not None
-    await record_ask_verdict(
-        session, mock_user.id, subject_type="inferred_structure",
-        subject_id=subjects[1], verdict="rejected",
-    )
-    denied, reason = await ask(2, at=now + timedelta(days=2))
-    assert denied is None and reason == "structure_weekly_cap"
-    # Voice sub-cap: one spoken question per day, same ledger.
+    rows = list((await session.execute(select(AskLedgerEntry).where(
+        AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
+    assert len(rows) == 8
+    assert sum(1 for r in rows if r.verdict == "ratified") == 1
+    # Voice wake: one proactive spoken question per day.
     voice, _ = await check_and_record_ask(
         session, mock_user.id, ask_class="commitment",
-        subject_type="review_item", subject_id=subjects[3],
-        surface="voice_wake", now=now + timedelta(days=8),
+        subject_type="review_item", subject_id=subjects[8],
+        surface="voice_wake", now=now,
     )
     assert voice is not None
     denied, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="commitment",
-        subject_type="review_item", subject_id=subjects[4],
-        surface="voice_session", now=now + timedelta(days=8, hours=2),
+        subject_type="review_item", subject_id=subjects[9],
+        surface="voice_wake", now=now + timedelta(hours=2),
     )
     assert denied is None and reason == "voice_daily_cap"
-
-    # Steady state decays: an old account gets <=2 structure asks/30d.
+    # User-started voice session is pull: uncapped same day.
+    for index in (10, 11):
+        entry, reason = await check_and_record_ask(
+            session, mock_user.id, ask_class="commitment",
+            subject_type="review_item", subject_id=subjects[index],
+            surface="voice_session", now=now + timedelta(hours=3),
+        )
+        assert entry is not None and reason is None
+    # Steady phase caps nothing either.
     old_user = User(
         username="oldtimer", hashed_password="x", is_active=True,
         created_at=now - timedelta(days=200),
     )
     session.add(old_user)
     await session.commit()
-    for offset in (0, 8):
+    for _ in range(6):
         entry, reason = await check_and_record_ask(
             session, old_user.id, ask_class="structure",
             subject_type="inferred_structure", subject_id=uuid.uuid4(),
-            surface="inbox", now=now + timedelta(days=offset),
+            surface="inbox", now=now,
         )
         assert entry is not None and entry.budget_phase == "steady", reason
-        await record_ask_verdict(
-            session, old_user.id, subject_type="inferred_structure",
-            subject_id=entry.subject_id, verdict="ratified",
-        )
-    denied, reason = await check_and_record_ask(
-        session, old_user.id, ask_class="structure",
-        subject_type="inferred_structure", subject_id=uuid.uuid4(),
-        surface="inbox", now=now + timedelta(days=16),
-    )
-    assert denied is None and reason == "structure_monthly_cap"
 
 
 @pytest.mark.asyncio

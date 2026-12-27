@@ -1,8 +1,12 @@
-"""AMENDMENTS-1 enforcement: ask budget, thresholds, sensitive screen.
+"""Ask ledger, thresholds, sensitive screen (AMENDMENTS-1, DG revision).
 
-Binding rules implemented here (megaloop/vision/AMENDMENTS-1.md):
-- §1 one AskLedger, lifetime-shaped decaying budget across surfaces;
-  answering does not refill rolling windows; voice <=1 spoken question/day.
+Binding rules implemented here:
+- §1 one AskLedger as honest accounting (shown/decided), never a
+  visibility gate on pull surfaces: Inbox asks are uncapped, ranked
+  and batched, quality-gated upstream. The only ask denial left is
+  the proactive voice-wake question (<=1/day, interruption-adjacent);
+  a user-started voice session is pull and uncapped. Push rationing
+  lives in attention/escalation (~1/day strict), not here.
 - §2 propose >=0.70, consequential/identity >=0.80, ceilings applied last
   (single-source 0.84, inbound/no-user-side/shared/automated-only 0.69).
 - §4 sensitive categories off by default; deterministic lexicon/kind
@@ -482,40 +486,36 @@ def validate_proposal_card(card: dict, *, consequential: bool) -> list[str]:
 
 
 # --------------------------------------------------------------------------
-# §1 ask ledger + decaying budget
+# §1 ask ledger: accounting + ranking, not a budget (DG).
+#
+# The old decaying caps (all/structure/commitment sub-caps per phase,
+# outstanding <=3, attribution reserve, structure reserve, cold/S1
+# exemptions, displacement) rationed *pull* visibility with
+# interruption research and starved ratification (structure ratified
+# 0 in every c21/c22 cell; DISEASES-caps.md). Removed. What remains:
+# every ask is recorded before it shows (shown/decided accounting),
+# asks are ranked (attribution first, named S1, priority,
+# consequential, value, oldest), commitment asks batch into one
+# digest card as presentation, and quality gates (thresholds, card
+# completeness, sensitive screen, quarantine) decide whether a card
+# is good enough to show at all.
 # --------------------------------------------------------------------------
 
 STRUCTURE_ASK_CLASSES = frozenset(
     {"structure", "merge_split", "dormant_reask", "scope"}
 )
 
-# phase -> caps. Windows are rolling; answering never refills them.
-BUDGET_CAPS: dict[str, dict[str, int]] = {
-    # day 0-14: structure <=2/7d <=1/day; all <=3/7d; commitment <=2/7d
-    "cold": {"structure_7d": 2, "structure_30d": 2, "structure_1d": 1,
-             "all_7d": 3, "all_30d": 3, "commitment_7d": 2,
-             "commitment_30d": 2, "outstanding": 3,
-             "structure_reserve_7d": 1, "structure_reserve_30d": 1},
-    # day 15-90: structure <=3/7d <=1/day; all <=4/7d; commitment <=2/7d
-    "forming": {"structure_7d": 3, "structure_30d": 3, "structure_1d": 1,
-                "all_7d": 4, "all_30d": 4, "commitment_7d": 2,
-                "commitment_30d": 2, "outstanding": 3,
-                "structure_reserve_7d": 2, "structure_reserve_30d": 2},
-    # day 91+: structure <=2/30d and <=1/7d; all <=4/30d; commitment <=3/30d
-    "steady": {"structure_7d": 1, "structure_30d": 2, "structure_1d": 1,
-               "all_7d": 4, "all_30d": 4, "commitment_7d": 3,
-               "commitment_30d": 3, "outstanding": 3,
-               "structure_reserve_7d": 1, "structure_reserve_30d": 1},
-}
+# Proactive wake question only: interruption-adjacent, <=1/day.
+# User-started voice sessions are pull and uncapped.
 VOICE_QUESTIONS_PER_DAY = 1
-# DC (smoke c19): the attribution reserve is bounded. It lifts on
-# decision (decided/dismissed piles never reserve) or after this many
-# days from the card's deferral, whichever comes first, so inferred
-# structure is delayed at most this long by an undecided held pile.
-ATTRIBUTION_RESERVE_MAX_DAYS = 10
 
 
 def _attribution_displaced(entry: AskLedgerEntry) -> bool:
+    """Legacy (pre-DG) displacement stamp on historical ledger rows.
+
+    Displacement no longer happens; the stamp is still read so
+    ask_load_summary keeps counting pre-DG history honestly.
+    """
     return bool((entry.snapshot or {}).get("attribution_displaced"))
 
 
@@ -553,7 +553,7 @@ async def account_age_days(
 
 
 def _count_asks(entries: list[AskLedgerEntry]) -> int:
-    """Batch sub-items share one budget charge (§1.5)."""
+    """Batch sub-items share one recorded charge (one card shown)."""
     seen: set = set()
     for entry in entries:
         seen.add(entry.batch_id or entry.id)
@@ -600,236 +600,29 @@ async def budget_denial_reason(
     surface: str,
     batch_id: uuid.UUID | None = None,
     now: datetime | None = None,
-    attribution_exempt: bool = False,
-    attribution_subject_id: uuid.UUID | None = None,
-    attribution_cold_exempt: bool = True,
 ) -> str | None:
-    """Why this ask may not surface now, or None if budget allows it."""
+    """Why this ask may not surface now, or None.
+
+    DG: pull surfaces (inbox, brief, map, digest, user-started
+    voice session) are never denied -- uncapped, ranked/batched,
+    quality-gated. The one remaining denial is the proactive
+    voice-wake question, capped at VOICE_QUESTIONS_PER_DAY because
+    a spoken question in the wake brief interrupts. Push has its
+    own strict cap in attention/escalation.
+    """
+    if surface != "voice_wake":
+        return None
     moment = now or _now()
-    # DD (smoke c20): attribution-first in the cold phase. DC's
-    # displacement never fired in c20 because the cold all-cap was
-    # spent by *decided* asks + commitment digests -- nothing pending
-    # to displace -- so the unblocking card waited until day 8/9.
-    # The attribution card is therefore exempt from the cold caps,
-    # bounded to max 1 outstanding attribution card; its charge is
-    # still recorded and counted exactly (ledger/member_rows, and it
-    # consumes cap room for every later ask), so net visible cards
-    # stay bounded at cold cap + 1 and ask load stays honest. No
-    # exemption in forming/steady: there attribution counts inside
-    # the caps (steady <=4/30d exact).
-    if attribution_exempt and attribution_cold_exempt \
-            and surface == "inbox":
-        phase = budget_phase_for_age(
-            await account_age_days(session, owner_user_id, now=moment))
-        if phase == "cold":
-            from app.models.context import ReviewItem
-
-            others = list((await session.execute(select(ReviewItem).where(
-                ReviewItem.user_id == owner_user_id,
-                ReviewItem.kind == "attribution_correction",
-                ReviewItem.status == "pending",
-            ))).scalars())
-            if any(card.id != attribution_subject_id
-                   and not (card.payload or {}).get("ask_deferred")
-                   for card in others):
-                return "attribution_outstanding_cap"
-            return None
-    # DB (smoke c18): a deferred attribution re-ask reserves the
-    # structure budget. DA's card is structure-class; cold caps
-    # (structure <=2/7d, all <=3/7d) were spent by commitment
-    # digests + inferred-structure asks, so the card that releases
-    # the held pile sat ask_deferred/invisible for the whole run
-    # while brief/push starved. The attribution decision gates the
-    # owner's real deadlines; inferred structure/merge asks wait
-    # until it surfaces (caps unchanged, charges still measured).
-    if ask_class in STRUCTURE_ASK_CLASSES and not attribution_exempt:
-        from app.models.context import ReviewItem
-
-        waiting = list((await session.execute(select(ReviewItem).where(
-            ReviewItem.user_id == owner_user_id,
-            ReviewItem.kind == "attribution_correction",
-            ReviewItem.status == "pending",
-        ))).scalars())
-        deferred = []
-        for card in waiting:
-            # DD: the reserve covers a pending attribution card
-            # whether deferred or already visible -- structure asks
-            # resume after the attribution decision (or expiry), not
-            # while the unblocking question is still outstanding.
-            deferral = (card.payload or {}).get("ask_deferred") or {}
-            # DC: bounded reserve -- an undecided pile may delay
-            # inferred structure at most ATTRIBUTION_RESERVE_MAX_DAYS
-            # from deferral (or card creation when it surfaced at
-            # once); after that structure asks resume (the
-            # attribution card itself still surfaces when caps allow,
-            # and displacement below still gives it priority).
-            try:
-                deferred_at = datetime.fromisoformat(
-                    str(deferral.get("at") or ""))
-            except ValueError:
-                deferred_at = None
-            if deferred_at is None:
-                try:
-                    deferred_at = datetime.fromisoformat(str(
-                        (card.payload or {}).get(
-                            "attribution_since") or ""))
-                except ValueError:
-                    deferred_at = None
-            reserve_since = deferred_at or card.created_at
-            if reserve_since is not None and moment - reserve_since \
-                    > timedelta(days=ATTRIBUTION_RESERVE_MAX_DAYS):
-                continue
-            deferred.append(card)
-        if deferred:
-            # Integration-19 (DB x DA/CV): only a pile that is still
-            # undecided reserves. If every capture in the deferred
-            # card's snapshot was since decided on another door
-            # (explicit ratification correction), the card is stale
-            # and must not block structure asks forever.
-            from app.models.captures import Capture
-
-            for card in deferred:
-                raw_ids = (card.payload or {}).get("capture_ids") or []
-                capture_ids = []
-                for raw in raw_ids:
-                    try:
-                        capture_ids.append(uuid.UUID(str(raw)))
-                    except (ValueError, TypeError):
-                        continue
-                if not capture_ids:
-                    return "attribution_reserve"
-                pile = list((await session.execute(select(Capture).where(
-                    Capture.user_id == owner_user_id,
-                    Capture.id.in_(capture_ids),  # type: ignore[attr-defined]
-                ).execution_options(
-                    populate_existing=True))).scalars())
-                if any(c.actor_kind == "unknown"
-                       and c.subject_id is None
-                       and c.attribution_source != "explicit"
-                       for c in pile):
-                    return "attribution_reserve"
-    phase = budget_phase_for_age(
-        await account_age_days(session, owner_user_id, now=moment)
-    )
-    caps = BUDGET_CAPS[phase]
-    entries = [
-        e for e in await _ledger_entries(
-            session, owner_user_id, since=moment - timedelta(days=30)
-        )
-        # DC: a displaced inferred-structure ask was withdrawn before
-        # decision to free its slot for the attribution card; it does
-        # not consume cap (its row stays, verdict deferred, measured
-        # in ask_load_summary member_rows).
-        if e.surfaced_at <= moment and not _attribution_displaced(e)
-    ]
-    if batch_id is not None and any(e.batch_id == batch_id for e in entries):
-        return None  # batch already charged once
-    outstanding = [e for e in entries if e.verdict is None]
-    # Outstanding older than the 30d window still counts against depth.
-    older_outstanding = list((await session.execute(
-        select(AskLedgerEntry).where(
-            AskLedgerEntry.owner_user_id == owner_user_id,
-            col(AskLedgerEntry.verdict).is_(None),
-            col(AskLedgerEntry.surfaced_at) < moment - timedelta(days=30),
-        )
-    )).scalars().all())
-    # Fair batching + structure reserve (megaloop AB, RESULTS-c2 #2):
-    # a batch is ONE outstanding ask however many cards it carries, and
-    # commitment batches -- exempt due/user-captured ones included --
-    # may not consume the last outstanding slot. Without this an ignorer's
-    # unanswered commitment cards filled depth=3 forever and structure
-    # ratification was budget-denied in every window.
-    all_outstanding = outstanding + older_outstanding
-    structure_outstanding = _count_asks(
-        [e for e in all_outstanding if e.ask_class in STRUCTURE_ASK_CLASSES])
-    non_structure_outstanding = _count_asks(
-        [e for e in all_outstanding
-         if e.ask_class not in STRUCTURE_ASK_CLASSES])
-    if ask_class in STRUCTURE_ASK_CLASSES:
-        effective_outstanding = structure_outstanding + min(
-            non_structure_outstanding, caps["outstanding"] - 1)
-        if effective_outstanding >= caps["outstanding"]:
-            return "ask_outstanding_cap"
-    else:
-        reserve_slot = 1 if structure_outstanding == 0 else 0
-        if (structure_outstanding + non_structure_outstanding
-                >= caps["outstanding"] - reserve_slot):
-            return "ask_outstanding_cap"
-
-    def window(days: float) -> list[AskLedgerEntry]:
-        # Rolling window is (moment-days, moment]: an ask exactly one
-        # window old no longer counts against the cap.
-        return [e for e in entries
-                if e.surfaced_at > moment - timedelta(days=days)]
-
-    if surface in {"voice_wake", "voice_session"}:
-        today = [e for e in entries
-                 if e.surface in {"voice_wake", "voice_session"}
-                 and e.surfaced_at.date() == moment.date()]
-        if _count_asks(today) >= VOICE_QUESTIONS_PER_DAY:
-            return "voice_daily_cap"
-    if ask_class in STRUCTURE_ASK_CLASSES:
-        structure_7d = [e for e in window(7)
-                        if e.ask_class in STRUCTURE_ASK_CLASSES]
-        structure_30d = [e for e in entries
-                         if e.ask_class in STRUCTURE_ASK_CLASSES]
-        structure_1d = [e for e in window(1)
-                        if e.ask_class in STRUCTURE_ASK_CLASSES]
-        if _count_asks(structure_1d) >= caps["structure_1d"]:
-            return "structure_daily_cap"
-        if _count_asks(structure_7d) >= caps["structure_7d"]:
-            return "structure_weekly_cap"
-        if phase == "steady" and _count_asks(structure_30d) >= caps["structure_30d"]:
-            return "structure_monthly_cap"
-    if ask_class == "commitment":
-        commitment_7d = [e for e in window(7) if e.ask_class == "commitment"]
-        commitment_30d = [e for e in entries if e.ask_class == "commitment"]
-        if phase == "steady":
-            if _count_asks(commitment_30d) >= caps["commitment_30d"]:
-                return "commitment_monthly_cap"
-        elif _count_asks(commitment_7d) >= caps["commitment_7d"]:
-            return "commitment_weekly_cap"
-    # Shared-window partition (AB): the all-window cap is split, not
-    # first-come-first-served. Commitment batches count fairly -- one
-    # charge per batch, and their contribution to the shared window is
-    # capped at the non-reserved share -- so ~9 exempt commitment
-    # batches/week (RESULTS-c2) cannot starve the reserved structure
-    # slots, while structure asks still count against the same total.
-    if phase == "steady":
-        window_entries, all_cap = entries, caps["all_30d"]
-        reserve = caps["structure_reserve_30d"]
-        commitment_cap = caps["commitment_30d"]
-        cap_reason = "ask_monthly_cap"
-    else:
-        window_entries, all_cap = window(7), caps["all_7d"]
-        reserve = caps["structure_reserve_7d"]
-        commitment_cap = caps["commitment_7d"]
-        cap_reason = "ask_weekly_cap"
-    structure_count = _count_asks(
-        [e for e in window_entries if e.ask_class in STRUCTURE_ASK_CLASSES])
-    commitment_count = _count_asks(
-        [e for e in window_entries if e.ask_class == "commitment"])
-    other_count = _count_asks(
-        [e for e in window_entries
-         if e.ask_class not in STRUCTURE_ASK_CLASSES
-         and e.ask_class != "commitment"])
-    if ask_class in STRUCTURE_ASK_CLASSES:
-        effective = (
-            structure_count
-            + min(commitment_count, max(0, all_cap - reserve))
-            + other_count
-        )
-        if effective >= all_cap:
-            return cap_reason
-    else:
-        effective = (
-            structure_count
-            + min(commitment_count, commitment_cap)
-            + other_count
-        )
-        reserve_remaining = max(0, reserve - structure_count)
-        if effective >= all_cap - reserve_remaining:
-            return "structure_reserve" if reserve_remaining else cap_reason
+    entries = await _ledger_entries(
+        session, owner_user_id, since=moment - timedelta(days=1))
+    today = [e for e in entries
+             if e.surface == "voice_wake"
+             and e.surfaced_at.date() == moment.date()
+             and e.surfaced_at <= moment]
+    if batch_id is not None and any(e.batch_id == batch_id for e in today):
+        return None  # batch already recorded once
+    if _count_asks(today) >= VOICE_QUESTIONS_PER_DAY:
+        return "voice_daily_cap"
     return None
 
 
@@ -857,13 +650,13 @@ async def check_and_record_ask(
     surface_privacy_tier: int = 1,
     now: datetime | None = None,
     snapshot: dict | None = None,
-    attribution_exempt: bool = False,
 ) -> tuple[AskLedgerEntry | None, str | None]:
-    """Budget-check then insert the ledger row BEFORE surfacing (§1.2).
+    """Record the ledger row BEFORE surfacing (accounting, DG).
 
-    Re-surfacing the same outstanding ask on the same surface returns the
-    existing row without a second charge; a new ask over budget returns
-    ``(None, reason)`` and must not become visible.
+    Re-surfacing the same outstanding ask on the same surface returns
+    the existing row without a second charge. Pull asks are never
+    denied; only a second proactive voice-wake question in a day
+    returns ``(None, "voice_daily_cap")``.
     """
     moment = now or _now()
     existing = await outstanding_ask(
@@ -875,37 +668,19 @@ async def check_and_record_ask(
     reason = await budget_denial_reason(
         session, owner_user_id, ask_class=ask_class, surface=surface,
         batch_id=batch_id, now=moment,
-        attribution_exempt=attribution_exempt,
-        attribution_subject_id=subject_id,
     )
     if reason is not None:
         return None, reason
     phase = budget_phase_for_age(
         await account_age_days(session, owner_user_id, now=moment)
     )
-    entry_snapshot = _snapshot_copy(snapshot)
-    if attribution_exempt:
-        # DD: stamp attribution charges so ask load can name the
-        # cold exemption honestly -- attribution_cold_exempt only
-        # when the normal caps would have denied this card.
-        entry_snapshot["attribution"] = True
-        if phase == "cold":
-            probe = await budget_denial_reason(
-                session, owner_user_id, ask_class=ask_class,
-                surface=surface, batch_id=batch_id, now=moment,
-                attribution_exempt=True,
-                attribution_subject_id=subject_id,
-                attribution_cold_exempt=False,
-            )
-            if probe is not None:
-                entry_snapshot["attribution_cold_exempt"] = True
     entry = AskLedgerEntry(
         owner_user_id=owner_user_id, ask_class=ask_class,
         subject_type=subject_type, subject_id=subject_id, surface=surface,
         batch_id=batch_id, budget_phase=phase,
         value_score=float(value_score), surfaced_at=moment,
         surface_privacy_tier=surface_privacy_tier,
-        snapshot=entry_snapshot,
+        snapshot=_snapshot_copy(snapshot),
     )
     session.add(entry)
     await session.flush()
@@ -927,8 +702,8 @@ async def record_existing_ask(
 ) -> AskLedgerEntry:
     """Backfill a ledger row for an ask surfaced before the ledger existed.
 
-    Audit completeness only; no budget check, because the ask is already
-    visible and hiding it retroactively would be worse.
+    Audit completeness only; the ask is already visible and hiding
+    it retroactively would be worse.
     """
     existing = await outstanding_ask(
         session, owner_user_id, subject_type=subject_type,
@@ -1012,35 +787,20 @@ async def record_ask_verdict(
 # map are not verdict asks (capture failures, abstention hints, missed
 # reminders, processing-quality notices) and stay uncharged.
 #
-# BW (RESULTS-c6 headline 1): the old due-escalation + user-captured
-# carve-outs charged the ledger but bypassed every cap, so steady-phase
-# ask load was ~30 cards/month against nominal caps of <=4/30d -- only
-# the structure subclass decayed. Both blanket exemptions are retired:
-#
-# - Commitment asks (due-escalation and user-captured included) are
-#   budgeted and coalesced into ONE digest card per digest window
-#   (DIGEST_WINDOW_DAYS by phase: cold 2d, forming 3d, steady 10d, so
-#   commitment cards decay ~2/7d forming -> <=3/30d steady, inside the
-#   all-asks cap with the structure reserve intact). Items arriving
-#   while a digest is open join that card at no extra charge; opening
-#   a new digest spends budget and can be denied, deferring the item
-#   invisibly (ask_deferred) until a later digest can open.
-# - The only exemption left is a named S1 escalation: stakes tier A
-#   (BQ cached tier, stamped on the payload), consequential as
-#   proposed, confidence >= 0.70, a real title, due within
-#   DUE_ESCALATION_WINDOW. ``consequential`` alone is not S1 -- in the
-#   c6 sim every source obligation carried it. Unknown tier is not
-#   proven S1 and goes to the digest; the AT ladder (named lead push
-#   due-3d -> digest push -> brief naming) reads pending items
-#   regardless of ask deferral, so S1 protection does not depend on
-#   this card being exempt.
-# - Ledger accounting is honest: one charge = one card the user sees.
-#   A digest batch is presented as a single Inbox card (members named
-#   in its payload, expandable on explicit request); S1 and structure
-#   cards charge individually. ``ask_load_summary`` counts distinct
-#   charges, never member rows.
-# --------------------------------------------------------------------------
-
+# DG: commitment asks coalesce into ONE digest card per digest
+# window (DIGEST_WINDOW_DAYS by phase) as *presentation* -- members
+# named in its payload, expandable on explicit request, visible
+# immediately on joining. The window never denies or delays
+# visibility (pre-DG it did, to defend <=4/30d). A named S1
+# escalation (tier A + consequential + confidence >= 0.70 + real
+# title + due within DUE_ESCALATION_WINDOW, hash-valid stamp) gets
+# its own card and top rank instead of riding the digest -- ranking,
+# not exemption; there is no cap left to be exempt from. Unknown
+# tier is not proven S1 and rides the digest; the AT ladder (named
+# lead push due-3d -> digest push -> brief naming) reads pending
+# items regardless. Ledger accounting stays honest: one charge =
+# one card the user sees; ``ask_load_summary`` counts distinct
+# charges, never member rows.
 REVIEW_ASK_CLASSES: dict[str, str] = {
     "source_obligation": "commitment",
     "note_actions": "commitment",
@@ -1050,8 +810,8 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
     "commitment_update": "commitment",
     "commitment_acceptance": "commitment",
     "shape_proposal": "commitment",
-    # DA: the one batched attribution ask per held pile charges the
-    # structure budget like other identity asks; coalesced per pile
+    # DA: the one batched attribution ask per held pile records in
+    # the structure class like other identity asks; coalesced per pile
     # in shared_device.ensure_attribution_review_cards.
     "attribution_correction": "structure",
     "entity_merge": "merge_split",
@@ -1064,18 +824,16 @@ REVIEW_ASK_CLASSES: dict[str, str] = {
 }
 _BATCHED_REVIEW_KINDS = frozenset({"source_obligation", "note_actions"})
 DUE_ESCALATION_WINDOW = timedelta(hours=72)
-# One commitment digest card per window; the window lengthens as the
-# account matures, which is the forming -> steady commitment decay.
-# Steady: 10d windows + commitment_30d=3 + structure reserve 1 keeps
-# total visible cards <=4/30d (plus any named-S1 exempt cards, which
-# charge honestly and displace later non-urgent asks).
+# One commitment digest card per window (presentation batching);
+# the window lengthens as the account matures so a steady account
+# sees fewer, fuller digest cards. Joining/opening never denies.
 DIGEST_WINDOW_DAYS: dict[str, int] = {"cold": 2, "forming": 3, "steady": 10}
 S1_MIN_CONFIDENCE = 0.70
 
 
 # CA: S1 metadata is stamped, never inferred from a bare tier flag.
-# BW left tier-A stamping upstream incomplete, so the exemption was a
-# tested gate no real card could pass: BQ caches the tier on the
+# Tier-A stamping was once incomplete upstream, so the named-S1
+# classification was unreachable: BQ caches the tier on the
 # commitment, while the card carried a prefixed title, maybe no due
 # in its payload, and maybe no confidence column (school acceptance
 # cards). The stamp below copies tier/consequential/confidence/
@@ -1086,7 +844,7 @@ S1_MIN_CONFIDENCE = 0.70
 # no stakes hash matching this exact title+due, a stale hash after a
 # rename/re-date, missing confidence, or an escalation-flipped
 # consequential flag stamps tier/eligible as unproven and the card
-# rides the BW digest (AT ladder still names it). Stamping ratifies
+# rides the digest (AT ladder still names it). Stamping ratifies
 # nothing: silence is not consent.
 _S1_TITLE_PREFIXES = (
     "Track this obligation? ", "Check the photo before tracking: ",
@@ -1249,18 +1007,20 @@ _GENERIC_S1_TITLES = frozenset({
 
 def is_named_s1_escalation(item, due_at: datetime | None,
                            moment: datetime) -> bool:
-    """The only cap exemption: a named, tier-A, due-soon obligation.
+    """A named, tier-A, due-soon obligation (ranking/presentation).
 
-    CA: every element must be *stamped* in payload["s1_metadata"]
-    and still consistent with the card (title, due, hash,
-    consequential as proposed, proven confidence). Unstamped,
-    stale, or bare-tier cards fail closed to the digest.
+    DG: this no longer exempts anything -- there is no pull cap.
+    It decides own-card vs digest batching and top rank. CA: every
+    element must be *stamped* in payload["s1_metadata"] and still
+    consistent with the card (title, due, hash, consequential as
+    proposed, proven confidence). Unstamped, stale, or bare-tier
+    cards fail closed to the digest.
     """
     if due_at is None or due_at > moment + DUE_ESCALATION_WINDOW:
         return False
     payload = getattr(item, "payload", None) or {}
-    # Quarantined attribution is never S1 (BX x BW): an un-attributed
-    # obligation rides the attribution queue, not an exempt card.
+    # Quarantined attribution is never S1 (BX): an un-attributed
+    # obligation rides the attribution queue, never named.
     if payload.get("attribution_pending") or payload.get("quarantined") \
             or payload.get("attribution_quarantined"):
         return False
@@ -1322,7 +1082,7 @@ async def review_item_quarantined(session: AsyncSession, item) -> bool:
     Payload flags, a quarantined source capture (unknown/other actor
     or unknown subject with no open partition), or a held commitment
     behind a commitment_acceptance card. The attribution queue owns
-    these; no digest card, S1 exemption, brief or push may name them.
+    these; no digest card, brief or push may name them.
     """
     payload = getattr(item, "payload", None) or {}
     if getattr(item, "kind", None) == "attribution_correction":
@@ -1689,15 +1449,16 @@ async def charge_commitment_digest_ask(
     value_score: float = 0.0,
     now: datetime | None = None,
 ) -> tuple[AskLedgerEntry | None, str | None, uuid.UUID | None]:
-    """Budgeted/coalesced commitment ask (BW), any surface.
+    """Coalesced commitment ask (digest presentation), any surface.
 
-    Joins the owner's open digest card at no extra charge, else opens
-    a new digest spending budget, else denies. Returns
-    ``(entry, reason, digest_batch_id)``. Due-soon-ness never exempts
-    here; the named-S1 exemption lives in ``charge_review_item_ask``.
+    Joins the owner's open digest card at no extra charge, else
+    opens a new digest. Never denied for budget (DG); the only
+    refusal is attribution quarantine. Returns
+    ``(entry, reason, digest_batch_id)``. Named-S1 own-card
+    presentation lives in ``charge_review_item_ask``.
     """
     moment = now or _now()
-    # BX x BW: a quarantined open loop never joins/opens a digest
+    # BX: a quarantined open loop never joins/opens a digest
     # card, even if an earlier charge is still outstanding.
     if subject_type == "open_loop":
         from app.models.open_loops import OpenLoop
@@ -1741,88 +1502,14 @@ async def charge_commitment_digest_ask(
 
 
 def _deferred_at(item, moment: datetime) -> str:
-    """First-deferral timestamp (integration-20, DC x DB).
+    """First-deferral timestamp, preserved across retries.
 
-    The bounded attribution reserve expires from when the card first
-    deferred; ensure/sweep retries re-charge on every trigger, so
-    rewriting ``at`` on each denial would refresh the 10-day bound
-    forever and structure would starve unboundedly.
+    Deferral now means quarantine only (DG removed budget denial);
+    the first stamp stays so held duration reads honestly.
     """
     prior = ((getattr(item, "payload", None) or {}).get("ask_deferred")
              or {})
     return str(prior.get("at") or moment.isoformat())
-
-
-async def _displace_pending_structure_ask(
-    session: AsyncSession, owner_user_id: uuid.UUID, *, moment: datetime,
-) -> tuple | None:
-    """Withdraw one pending inferred-structure ask for attribution (DC).
-
-    Smoke c19 diagnosis: DB's reserve only blocked *future* structure
-    asks, so when the cold all-cap was already spent (1 structure +
-    2 commitment digests) the attribution card waited for the rolling
-    window to expire (release day 9-10, brief dues days 4-8 missed).
-    The attribution decision gates the owner's real deadlines, so it
-    displaces the most recent pending, undecided structure-class ask
-    -- never a commitment digest, never a named-S1 card, never
-    another attribution card. The displaced card returns to
-    ask_deferred (invisible, re-surfaces on a later proposal run when
-    budget allows, charged then); its ledger row is retained with
-    verdict ``deferred`` and an ``attribution_displaced`` snapshot so
-    the charge stays measured while net visible cards stay inside
-    the exact BW caps (steady <=4/30d arithmetic unchanged).
-    """
-    from app.models.context import ReviewItem
-
-    entries = list((await session.execute(select(AskLedgerEntry).where(
-        AskLedgerEntry.owner_user_id == owner_user_id,
-        col(AskLedgerEntry.verdict).is_(None),
-        col(AskLedgerEntry.surfaced_at) <= moment,
-        col(AskLedgerEntry.surfaced_at) > moment - timedelta(days=30),
-    ).order_by(col(AskLedgerEntry.surfaced_at).desc()))).scalars())
-    for entry in entries:
-        if entry.ask_class not in STRUCTURE_ASK_CLASSES:
-            continue  # commitment digests / S1 are never displaced
-        if (entry.snapshot or {}).get("s1_named_exempt"):
-            continue
-        card = None
-        if entry.subject_type == "review_item":
-            card = await session.get(ReviewItem, entry.subject_id)
-            if card is not None and (
-                    card.user_id != owner_user_id
-                    or card.kind == "attribution_correction"
-                    or card.status != "pending"):
-                continue
-        elif entry.subject_type == "inferred_structure":
-            card = (await session.execute(select(ReviewItem).where(
-                ReviewItem.user_id == owner_user_id,
-                ReviewItem.kind == "inferred_structure",
-                ReviewItem.source_id == entry.subject_id,
-                ReviewItem.status == "pending",
-            ))).scalars().first()
-        else:
-            continue
-        prior_snapshot = dict(entry.snapshot or {})
-        prior_payload = dict(card.payload or {}) if card is not None else None
-        entry.verdict = "deferred"
-        entry.verdict_at = moment
-        entry.snapshot = {
-            **prior_snapshot,
-            "attribution_displaced": True,
-            "displaced_at": moment.isoformat(),
-        }
-        session.add(entry)
-        if card is not None:
-            card.payload = {
-                **prior_payload,
-                "ask_deferred": {"reason": "attribution_displaced",
-                                 "at": moment.isoformat()},
-            }
-            card.updated_at = moment
-            session.add(card)
-        await session.flush()
-        return entry, card, prior_snapshot, prior_payload
-    return None
 
 
 async def charge_review_item_ask(
@@ -1831,24 +1518,26 @@ async def charge_review_item_ask(
     *,
     now: datetime | None = None,
 ) -> tuple[AskLedgerEntry | None, str | None]:
-    """Charge a pending ReviewItem ask before it is visible (§1.2, BW).
+    """Record a pending ReviewItem ask before it is visible (DG).
 
-    Returns ``(entry, None)`` when the ask may surface and
-    ``(None, reason)`` when budget denies it; the caller must then keep
-    it invisible (payload ``ask_deferred``) until a later surfacing
-    attempt succeeds. Re-charging an outstanding ask reuses its row.
-    Commitment asks coalesce into the open digest card (one charge per
-    digest window); only a named S1 escalation is cap-exempt, and it
-    still charges. Non-ask kinds return ``(None, None)``.
+    Returns ``(entry, None)`` when the ask may surface. The only
+    refusal is attribution quarantine -- a privacy wall, not a
+    budget: the card stays pending/invisible (``ask_deferred``)
+    until attribution correction. Commitment asks coalesce into
+    the open digest card (presentation); a named S1 gets its own
+    card and top rank. Attribution asks surface immediately and
+    rank first; they never block or displace other asks.
+    Re-charging an outstanding ask reuses its row. Non-ask kinds
+    return ``(None, None)`` unless a legacy budget deferral is
+    still stamped on them, which now clears and records.
     """
     if getattr(item, "status", "pending") != "pending":
         return None, None
     moment = now or _now()
-    # BX x BW: quarantine beats every ask path -- an outstanding
-    # digest charge, the named-S1 exemption, and non-ask hint kinds
-    # alike. The card stays pending/invisible (ask_deferred) until
-    # attribution correction; correction to the owner reuses any
-    # earlier charge below, so nothing is double-charged.
+    # BX: quarantine beats every ask path -- an outstanding digest
+    # charge, named-S1 presentation, and non-ask hint kinds alike.
+    # Correction to the owner reuses any earlier charge below, so
+    # nothing is double-charged.
     if await review_item_quarantined(session, item):
         item.payload = {
             **(item.payload or {}),
@@ -1861,15 +1550,10 @@ async def charge_review_item_ask(
         return None, "attribution_quarantined"
     ask_class = review_ask_class(item)
     if ask_class is None:
-        # Integration-20 (DC x BW): inferred_structure cards charge
-        # outside REVIEW_ASK_CLASSES (subject inferred_structure /
-        # review_item for model_layer), so a displaced/deferred card
-        # would otherwise sail through this gate and stay visible in
-        # the Inbox list while its ledger row no longer consumes cap
-        # -- visible cards would exceed the exact BW caps by one.
-        # A deferred non-ask card re-charges here: outstanding row
-        # reuses, budget denial keeps it invisible, window roll
-        # re-surfaces it charged exactly once.
+        # Inferred-structure / model-layer cards record outside
+        # REVIEW_ASK_CLASSES. A card still carrying a pre-DG budget
+        # deferral (or displacement stamp) becomes visible now,
+        # recorded exactly once; quarantine above still wins.
         if not (item.payload or {}).get("ask_deferred"):
             return None, None
         existing = await outstanding_ask(
@@ -1890,32 +1574,22 @@ async def charge_review_item_ask(
             subject_type, subject_id = "inferred_structure", item.source_id
         else:
             subject_type, subject_id = "review_item", item.id
-        entry, reason = await check_and_record_ask(
+        entry, _reason = await check_and_record_ask(
             session, item.user_id, ask_class=deferred_class,
             subject_type=subject_type, subject_id=subject_id,
             surface="inbox",
             value_score=float(getattr(item, "confidence", None) or 0.0),
             now=moment)
-        if entry is None:
-            item.payload = {
-                **(item.payload or {}),
-                "ask_deferred": {"reason": reason,
-                                 "at": _deferred_at(item, moment)},
-            }
-            session.add(item)
-            await session.flush()
-            return None, reason
         _clear_ask_deferred(item)
         session.add(item)
         await session.flush()
         return entry, None
     if ask_class == "commitment":
         # CA: stamp tier/consequential/confidence/title/due from the
-        # linked commitment/claim/preview before any exemption or
-        # digest decision, however the card was minted (upsert or
-        # direct ReviewItem). Fail-closed: unproven stamps ride the
-        # digest. Re-stamping on re-charge lets a nightly tier-A
-        # arrival surface a previously deferred real S1.
+        # linked commitment/claim/preview before the digest/rank
+        # decision, however the card was minted. Fail-closed:
+        # unproven stamps ride the digest. Re-stamping on re-charge
+        # lets a nightly tier-A arrival rank as named S1.
         await stamp_review_item_s1_metadata(session, item, now=moment)
     existing = await outstanding_ask(
         session, item.user_id, subject_type="review_item",
@@ -1931,18 +1605,17 @@ async def charge_review_item_ask(
     due_at = review_item_due_at(item)
     if ask_class == "commitment" and is_named_s1_escalation(
             item, due_at, moment):
+        # Own card, top rank -- presentation, not exemption (DG).
         entry = await record_existing_ask(
             session, item.user_id, ask_class=ask_class,
             subject_type="review_item", subject_id=item.id, surface="inbox",
             surfaced_at=moment, value_score=value_score,
-            snapshot={"s1_named_exempt": True, "stakes_tier": "A"},
+            snapshot={"s1_named": True, "stakes_tier": "A"},
         )
         item.payload = {
             **(item.payload or {}),
             "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
-                           "due_escalation_exempt": True,
-                           "s1_named_exempt": True, "stakes_tier": "A",
-                           "user_captured_exempt": False},
+                           "s1_named": True, "stakes_tier": "A"},
         }
         _clear_ask_deferred(item)
         session.add(item)
@@ -1954,7 +1627,7 @@ async def charge_review_item_ask(
             subject_id=item.id, surface="inbox",
             value_score=value_score, now=moment,
         )
-        if entry is None:
+        if entry is None:  # quarantine only (defense in depth)
             item.payload = {
                 **(item.payload or {}),
                 "ask_deferred": {"reason": reason,
@@ -1967,8 +1640,6 @@ async def charge_review_item_ask(
             **(item.payload or {}),
             "ask_ledger": {
                 "entry_id": str(entry.id), "ask_class": ask_class,
-                "due_escalation_exempt": False,
-                "user_captured_exempt": False,
                 "digest": True, "digest_batch_id": str(batch_id),
             },
         }
@@ -1976,67 +1647,56 @@ async def charge_review_item_ask(
         session.add(item)
         await session.flush()
         return entry, None
-    entry, reason = await check_and_record_ask(
+    entry, _reason = await check_and_record_ask(
         session, item.user_id, ask_class=ask_class,
         subject_type="review_item", subject_id=item.id, surface="inbox",
         value_score=value_score, now=moment,
-        attribution_exempt=item.kind == "attribution_correction",
+        snapshot=({"attribution": True}
+                  if item.kind == "attribution_correction" else None),
     )
-    # DC: attribution surfaces when the pile forms, not when the
-    # rolling window expires -- displace pending inferred-structure
-    # asks (bounded retries; caps themselves never move).
-    displaced: list[tuple] = []
-    while entry is None and item.kind == "attribution_correction" \
-            and reason != "attribution_outstanding_cap" \
-            and len(displaced) < 3:
-        victim = await _displace_pending_structure_ask(
-            session, item.user_id, moment=moment)
-        if victim is None:
-            break
-        displaced.append(victim)
-        entry, reason = await check_and_record_ask(
-            session, item.user_id, ask_class=ask_class,
-            subject_type="review_item", subject_id=item.id,
-            surface="inbox", value_score=value_score, now=moment,
-            attribution_exempt=True,
-        )
-    if entry is None and displaced:
-        # Integration-20 (DC x BW): displacement that cannot admit
-        # the attribution card (cap spent by decided asks/digests,
-        # batch charge shared with siblings, ...) hides nothing --
-        # restore every victim exactly, ledger and card alike, so
-        # caps and visibility stay as they were.
-        for victim_entry, victim_card, prior_snapshot, prior_payload \
-                in displaced:
-            victim_entry.verdict = None
-            victim_entry.verdict_at = None
-            victim_entry.snapshot = prior_snapshot
-            session.add(victim_entry)
-            if victim_card is not None:
-                victim_card.payload = prior_payload
-                session.add(victim_card)
-        await session.flush()
-    if entry is None:
-        item.payload = {
-            **(item.payload or {}),
-            "ask_deferred": {"reason": reason,
-                             "at": _deferred_at(item, moment)},
-        }
-        session.add(item)
-        await session.flush()
-        return None, reason
     item.payload = {
         **(item.payload or {}),
-        "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class,
-                       "due_escalation_exempt": False,
-                       **({"attribution_cold_exempt": True}
-                          if (entry.snapshot or {}).get(
-                              "attribution_cold_exempt") else {})},
+        "ask_ledger": {"entry_id": str(entry.id), "ask_class": ask_class},
     }
     _clear_ask_deferred(item)
     session.add(item)
     await session.flush()
     return entry, None
+
+
+def ask_rank_key(item, *, now: datetime | None = None) -> tuple:
+    """Inbox/brief ranking for uncapped asks (DG).
+
+    Attribution first (it unblocks held deadlines), then named S1,
+    then priority, consequential, value/confidence, oldest first.
+    Ranking decides order and the brief's top item; it never hides
+    a card -- presentation shows top-N plus an honest waiting count.
+    """
+    moment = now or _now()
+    payload = getattr(item, "payload", None) or {}
+    ledger = payload.get("ask_ledger") or {}
+    meta = payload.get("s1_metadata") or {}
+    named_s1 = bool(ledger.get("s1_named")) or bool(
+        meta.get("eligible_named_s1")
+        and (due := review_item_due_at(item)) is not None
+        and due <= moment + DUE_ESCALATION_WINDOW)
+    priority_rank = {"high": 0, "normal": 1, "low": 2}.get(
+        str(getattr(item, "priority", "normal") or "normal"), 1)
+    confidence = getattr(item, "confidence", None)
+    if not isinstance(confidence, (int, float)):
+        confidence = meta.get("confidence")
+    value = float(confidence) if isinstance(
+        confidence, (int, float)) else 0.0
+    created = getattr(item, "created_at", None) or moment
+    return (
+        0 if getattr(item, "kind", None) == "attribution_correction" else 1,
+        0 if named_s1 else 1,
+        priority_rank,
+        0 if getattr(item, "consequential", False) else 1,
+        -value,
+        created,
+        str(getattr(item, "id", "")),
+    )
 
 
 def _clear_ask_deferred(item) -> None:
@@ -2062,11 +1722,11 @@ async def charge_subject_ask(
     value_score: float = 0.0,
     now: datetime | None = None,
 ) -> tuple[AskLedgerEntry | None, str | None]:
-    """Charge an ask on a non-Inbox surface, reusing any outstanding row.
+    """Record an ask on a non-Inbox surface, reusing any outstanding row.
 
-    The same ask shown on the map and in the Inbox is one ask (§1.1:
-    surface is irrelevant to counting), so an outstanding row on any
-    surface satisfies the charge instead of double-spending budget.
+    The same ask shown on the map and in the Inbox is one ask, so an
+    outstanding row on any surface satisfies the record instead of
+    double-counting shown load. Pull surfaces are never denied (DG).
     """
     existing = await outstanding_ask(
         session, owner_user_id, subject_type=subject_type,

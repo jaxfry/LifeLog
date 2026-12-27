@@ -14,7 +14,6 @@ from app.models.processing import TimelineEntry
 from app.models.retrieval import SearchDocument
 from app.services.ask_pipeline import (
     AskCandidate,
-    ask_cap,
     lint_ask,
     phrase_ask,
     run_ask_pipeline,
@@ -100,18 +99,17 @@ async def test_answered_check_fails_closed():
 
 @pytest.mark.asyncio
 @pytest.mark.unit
-async def test_cap_from_principles_not_prompt():
-    assert ask_cap("cold") == 3
-    assert ask_cap("forming") == 3  # §4.4 <=3/week binds over all_7d=4
-    assert ask_cap("cold", already_asked_7d=2) == 1
-    assert ask_cap("cold", already_asked_7d=9) == 0
+async def test_no_selection_cap_quality_gates_only():
+    # DG: every quality-passing candidate is selected, value-ranked;
+    # the old <=3/week selection cap is gone.
     cands = [_cand(str(i), unlocks=10 - i) for i in range(6)]
     result = await run_ask_pipeline(
         cands, evidence_summary="", suppression_patterns=[],
-        answered_checker=await _checker(set()), already_asked_7d=1,
+        answered_checker=await _checker(set()),
     )
-    assert len(result.selected) == 2
-    assert sum(d["reason"] == "weekly_cap" for d in result.dropped) == 4
+    assert [a.candidate_id for a in result.selected] == [
+        "0", "1", "2", "3", "4", "5"]
+    assert result.dropped == []
 
 
 @pytest.mark.asyncio

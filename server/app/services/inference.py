@@ -132,8 +132,8 @@ GENERIC_SUFFIX_WORDS = frozenset({
 # AMENDMENTS-1 §2: propose >=0.70, consequential/identity >=0.80.
 # The old 0.65 band and "candidate usable in brief" rule are deleted.
 WITHDRAW_THRESHOLD = TENTATIVE_THRESHOLD
-# Outstanding-depth cap only (§1.3); the rolling ask budget governs refills.
-INBOX_PROPOSAL_CAP = 3
+# DG: no outstanding-depth cap. Proposals surface uncapped, ranked
+# by value; the Inbox presents top-N plus a waiting count.
 STALE_DAYS = 45
 # BZ lemons: staleness is cadence-relative, not a flat 45d. A facet
 # evidenced every few days that goes silent for three missed cycles
@@ -3351,21 +3351,18 @@ async def surface_proposals(
     session: AsyncSession, owner_user_id: uuid.UUID,
     *, labeller: Labeller | None = None,
 ) -> int:
-    """Surface Inbox cards under the single ask-ledger budget (§1).
+    """Surface Inbox proposal cards, recorded in the ask ledger (DG).
 
-    Outstanding depth <=3 is only a sub-cap: the rolling decaying budget
-    governs refills, so answering a card does not free a slot inside the
-    window. A proposal with no ledger row, an incomplete card, a
-    sensitive category without consent, or existence below its §2
-    threshold never becomes visible.
+    Uncapped and value-ranked: every quality-gated proposal becomes
+    visible; presentation (top-N + waiting count) handles volume.
+    An incomplete card, a sensitive category without consent, or
+    existence below its §2 threshold never becomes visible.
     """
     from app.services.inbox import upsert_review_item
 
     now = _now()
-    # DC: the attribution card surfaces when the pile forms -- ensure
-    # it before charging any inferred-structure ask in this run, so
-    # structure inference never spends the slot attribution needs
-    # (displacement in amendments covers already-spent caps).
+    # The attribution card surfaces when the pile forms and ranks
+    # first; ensure it in this run so it is never the missing ask.
     from app.services.shared_device import ensure_attribution_review_cards
 
     await ensure_attribution_review_cards(session, owner_user_id, now=now)
@@ -3388,7 +3385,7 @@ async def surface_proposals(
     ).scalars().all())
     proposed_by_id = {s.id: s for s in proposed}
     consent = await sensitive_consent(session, owner_user_id)
-    # Dormant "still at X?" cards share this ask budget (impl J): a pending
+    # Dormant "still at X?" cards share this surface (impl J): a pending
     # dormant ask for a still-dormant structure is live, not stale.
     dormant_by_id = {
         s.id: s for s in (
@@ -3423,13 +3420,10 @@ async def surface_proposals(
             session.add(item)
             continue
         if (item.payload or {}).get("ask_deferred"):
-            # Integration-20 (DC x BW): a displaced/deferred card is
-            # not live and must not be charge-free backfilled by
-            # record_existing_ask (that resurrects an invisible ask
-            # inside the caps and inflates member_rows). Excluding it
-            # from live_pending puts its structure back in `waiting`,
-            # where check_and_record_ask re-charges it only when
-            # budget actually allows.
+            # A legacy budget-deferred/displaced card is not live yet:
+            # excluding it from live_pending puts its structure back
+            # in `waiting`, where it re-surfaces below recorded once
+            # (DG: deferral no longer hides pull asks).
             continue
         live_pending.append(item)
         # Legacy cards surfaced before the ledger: backfill the row so
@@ -3444,9 +3438,6 @@ async def surface_proposals(
             snapshot=calibration_snapshot(structure, backfilled=True),
         )
     await session.flush()
-    slots = INBOX_PROPOSAL_CAP - len(live_pending)
-    if slots <= 0:
-        return len(live_pending)
     already = {item.source_id for item in live_pending}
 
     def _label_quality_ok(s: InferredStructure) -> bool:
@@ -3484,8 +3475,6 @@ async def surface_proposals(
         key=lambda s: (-_calibrated_value_score(s, fit), s.created_at))
     surfaced = 0
     for structure in waiting:
-        if surfaced >= slots:
-            break
         # Model labelling for value-gate passers about to surface
         # only (bounded spend); absent/failing labeller leaves the
         # deterministic label untouched.
@@ -3534,9 +3523,7 @@ async def surface_proposals(
             snapshot=snapshot,
         )
         if entry is None:
-            # Over budget: stays proposed silently, no queued nagging.
-            # Budget denial for one class denies the rest of this class.
-            break
+            continue  # defensive; pull asks are not denied (DG)
         item = await upsert_review_item(
             session,
             user_id=owner_user_id,
@@ -3565,15 +3552,14 @@ async def surface_proposals(
 
 
 # --------------------------------------------------------------------------
-# Dormant "still at X?" asks (impl J), through the same ask budget
+# Dormant "still at X?" asks (impl J), ledger-recorded
 # --------------------------------------------------------------------------
 
 DORMANT_ASK_KINDS = {
     "employment", "education", "client", "course", "project", "routine",
     "recurring_context",
 }
-DORMANT_ASK_COOLDOWN_DAYS = 30   # per structure
-DORMANT_ASK_ROLLING_DAYS = 7     # at most one dormant ask per owner per week
+DORMANT_ASK_COOLDOWN_DAYS = 30   # per structure (user-facing snooze)
 
 
 def _pattern_time(pattern: dict, key: str) -> datetime | None:
@@ -3593,16 +3579,14 @@ async def surface_dormant_asks(
     *,
     reference_time: datetime | None = None,
 ) -> int:
-    """Ask "Still at X?" for a ratified structure gone quiet (>45d).
+    """Ask "Still at X?" for ratified structures gone quiet (>45d).
 
-    Ask budget: charged to the H ask ledger (class dormant_reask, inside
-    the decaying structure caps) BEFORE the card becomes visible, plus
-    the <=3 outstanding cap, at most one dormant ask per owner per
-    rolling 7 days, at most one per structure per 30 days, defer snoozes
-    and a second defer suppresses to list-only. Sensitive-category
-    structures are never re-asked without consent. Silence never ends a
-    structure: no answer leaves it dormant, excluded from present-tense
-    brief payloads. Returns dormant asks newly surfaced (0 or 1).
+    Recorded in the ask ledger (class dormant_reask) BEFORE the card
+    becomes visible. DG: uncapped across structures; per-structure
+    30-day cooldown, defer snoozes, and a second defer suppressing
+    to list-only are user-facing quality gates, kept. Sensitive-
+    category structures are never re-asked without consent. Silence
+    never ends a structure. Returns dormant asks newly surfaced.
     """
     from app.services.inbox import upsert_review_item
 
@@ -3616,8 +3600,6 @@ async def surface_dormant_asks(
             )
         )
     ).scalars().all())
-    if len(pending_items) >= INBOX_PROPOSAL_CAP:
-        return 0
     pending_dormant_ids = {
         item.source_id for item in pending_items
         if (item.payload or {}).get("ask_class") == "dormant_reask"
@@ -3629,11 +3611,6 @@ async def surface_dormant_asks(
             )
         )
     ).scalars().all())
-    # Rolling budget: any dormant ask surfaced in the last week spends it.
-    for structure in structures:
-        asked_at = _pattern_time(structure.pattern or {}, "dormant_asked_at")
-        if asked_at and now - asked_at < timedelta(days=DORMANT_ASK_ROLLING_DAYS):
-            return 0
     candidates = []
     for structure in structures:
         if structure.state != "dormant" or structure.kind not in DORMANT_ASK_KINDS:
@@ -3673,77 +3650,78 @@ async def surface_dormant_asks(
         s.kind not in CONSEQUENTIAL_KINDS,
         s.last_evidence_at or now,
     ))
-    structure = candidates[0]
-    # Ledger row BEFORE the card becomes visible, same transaction (H §1).
-    # Over budget: no card, no dormant_asked_at stamp, retry when it frees.
-    snapshot = calibration_snapshot(structure)
-    entry, _reason = await check_and_record_ask(
-        session, owner_user_id, ask_class="dormant_reask",
-        subject_type="inferred_structure", subject_id=structure.id,
-        surface="inbox", value_score=_value_score(structure),
-        surface_privacy_tier=1, now=now, snapshot=snapshot,
-    )
-    from app.services.gate_log import log_gate_outcome
+    surfaced = 0
+    for structure in candidates:
+        # Ledger row BEFORE the card becomes visible, same transaction.
+        snapshot = calibration_snapshot(structure)
+        entry, _reason = await check_and_record_ask(
+            session, owner_user_id, ask_class="dormant_reask",
+            subject_type="inferred_structure", subject_id=structure.id,
+            surface="inbox", value_score=_value_score(structure),
+            surface_privacy_tier=1, now=now, snapshot=snapshot,
+        )
+        from app.services.gate_log import log_gate_outcome
 
-    log_gate_outcome(
-        "dormant_reask",
-        "surfaced" if entry is not None else "budget_denied",
-        score=structure.existence_confidence,
-        blockers=[_reason] if _reason else [],
-        item_kind=structure.kind, via="inbox",
-        subject_type="inferred_structure", subject_id=str(structure.id),
-        ask_entry_id=str(entry.id) if entry is not None else None,
-        snapshot=snapshot,
-    )
-    if entry is None:
-        return 0
-    last_seen = (
-        structure.last_evidence_at.strftime("%b %-d, %Y")
-        if structure.last_evidence_at else "a while"
-    )
-    pattern = dict(structure.pattern or {})
-    pattern["dormant_asked_at"] = now.isoformat()
-    pattern["dormant_ask_count"] = int(pattern.get("dormant_ask_count") or 0) + 1
-    structure.pattern = pattern
-    structure.updated_at = _now()
-    session.add(structure)
-    item = await upsert_review_item(
-        session,
-        user_id=owner_user_id,
-        kind="inferred_structure",
-        source_type="inferred_structure",
-        source_id=structure.id,
-        title=f"Still at {structure.label}? No sign since {last_seen}",
-        summary=(
-            f"{_descriptive(pattern)} · {_evidence_summary(structure)} · "
-            "silence keeps it dormant, it does not end it"
-        ),
-        payload={
-            "ask_class": "dormant_reask",
-            "structure_id": str(structure.id),
-            "kind": structure.kind,
-            "label": structure.label,
-            "last_evidence_at": (
-                structure.last_evidence_at.isoformat()
-                if structure.last_evidence_at else None),
-            "evidence_summary": _evidence_summary(structure),
-        },
-        consequential=structure.kind in CONSEQUENTIAL_KINDS,
-        confidence=structure.existence_confidence,
-        priority="normal",
-        choices=[
-            {"id": "still_there", "label": "Still there"},
-            {"id": "end", "label": "It ended"},
-            {"id": "defer", "label": "Not now"},
-        ],
-    )
-    if item.status != "pending":
-        item.status = "pending"
-        item.decided_at = None
-        item.updated_at = _now()
-        session.add(item)
+        log_gate_outcome(
+            "dormant_reask",
+            "surfaced" if entry is not None else "budget_denied",
+            score=structure.existence_confidence,
+            blockers=[_reason] if _reason else [],
+            item_kind=structure.kind, via="inbox",
+            subject_type="inferred_structure", subject_id=str(structure.id),
+            ask_entry_id=str(entry.id) if entry is not None else None,
+            snapshot=snapshot,
+        )
+        if entry is None:
+            continue  # defensive; pull asks are not denied (DG)
+        last_seen = (
+            structure.last_evidence_at.strftime("%b %-d, %Y")
+            if structure.last_evidence_at else "a while"
+        )
+        pattern = dict(structure.pattern or {})
+        pattern["dormant_asked_at"] = now.isoformat()
+        pattern["dormant_ask_count"] = int(pattern.get("dormant_ask_count") or 0) + 1
+        structure.pattern = pattern
+        structure.updated_at = _now()
+        session.add(structure)
+        item = await upsert_review_item(
+            session,
+            user_id=owner_user_id,
+            kind="inferred_structure",
+            source_type="inferred_structure",
+            source_id=structure.id,
+            title=f"Still at {structure.label}? No sign since {last_seen}",
+            summary=(
+                f"{_descriptive(pattern)} · {_evidence_summary(structure)} · "
+                "silence keeps it dormant, it does not end it"
+            ),
+            payload={
+                "ask_class": "dormant_reask",
+                "structure_id": str(structure.id),
+                "kind": structure.kind,
+                "label": structure.label,
+                "last_evidence_at": (
+                    structure.last_evidence_at.isoformat()
+                    if structure.last_evidence_at else None),
+                "evidence_summary": _evidence_summary(structure),
+            },
+            consequential=structure.kind in CONSEQUENTIAL_KINDS,
+            confidence=structure.existence_confidence,
+            priority="normal",
+            choices=[
+                {"id": "still_there", "label": "Still there"},
+                {"id": "end", "label": "It ended"},
+                {"id": "defer", "label": "Not now"},
+            ],
+        )
+        if item.status != "pending":
+            item.status = "pending"
+            item.decided_at = None
+            item.updated_at = _now()
+            session.add(item)
+        surfaced += 1
     await session.flush()
-    return 1
+    return surfaced
 
 
 # --------------------------------------------------------------------------
@@ -5029,8 +5007,8 @@ async def decide_structure(
     """Apply one ratification/correction. Writes the durable constraint first.
 
     Does not resolve the ReviewItem itself: the Inbox wrapper / API
-    endpoint owns item status. Answering does not refill the ask budget
-    (§1.3); the verdict closes the ask-ledger row for this structure.
+    endpoint owns item status. The verdict closes the ask-ledger
+    row for this structure (accounting, DG).
     """
     value = dict(value or {})
     if decision.startswith("choose:"):

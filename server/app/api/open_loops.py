@@ -97,8 +97,8 @@ async def list_open_loops(
     else:
         query = query.where(col(OpenLoop.state).in_(svc.OPEN_STATES))
     loops = list(await session.scalars(query.order_by(col(OpenLoop.opened_at))))
-    # The ratification queue is an ask surface: proposed loops charge the
-    # one AskLedger before visibility (BW: budgeted/coalesced into the
+    # The ratification queue is an ask surface: proposed loops record
+    # in the one AskLedger before visibility (coalesced into the
     # commitment digest, due-soon included); tracked loops are
     # statements, always shown.
     from datetime import UTC as _UTC

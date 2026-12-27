@@ -100,7 +100,7 @@ def _brief_titles(brief):
 async def test_claim_card_digest_member_briefs_and_pushes_hedged(
     session, mock_user,
 ):
-    """c7 silent shape as claim_confirmation, BW budget exhausted."""
+    """c7 silent shape as claim_confirmation; DG card visible."""
     await _profile(session, mock_user)
     at = await _exhaust_bw_budget(session, mock_user)
     due = (at + timedelta(days=1)).date()
@@ -126,14 +126,14 @@ async def test_claim_card_digest_member_briefs_and_pushes_hedged(
     session.add(item)
     await session.flush()
     entry, reason = await charge_review_item_ask(session, item, now=at)
-    assert entry is None and reason == "commitment_monthly_cap"
-    assert item.payload["ask_deferred"]["reason"] == reason
+    assert entry is not None and reason is None
+    assert not (item.payload or {}).get("ask_deferred")
     await session.commit()
 
-    # Ask caps intact: still 3 cards seen, deferred member uncharged.
+    # Honest accounting: 3 prior digest cards + this digest card.
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
-    assert ask_load_summary(ledger)["cards"] == 3
+    assert ask_load_summary(ledger)["cards"] == 4
 
     # Provisional surface reads the obligation, not the ask card.
     entries = await pending_escalations(session, mock_user.id, now=at)

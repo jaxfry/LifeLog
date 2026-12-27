@@ -367,7 +367,7 @@ async def _card(
         key: str, title: str, summary: str, payload: dict,
         choices: list[dict], model_snapshot: dict, verdict: MergeVerdict,
         now: datetime | None = None) -> ReviewItem | None:
-    """Idempotent consequential card, ask-ledger charged with snapshot."""
+    """Idempotent consequential card, ask-ledger recorded with snapshot."""
     from app.services.amendments import check_and_record_ask
 
     moment = now or _now()

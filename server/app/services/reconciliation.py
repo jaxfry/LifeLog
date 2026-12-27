@@ -820,7 +820,7 @@ async def _review_conflict(
         await session.flush()
     await _charge_claim_ask(session, item, claim)
     if (item.payload or {}).get("ask_deferred"):
-        return item  # over ask budget: no digest surfacing either (§1)
+        return item  # quarantined: no digest surfacing either
     from app.services.attention import surface_claim_conflict
 
     await surface_claim_conflict(session, claim, review_item_id=item.id)

@@ -1,15 +1,10 @@
-"""Megaloop BW: ask-load decay (RESULTS-c6 headline 1).
+"""Megaloop BW + DG: digest batching as presentation, uncapped.
 
-Steady phase showed 30 ledger asks/month against caps of <=4/30d
-because due-escalation / user-captured commitment cards charged the
-ledger but bypassed the cap. BW budgets and coalesces commitment
-asks into one digest card per window (cold 2d / forming 3d / steady
-10d), reserves cap exemption for named tier-A S1 escalations only,
-and counts ask load as cards the user sees. AT ladder protection
-(named provisional lead/digest/brief) reads pending items regardless
-of card deferral and must survive.
-
-Synthetic only; ``now`` injected where the charge path allows it.
+Commitment asks coalesce into one digest card per window (cold 2d /
+forming 3d / steady 10d) and ask load counts cards the user sees.
+DG: the window never denies visibility, named tier-A S1 gets its
+own card + top rank (not exemption), and AT ladder protection
+reads pending items regardless. Synthetic only.
 """
 
 import uuid
@@ -64,7 +59,7 @@ async def _ledger(session, owner_id):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_sim_shaped_steady_load_at_most_four_cards_30d(
+async def test_sim_shaped_steady_load_batches_to_digest_cards(
     session, mock_user,
 ):
     # c6 aged-churn shape: steady account (270d), ~1 commitment card
@@ -92,7 +87,7 @@ async def test_sim_shaped_steady_load_at_most_four_cards_30d(
     assert summary["member_rows"] == 30
     assert summary["by_class"] == {"commitment": 3}
     assert summary["cards"] == 3
-    # The reserved structure slot still fits inside all <=4/30d.
+    # Structure surfaces beside the digests, uncapped (DG).
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
@@ -130,19 +125,24 @@ async def test_commitment_cards_decay_forming_to_steady(session, mock_user):
         await session.commit()
         return cards
 
-    forming_cards = await run(30)   # forming: 3d windows, cap 2/7d
-    steady_cards = await run(270)   # steady: 10d windows, cap 3/30d
+    forming_cards = await run(30)   # forming: 3d digest windows
+    steady_cards = await run(270)   # steady: 10d digest windows
+    # Presentation batching only: every arrival joined a card the
+    # day it arrived (run() would have counted denials as missing
+    # member rows); fewer, fuller cards as the account matures.
     assert steady_cards == 2
+    assert forming_cards == 5
     assert forming_cards > steady_cards
-    assert forming_cards <= 4  # commitment cap 2/7d still binds
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
+async def test_named_tier_a_s1_gets_own_card_others_digest(
+    session, mock_user,
+):
+    """DG: no cap exemption machinery -- unknown/flipped cards surface
+    in the digest immediately; named S1 surfaces as its own card."""
     await _age_user(session, mock_user, days=270)
-    # Exhaust the steady commitment budget: 3 digest cards over 30d,
-    # members decided so outstanding depth is not the binding cap.
     for day in (0, 10, 20):
         at = BASE + timedelta(days=day)
         item = await _item(
@@ -155,17 +155,19 @@ async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
             subject_id=item.id, verdict="ratified",
             now=at + timedelta(hours=1))
     await session.commit()
-    at = BASE + timedelta(days=30)  # digest window closed, cap full
+    at = BASE + timedelta(days=30)
 
-    # Unknown tier, due tomorrow, consequential: NOT exempt any more.
+    # Unknown tier, due tomorrow, consequential: visible in digest.
     unknown = await _item(
         session, mock_user.id, title="Due tomorrow unknown tier",
         due_days=1, at=at)
     entry, reason = await charge_review_item_ask(session, unknown, now=at)
-    assert entry is None and reason == "commitment_monthly_cap"
-    assert unknown.payload["ask_deferred"]["reason"] == reason
+    assert entry is not None and reason is None
+    assert "ask_deferred" not in unknown.payload
+    assert unknown.payload["ask_ledger"]["digest"] is True
 
-    # Tier A but escalation-flipped consequential: not S1 as proposed.
+    # Tier A but escalation-flipped consequential: not named S1,
+    # still visible in the digest.
     flipped = await _item(
         session, mock_user.id, title="Flipped tier A", due_days=1, at=at,
         payload_extra={
@@ -176,9 +178,10 @@ async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
     assert not is_named_s1_escalation(
         flipped, at + timedelta(days=1), at)
     entry, reason = await charge_review_item_ask(session, flipped, now=at)
-    assert entry is None
+    assert entry is not None and reason is None
+    assert flipped.payload["ask_ledger"]["digest"] is True
 
-    # Named tier-A S1 due tomorrow: exempt, individually charged.
+    # Named tier-A S1 due tomorrow: own card, honestly counted.
     s1 = await _item(
         session, mock_user.id, title="Renew licence payment",
         due_days=1, at=at, payload_extra={
@@ -187,21 +190,21 @@ async def test_only_named_tier_a_s1_is_cap_exempt(session, mock_user):
                 (at + timedelta(days=1)).date().isoformat())}})
     entry, reason = await charge_review_item_ask(session, s1, now=at)
     assert entry is not None and reason is None
-    assert s1.payload["ask_ledger"]["s1_named_exempt"] is True
-    assert entry.batch_id is None  # its own card, honestly counted
+    assert s1.payload["ask_ledger"]["s1_named"] is True
+    assert entry.batch_id is None  # its own card
     await session.commit()
     summary = ask_load_summary(await _ledger(session, mock_user.id))
-    assert summary["cards"] == 4  # 3 digests + 1 named S1
+    assert summary["cards"] == 5  # 3 filler digests + 1 digest + S1
+    assert summary["member_rows"] == 6
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_deferred_due_item_still_named_by_at_ladder(
+async def test_due_item_visible_and_named_by_at_ladder(
     session, mock_user,
 ):
-    # Budget exhausted and no open digest: the card defers, but the AT
-    # provisional ladder still names the due item (protection is not
-    # the card).
+    # DG: the card surfaces (digest) and the AT provisional ladder
+    # still names the due item -- both protections, no deferral.
     await _age_user(session, mock_user, days=270)
     for day in (0, 10, 20):
         at = BASE + timedelta(days=day)
@@ -224,7 +227,8 @@ async def test_deferred_due_item_still_named_by_at_ladder(
     session.add(item)
     await session.flush()
     entry, reason = await charge_review_item_ask(session, item, now=at)
-    assert entry is None and reason == "commitment_monthly_cap"
+    assert entry is not None and reason is None
+    assert "ask_deferred" not in item.payload
     await session.commit()
 
     entries = await pending_escalations(session, mock_user.id, now=at)

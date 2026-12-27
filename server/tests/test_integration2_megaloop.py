@@ -1,7 +1,7 @@
 """Megaloop INTEGRATION 2: H walls over J/K, I export over H ledger.
 
 Synthetic only. Pins the cross-lane semantics the merges had to decide:
-dormant asks charge the ask ledger (and die over budget), brief payload
+dormant asks record in the ask ledger (uncapped, DG), brief payload
 excludes sensitive + legacy auto-ratified structure, K life map respects
 H sensitive consent, and the ask ledger round-trips export->restore.
 """
@@ -38,7 +38,7 @@ def _structure(owner_id, *, label, kind="employment", state="dormant",
 
 
 @pytest.mark.asyncio
-async def test_dormant_ask_charges_ledger_and_respects_budget(session, mock_user):
+async def test_dormant_ask_records_ledger(session, mock_user):
     structure = _structure(mock_user.id, label="Acme Office")
     session.add(structure)
     await session.commit()
@@ -64,8 +64,8 @@ async def test_dormant_ask_charges_ledger_and_respects_budget(session, mock_user
 
 
 @pytest.mark.asyncio
-async def test_dormant_ask_denied_over_ledger_budget(session, mock_user):
-    # Cold-phase structure cap is 2/7d: two recent structure asks deny a third.
+async def test_dormant_ask_surfaces_despite_prior_structure_asks(session, mock_user):
+    # DG: prior structure asks deny nothing.
     now = datetime.now(UTC).replace(tzinfo=None)
     for _ in range(2):
         session.add(AskLedgerEntry(
@@ -77,14 +77,13 @@ async def test_dormant_ask_denied_over_ledger_budget(session, mock_user):
     session.add(structure)
     await session.commit()
 
-    assert await surface_dormant_asks(session, mock_user.id) == 0
+    assert await surface_dormant_asks(session, mock_user.id) == 1
     cards = list((await session.execute(
         select(ReviewItem).where(
             ReviewItem.user_id == mock_user.id))).scalars())
-    assert cards == []
-    # No dormant_asked_at stamp: it can surface when the budget frees.
+    assert len(cards) == 1
     await session.refresh(structure)
-    assert "dormant_asked_at" not in (structure.pattern or {})
+    assert "dormant_asked_at" in (structure.pattern or {})
 
 
 @pytest.mark.asyncio

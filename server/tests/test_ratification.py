@@ -114,7 +114,7 @@ async def test_weekly_cap_formula() -> None:
     assert weekly_cap_for(3) == 7
 
 
-async def test_weekly_ceiling_suppresses_even_with_daily_slot(
+async def test_weekly_ceiling_suppresses_non_p1_never_p1(
     session: AsyncSession, mock_user: User,
 ) -> None:
     now = datetime.now(UTC).replace(tzinfo=None)
@@ -125,12 +125,20 @@ async def test_weekly_ceiling_suppresses_even_with_daily_slot(
             created_at=now - timedelta(days=days_ago),
         ))
     await session.commit()
+    # DG: weekly ceiling binds non-P1 proactive only.
     result = await surface_discovery(
-        session, owner_user_id=mock_user.id, finding=_finding("One too many"),
+        session, owner_user_id=mock_user.id,
+        finding=_finding("One too many", priority="P2"),
     )
     assert result is None
     audits = list((await session.execute(select(AgentAuditEvent))).scalars())
     assert any((a.detail or {}).get("reason") == "weekly_cap" for a in audits)
+    # A named due-S1 (P1) is never weekly-blocked; daily slot free.
+    urgent = await surface_discovery(
+        session, owner_user_id=mock_user.id,
+        finding=_finding("Licence due tomorrow"),
+    )
+    assert urgent is not None
 
 
 async def test_p3_held_to_digest_and_p1_preempts_it(

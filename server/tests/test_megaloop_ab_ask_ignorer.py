@@ -1,4 +1,4 @@
-"""Megaloop AB (cycle 6): ask-budget reserve + ignorer provisional value.
+"""Megaloop AB (cycle 6) + DG: uncapped asks + ignorer value.
 
 RESULTS-c2 #1/#2: commitment batches starved structure ratification
 (0 asks in 30d for student/nurse) and the ignorer -- who never opens
@@ -36,7 +36,7 @@ NOW = datetime(2027, 1, 4, 15, 0)  # naive UTC; owner-local 2027-01-04
 
 
 async def _flood_commitments(session, user_id, *, count, at, batch=None):
-    """Exempt commitment batches as due/user-captured cards record them."""
+    """Commitment batches as due/user-captured cards record them."""
     for index in range(count):
         await record_existing_ask(
             session, user_id, ask_class="commitment",
@@ -48,59 +48,47 @@ async def _flood_commitments(session, user_id, *, count, at, batch=None):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_commitment_flood_cannot_starve_reserved_structure_slot(
+async def test_commitment_flood_cannot_starve_structure_ask(
     session, mock_user,
 ) -> None:
-    # ~9 commitment batches/week (RESULTS-c2 nurse/student), all
-    # unanswered: the reserved cold structure slot must still surface.
+    # DG: ~9 commitment batches/week, all unanswered, hide nothing:
+    # structure asks surface immediately, repeatedly, recorded.
     await _flood_commitments(session, mock_user.id, count=9, at=NOW)
-    entry, reason = await check_and_record_ask(
-        session, mock_user.id, ask_class="structure",
-        subject_type="inferred_structure", subject_id=uuid.uuid4(),
-        surface="inbox", now=NOW + timedelta(hours=2),
-    )
-    assert entry is not None, reason
-    # Reserve is a partition, not a blank cheque: cold all_7d=3 with
-    # reserve=1, so a second structure ask this week still waits.
-    await record_ask_verdict(
-        session, mock_user.id, subject_type="inferred_structure",
-        subject_id=entry.subject_id, verdict="ratified",
-        now=NOW + timedelta(hours=3),
-    )
-    denied, reason = await check_and_record_ask(
-        session, mock_user.id, ask_class="structure",
-        subject_type="inferred_structure", subject_id=uuid.uuid4(),
-        surface="inbox", now=NOW + timedelta(days=2),
-    )
-    assert denied is None and reason == "ask_weekly_cap"
-
-
-@pytest.mark.asyncio
-@pytest.mark.integration
-async def test_forming_reserve_is_two_structure_slots(session, mock_user) -> None:
-    start = NOW + timedelta(days=20)  # forming phase
-    await _flood_commitments(session, mock_user.id, count=9, at=start)
-    for offset in (0, 1):
+    for offset in (0, 1, 2):
         entry, reason = await check_and_record_ask(
             session, mock_user.id, ask_class="structure",
             subject_type="inferred_structure", subject_id=uuid.uuid4(),
-            surface="inbox", now=start + timedelta(days=offset, hours=2),
+            surface="inbox", now=NOW + timedelta(hours=2 + offset),
         )
-        assert entry is not None, reason
+        assert entry is not None and reason is None
         await record_ask_verdict(
             session, mock_user.id, subject_type="inferred_structure",
             subject_id=entry.subject_id, verdict="ratified",
-            now=start + timedelta(days=offset, hours=3),
+            now=NOW + timedelta(hours=3 + offset),
         )
 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_batch_is_one_outstanding_and_last_slot_is_reserved(
+async def test_forming_phase_also_uncapped(session, mock_user) -> None:
+    start = NOW + timedelta(days=20)  # forming phase label
+    await _flood_commitments(session, mock_user.id, count=9, at=start)
+    for offset in (0, 1, 2, 3):
+        entry, reason = await check_and_record_ask(
+            session, mock_user.id, ask_class="structure",
+            subject_type="inferred_structure", subject_id=uuid.uuid4(),
+            surface="inbox", now=start + timedelta(hours=offset),
+        )
+        assert entry is not None and reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_batch_is_one_card_and_structure_still_surfaces(
     session, mock_user,
 ) -> None:
-    # One photographed board = 10 cards, one batch charge, one
-    # outstanding ask -- not ten slots of depth.
+    # One photographed board = 10 cards, one batch charge, one card
+    # shown -- and structure surfaces beside it, uncapped.
     await _flood_commitments(
         session, mock_user.id, count=10, at=NOW, batch=uuid.uuid4())
     entry, reason = await check_and_record_ask(
@@ -113,26 +101,20 @@ async def test_batch_is_one_outstanding_and_last_slot_is_reserved(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_budgeted_commitments_cannot_take_last_outstanding_slot(
-    session, mock_user,
-) -> None:
-    for index in range(2):
+async def test_outstanding_depth_is_not_capped(session, mock_user) -> None:
+    # DG: outstanding <=3 is gone; an ignorer's unanswered pile hides
+    # nothing new. Ranking + waiting count handle volume.
+    for index in range(6):
         entry, reason = await check_and_record_ask(
             session, mock_user.id, ask_class="commitment",
             subject_type="review_item", subject_id=uuid.uuid4(),
             surface="inbox", now=NOW + timedelta(hours=index),
         )
-        assert entry is not None, reason
-    denied, reason = await check_and_record_ask(
-        session, mock_user.id, ask_class="commitment",
-        subject_type="review_item", subject_id=uuid.uuid4(),
-        surface="inbox", now=NOW + timedelta(hours=3),
-    )
-    assert denied is None and reason == "ask_outstanding_cap"
+        assert entry is not None and reason is None
     entry, reason = await check_and_record_ask(
         session, mock_user.id, ask_class="structure",
         subject_type="inferred_structure", subject_id=uuid.uuid4(),
-        surface="inbox", now=NOW + timedelta(hours=4),
+        surface="inbox", now=NOW + timedelta(hours=7),
     )
     assert entry is not None, reason
 
@@ -265,16 +247,23 @@ async def test_ignorer_gets_hedged_brief_and_digest_without_ratification(
                for e in brief["unaccepted_due"])
     assert brief["provisional_obligation_count"] == 3
     assert "Acme" not in json.dumps(brief["unaccepted_due"])
-    # Pending count is exact metadata, not loud: no highlight/headline
-    # (wake keeps only a neutral trailing count, RT-08).
+    # DG: brief surfaces count + top ranked ask (structure title
+    # never named); wake script keeps its neutral trailing count.
     assert brief["pending_inbox_count"] == 4
-    assert not any("waiting for confirmation" in line
-                   for line in brief["highlights"])
+    assert brief["inbox_review"]["count"] == 4
+    assert brief["inbox_review"]["top"]["title"] == (
+        "Track this obligation? Physics problem set 7")
+    assert any("4 to review in your Inbox, top:" in line
+               for line in brief["highlights"])
+    assert "Acme" not in json.dumps(brief["inbox_review"])
     assert any("Possible deadline (not confirmed): Physics problem set 7"
                in line for line in brief["highlights"])
 
     compact = await compile_context_brief(
         session, grant, max_chars=900, mode="compact", now=NOW)
+    assert compact["inbox_review"]["count"] == 4
+    assert compact["inbox_review"]["top"]["title"] == (
+        "Track this obligation? Physics problem set 7")
     assert compact["unaccepted_due"]
     assert all(e["provisional"] for e in compact["unaccepted_due"])
     script = render_wake_script(compact)

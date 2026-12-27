@@ -81,9 +81,9 @@ async def _exhaust_digest_budget(session, user_id):
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_linked_commitment_tier_stamps_card_and_exempts_real_s1(
+async def test_linked_commitment_tier_stamps_card_named_s1_own_card(
         session, mock_user):
-    # The real shape BW could not exempt: suggested commitment with
+    # The real shape: suggested commitment with
     # a hash-valid tier-A cache behind a commitment_acceptance card
     # whose minting lane set no confidence and no payload due.
     await _age_user(session, mock_user)
@@ -113,8 +113,9 @@ async def test_linked_commitment_tier_stamps_card_and_exempts_real_s1(
     await session.commit()
 
     entry, reason = await charge_review_item_ask(session, card, now=at)
-    assert entry is not None and reason is None  # exempt despite cap
-    assert card.payload["ask_ledger"]["s1_named_exempt"] is True
+    assert entry is not None and reason is None
+    assert card.payload["ask_ledger"]["s1_named"] is True
+    assert entry.batch_id is None  # own card, top rank (DG)
     metadata = card.payload["s1_metadata"]
     assert metadata["tier"] == "A"
     assert metadata["consequential"] is True
@@ -156,11 +157,13 @@ async def test_bare_or_stale_tier_fails_closed_to_digest(session, mock_user):
     await session.commit()
     for card in (bare, stale):
         entry, reason = await charge_review_item_ask(session, card, now=at)
-        assert entry is None and reason == "commitment_monthly_cap"
+        # DG: visible in the digest; fail-closed only for S1 rank.
+        assert entry is not None and reason is None
+        assert card.payload["ask_ledger"]["digest"] is True
         assert card.payload["s1_metadata"]["tier"] is None
         assert card.payload["s1_metadata"]["eligible_named_s1"] is False
         assert "stakes" not in card.payload  # unproven tier removed
-        assert card.status == "pending"  # deferred, not ratified/lost
+        assert card.status == "pending"  # surfaced, not ratified
 
 
 @pytest.mark.asyncio

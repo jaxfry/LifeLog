@@ -471,10 +471,10 @@ async def test_held_twin_suppresses_plain_twin_brief_push_promote(
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_ask_caps_hold_under_digest_deferral_while_brief_push_fire(
+async def test_uncapped_card_brief_push_fire_once(
         session, mock_user):
-    """BW steady budget exhausted: deferred card + suggested twins
-    brief/push hedged once, ledger stays at 3 cards (<=4/30 shape)."""
+    """DG: steady card surfaces uncapped; suggested twins brief/push
+    hedged once; ledger counts every card shown exactly."""
     await _profile(session, mock_user)
     mock_user.created_at = NOW - timedelta(days=270)
     session.add(mock_user)
@@ -513,13 +513,13 @@ async def test_ask_caps_hold_under_digest_deferral_while_brief_push_fire(
     session.add(card)
     await session.flush()
     entry, reason = await charge_review_item_ask(session, card, now=at)
-    assert entry is None and reason == "commitment_monthly_cap"
+    assert entry is not None and reason is None
+    assert not (card.payload or {}).get("ask_deferred")
     await session.commit()
 
     ledger = list((await session.execute(select(AskLedgerEntry).where(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
-    assert ask_load_summary(ledger)["cards"] == 3
-    assert ask_load_summary(ledger)["cards"] <= 4
+    assert ask_load_summary(ledger)["cards"] == 4
 
     entries = await pending_escalations(session, mock_user.id, now=at)
     assert sum("titration" in e["title"] for e in entries) == 1, entries
@@ -532,4 +532,4 @@ async def test_ask_caps_hold_under_digest_deferral_while_brief_push_fire(
         Notification, uuid.UUID(result["notification_id"]))
     assert (digest.title or "").count("titration") == 1
     await session.refresh(card)
-    assert card.status == "pending"  # deferral never ratifies
+    assert card.status == "pending"  # surfacing never ratifies

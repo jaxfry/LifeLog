@@ -1,9 +1,9 @@
 """Megaloop O: ledger completeness + open-loop amendments + one life map.
 
-Synthetic only. Pins: commitment/conflict asks charge the AskLedger at
-creation, over-budget asks stay invisible, due-escalation asks are logged
-but never budget-denied, map asks charge (surface=map) without double-
-charging an outstanding Inbox ask, proposed loops are proposal-only in
+Synthetic only. Pins: commitment/conflict asks record in the AskLedger
+at creation and surface uncapped (DG), due-escalation asks are logged
+as digest members, map asks record (surface=map) without double-
+recording an outstanding Inbox ask, proposed loops are proposal-only in
 the brief, and deterministic loops are auto-applied mechanical state --
 never user-ratified.
 """
@@ -38,11 +38,11 @@ async def _commitment_item(session, user_id, *, title, due=None, capture_id=None
 
 
 @pytest.mark.asyncio
-async def test_commitment_conflict_asks_charge_and_defer_over_budget(
+async def test_commitment_conflict_asks_record_and_batch(
     session, mock_user,
 ):
-    # BW: commitment asks coalesce into one digest card per window --
-    # all three surface as members of a single charged card.
+    # Commitment asks coalesce into one digest card per window --
+    # all three surface as members of a single recorded card.
     first = await _commitment_item(session, mock_user.id, title="Conflict A")
     second = await _commitment_item(session, mock_user.id, title="Conflict B")
     third = await _commitment_item(session, mock_user.id, title="Conflict C")
@@ -59,9 +59,8 @@ async def test_commitment_conflict_asks_charge_and_defer_over_budget(
 
 @pytest.mark.asyncio
 async def test_due_escalation_ask_logged_never_starved(session, mock_user):
-    # BW: due-soon alone no longer exempts (that was the 30/mo leak);
-    # due asks join the open digest card and are logged as members.
-    # Only a named tier-A S1 is cap-exempt (see BW test file).
+    # DG: due-soon asks join the open digest card and are logged as
+    # members; only a named tier-A S1 gets its own card.
     await _commitment_item(session, mock_user.id, title="Conflict A")
     await _commitment_item(session, mock_user.id, title="Conflict B")
     due_soon = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=5)
@@ -73,7 +72,7 @@ async def test_due_escalation_ask_logged_never_starved(session, mock_user):
     await session.commit()
     assert not (urgent.payload or {}).get("ask_deferred")
     assert not (overdue.payload or {}).get("ask_deferred")
-    assert urgent.payload["ask_ledger"]["due_escalation_exempt"] is False
+    assert "due_escalation_exempt" not in urgent.payload["ask_ledger"]
     assert urgent.payload["ask_ledger"]["digest"] is True
     entries = await _ledger(session, mock_user.id)
     assert len(entries) == 4
@@ -94,11 +93,11 @@ async def test_captured_board_batch_shares_one_charge(session, mock_user):
         ))
     await session.commit()
     assert all(not (i.payload or {}).get("ask_deferred") for i in items)
-    # BW: user-captured work is budgeted/coalesced like any commitment
-    # ask -- one digest card, no blanket exemption.
+    # User-captured work coalesces like any commitment ask -- one
+    # digest card, no exemption stamps.
     assert all(i.payload["ask_ledger"]["digest"] for i in items)
     assert all(
-        not i.payload["ask_ledger"]["user_captured_exempt"] for i in items)
+        "user_captured_exempt" not in i.payload["ask_ledger"] for i in items)
     entries = await _ledger(session, mock_user.id)
     assert len(entries) == 5  # one audit row per member
     assert len({e.batch_id for e in entries}) == 1  # one digest charge
