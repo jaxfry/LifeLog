@@ -480,6 +480,58 @@ async def _model_second_pass(
     return {"owed": True, "quote": quote}
 
 
+async def _rescue_card_owner(
+    session: AsyncSession, capture: Capture, rescues: list[dict],
+    item: ReviewItem | None,
+) -> ReviewItem | None:
+    """EO one subject one ask for rescue minting.
+
+    A pending/accepted card for this rescue identity already
+    owns the ask: account this capture on it and corroborate
+    that one card instead of minting a rescue twin (AR
+    rescue+source / two-rescue shapes). Returns the owner.
+    """
+    if len(rescues) != 1 or capture.user_id is None:
+        return None
+    from app.services.inbox import (
+        _maybe_corroboration_track,
+        account_duplicate_assertion,
+        find_obligation_card_owner,
+    )
+
+    card_owner = await find_obligation_card_owner(
+        session, owner=capture.user_id,
+        title=str(rescues[0].get("title") or ""),
+        due=str(rescues[0].get("due_date") or "") or None,
+        capture_id=capture.id, exclude_source_id=capture.id)
+    if card_owner is None:
+        return None
+    await account_duplicate_assertion(
+        session, card_owner, capture_id=capture.id,
+        via="reader_abstention")
+    if item is not None and item.status == "pending" \
+            and item.id != card_owner.id:
+        item.status = "dismissed"
+        item.decided_at = _now()
+        item.updated_at = _now()
+        item.payload = {
+            **(item.payload or {}),
+            "resolved_by": "duplicate_subject",
+            "duplicate_of_review_item_id": str(card_owner.id)}
+        session.add(item)
+        await session.flush()
+    if card_owner.status == "pending":
+        try:
+            async with session.begin_nested():
+                await _maybe_corroboration_track(
+                    session, card_owner,
+                    extra_capture_id=capture.id,
+                    has_extra_assertion=True)
+        except Exception:
+            pass
+    return card_owner
+
+
 async def maybe_surface_abstention(
     session: AsyncSession,
     capture: Capture,
@@ -587,6 +639,9 @@ async def maybe_surface_abstention(
          if len(line.strip()) >= 8 and obligation_like(line.strip())],
         anchor=(capture.captured_at.date() if capture.captured_at
                 else _now().date()), context=body)
+    card_owner = await _rescue_card_owner(session, capture, rescues, item)
+    if card_owner is not None:
+        return card_owner
     _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),
@@ -947,6 +1002,9 @@ async def surface_coverage_hint(
         uncovered,
         anchor=(capture.captured_at.date() if capture.captured_at
                 else _now().date()), context=text)
+    card_owner = await _rescue_card_owner(session, capture, rescues, item)
+    if card_owner is not None:
+        return card_owner
     _apply_rescue(item, rescues)
     item.payload = {
         **(item.payload or {}),

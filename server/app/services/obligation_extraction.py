@@ -489,6 +489,27 @@ async def surface_uncertain_cards(
             for twin in tracked for cand in candidates or [None]
         ):
             continue  # already tracked; a check card is pure junk
+        # EO: a pending/accepted card for this subject (source /
+        # acceptance / rescue surface) already owns the ask; an
+        # uncertain twin is a second decision on one subject.
+        # Account the assertion on the owner instead of minting.
+        from app.services.inbox import (
+            account_duplicate_assertion,
+            find_obligation_card_owner,
+        )
+
+        card_owner = None
+        for cand in candidates or [None]:
+            card_owner = await find_obligation_card_owner(
+                session, owner=owner_id, title=data["title"],
+                due=cand, capture_id=capture_id)
+            if card_owner is not None:
+                break
+        if card_owner is not None:
+            await account_duplicate_assertion(
+                session, card_owner, capture_id=capture_id,
+                via="obligation_extraction_uncertain")
+            continue
         norm_title = " ".join(
             re.sub(r"[^a-z0-9]+", " ", data["title"].casefold()).split())
         source_id = uuid.uuid5(

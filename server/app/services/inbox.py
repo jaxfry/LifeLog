@@ -1410,6 +1410,172 @@ async def _stamp_structure_ended_announcement(
     return True
 
 
+# ------------------------------------------------- one subject, one ask (EO)
+#
+# c29 seed7: nearly every dated obligation was carded twice --
+# capture read + second capture / capture-less ingest claim for
+# the same title+due, each minting its own source_obligation
+# card keyed by claim id. Corroboration accepted both, so the
+# commitment was single but the ask (cards + ledger members)
+# doubled; third restatements after tracking minted again.
+# Card identity is the obligation subject, not the asserting
+# claim/capture/surface: a repeat assertion is accounted on the
+# owning card and corroborates it, never mints a twin.
+
+_OBLIGATION_CARD_KINDS = (
+    "source_obligation", "commitment_acceptance", "reader_abstention")
+
+
+def obligation_card_facts(row: ReviewItem) -> tuple[str, str | None] | None:
+    """(title, due) a card asks about, across minting surfaces.
+
+    Closure/reinstatement cards are a different decision about
+    the subject and never own the track ask.
+    """
+    payload = row.payload or {}
+    if payload.get("cancellation") or payload.get("reinstatement"):
+        return None
+    if row.kind == "reader_abstention":
+        rescues = payload.get("rescue_obligations") or []
+        if len(rescues) != 1:
+            return None
+        title = str(rescues[0].get("title") or "")
+        due = str(rescues[0].get("due_date") or "") or None
+        return (title, due) if title else None
+    if row.kind not in {"source_obligation", "commitment_acceptance"}:
+        return None
+    title = str(payload.get("obligation_title")
+                or (payload.get("s1_metadata") or {}).get("title")
+                or re.sub(
+                    r"^(?:Track this obligation\?|Check the photo before "
+                    r"tracking:|Review discovered work:)\s*",
+                    "", row.title or ""))
+    due = (payload.get("due_date") or payload.get("due_local_date")
+           or (payload.get("s1_metadata") or {}).get("due_date"))
+    return (title, str(due)[:10] if due else None) if title else None
+
+
+def same_obligation_subject(
+    owner_title: str, owner_due: str | None,
+    title: str, due: str | None,
+) -> bool:
+    """Repeat assertion of the card owner's subject?
+
+    Identity is title identity + same due (CZ1 matcher, numbered
+    siblings distinct). Exact title also matches when either
+    side is dateless, except a dated assertion against a
+    dateless owner carries new date information and must mint
+    its dated card (which retires the dateless one). Different
+    dues are a moved-deadline decision, never a duplicate.
+    """
+    from app.services.commitments import (
+        commitment_identity_tokens,
+        obligation_identity_match,
+    )
+
+    if owner_due and due and owner_due != due:
+        return False
+    if commitment_identity_tokens(owner_title) == \
+            commitment_identity_tokens(title):
+        return not (due and not owner_due)
+    if owner_due and due:
+        return obligation_identity_match(owner_title, owner_due, title, due)
+    return False
+
+
+async def find_obligation_card_owner(
+    session: AsyncSession, *, owner: uuid.UUID, title: str,
+    due: str | None, capture_id: uuid.UUID | None = None,
+    area_id: uuid.UUID | None = None,
+    exclude_source_id: uuid.UUID | None = None,
+) -> ReviewItem | None:
+    """Live or accepted card already asking this subject, if any.
+
+    Pending owns first (one live ask), then accepted (tracked /
+    answered never re-asks). Rejected/dismissed do not block:
+    fresh evidence may re-ask once (AR), and that re-ask is
+    then the pending owner. Area and subject-partition walls
+    keep separate lives' same-title work separate.
+    """
+    rows = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner,
+        col(ReviewItem.kind).in_(list(_OBLIGATION_CARD_KINDS)),
+        col(ReviewItem.status).in_(["pending", "accepted"]),
+    ).order_by(col(ReviewItem.created_at), col(ReviewItem.id)))).scalars())
+    from app.models.captures import Capture
+
+    async def partition(cap_id: uuid.UUID | None) -> tuple | None:
+        if cap_id is None:
+            return None
+        capture = await session.get(Capture, cap_id)
+        if capture is None or capture.user_id != owner:
+            return None
+        if capture.subject_id is None and \
+                (capture.subject_kind or "self") == "self":
+            return None
+        return (str(capture.subject_id), capture.subject_kind)
+
+    new_partition = await partition(capture_id)
+    matches = []
+    for row in rows:
+        if exclude_source_id is not None \
+                and row.source_id == exclude_source_id:
+            continue
+        if area_id is not None and row.life_area_id is not None \
+                and row.life_area_id != area_id:
+            continue
+        facts = obligation_card_facts(row)
+        if facts is None or not same_obligation_subject(
+                facts[0], facts[1], title, due):
+            continue
+        row_partition = await partition(row.capture_id)
+        if row_partition != new_partition and (
+                new_partition is not None or row_partition is not None):
+            continue
+        matches.append(row)
+    for status in ("pending", "accepted"):
+        for row in matches:
+            if row.status == status:
+                return row
+    return None
+
+
+async def account_duplicate_assertion(
+    session: AsyncSession, card: ReviewItem, *,
+    claim_id: uuid.UUID | None = None,
+    capture_id: uuid.UUID | None = None, via: str,
+) -> None:
+    """Record a suppressed twin assertion on the owning card."""
+    payload = dict(card.payload or {})
+    assertions = list(payload.get("duplicate_assertions") or [])
+    key = str(claim_id or capture_id or "")
+    if key and not any(
+            str(a.get("claim_id") or a.get("capture_id") or "") == key
+            for a in assertions if isinstance(a, dict)):
+        assertions.append({
+            "claim_id": str(claim_id) if claim_id else None,
+            "capture_id": str(capture_id) if capture_id else None,
+            "via": via,
+            "accounted": "duplicate_subject_suppressed",
+            "at": _now().isoformat(),
+        })
+    payload["duplicate_assertions"] = assertions
+    payload["suppressed_duplicate_count"] = len(assertions)
+    card.payload = payload
+    card.updated_at = _now()
+    session.add(card)
+    await session.flush()
+    log_gate_outcome(
+        "obligation_card_mint", "duplicate_subject_suppressed",
+        item_kind=card.kind, via=via,
+        subject_type="review_item", subject_id=str(card.id))
+    if claim_id is not None:
+        from app.services.memory_dependencies import depend
+
+        await depend(session, card.user_id, "memory_claim", claim_id,
+                     "review_item", card.id)
+
+
 async def review_source_obligation_claim(
     session: AsyncSession, *, owner: uuid.UUID, claim: object,
     capture_id: uuid.UUID | None = None, area_id: uuid.UUID | None = None,
@@ -1707,6 +1873,32 @@ async def review_source_obligation_claim(
             summary += (f"\nPossible duplicate of {_named}"
                         f"{f' (due {from_due})' if from_due else ''}. "
                         "Accepting tracks it separately; nothing is auto-merged.")
+    # EO one subject one ask: a pending/accepted card for this
+    # obligation identity (any minting surface) already owns the
+    # ask. This assertion is accounted on it and, when it is an
+    # independent source, corroborates that one card -- it never
+    # mints a twin keyed by this claim/capture.
+    card_owner = await find_obligation_card_owner(
+        session, owner=owner, title=action["title"],
+        due=local_due_date(resolution), capture_id=resolved_capture_id,
+        area_id=area_id, exclude_source_id=claim.id)
+    if card_owner is not None:
+        await account_duplicate_assertion(
+            session, card_owner, claim_id=claim.id,
+            capture_id=resolved_capture_id, via="source_obligation")
+        if card_owner.status == "pending" \
+                and resolution.status == "resolved" \
+                and local_due_date(resolution):
+            try:
+                async with session.begin_nested():
+                    await _maybe_corroboration_track(
+                        session, card_owner,
+                        extra_claim_id=claim.id,
+                        extra_capture_id=resolved_capture_id,
+                        has_extra_assertion=True)
+            except Exception:
+                pass
+        return card_owner
     item = await upsert_review_item(
         session, user_id=owner, kind="source_obligation",
         source_type="memory_claim", source_id=claim.id,
@@ -1742,7 +1934,10 @@ async def review_source_obligation_claim(
 
 
 async def _maybe_corroboration_track(
-    session: AsyncSession, item: ReviewItem,
+    session: AsyncSession, item: ReviewItem, *,
+    extra_claim_id: uuid.UUID | None = None,
+    extra_capture_id: uuid.UUID | None = None,
+    has_extra_assertion: bool = False,
 ) -> bool:
     """Two independent sources, same dated obligation: track it.
 
@@ -1767,20 +1962,10 @@ async def _maybe_corroboration_track(
     from app.services.textnorm import canonical_key
 
     def _row_title_due(row: ReviewItem) -> tuple[str, str] | None:
-        payload = row.payload or {}
-        if row.kind == "reader_abstention":
-            rescues = payload.get("rescue_obligations") or []
-            if len(rescues) != 1:
-                return None
-            return (str(rescues[0].get("title") or ""),
-                    str(rescues[0].get("due_date") or ""))
-        if row.kind != "source_obligation" or payload.get("cancellation"):
+        facts = obligation_card_facts(row)
+        if facts is None:
             return None
-        title = re.sub(
-            r"^(?:Track this obligation\?|Check the photo before tracking:)\s*",
-            "", row.title or "")
-        return title, str(payload.get("due_date")
-                          or payload.get("due_local_date") or "")
+        return facts[0], facts[1] or ""
 
     payload = item.payload or {}
     primary = _row_title_due(item)
@@ -1795,8 +1980,7 @@ async def _maybe_corroboration_track(
         return False
     siblings = list((await session.execute(select(ReviewItem).where(
         ReviewItem.user_id == item.user_id,
-        col(ReviewItem.kind).in_(
-            ["source_obligation", "reader_abstention"]),
+        col(ReviewItem.kind).in_(list(_OBLIGATION_CARD_KINDS)),
         ReviewItem.id != item.id,
     ))).scalars())
 
@@ -1819,7 +2003,16 @@ async def _maybe_corroboration_track(
         and row.capture_id != item.capture_id
         and not (row.capture_id is None and item.capture_id is None)
     ]
-    if not candidates:
+    # EO: the second source may arrive as a suppressed assertion
+    # on this one card instead of a twin card. Same independence
+    # rule: distinct capture, or capture + capture-less claim;
+    # a re-read of the owner's own capture/claim is not a source.
+    extra_independent = bool(
+        has_extra_assertion
+        and extra_claim_id != item.source_id
+        and extra_capture_id != item.capture_id
+        and not (extra_capture_id is None and item.capture_id is None))
+    if not candidates and not extra_independent:
         return False
     from app.services.amendments import sensitive_category_for
 
@@ -1838,9 +2031,11 @@ async def _maybe_corroboration_track(
     # Subject walls: a partitioned capture never corroborates across.
     from app.models.captures import Capture
 
-    for row in [item, *candidates]:
-        if row.capture_id is not None:
-            capture = await session.get(Capture, row.capture_id)
+    for cap_id in [item.capture_id,
+                   *(row.capture_id for row in candidates),
+                   extra_capture_id if extra_independent else None]:
+        if cap_id is not None:
+            capture = await session.get(Capture, cap_id)
             if capture is not None and (
                     capture.subject_id is not None
                     or (capture.subject_kind or "self") != "self"):
@@ -1863,8 +2058,24 @@ async def _maybe_corroboration_track(
                 "corroboration_tracked": True,
                 "corroborating_review_item_ids": [
                     str(row.id) for row in candidates],
+                "corroborating_claim_ids": (
+                    [str(extra_claim_id)]
+                    if extra_independent and extra_claim_id else []),
+                "corroborating_capture_ids": (
+                    [str(extra_capture_id)]
+                    if extra_independent and extra_capture_id else []),
             }
             session.add(record)
+    if extra_independent:
+        item.payload = {
+            **(item.payload or {}),
+            "resolved_by": "corroboration",
+            "corroborated_by_claim_id": (
+                str(extra_claim_id) if extra_claim_id else None),
+            "corroborated_by_capture_id": (
+                str(extra_capture_id) if extra_capture_id else None),
+        }
+        session.add(item)
     for row in candidates:
         row.status = "accepted"
         row.decided_at = _now()
@@ -1947,6 +2158,10 @@ async def ensure_suggested_commitment_cards(
     decided_for: set[str] = set()
     pending_for: dict[str, ReviewItem] = {}
     pending_asks: list[tuple[str, str | None]] = []
+    # EO: pending owns the ask, accepted already answered it --
+    # either suppresses an acceptance twin for the same subject
+    # (seed7: source card decided, suggested twin re-carded).
+    owner_asks: list[tuple[ReviewItem, str, str | None]] = []
     for card in cards:
         payload = card.payload or {}
         raw = payload.get("commitment_id") or (
@@ -1964,6 +2179,10 @@ async def ensure_suggested_commitment_cards(
             pending_asks.append((
                 obligation_title(card.title),
                 str(due)[:10] if due else None))
+        if card.status in {"pending", "accepted"}:
+            facts = obligation_card_facts(card)
+            if facts is not None:
+                owner_asks.append((card, facts[0], facts[1]))
     subjects = {s.id: s for s in await list_subjects(session, user_id)}
     representatives: list[tuple[str, str | None]] = []
     ensured: list[ReviewItem] = []
@@ -2015,6 +2234,29 @@ async def ensure_suggested_commitment_cards(
         # planned twin, or a held twin each already own/suppress it.
         if any(obligation_identity_match(title, due_date, ask_title, ask_due)
                for ask_title, ask_due in pending_asks):
+            continue
+        owner_card = next(
+            (card for card, ask_title, ask_due in owner_asks
+             if str((card.payload or {}).get("commitment_id") or "")
+             != str(row.id)
+             and same_obligation_subject(
+                 ask_title, ask_due, title, due_date)),
+            None)
+        if owner_card is not None:
+            stamp = {"card_id": str(owner_card.id),
+                     "card_status": owner_card.status,
+                     "accounted": "duplicate_subject_suppressed"}
+            if (row.data or {}).get("duplicate_ask_suppressed") != stamp:
+                row.data = {**(row.data or {}),
+                            "duplicate_ask_suppressed": stamp}
+                session.add(row)
+                log_gate_outcome(
+                    "obligation_card_mint",
+                    "duplicate_subject_suppressed",
+                    item_kind="commitment_acceptance",
+                    via="ensure_suggested",
+                    subject_type="review_item",
+                    subject_id=str(owner_card.id))
             continue
         if any(obligation_identity_match(title, due_date, rep_title, rep_due)
                for rep_title, rep_due in representatives):
