@@ -691,6 +691,22 @@ async def run_nightly_stakes(
         session.add(row)
         written += 1
     await session.flush()
+    # EL (c29 p2 warranted .786): reminders minted before the
+    # stakes verdict existed kept pushing after it said no-push
+    # (cancelled webinar tier none/push false, lead+due both
+    # fired). Re-ensure every freshly classified commitment:
+    # ensure_due_reminder cancels outstanding rows under
+    # stakes_no_push and creates lead+main under tier-A/push,
+    # with explicit-reminder floors intact. Classification still
+    # ratifies nothing; this only enforces the push gate.
+    if written:
+        from app.services.commitments import ensure_due_reminder
+
+        for candidate_id in verdicts:
+            row = by_id.get(candidate_id)
+            if row is not None and row.status in (
+                    "planned", "in_progress"):
+                await ensure_due_reminder(session, row)
     # Propagate a fresh commitment tier to its pending cards so the
     # next charge can exempt a real S1 without waiting for the card
     # itself to classify (dedupe above relies on this).
