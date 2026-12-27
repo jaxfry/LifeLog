@@ -8,13 +8,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from '../contexts/AuthContext';
 import Layout from '../components/Layout';
-import LifeMapProposalCard from '../components/LifeMapProposalCard';
+import RatificationCards from '../components/RatificationCards';
 import DailySummaries from './DailySummaries';
 import Inbox from './Inbox';
 import School from './School';
 import { confidenceWords } from '../utils/confidenceWords';
 import {
-  dailySummaryAPI, inboxAPI, lifeAreasAPI, lifemapAPI, personalAPI, schoolAPI,
+  dailySummaryAPI, inboxAPI, lifeAreasAPI, lifemapAPI, personalAPI, capturesAPI, ratificationAPI, schoolAPI,
 } from '../services/api';
 
 vi.mock('../services/api', () => ({
@@ -22,6 +22,9 @@ vi.mock('../services/api', () => ({
   dailySummaryAPI: { getSummary: vi.fn(), generateSummary: vi.fn() },
   inboxAPI: { list: vi.fn(), decide: vi.fn(), bulkAccept: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
+  ratificationAPI: { list: vi.fn(), decide: vi.fn() },
+  capturesAPI: { list: vi.fn() },
+  anylifeAPI: { surface: vi.fn(), proposeRoster: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
   schoolAPI: {
     terms: vi.fn(), courses: vi.fn(), dashboard: vi.fn(), workload: vi.fn(),
@@ -38,6 +41,8 @@ beforeEach(() => {
   window.matchMedia = () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() });
   personalAPI.features.mockResolvedValue({ school: true });
   lifemapAPI.get.mockResolvedValue({ proposals: [] });
+  ratificationAPI.list.mockResolvedValue({ proposals: [] });
+  capturesAPI.list.mockResolvedValue([]);
   lifeAreasAPI.list.mockResolvedValue([]);
 });
 
@@ -106,25 +111,26 @@ describe('Inbox: consequences framing, no counts', () => {
   });
 });
 
-describe('life-map proposals on Today', () => {
+describe('ratification proposals on Today (CI)', () => {
   it('shows one proposal with evidence and one-tap ratification', async () => {
-    lifemapAPI.get.mockResolvedValue({
+    ratificationAPI.list.mockResolvedValue({
       proposals: [
-        { structure_id: 's1', sentence: 'Physics 12 is part of your week.', confidence_words: 'fairly sure', evidence_summary: 'Seen on two boards.' },
-        { structure_id: 's2', sentence: 'Second proposal waits.', confidence_words: 'tentative', evidence_summary: 'Once.' },
+        { kind: 'structure', proposal_id: 's1', sentence: 'Physics 12 is part of your week. Right?', confidence_words: 'fairly sure', evidence: ['Seen on two boards.'], details: [], right_means: 'Keep it.', wrong_means: 'Drop it.', extra_choices: [], silence_means: 'Nothing changes if you ignore this.' },
+        { kind: 'structure', proposal_id: 's2', sentence: 'Second proposal waits.', evidence: [], details: [], extra_choices: [] },
       ],
     });
-    lifemapAPI.decide.mockResolvedValue({});
-    view(<LifeMapProposalCard />);
-    expect(await screen.findByText('Physics 12 is part of your week.')).toBeTruthy();
+    ratificationAPI.decide.mockResolvedValue({ message: 'Saved.' });
+    view(<RatificationCards mode="today" />);
+    expect(await screen.findByText('Physics 12 is part of your week. Right?')).toBeTruthy();
     expect(screen.queryByText('Second proposal waits.')).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: /Right/ }));
-    expect(lifemapAPI.decide).toHaveBeenCalledWith('s1', 'ratify');
+    expect(ratificationAPI.decide).toHaveBeenCalledWith(
+      { kind: 'structure', proposal_id: 's1', decision: 'right', value: {} });
   });
 
   it('renders nothing when there is nothing to check', async () => {
-    const { container } = view(<LifeMapProposalCard />);
-    await vi.waitFor(() => expect(lifemapAPI.get).toHaveBeenCalled());
+    const { container } = view(<RatificationCards mode="today" />);
+    await vi.waitFor(() => expect(ratificationAPI.list).toHaveBeenCalled());
     expect(container.textContent).toBe('');
   });
 });

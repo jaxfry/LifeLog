@@ -658,8 +658,23 @@ export const experienceAPI = {
 // Any-life surface (cycle 4 impl V): personal day, shapes, open loops,
 // attribution, subject walls, voice-ratify status. Mutations go to the
 // original endpoints; this client only names them in one place.
+// One ratification card over existing proposals (CI): school, timetable,
+// roster, attribution, structures. Decisions route server-side to the
+// owning lane; silence never ratifies.
+export const ratificationAPI = {
+  list: async () => (await api.get('/ratification/proposals')).data,
+  decide: async (body) => (
+    await api.post('/ratification/proposals/decision', body)
+  ).data,
+};
+
 export const anylifeAPI = {
   surface: async () => (await api.get('/anylife/surface')).data,
+  // Read a roster (pasted text or a saved photo's OCR) into a proposal;
+  // applies nothing until the ratification card is answered Right.
+  proposeRoster: async (body) => (
+    await api.post('/anylife/roster/propose', body)
+  ).data,
   scanShapeProposals: async (captureId = null) => (
     await api.post('/anylife/shape-proposals/scan',
       captureId ? { capture_id: captureId } : {})

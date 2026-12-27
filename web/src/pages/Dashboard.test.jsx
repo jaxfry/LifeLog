@@ -11,6 +11,7 @@ import {
   summariesAPI,
   timelineAPI,
   lifemapAPI,
+  ratificationAPI,
 } from '../services/api';
 
 vi.mock('../services/api', () => ({
@@ -28,6 +29,8 @@ vi.mock('../services/api', () => ({
   summariesAPI: { getSummaryByDate: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
+  ratificationAPI: { list: vi.fn(), decide: vi.fn() },
+  anylifeAPI: { surface: vi.fn(), proposeRoster: vi.fn() },
 }));
 
 afterEach(cleanup);
@@ -43,6 +46,7 @@ beforeEach(() => {
   timelineAPI.getTimeline.mockResolvedValue([]);
   summariesAPI.getSummaryByDate.mockResolvedValue(null);
   lifemapAPI.get.mockResolvedValue({ proposals: [] });
+  ratificationAPI.list.mockResolvedValue({ proposals: [] });
 });
 
 function mountDashboard() {

@@ -23,6 +23,7 @@ import {
   inboxAPI,
   lifeAreasAPI,
   lifemapAPI,
+  ratificationAPI,
   personalAPI,
   schoolAPI,
   summariesAPI,
@@ -52,6 +53,8 @@ vi.mock('../services/api', () => ({
   aiChatAPI: { checkHealth: vi.fn(), sendMessage: vi.fn(), setMemoryMode: vi.fn() },
   lifeAreasAPI: { list: vi.fn() },
   lifemapAPI: { get: vi.fn(), decide: vi.fn() },
+  ratificationAPI: { list: vi.fn(), decide: vi.fn() },
+  anylifeAPI: { surface: vi.fn(), proposeRoster: vi.fn() },
 }));
 
 afterEach(cleanup);
@@ -81,6 +84,7 @@ beforeEach(() => {
   schoolAPI.planningProfile.mockResolvedValue({});
   lifeAreasAPI.list.mockResolvedValue([]);
   lifemapAPI.get.mockResolvedValue({ proposals: [] });
+  ratificationAPI.list.mockResolvedValue({ proposals: [] });
   aiChatAPI.checkHealth.mockResolvedValue({ configured: true });
   window.matchMedia = () => ({ matches: false });
 });
