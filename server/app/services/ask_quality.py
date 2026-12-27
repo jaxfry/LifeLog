@@ -499,12 +499,18 @@ def _merge_clusters(live: list, *, now: datetime) -> dict:
 
 
 def _label_tokens(item) -> frozenset[str] | None:
-    """Subject-label identity for proposal cards (EY).
+    """Subject-label identity for proposal cards (EY/FL).
 
     Kind vocabulary shifts between generators (model role vs det
     education); the same label is the same subject to batch --
     members stay individually decidable, so distinct same-name
-    things lose nothing but a second card slot.
+    things lose nothing but a second card slot. FL (c33 ignorer
+    p3): routine labels carry a schedule/place descriptor after
+    " · " ("Acme Brand Guidelines · Weekdays 11:49-17:00 · Place
+    B94E") that exact-label batching could never match to the
+    project card, so one subject took a card per generator. The
+    head label is the subject; the descriptor is evidence.
+    Plural stemming is local to this identity (Parent/Parents).
     """
     if getattr(item, "kind", None) not in {
             "inferred_structure", "ask_pipeline"}:
@@ -512,8 +518,38 @@ def _label_tokens(item) -> frozenset[str] | None:
     label = _payload(item).get("label")
     if not label:
         return None
-    tokens = title_tokens(str(label))
-    return tokens or None
+    head = str(label).split(" · ")[0]
+    tokens = title_tokens(head)
+    if len(tokens) < 2:
+        tokens = title_tokens(str(label))
+    stemmed = frozenset(
+        t[:-1] if len(t) > 3 and t.endswith("s")
+        and not t.endswith("ss") else t for t in tokens)
+    return stemmed or None
+
+
+def _label_card(by_label: dict, label: frozenset[str] | None):
+    """Batched card for a subject label, containment included (FL).
+
+    A containment variant ("Nova packaging mockups" beside "Nova
+    Packaging", "Coworking studio work block" beside "Coworking
+    studio") is the same subject asked twice; batching keeps both
+    decisions on one card. The smaller side needs >=2 tokens and
+    may differ by at most 3, so a shared head token alone ("Nova
+    Foods" vs "Nova Team") never batches distinct subjects.
+    """
+    if label is None:
+        return None
+    card = by_label.get(label)
+    if card is not None:
+        return card
+    for known, known_card in by_label.items():
+        smaller, larger = (label, known) if len(label) <= len(known) \
+            else (known, label)
+        if len(smaller) >= 2 and smaller <= larger \
+                and len(larger - smaller) <= 3:
+            return known_card
+    return None
 
 
 def _near_duplicate(a, b) -> bool:
@@ -736,7 +772,7 @@ def plan_asks(items, *, now: datetime | None = None,
             if card is None and label is not None:
                 # EY: same subject label, kind vocabulary shifted
                 # between generators -- one batched card.
-                card = by_label.get(label)
+                card = _label_card(by_label, label)
                 if card is not None:
                     by_structure[structure] = card
             if card is None:
@@ -773,7 +809,7 @@ def plan_asks(items, *, now: datetime | None = None,
             card = by_proposal.get(proposal)
             label = _label_tokens(item)
             if card is None and label is not None:
-                card = by_label.get(label)  # EY subject batching
+                card = _label_card(by_label, label)  # EY/FL batching
             if card is not None:
                 card.members.append(item)
                 if card.reason == "single":

@@ -109,6 +109,38 @@ async def _carded_structure_ids(
     return ids
 
 
+def _held_duplicate(row: InferredStructure,
+                    structures: list[InferredStructure]) -> bool:
+    """FF held weaker twin whose keeper is still live (FL, c33).
+
+    ``surface_proposals`` stamps ``duplicate_of_live_structure``
+    when a marked weaker twin abstains from its own det ask --
+    the keeper's card and the merge card own the question. The
+    ask lane never read that hold, so every held routine in the
+    ignorer pile re-carded here (p3: 4/4 ask_pipeline pending
+    were held routines). A hold whose keeper has left the live
+    states is stale and does not block: the subject re-asks.
+    """
+    pattern = row.pattern or {}
+    if "duplicate_of_live_structure" not in (
+            pattern.get("proposal_holds") or []):
+        return False
+    mark = pattern.get("merge_candidate") or {}
+    keeper_id = str(mark.get("with_structure_id") or "")
+    keeper_label = " ".join(
+        str(mark.get("with_label") or "").casefold().split())
+    for other in structures:
+        if other.id == row.id or other.state not in (
+                "proposed", "dormant", "ratified"):
+            continue
+        if keeper_id and str(other.id) == keeper_id:
+            return True
+        if keeper_label and " ".join(
+                str(other.label).casefold().split()) == keeper_label:
+            return True
+    return False
+
+
 async def generate_ask_candidates(
         session: AsyncSession, owner_id: uuid.UUID, *,
         now: datetime | None = None,
@@ -136,12 +168,23 @@ async def generate_ask_candidates(
     # This is a quality gate, not a cap: every candidate that passes
     # is generated, ranked uncapped downstream.
     carded_structure_ids = await _carded_structure_ids(session, owner_id)
+    live_structures = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_id,
+            col(InferredStructure.state).in_(
+                ["proposed", "dormant", "ratified"]),
+        ))).scalars())
     seen_label_kind: set[tuple[str, str]] = set()
     for row in structures:
         holds = set((row.pattern or {}).get("evidence_holds") or [])
         if (holds & {"label_below_floor", "descriptive_only"}
                 or float(row.label_confidence or 0.0) < 0.5):
             abstain("structure_label_below_floor")
+            continue
+        if _held_duplicate(row, live_structures):
+            # FL: keeper + merge card own this question; a second
+            # ask surface for the weaker twin is pile, not signal.
+            abstain("structure_duplicate_of_live")
             continue
         if str(row.id) in carded_structure_ids:
             abstain("structure_already_carded")
@@ -326,11 +369,19 @@ async def _withdraw_stale_asks(
         # case (live subject, own card now exists). One stale card,
         # one owner, one count.
         subject_id = str(payload.get("subject_id") or "")
+        held_duplicate = False
         if payload.get("subject_type") == "inferred_structure" \
                 and subject_id:
             row = by_id.get(subject_id)
             if row is None or row.state not in ("candidate", "proposed"):
                 continue
+            # FL: a held weaker twin's ask card is the duplicate
+            # surface FF already abstained from minting det-side;
+            # withdraw it accounted, structure undecided.
+            held_duplicate = _held_duplicate(row, structures)
+            if not held_duplicate and \
+                    str(row.id) not in carded_ids:
+                continue  # still a live, uncarded question
         else:
             row = None
             if candidate_id.startswith("structure:"):
@@ -345,13 +396,17 @@ async def _withdraw_stale_asks(
                      kind.casefold()))
             if row is None:
                 continue
+            held_duplicate = _held_duplicate(row, structures)
         if row.state in ("candidate", "proposed") \
-                and str(row.id) not in carded_ids:
+                and str(row.id) not in carded_ids \
+                and not held_duplicate:
             continue  # still a live, uncarded question
         item.status = "dismissed"
         item.decided_at = moment
         item.payload = {**(item.payload or {}), "withdrawn": {
-            "reason": "structure_decided_or_carded",
+            "reason": ("duplicate_of_live_structure"
+                       if held_duplicate
+                       else "structure_decided_or_carded"),
             "structure_state": row.state, "at": moment.isoformat(),
             "by": "system_not_user"}}
         session.add(item)
