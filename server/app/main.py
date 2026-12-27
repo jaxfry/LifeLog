@@ -84,6 +84,28 @@ async def _run_shared_source_sweep() -> None:
         logger.info("Shared-source sweep: %s", result)
 
 
+async def _run_push_plan_scheduler() -> None:
+    """APScheduler job (CM): apply the CA whole-cap push plan.
+
+    Bounded per owner, idempotent, failure-isolated; materializes
+    through ensure_due_reminder / escalation sweep so quiet/night,
+    cap-0 and quarantine guards re-check at minting. Counts only
+    in the log -- never titles.
+    """
+    if not settings.PUSH_PLAN_SCHEDULER_ENABLED:
+        return
+    from app.services.push_plan_scheduler import run_push_plan_sweep
+
+    async with async_session_factory() as session:
+        result = await run_push_plan_sweep(
+            session,
+            owner_limit=settings.PUSH_PLAN_OWNER_LIMIT,
+            per_owner_plan_limit=settings.PUSH_PLAN_PER_OWNER_LIMIT,
+        )
+    if result["materialized"] or result["displaced"] or result["errors"]:
+        logger.info("Push-plan scheduler: %s", result)
+
+
 async def _run_scheduled_timeline():
     """APScheduler job: generate timeline entries for pending sessions."""
     if settings.INCREMENTAL_INTELLIGENCE_ENABLED:
@@ -464,6 +486,16 @@ async def lifespan(app: FastAPI):
             enabled=settings.SHARED_SOURCE_SWEEP_ENABLED,
             interval_minutes=settings.SHARED_SOURCE_SWEEP_INTERVAL_MINUTES,
             runner=_run_shared_source_sweep,
+        )
+        from app.services.push_plan_scheduler import (
+            register_push_plan_scheduler,
+        )
+
+        register_push_plan_scheduler(
+            scheduler,
+            enabled=settings.PUSH_PLAN_SCHEDULER_ENABLED,
+            interval_minutes=settings.PUSH_PLAN_INTERVAL_MINUTES,
+            runner=_run_push_plan_scheduler,
         )
         scheduler.add_job(
             _run_apns_push_sweep,

@@ -1053,6 +1053,11 @@ def plan_pushes(
                 "fire_at": fire.isoformat(), "tier": candidate.tier,
                 "provisional": candidate.shape != "ratified",
                 "shape": candidate.shape,
+                # CM: scheduler audit counts explicit-bypass fires
+                # (planned over cap, still allocated) without
+                # re-deriving owner intent from candidate rows.
+                "explicit": bool(candidate.explicit
+                                 and candidate.shape == "ratified"),
                 "member_ids": list(candidate.member_ids),
             })
     result.allocated = dict(sorted(allocated.items()))
@@ -1164,7 +1169,7 @@ async def apply_push_displacements(
     pushes are never in ``plan.displaced`` by construction, and
     are re-checked here so a stale plan cannot cancel them.
     """
-    from app.models.files import Notification
+    from app.models.files import Commitment, Notification
 
     cancelled = 0
     for entry in plan.displaced:
@@ -1177,6 +1182,17 @@ async def apply_push_displacements(
             continue
         if (row.payload or {}).get("push_metadata", {}).get("explicit"):
             continue
+        # CM: explicit intent may live only on the commitment (the
+        # same fallback existing_push_allocations reads); a stale
+        # plan must not cancel an owner's own reminder either way.
+        if row.commitment_id is not None:
+            commitment = await session.get(Commitment, row.commitment_id)
+            data = (commitment.data or {}) if commitment else {}
+            if commitment is not None \
+                    and commitment.owner_user_id == owner_id and (
+                        data.get("explicit_reminder_requested")
+                        or data.get("reminder_at")):
+                continue
         row.status = "cancelled"
         row.payload = {**(row.payload or {}), "push_displaced": {
             "displaced_by": entry.get("displaced_by"),
