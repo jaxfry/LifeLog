@@ -159,9 +159,17 @@ async def test_walls_other_subject_cancelled_sensitive_terminal(
     result = await local_protection_sweep(session, now=NOW)
     await session.commit()
     rows = await _commitments(session, mock_user)
-    assert [row.title for row in rows] == ["History essay"]
-    assert rows[0].status == "completed"
-    assert result["minted"] == 0
+    # FH supersedes FA sensitive-withhold: the therapy line mints
+    # owner-only annotated (DL; grant/push count-only, FH tests),
+    # while other-subject/cancelled/possessive/terminal mint none.
+    by_title = {row.title: row for row in rows}
+    assert set(by_title) == {"History essay", "Therapy appointment form"}
+    assert by_title["History essay"].status == "completed"
+    therapy = by_title["Therapy appointment form"]
+    assert therapy.status == "suggested"
+    assert (therapy.data or {})["owner_only"] is True
+    assert result["minted"] == 1
+    assert result["sensitive_owner_only"] == 1
 
 
 @pytest.mark.asyncio

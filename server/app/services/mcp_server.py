@@ -950,6 +950,10 @@ async def compile_context_brief(
 
     open_commitments: list[dict[str, Any]] = []
     needs_review: list[dict[str, Any]] = []
+    # FH/DL: unratified owner-only (sensitive) suggested rows are
+    # counted due-soon, never named to a grant. Owner-accepted
+    # tracked work names as before.
+    _sensitive_due_count = 0
     for item in commitment_rows:
         # BX: quarantined/held attribution is tracked, never briefed
         # (flags or a quarantined linked capture, integration-14).
@@ -1008,6 +1012,13 @@ async def compile_context_brief(
         )
         bucket = due_bucket(bucket_date, today)
         protected = is_protected_due(bucket_date, now=now, today=today)
+        if item.status == "suggested" and (
+                data.get("owner_only")
+                or data.get("broadcast_safe") is False):
+            if whole_life and bucket in {
+                    "overdue", "due_today", "due_tomorrow"}:
+                _sensitive_due_count += 1
+            continue
         if shaped is not None:
             # Shaped commitments surface on their own state, not only a
             # due date: interval due / threshold crossed / invoice late
@@ -1868,6 +1879,12 @@ async def compile_context_brief(
         if held_due:
             overflow["unaccepted_due"] = (
                 overflow.get("unaccepted_due", 0) + held_due["count"])
+    if _sensitive_due_count:
+        # Count-only hedge, same shape as held due: the grant
+        # learns a private deadline is due, never its title.
+        overflow["unaccepted_due"] = (
+            overflow.get("unaccepted_due", 0) + _sensitive_due_count)
+        overflow["sensitive_due_count"] = _sensitive_due_count
 
     # 7b. Reminder reliability: a reminder the phone never synced did not
     # fire, however confident the server schedule looks. Surface missed ones
