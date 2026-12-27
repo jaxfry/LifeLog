@@ -674,6 +674,83 @@ def _claim_title(claim: MemoryClaim) -> str:
     ).strip()
 
 
+_CLOSURE_WORDS = re.compile(
+    r"\bcancell?ed\b|\bcancellation\b|\bcalled off\b|\bno longer due\b"
+    r"|\bdo not (?:hand|turn) in\b|\bdon'?t (?:hand|turn) in\b"
+    r"|\bnot required\b|\bwithdrawn\b|\bcompleted\b|\bfinished\b",
+    re.I,
+)
+
+
+def _source_lane_owns_obligation(claim: MemoryClaim) -> bool:
+    """FF: deterministic evidence that the source-obligation lane, not
+    a claim_confirmation card, owns this assertion.
+
+    c32: 35/158 denominator rows were claim_confirmation cards the
+    source lane then superseded (``superseded_by_source_card``) --
+    minted here first, dismissed there, counted forever. The shape
+    below mirrors ``review_source_obligation_claim``'s own gates
+    (observation kind + obligation/track intent, non-direct-user):
+    past those gates that lane always returns its card or the owning
+    duplicate card, so a second confirmation ask adds no decision.
+    Closure/cancellation language is excluded -- that lane may
+    legitimately return no card there, and this card stays the door.
+    Direct-user claims are excluded: their lane is
+    reconcile_reading_actions, and S1/user-only asks are never gated.
+    """
+    if claim.kind != "commitment":
+        return False
+    data = claim.data or {}
+    if data.get("authority_class") == "direct_user" or \
+            data.get("user_communicated"):
+        return False
+    action = data.get("proposed_action") or {}
+    if not isinstance(action, dict) or not str(action.get("title") or "").strip():
+        return False
+    if action.get("intent") != "obligation" or \
+            action.get("operation", "track") != "track":
+        return False
+    kind = data.get("observation_kind")
+    if kind not in {"commitment", "obligation", "open_loop"} and not (
+            kind == "event" and action.get("due_expression")):
+        return False
+    title = str(action.get("title") or "")
+    quote = str(data.get("quote") or data.get("statement") or "")
+    outside_title = re.sub(re.escape(title), "", quote, flags=re.I) \
+        if title else quote
+    return not _CLOSURE_WORDS.search(outside_title)
+
+
+async def _proposal_gate_abstention(
+        session: AsyncSession, claim: MemoryClaim) -> str | None:
+    """FF quality gate for claim_confirmation minting.
+
+    Returns an abstention reason, or None to card. Fail-closed means
+    demote-to-no-card with the claim left in ``review`` (searchable,
+    unratified -- silence ratifies nothing), never auto-accept.
+    """
+    if _source_lane_owns_obligation(claim):
+        return "source_lane_owns_obligation"
+    # One subject, one ask: an identical pending confirmation already
+    # asks this exact question (c32 consent-form card minted twice).
+    title = _claim_title(claim).casefold()
+    if title:
+        rows = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == claim.owner_user_id,
+            ReviewItem.kind == "claim_confirmation",
+            ReviewItem.status == "pending",
+            ReviewItem.source_id != claim.id,
+        ))).scalars())
+        for row in rows:
+            other = str(row.title or "")
+            other = other.removeprefix("Confirm this task: ")
+            other = other.removeprefix("Confirm this memory: ")
+            other = other.removeprefix("Confirm this measurement: ")
+            if other.strip().casefold() == title:
+                return "duplicate_confirmation_pending"
+    return None
+
+
 async def _charge_claim_ask(session: AsyncSession, item: ReviewItem, claim: MemoryClaim) -> None:
     """Ledger-charge a commitment/conflict ask at creation (megaloop O).
 
@@ -695,8 +772,35 @@ async def _review_confirmation(
     session: AsyncSession,
     claim: MemoryClaim,
     summary: str | None = None,
-) -> ReviewItem:
-    """Ask the user to confirm a low-confidence memory without inventing a conflict."""
+) -> ReviewItem | None:
+    """Ask the user to confirm a low-confidence memory without inventing a conflict.
+
+    FF gate first: a duplicate assertion owned by another surface
+    abstains (recorded on the claim + gate log) instead of minting a
+    card the owning lane then supersedes. The claim itself is never
+    accepted by this gate.
+    """
+    abstention = await _proposal_gate_abstention(session, claim)
+    if abstention is not None:
+        claim.data = {
+            **(claim.data or {}),
+            "proposal_gate": {
+                "verdict": "abstain",
+                "reason": abstention,
+                "surface": "claim_confirmation",
+                "at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+            },
+        }
+        session.add(claim)
+        await session.flush()
+        from app.services.gate_log import log_gate_outcome
+
+        log_gate_outcome(
+            "proposal_surface", "abstained",
+            blockers=[abstention], item_kind="claim_confirmation",
+            via="reconciliation", subject_type="memory_claim",
+            subject_id=str(claim.id))
+        return None
     title_value = _claim_title(claim)[:160]
     if claim.kind == "commitment":
         title = f"Confirm this task: {title_value}"

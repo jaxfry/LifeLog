@@ -4585,8 +4585,10 @@ async def suggest_entity_merges(session: AsyncSession, user_id: uuid.UUID, limit
 
     suggested = 0
     for survivor, merged, confidence, matched in pairs[:limit]:
-        await _upsert_merge_item(session, user_id, survivor, merged, confidence, matched)
-        suggested += 1
+        if await _upsert_merge_item(
+                session, user_id, survivor, merged, confidence,
+                matched) is not None:
+            suggested += 1
     return suggested
 
 
@@ -4630,8 +4632,10 @@ async def suggest_entity_merges_for(
     suggested = 0
     for peer, confidence, matched in scored[:limit]:
         survivor, merged = _ordered_pair(entity, peer)
-        await _upsert_merge_item(session, user_id, survivor, merged, confidence, matched)
-        suggested += 1
+        if await _upsert_merge_item(
+                session, user_id, survivor, merged, confidence,
+                matched) is not None:
+            suggested += 1
     return suggested
 
 
@@ -4875,7 +4879,54 @@ async def _upsert_merge_item(
     merged: Entity,
     confidence: float,
     matched: str,
-) -> ReviewItem:
+) -> ReviewItem | None:
+    # FF: one outstanding merge ask per record / label pair across
+    # every minting path. c32 p1 carded the identical
+    # "Coding Club · Tue/Thu..." vs "Coding Club" question as both
+    # structure_merge (adjudicated) and entity_merge (this
+    # deterministic fuzzy path, which had no sibling check). Abstain
+    # recorded in the gate log; the pair re-forms after the pending
+    # ask is decided. Merging stays user-only either way.
+    siblings = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == user_id,
+        col(ReviewItem.kind).in_(
+            ["structure_merge", "commitment_merge", "entity_merge",
+             "identity_conflict"]),
+        ReviewItem.status == "pending",
+    ))).scalars())
+    my_ids = {str(survivor.id), str(merged.id)}
+    my_labels = {
+        " ".join(str(survivor.name or "").casefold().split()),
+        " ".join(str(merged.name or "").casefold().split()),
+    }
+    for card in siblings:
+        payload = card.payload or {}
+        card_ids = {
+            str(payload[key_name])
+            for key_name in ("left_id", "right_id", "survivor_id",
+                             "merged_id")
+            if payload.get(key_name)
+        }
+        card_labels = {
+            " ".join(str(payload[key_name]).casefold().split())
+            for key_name in ("left_label", "right_label",
+                             "survivor_name", "merged_name")
+            if payload.get(key_name)
+        }
+        # Same pair re-upserted through this path is idempotent, not
+        # a sibling: let upsert_review_item refresh its own row.
+        if card.source_type == "entity_merge_pair" and \
+                card_ids == my_ids:
+            continue
+        if card_ids & my_ids or (
+                len(my_labels) == 2 and card_labels == my_labels):
+            log_gate_outcome(
+                "proposal_surface", "abstained",
+                blockers=["record_already_has_merge_ask"],
+                item_kind="entity_merge", via="suggest_entity_merges",
+                subject_type="entity_pair",
+                subject_id=":".join(sorted(my_ids)))
+            return None
     pair_key = ":".join(sorted((str(survivor.id), str(merged.id))))
     pair_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lifelog:entity-merge:{user_id}:{pair_key}")
     item = await upsert_review_item(
