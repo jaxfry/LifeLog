@@ -2424,6 +2424,30 @@ async def decide_review_item(
                 capture_ids.append(uuid.UUID(str(raw)))
             except (ValueError, TypeError):
                 continue
+        if decision in {"accept", "reject"} and capture_ids:
+            # Integration-18 (DA x CV): the card payload is a snapshot.
+            # A capture in the pile may since have been explicitly
+            # corrected on the ratification surface (or another door);
+            # that correction sticks and a stale pile decision must
+            # never flip it. Only still-undecided captures -- the
+            # same predicate ensure_attribution_review_cards piles
+            # by -- follow this card's decision.
+            from app.models.captures import Capture
+
+            rows = list((await session.execute(select(Capture).where(
+                Capture.user_id == item.user_id,
+                Capture.id.in_(capture_ids),  # type: ignore[attr-defined]
+            ).execution_options(populate_existing=True))).scalars())
+            undecided = {
+                c.id for c in rows
+                if c.actor_kind == "unknown"
+                and c.subject_id is None
+                and c.attribution_source != "explicit"}
+            skipped = [str(i) for i in capture_ids if i not in undecided]
+            if skipped:
+                payload = {**payload,
+                           "skipped_already_decided": skipped}
+            capture_ids = [i for i in capture_ids if i in undecided]
         if decision == "accept":
             result = await batch_correct(
                 session, item.user_id, capture_ids, actor_kind="owner")
