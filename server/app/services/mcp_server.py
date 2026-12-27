@@ -1254,6 +1254,12 @@ async def compile_context_brief(
             # It stays searchable and correctable, never briefed as theirs.
             if cap.actor_kind != "owner":
                 continue
+            # EG: a declared-context capture already surfaces in
+            # user_context; listing it again as a recent capture
+            # duplicates content and, at salience 1.5, trims real
+            # scoped captures out of a tight brief budget.
+            if (cap.context_hints or {}).get("context_kind"):
+                continue
             salience = capture_salience(cap.captured_at, now=now, has_intent=bool(cap.intent))
             if salience < CAPTURE_SALIENCE_FLOOR:
                 continue
@@ -1775,9 +1781,18 @@ async def compile_context_brief(
     # (answered-by-data), waiting (decayed) and grouped members are
     # counted elsewhere and never named as top.
     _front_reps = {card.representative.id for card in _plan.cards}
+    # EG: AD lemons -- an ancient provisional (>7d overdue) is
+    # counted, never named; the DG top-ask line must not undo the
+    # unaccepted_due admission gate by naming it as top.
+    _ancient_provisional_ids = {
+        uuid.UUID(str(entry["review_item_id"]))
+        for entry in unaccepted_due
+        if entry.get("days_until_due", 0) < -7
+        and entry.get("review_item_id")}
     _top_candidates = [
         (key, top) for row_id, (key, top) in _nameable_tops.items()
-        if row_id in _front_reps]
+        if row_id in _front_reps
+        and row_id not in _ancient_provisional_ids]
     inbox_top = (min(_top_candidates, key=lambda item: item[0])[1]
                  if _top_candidates else None)
     _unswept_missed = pending_inbox_count - len(_scoped_pending_rows)

@@ -253,12 +253,18 @@ async def test_missed_sweep_pages_past_first_fifty(
     token = await _brief_token(async_client)
     assert (await _brief(async_client, token, "compact"))["pending_inbox_count"] == 120
 
-    inbox = (await async_client.get("/api/v1/inbox?limit=500")).json()
+    # EA: default inbox is the sized front; the sweep's full list is
+    # pull-expandable via include_waiting, never truncated silently.
+    front = (await async_client.get("/api/v1/inbox?limit=500")).json()
+    assert len([i for i in front if i["kind"] == "missed_reminder"]) <= 10
+    inbox = (await async_client.get(
+        "/api/v1/inbox?limit=500&include_waiting=true")).json()
     missed = [item for item in inbox if item["kind"] == "missed_reminder"]
     assert len(missed) == 120
     # Idempotent: a second sweep creates nothing new, and the brief now
     # counts the surfaced items (still 120, not 240).
-    inbox = (await async_client.get("/api/v1/inbox?limit=500")).json()
+    inbox = (await async_client.get(
+        "/api/v1/inbox?limit=500&include_waiting=true")).json()
     assert len([item for item in inbox if item["kind"] == "missed_reminder"]) == 120
     items = (await session.execute(select(ReviewItem))).scalars().all()
     assert len(items) == 120

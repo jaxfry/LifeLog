@@ -357,8 +357,21 @@ async def test_dg_dh_quarantine_only_invisible_uncapped_ranked_inbox(
     await session.commit()
 
     for _ in range(2):  # silence: listing twice decides nothing
+        # EA contract: default listing is the sized front (<=10 +
+        # exempt attribution first); the ranked remainder waits
+        # visibly and pull-expands whole -- accounted, never denied.
         response = await async_client.get(
             "/api/v1/inbox", params={"limit": 100})
+        assert response.status_code == 200, response.text
+        rows = response.json()
+        titles = [r["title"] for r in rows]
+        assert titles[0].startswith("Are these yours?"), titles
+        assert "Secret held deadline" not in json.dumps(rows)
+        assert len(rows) <= 11, titles
+        assert int(response.headers["x-inbox-waiting"]) > 0
+        response = await async_client.get(
+            "/api/v1/inbox",
+            params={"limit": 100, "include_waiting": "true"})
         assert response.status_code == 200, response.text
         rows = response.json()
         titles = [r["title"] for r in rows]
@@ -367,7 +380,6 @@ async def test_dg_dh_quarantine_only_invisible_uncapped_ranked_inbox(
         for index in range(6):
             assert f"Looks like Project {index} -- right?" in titles
             assert f"Merge person {index}?" in titles
-        assert response.headers["x-inbox-waiting"] == "0"
         assert int(response.headers["x-inbox-total"]) == len(rows)
 
     pending = list((await session.execute(select(ReviewItem).where(

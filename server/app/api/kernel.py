@@ -233,7 +233,12 @@ async def merge_entities(
     current_user: User = Depends(get_current_superuser),
 ):
     try:
-        await kernel_service.merge_entities(db_session, body.survivor_id, body.merged_id)
+        # EG: this authenticated endpoint IS the explicit user merge
+        # decision the DO wall requires; name the decider.
+        await kernel_service.merge_entities(
+            db_session, body.survivor_id, body.merged_id,
+            decided_by_user_id=current_user.id,
+            explicit_user_decision=True)
         await db_session.commit()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

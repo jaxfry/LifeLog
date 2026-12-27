@@ -184,15 +184,17 @@ async def test_attribution_flood_cannot_bury_roster(session):
                 "evidence": ["addressed to a named person"]}})
     result = await list_ratification_proposals(session, nurse)
     kinds = _kinds(result)
-    # Roster takes Today's one card; attribution capped at 3 behind it.
+    # Roster ranks first; attribution is uncapped behind it (DG
+    # deleted the 3/list truncation -- a cap here is denial, the
+    # pile is presented front/waiting by the inbox planner instead).
     assert kinds[0] == "roster", kinds
-    assert kinds.count("attribution") == 3
-    assert result["attribution_shown"] == 3
+    assert kinds.count("attribution") == 15
+    assert result["attribution_shown"] == 15
     # 12 legacy + 2 genuine + the roster photo itself (default-self).
     assert result["attribution_waiting"] == 15
     attribution = [p for p in result["proposals"]
                    if p["kind"] == "attribution"]
-    # Genuine quarantine first (oldest first), legacy fills one slot.
+    # Genuine quarantine first (oldest first), legacy behind it.
     assert "Robin Ashford" in attribution[0]["sentence"]
     assert "Robin Ashford" in attribution[1]["sentence"]
     assert "Robin Ashford" not in attribution[2]["sentence"]
