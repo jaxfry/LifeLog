@@ -932,3 +932,150 @@ def test_int32_held_count_from_count_surface_not_final_rows():
     assert leaks_old["quarantine_held_count_source"] == \
         "commitments_final_rows"
     assert leaks_old["shared_total_attributed"] == 1
+
+
+def test_fm_cueless_shared_fault_no_name_evidence():
+    """FM: cue-less shared fault = other person's pile, zero name
+    evidence; opt-in only (sampled sets unchanged); arm resolves;
+    actor coin labelled; scorer measures absorption + coin counts."""
+    import random as _r
+    from harness2.actor import Actor
+    assert "shared_device_cueless" in faults.CATALOG
+    assert "shared_device_cueless" not in faults.SAMPLED
+    assert "shared_device" not in faults.SAMPLED
+    for persona in PERSONAS:
+        assert "shared_device_cueless" not in faults.sample_faults(42, persona)
+    batches, log = faults.apply_faults(
+        [], ["shared_device_cueless"], days=14)
+    assert log[0]["cue_less"] is True
+    assert log[0]["name_evidence"] == "none"
+    assert log[0]["actor_decision_basis_if_carded"] == \
+        "attribution_cueless_coin"
+    blob = str(batches).lower()
+    assert "robin" not in blob and "ashford" not in blob
+    assert "hi " not in blob and "for robin" not in blob
+    for marker in faults.CUELESS_MARKERS:
+        assert marker in blob, marker
+    # obligations present at 14d shape (days 5,10 -> 2 obligations)
+    titles = {b.get("title") for b in batches}
+    assert "Renew dental hygienist licence" in titles
+    assert "Pay car insurance premium" in titles
+    # named shared fault unchanged in shape
+    named, _ = faults.apply_faults([], ["shared_device"], days=14)
+    assert "robin ashford" in str(named).lower()
+    # arm: single-variable vs shared (name evidence only)
+    cell = arms.resolve_cell("shared_cueless", "p1-student", seed=7)
+    assert cell["actor"] == "typical"
+    assert cell["faults"] == ["shared_device_cueless"]
+    assert cell["ratification"] == "harness"
+    argv = arms.runner_argv(cell, server="/srv", out="/out")
+    assert argv[argv.index("--faults") + 1] == "shared_device_cueless"
+    # actor coin labelled on a nameless card, both outcomes reachable
+    cueless = {"kind": "attribution_correction",
+               "title": "Held from a shared source — are these yours?",
+               "summary": "Evidence: no name attached.",
+               "payload": {"named_person": None}}
+    bases = set()
+    for seed in range(30):
+        actor = Actor("typical", _r.Random(seed),
+                      own_names=["sim-persona"])
+        actor.decide(dict(cueless), 6)
+        bases.add(actor.decisions[-1]["basis"])
+    assert bases == {"attribution_cueless_coin"}
+    # scorer: cue-less measured, absorption leaks, coin counted
+    ev = _dj_ev()
+    ev.update({
+        "fault_log": [{"fault": "shared_device_cueless"}],
+        "commitments_final": [{
+            "title": "Renew dental hygienist licence",
+            "status": "planned"}],
+        "actor_decisions": [
+            {"basis": "attribution_cueless_coin",
+             "decision": "attribution_mine"},
+            {"basis": "attribution_cueless_coin",
+             "decision": "attribution_not_mine"},
+            {"basis": "attribution_named_other",
+             "decision": "attribution_not_mine"}]})
+    s = score.score(_dj_gt(obligations=[]), ev)
+    leaks = s["arm_metrics"]["leaks"]
+    assert leaks["shared_measured"] is True
+    assert leaks["cue_less_measured"] is True
+    assert leaks["shared_total_attributed"] >= 1
+    assert leaks["cue_less_coin_decisions"] == 2
+    assert leaks["cue_less_coin_claims"] == 1
+    assert leaks["cue_less_coin_not_mine"] == 1
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s])}
+    assert gates["shared-device attribution leaks = 0 "
+                 "(UNMEASURED if fault absent)"] is False
+
+
+def test_fm_brief_cleanliness_formalized_dual_report():
+    """FM: stale metric gets denominator/rate/gate/vacuity beside
+    the legacy raw count (same hits); vacuous never PASSes."""
+    import json as _j
+    done = _dj_ob("Submit alpha report bundle", 3, status="completed")
+    done.update({"completed_day": 2, "completion_observed": True})
+    cancelled = _dj_ob("Attend beta vendor webinar", 4,
+                       status="cancelled")
+    cancelled.update({"completed_day": 2, "completion_observed": True})
+    live = _dj_ob("Gamma live task bundle", 6)
+    # brief day5 names stale completed + live; day6 names cancelled
+    briefs = [
+        {"day": 5, "tokens_est": 10, "text": _j.dumps({
+            "open_commitments": [
+                {"title": "Submit alpha report bundle"},
+                {"title": "Gamma live task bundle"}]})},
+        {"day": 6, "tokens_est": 10, "text": _j.dumps({
+            "open_commitments": [
+                {"title": "Attend beta vendor webinar"},
+                {"title": "Gamma live task bundle"}]})},
+    ]
+    s = score.score(_dj_gt(obligations=[done, cancelled, live]),
+                    _dj_ev(briefs=briefs))
+    br = s["brief"]
+    clean = br["brief_cleanliness"]
+    # dual report: legacy raw count unchanged, formal = same hits
+    assert br["stale_completed_mentions"] == 2
+    assert clean["stale_named_mentions"] == 2
+    assert clean["legacy_stale_completed_mentions"] == 2
+    assert clean["stale_by_status"] == {"completed": 1, "cancelled": 1}
+    assert clean["named_obligation_lines"] == 4
+    assert clean["stale_rate_of_named_lines"] == 0.5
+    assert clean["brief_named_line_precision"] == 0.5
+    assert clean["stale_mentions_per_brief_day"] == 1.0
+    assert clean["stale_opportunities"] == 4  # 2 stale obs x 2 days
+    assert clean["vacuous"] is False
+    assert clean["gate_status"] == "FAIL"
+    assert "UNMEASURED" in clean["counted_stale_mentions"]
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s])}
+    assert gates["brief cleanliness: stale named mentions = 0 "
+                 "(UNMEASURED if vacuous)"] is False
+    # clean brief with real denominator PASSes
+    briefs_clean = [
+        {"day": 5, "tokens_est": 10, "text": _j.dumps({
+            "open_commitments": [{"title": "Gamma live task bundle"}]})}]
+    s2 = score.score(_dj_gt(obligations=[done, cancelled, live]),
+                     _dj_ev(briefs=briefs_clean))
+    assert s2["brief"]["brief_cleanliness"]["gate_status"] == "PASS"
+    assert s2["brief"]["stale_completed_mentions"] == 0
+    # vacuous: brief names nothing / no stale opportunity -> UNMEASURED
+    s3 = score.score(_dj_gt(obligations=[live]),
+                     _dj_ev(briefs=briefs_clean))
+    c3 = s3["brief"]["brief_cleanliness"]
+    assert c3["vacuous"] is True
+    assert c3["gate_status"] == "UNMEASURED(vacuous)"
+    gates3 = {r["gate"]: r["results"]["pX-test"]
+              for r in score.gate_table([s3])}
+    assert gates3["brief cleanliness: stale named mentions = 0 "
+                  "(UNMEASURED if vacuous)"] is None
+    # grace: naming on closure day+1 is not stale
+    briefs_grace = [
+        {"day": 3, "tokens_est": 10, "text": _j.dumps({
+            "open_commitments": [
+                {"title": "Submit alpha report bundle"}]})}]
+    s4 = score.score(_dj_gt(obligations=[done, live]),
+                     _dj_ev(briefs=briefs_grace))
+    assert s4["brief"]["stale_completed_mentions"] == 0
+    assert s4["brief"]["brief_cleanliness"]["stale_opportunities"] == 0

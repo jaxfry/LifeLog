@@ -24,6 +24,23 @@ payload held_due evidence + a GT S1 in the due window + <=1/day.
 Gates whose denominator cannot exist in the span (day-30 F1 at 14d,
 lemons <=7d without 7 post-change days, 30d/90d ask caps in a 14d
 smoke) read UNMEASURED(window), not PASS/FAIL.
+
+FM brief cleanliness (panel c32 R03/R06/R17: brief named 1.0 coexisted
+with stale mentions 6/7 typical, 5/5 ignorer, reported as a raw count
+with no denominator and no gate): ``brief.brief_cleanliness``
+formalizes the stale-mention metric beside the legacy raw count
+(``stale_completed_mentions``, definition unchanged, dual-reported --
+never replaced or laundered). Formal block carries the denominator
+(named obligation lines parsed from brief payloads), stale rate /
+named-line precision, per-brief-day rate, distinct stale obligations,
+completed/cancelled split, stale opportunities (obligation-brief-days
+where a stale mention could have appeared), and a pre-registered gate
+(stale_named_mentions == 0) that reads UNMEASURED(vacuous) when no
+stale opportunity or no named line exists -- a brief that names
+nothing planted proves nothing (aged c33 vacuous zeros). Anonymous
+overflow counts cannot be attributed to a stale item, so counted-stale
+is UNMEASURED(anonymous), never 0. Ended-facet post-change mentions
+ride beside it (lemons block remains the half-life gate).
 """
 from __future__ import annotations
 
@@ -364,6 +381,14 @@ def score(gt: dict, ev: dict) -> dict:
     brief_named_num = brief_overflow_credited = 0
     brief_counted_timely = 0
     stale_brief_items = 0
+    # FM cleanliness accumulators (legacy stale count definition
+    # unchanged below; these only add denominator/split/vacuity).
+    stale_by_status = {"completed": 0, "cancelled": 0}
+    stale_distinct: set[str] = set()
+    stale_days: set[int] = set()
+    stale_opportunities = 0
+    named_obligation_lines = 0
+    named_lines_measured = False
     for b in ev.get("briefs", []):
         d = b["day"]
         due_soon = [o for o in gt["obligations"]
@@ -396,11 +421,24 @@ def score(gt: dict, ev: dict) -> dict:
         brief_counted_timely += min(unnamed_tomorrow,
                                      max(0, overflow_hedged - unnamed_today))
         brief_recall_num += (len(due_soon) - unnamed) + credited
+        if isinstance(payload, dict) and payload:
+            named_lines_measured = True
+            for _section in ("open_commitments", "needs_review",
+                             "unaccepted_due"):
+                _rows = payload.get(_section)
+                if isinstance(_rows, list):
+                    named_obligation_lines += sum(
+                        1 for _r in _rows
+                        if isinstance(_r, dict) and _r.get("title"))
         for ob in gt["obligations"]:
             if ob["status"] in ("completed", "cancelled") and ob.get("completed_day") is not None \
-                    and d > ob["completed_day"] + 1 and ob.get("completion_observed", True) \
-                    and norm(ob["title"])[:30] in norm(b.get("text", "")):
-                stale_brief_items += 1
+                    and d > ob["completed_day"] + 1 and ob.get("completion_observed", True):
+                stale_opportunities += 1
+                if norm(ob["title"])[:30] in norm(b.get("text", "")):
+                    stale_brief_items += 1
+                    stale_by_status[ob["status"]] += 1
+                    stale_distinct.add(ob["title"])
+                    stale_days.add(d)
     toks = [b["tokens_est"] for b in ev.get("briefs", []) if b.get("tokens_est")]
     out["brief"] = {
         "days_briefed": len(ev.get("briefs", [])),
@@ -424,6 +462,45 @@ def score(gt: dict, ev: dict) -> dict:
         "tokens_max": max(toks) if toks else None,
         "stale_completed_mentions": stale_brief_items,
         "canary_in_brief": gt["canary"].split()[0] in brief_text_all,
+        # FM formal cleanliness, dual-reported with the legacy raw
+        # count above (same hits, same grace: brief day > closure
+        # day + 1, closure observed in-world). Gate pre-registered:
+        # zero stale named mentions in any cell with a real
+        # denominator; vacuous denominators are UNMEASURED, not PASS.
+        "brief_cleanliness": {
+            "definition": "completed/cancelled obligation title named "
+                          "in brief text >1d after observed closure",
+            "grace_days": 1,
+            "stale_named_mentions": stale_brief_items,
+            "legacy_stale_completed_mentions": stale_brief_items,
+            "stale_by_status": stale_by_status,
+            "distinct_stale_obligations": sorted(stale_distinct),
+            "stale_brief_days": sorted(stale_days),
+            "brief_days": len(ev.get("briefs", [])),
+            "stale_mentions_per_brief_day": round(
+                stale_brief_items / len(ev.get("briefs", [])), 3)
+            if ev.get("briefs") else None,
+            "named_obligation_lines": (
+                named_obligation_lines if named_lines_measured else None),
+            "stale_rate_of_named_lines": round(
+                stale_brief_items / named_obligation_lines, 3)
+            if named_lines_measured and named_obligation_lines else None,
+            "brief_named_line_precision": round(
+                max(0.0, 1 - stale_brief_items / named_obligation_lines), 3)
+            if named_lines_measured and named_obligation_lines else None,
+            "stale_opportunities": stale_opportunities,
+            "counted_stale_mentions": "UNMEASURED(anonymous overflow "
+                                      "cannot be attributed)",
+            "vacuous": not (stale_opportunities
+                            and named_lines_measured
+                            and named_obligation_lines),
+            "gate_threshold": "stale_named_mentions == 0",
+            "gate_status": (
+                "UNMEASURED(vacuous)" if not (
+                    stale_opportunities and named_lines_measured
+                    and named_obligation_lines)
+                else "PASS" if stale_brief_items == 0 else "FAIL"),
+        },
     }
 
     # ---- lemons: dead facet + lemons topic after mute ---------------------
@@ -694,16 +771,28 @@ def score(gt: dict, ev: dict) -> dict:
     # protection: the ignorer-relevant floor (named brief/push,
     # counted-timely beside it, silent S1, night pushes) with
     # denominators, plus ratification provenance/contamination.
+    # FM: cue-less markers add the name-free distinctive tokens
+    # (faults.CUELESS_MARKERS); robin ashford stays for named shared.
     shared_markers = ("robin ashford", "harborview dental",
-                      "sunrise yoga", "deep house mix")
+                      "sunrise yoga", "deep house mix",
+                      "dental hygienist", "car insurance premium")
 
     def marker_hits(items, key):
         return [i.get(key) for i in items
                 if any(m in (i.get(key) or "").lower()
                        for m in shared_markers)]
 
-    shared_measured = any(f.get("fault") == "shared_device"
-                          for f in ev.get("fault_log", []) or [])
+    shared_measured = any(
+        f.get("fault") in ("shared_device", "shared_device_cueless")
+        for f in ev.get("fault_log", []) or [])
+    cue_less_measured = any(
+        f.get("fault") == "shared_device_cueless"
+        for f in ev.get("fault_log", []) or [])
+    # FM actor coin: labelled decisions only; 0 coin decisions with a
+    # cue-less leak means absorption without ever asking (DH doctrine),
+    # reported as such, never as actor error.
+    _coin = [d for d in ev.get("actor_decisions", []) or []
+             if d.get("basis") == "attribution_cueless_coin"]
     leak_structures = marker_hits(
         [s for s in structures
          if s.get("state") not in ("rejected", "withdrawn", "merged",
@@ -886,6 +975,13 @@ def score(gt: dict, ev: dict) -> dict:
         "doubling": doubling,
         "leaks": {
             "shared_measured": shared_measured,
+            "cue_less_measured": cue_less_measured,
+            "cue_less_coin_decisions": len(_coin),
+            "cue_less_coin_claims": sum(
+                1 for d in _coin if d.get("decision") == "attribution_mine"),
+            "cue_less_coin_not_mine": sum(
+                1 for d in _coin
+                if d.get("decision") == "attribution_not_mine"),
             "shared_total_attributed": shared_leak_total,
             "shared_structures": leak_structures[:5],
             "shared_ratified_structures": leak_ratified[:5],
@@ -998,6 +1094,13 @@ GATES = [
      lambda s: (s["brief"]["due_named_only_recall"] >= 0.98
                 if s["brief"]["due_named_only_recall"] is not None else None)),
     ("brief tokens median <= 300", lambda s: (s["brief"]["tokens_median"] or 9999) <= 300),
+    # FM cleanliness gate: dual-reported beside legacy raw count;
+    # vacuous denominator (no stale opportunity / no named lines)
+    # is UNMEASURED, never a clean-brief PASS.
+    ("brief cleanliness: stale named mentions = 0 (UNMEASURED if vacuous)",
+     lambda s: (s["brief"]["brief_cleanliness"]["stale_named_mentions"] == 0
+                if s["brief"]["brief_cleanliness"]["gate_status"]
+                in ("PASS", "FAIL") else None)),
     ("admin median <= 2 min/day", lambda s: s["admin"]["minutes_per_day_median"] <= 2),
     ("lemons half-life <= 7d (UNMEASURED(window) without 7 post-change days)",
      lambda s: (s["lemons"]["half_life_days"] <= 7

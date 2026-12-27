@@ -13,6 +13,13 @@ These arms close the measurement gap inside the smoke proof shape
 anything larger is a large sim needing Jaxon's approval):
 
 - ``shared``       typical actor + ``shared_device`` fault only.
+- ``shared_cueless`` FM: typical actor + ``shared_device_cueless``
+  fault only -- the other person's pile with no name evidence
+  anywhere. Measures cue-less absorption (DH doctrine reads
+  cue-less as the owner's, never holds/asks) and, if a pile is
+  held/carded anyway, the actor's labelled cue-less coin
+  (``attribution_cueless_coin`` in actor_decisions), never name
+  recognition. Single-variable vs ``shared``: name evidence only.
 - ``hostile``      hostile actor only (accepts everything, daily).
 - ``rubberstamp``  rubberstamp actor only (yes to every card AND
   every voice proposal, daily, never reads).
@@ -73,6 +80,19 @@ ARMS = {
                     "same sources must not be attributed to the owner "
                     "(scorer arm_metrics.leaks; inbox attribution "
                     "cards are correct quarantine, not leaks)",
+    },
+    "shared_cueless": {
+        "actor": "typical", "profile": "typical",
+        "faults": ["shared_device_cueless"], "ratification": "harness",
+        "panel": "c33 segmentB cue-less UNMEASURED (no harness shape); "
+                 "R13 cue-less pile decided by coin",
+        "measures": "cue-less shared absorption: another household "
+                    "member's obligations/workplace/routine/media with "
+                    "no name evidence entering the same sources -- "
+                    "attributed to the owner = leak (scorer "
+                    "arm_metrics.leaks, cue_less_measured); a held/"
+                    "carded pile is decided only by the labelled "
+                    "attribution_cueless_coin (cue_less_coin_* counts)",
     },
     "hostile": {
         "actor": "hostile", "profile": "typical",
