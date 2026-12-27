@@ -128,12 +128,15 @@ class Settings(BaseSettings):
     # process/env. Setting it makes Fireworks the cheap-lane client
     # (precedence over DeepSeek-direct: an explicit helper path is an
     # operator decision). Model is pinned; auto/router is refused.
-    # Reasoning burns max_tokens, hence the 2000 floor in the client.
+    # DV: reasoning off by default (probe in fireworks_client.py:
+    # effort none = valid nightly JSON in 3.5s vs 31s truncated).
+    # FIREWORKS_MAX_TOKENS is a ceiling; per-purpose budgets cap below.
     FIREWORKS_HELPER_PATH: str | None = None
     FIREWORKS_MODEL: str = (
         "accounts/fireworks/models/deepseek-v4p1-flash-1214")
     FIREWORKS_MAX_TOKENS: int = 8192
     FIREWORKS_TIMEOUT_SECONDS: float = 180.0
+    FIREWORKS_REASONING_EFFORT: str = "none"
     # Model lanes (DI defaults-on): tri-state, env is an override,
     # not the only switch. None (unset, default) = auto: the lane is
     # ON for an owner who ratified the model-lane bundle in product

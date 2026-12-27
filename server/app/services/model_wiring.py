@@ -118,11 +118,15 @@ class PromptModelClient:
         self.model = inner.model
         self.remote = inner.remote
 
-    async def complete(self, prompt: str) -> ModelResponse:
+    async def complete(self, prompt: str,
+                       purpose: str | None = None) -> ModelResponse:
         packet = EvidencePacket(
             scope_subject_id=None, items=[], candidates=[],
             corrections=[], excluded={})
-        return await self._inner.complete(packet, prompt=prompt)
+        from app.services.model_layer import complete_packet
+
+        return await complete_packet(
+            self._inner, packet, prompt=prompt, purpose=purpose)
 
 
 def default_stakes_client() -> Any:
@@ -149,64 +153,61 @@ async def _already_extracted(
         for row in rows)
 
 
-async def run_capture_extraction(
+async def _prepare_capture_extraction(
         session: AsyncSession, capture: Capture, *,
-        client: ModelClient | None = None,
-        now: datetime | None = None) -> dict[str, Any]:
-    """One capture through BN extraction, ledgered per call.
+        client: ModelClient | None, check_lane: bool,
+        now: datetime) -> dict[str, Any]:
+    """Walls/enablement/dedupe/cap + walled packet for one capture.
 
-    Caller commits. Returns a status dict; ``disabled``/``withheld``/
-    ``already_extracted`` make zero model calls.
+    Returns {"terminal": result} when no call may happen, else the
+    prepared dict the caller ledgers + calls with. No egress row is
+    written here: the caller writes it with the ACTUAL prompt (single
+    or DV batch) immediately before the call.
     """
-    moment = now or _now()
     owner_id = capture.user_id
-    if client is None and owner_id is not None:
+    if check_lane and owner_id is not None:
         from app.services.model_lanes import lane_enabled
 
         if not await lane_enabled(session, owner_id, "capture_extraction"):
-            return {"status": "disabled", "proposals": 0}
+            return {"terminal": {"status": "disabled", "proposals": 0}}
     text = (capture.text_content or "").strip()
     if owner_id is None or not text:
-        return {"status": "withheld", "reason": "no_owner_or_text",
-                "proposals": 0}
+        return {"terminal": {"status": "withheld",
+                             "reason": "no_owner_or_text", "proposals": 0}}
     from app.services.context import capture_processable
 
     if not capture_processable(capture):
-        return {"status": "withheld", "reason": "capture_not_processable",
-                "proposals": 0}
+        return {"terminal": {"status": "withheld",
+                             "reason": "capture_not_processable",
+                             "proposals": 0}}
     # Fail-closed lineage: only an explicitly self capture may egress.
-    # Unknown/other subject captures are quarantined from extraction
-    # exactly as from the nightly packet (integration-12 wall).
     if capture.subject_kind != "self":
-        return {"status": "withheld",
-                "reason": f"subject_kind_{capture.subject_kind}",
-                "proposals": 0}
+        return {"terminal": {"status": "withheld",
+                             "reason": f"subject_kind_{capture.subject_kind}",
+                             "proposals": 0}}
     text_hash = _hash(text)
     if await _already_extracted(session, owner_id, capture.id, text_hash):
-        return {"status": "already_extracted", "proposals": 0}
-
+        return {"terminal": {"status": "already_extracted", "proposals": 0}}
     model_client = client or default_extraction_client()
     if model_client.provider == "stub":
         # Enabled but no model configured: abstain without egress and
         # without marking the capture extracted, so it stays eligible
         # once a key lands (a stub "complete" would bury it forever).
-        return {"status": "no_model_configured", "proposals": 0}
+        return {"terminal": {"status": "no_model_configured",
+                             "proposals": 0}}
     from app.services.model_lanes import lane_budget_gate
 
     capped = await lane_budget_gate(
         session, owner_id, "capture_extraction",
         provider=model_client.provider)
     if capped is not None:
-        return {**capped, "proposals": 0}
+        return {"terminal": {**capped, "proposals": 0}}
     partition_state = "open"
     if capture.subject_id is not None:
         from app.services.nightly_adjudication import _partition_states
 
         partition_state = (await _partition_states(
             session, owner_id)).get(str(capture.subject_id), "pending")
-    # Pre-build the same packet extract_obligations will build, so the
-    # egress ledger row lands BEFORE the call (and only when a call
-    # will actually happen: a withheld packet ledgers no egress).
     from app.services.amendments import sensitive_consent
 
     consent = await sensitive_consent(session, owner_id)
@@ -227,40 +228,54 @@ async def run_capture_extraction(
             detail={"purpose": "obligation_extraction",
                     "excluded": packet.excluded,
                     "prompt_version": EXTRACTION_PROMPT_VERSION})
-        return {"status": "withheld", "excluded": packet.excluded,
-                "proposals": 0}
-    prompt = build_extraction_prompt(
-        packet.render(), captured_on=capture.captured_at.date().isoformat())
-    # DL x DI (integration-24): the default-on extraction lane's
-    # egress row carries the same screening promise as every other
-    # choke point -- detected categories (closed vocabulary, never
-    # content) that consent allowed to leave.
+        return {"terminal": {"status": "withheld",
+                             "excluded": packet.excluded, "proposals": 0}}
+    return {"capture": capture, "owner_id": owner_id, "text": text,
+            "text_hash": text_hash, "packet": packet, "consent": consent,
+            "partition_state": partition_state,
+            "model_client": model_client, "now": now}
+
+
+async def _ledger_extraction_egress(
+        session: AsyncSession, prepared: dict[str, Any], *,
+        prompt: str, prompt_version: str,
+        batch_size: int = 1) -> None:
+    """Egress row BEFORE the call, carrying the actual prompt hash."""
+    capture = prepared["capture"]
+    model_client = prepared["model_client"]
+    packet = prepared["packet"]
     from app.services.egress_ledger import sensitive_egress_decision
 
-    _detected, _blocked = sensitive_egress_decision([text], consent)
+    _detected, _blocked = sensitive_egress_decision(
+        [prepared["text"]], prepared["consent"])
     await record_audit(
-        session, owner_user_id=owner_id, actor_type="system",
+        session, owner_user_id=prepared["owner_id"], actor_type="system",
         action="model_egress", target_type="capture",
         target_id=capture.id,
         detail={"purpose": "obligation_extraction",
                 "provider": model_client.provider,
                 "model": model_client.model,
                 "remote": model_client.remote,
-                "prompt_version": EXTRACTION_PROMPT_VERSION,
+                "prompt_version": prompt_version,
                 "prompt_hash": _hash(prompt),
                 "packet_hash": packet.packet_hash,
                 "payload_bytes": len(prompt.encode()),
                 "evidence_items": len(packet.items),
                 "excluded": packet.excluded,
+                "batch_size": batch_size,
                 "sensitive_screening": "consent_checked",
                 "sensitive_categories": list(_detected)})
-    result = await extract_obligations(
-        model_client, source_text=text, observed_at=capture.captured_at,
-        timezone_name=capture.timezone or "UTC",
-        source_ref=f"capture:{capture.id}", source_kind="capture",
-        subject_kind=capture.subject_kind,
-        subject_id=str(capture.subject_id) if capture.subject_id else None,
-        partition_state=partition_state, sensitive_consent=consent)
+
+
+async def _apply_extraction_result(
+        session: AsyncSession, prepared: dict[str, Any],
+        result: dict[str, Any], *, record_usage: bool = True,
+        prompt_version: str = EXTRACTION_PROMPT_VERSION) -> dict[str, Any]:
+    """Queue/complete bookkeeping + gated proposals -> suggested/cards."""
+    capture = prepared["capture"]
+    owner_id = prepared["owner_id"]
+    model_client = prepared["model_client"]
+    moment = prepared["now"]
     if result["status"] != "complete":
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
@@ -273,7 +288,6 @@ async def run_capture_extraction(
                     "retry_after": (moment + timedelta(hours=1)).isoformat()})
         return {"status": result["status"], "proposals": 0,
                 "reason": result.get("reason")}
-
     gated = result.pop("gated", [])
     counts = {"commit": 0, "card_uncertain": 0, "cancelled": 0, "exclude": 0}
     created = 0
@@ -291,10 +305,9 @@ async def run_capture_extraction(
         if existing is not None:
             continue
         # The reader path may already track this obligation (BU
-        # double path): an identity twin -- title core + due +
-        # subject partition, or the same source capture -- is a
-        # duplicate, not a second ask. Exact-title-only twin checks
-        # minted paraphrase duplicates (CZ1).
+        # double path): an identity twin is a duplicate, not a
+        # second ask. Exact-title-only checks minted paraphrase
+        # duplicates (CZ1).
         from app.services.commitments import (
             commitment_capture_ids,
             commitment_local_due_date,
@@ -348,27 +361,144 @@ async def run_capture_extraction(
         action="model_run_complete", target_type="capture",
         target_id=capture.id,
         detail={"purpose": "obligation_extraction",
-                "text_hash": text_hash,
-                "provider": result.get("provider"),
-                "model": result.get("model"),
-                "prompt_version": EXTRACTION_PROMPT_VERSION,
+                "text_hash": prepared["text_hash"],
+                "provider": result.get("provider") or model_client.provider,
+                "model": result.get("model") or model_client.model,
+                "prompt_version": prompt_version,
                 "input_tokens": result.get("input_tokens"),
                 "output_tokens": result.get("output_tokens"),
                 "dispositions": counts, "suggested_created": created,
                 "uncertain_cards": len(cards)})
-    from app.services.model_lanes import record_lane_usage
+    if record_usage:
+        from app.services.model_lanes import record_lane_usage
 
-    await record_lane_usage(
-        session, owner_id, "capture_extraction",
-        provider=model_client.provider, model=model_client.model,
-        input_tokens=int(result.get("input_tokens") or 0),
-        output_tokens=int(result.get("output_tokens") or 0),
-        cost_usd=result.get("cost_usd"),
-        latency_ms=result.get("latency_ms"),
-        served_model=result.get("served_model"))
+        await record_lane_usage(
+            session, owner_id, "capture_extraction",
+            provider=model_client.provider, model=model_client.model,
+            input_tokens=int(result.get("input_tokens") or 0),
+            output_tokens=int(result.get("output_tokens") or 0),
+            cost_usd=result.get("cost_usd"),
+            latency_ms=result.get("latency_ms"),
+            served_model=result.get("served_model"))
     return {"status": "complete", "proposals": len(gated),
             "dispositions": counts, "suggested_created": created,
             "uncertain_cards": len(cards)}
+
+
+async def run_capture_extraction(
+        session: AsyncSession, capture: Capture, *,
+        client: ModelClient | None = None,
+        now: datetime | None = None) -> dict[str, Any]:
+    """One capture through BN extraction, ledgered per call.
+
+    Caller commits. Returns a status dict; ``disabled``/``withheld``/
+    ``already_extracted`` make zero model calls.
+    """
+    moment = now or _now()
+    prepared = await _prepare_capture_extraction(
+        session, capture, client=client, check_lane=client is None,
+        now=moment)
+    if "terminal" in prepared:
+        return prepared["terminal"]
+    prompt = build_extraction_prompt(
+        prepared["packet"].render(),
+        captured_on=capture.captured_at.date().isoformat())
+    await _ledger_extraction_egress(
+        session, prepared, prompt=prompt,
+        prompt_version=EXTRACTION_PROMPT_VERSION)
+    result = await extract_obligations(
+        prepared["model_client"], source_text=prepared["text"],
+        observed_at=capture.captured_at,
+        timezone_name=capture.timezone or "UTC",
+        source_ref=f"capture:{capture.id}", source_kind="capture",
+        subject_kind=capture.subject_kind,
+        subject_id=str(capture.subject_id) if capture.subject_id else None,
+        partition_state=prepared["partition_state"],
+        sensitive_consent=prepared["consent"])
+    return await _apply_extraction_result(session, prepared, result)
+
+
+async def _run_extraction_chunk(
+        session: AsyncSession, chunk: list[dict[str, Any]],
+        results: dict[str, dict]) -> None:
+    """DV: one model call per chunk of <=8 same-owner captures.
+
+    A lone capture keeps the single-capture prompt/path exactly.
+    Batch failure queues every capture in the chunk (none marked
+    extracted); usage is recorded once for the one call.
+    """
+    if len(chunk) == 1:
+        prepared = chunk[0]
+        capture = prepared["capture"]
+        prompt = build_extraction_prompt(
+            prepared["packet"].render(),
+            captured_on=capture.captured_at.date().isoformat())
+        await _ledger_extraction_egress(
+            session, prepared, prompt=prompt,
+            prompt_version=EXTRACTION_PROMPT_VERSION)
+        result = await extract_obligations(
+            prepared["model_client"], source_text=prepared["text"],
+            observed_at=capture.captured_at,
+            timezone_name=capture.timezone or "UTC",
+            source_ref=f"capture:{capture.id}", source_kind="capture",
+            subject_kind=capture.subject_kind,
+            subject_id=str(capture.subject_id)
+            if capture.subject_id else None,
+            partition_state=prepared["partition_state"],
+            sensitive_consent=prepared["consent"])
+        results[str(capture.id)] = await _apply_extraction_result(
+            session, prepared, result)
+        return
+    from app.services.model_layer import (
+        EvidencePacket,
+        ModelUnavailable,
+        complete_packet,
+    )
+    from app.services.obligation_extraction import (
+        BATCH_PROMPT_VERSION,
+        build_extraction_batch_prompt,
+        parse_extraction_batch,
+    )
+
+    prompt = build_extraction_batch_prompt([{
+        "captured_on": p["capture"].captured_at.date().isoformat(),
+        "packet_text": p["packet"].render()} for p in chunk])
+    for prepared in chunk:
+        await _ledger_extraction_egress(
+            session, prepared, prompt=prompt,
+            prompt_version=BATCH_PROMPT_VERSION, batch_size=len(chunk))
+    model_client = chunk[0]["model_client"]
+    carrier = EvidencePacket(scope_subject_id=None, items=[],
+                             candidates=[], corrections=[], excluded={})
+    try:
+        response = await complete_packet(
+            model_client, carrier, prompt=prompt,
+            purpose="obligation_extraction_batch")
+        per_capture = parse_extraction_batch(response.raw_text, [{
+            "source_text": p["text"],
+            "observed_at": p["capture"].captured_at,
+            "timezone_name": p["capture"].timezone or "UTC",
+        } for p in chunk])
+    except (ModelUnavailable, ValueError) as exc:
+        per_capture = [{"status": "queued", "reason": str(exc)[:200],
+                        "proposals": []} for _ in chunk]
+        response = None
+    for prepared, result in zip(chunk, per_capture, strict=True):
+        results[str(prepared["capture"].id)] = (
+            await _apply_extraction_result(
+                session, prepared, result, record_usage=False,
+                prompt_version=BATCH_PROMPT_VERSION))
+    if response is not None:  # spent tokens count even if all queued
+        from app.services.model_lanes import record_lane_usage
+
+        await record_lane_usage(
+            session, chunk[0]["owner_id"], "capture_extraction",
+            provider=model_client.provider, model=model_client.model,
+            input_tokens=int(response.input_tokens or 0),
+            output_tokens=int(response.output_tokens or 0),
+            cost_usd=getattr(response, "cost_usd", None),
+            latency_ms=getattr(response, "latency_ms", None),
+            served_model=getattr(response, "served_model", None))
 
 
 async def run_extraction_sweep(
@@ -379,6 +509,8 @@ async def run_extraction_sweep(
 
     Per-owner enablement (DI): captures of owners who have not
     ratified (or switched extraction off) are skipped, not egressed.
+    DV: prepared captures are batched per owner into one model call
+    per <=8 captures (was one sequential call per capture).
     """
     if client is None:
         from app.services.model_lanes import any_lane_enabled
@@ -399,21 +531,42 @@ async def run_extraction_sweep(
                 ["ready", "partially_ready", "awaiting_review"]),
         ).order_by(col(Capture.captured_at).asc()).limit(limit)
     )).scalars())
+    from app.services.obligation_extraction import BATCH_MAX_CAPTURES
+
+    resolved = client or default_extraction_client()
     results: dict[str, dict] = {}
     failed = 0
+    prepared_by_owner: dict[Any, list[dict[str, Any]]] = {}
     for capture in captures:
         try:
-            result = await run_capture_extraction(
-                session, capture, client=client, now=moment)
-            if result.get("status") == "disabled":
-                continue
-            results[str(capture.id)] = result
-            await session.commit()
+            prepared = await _prepare_capture_extraction(
+                session, capture, client=resolved,
+                check_lane=client is None, now=moment)
         except Exception:
             logger.exception(
                 "Capture extraction failed for capture %s", capture.id)
             await session.rollback()
             failed += 1
+            continue
+        if "terminal" in prepared:
+            if prepared["terminal"].get("status") != "disabled":
+                results[str(capture.id)] = prepared["terminal"]
+            await session.commit()
+            continue
+        prepared_by_owner.setdefault(
+            prepared["owner_id"], []).append(prepared)
+    for owner_prepared in prepared_by_owner.values():
+        for i in range(0, len(owner_prepared), BATCH_MAX_CAPTURES):
+            chunk = owner_prepared[i:i + BATCH_MAX_CAPTURES]
+            try:
+                await _run_extraction_chunk(session, chunk, results)
+                await session.commit()
+            except Exception:
+                logger.exception(
+                    "Capture extraction chunk failed (%d captures)",
+                    len(chunk))
+                await session.rollback()
+                failed += len(chunk)
     return {"enabled": True, "captures": len(results),
             "failed": failed, "results": results}
 
@@ -523,6 +676,33 @@ async def run_brief_phrasing_for_owner(
                     "source": "template"})
             else:
                 remote_entries.append(entry)
+    if not is_stub and remote_entries and not sensitive_entries:
+        # DV identical-set cache: every admitted entry already has a
+        # model line for the same title|due hash + prompt version.
+        # Revalidate for_date locally (serve window is today/yesterday)
+        # instead of re-phrasing the same set nightly.
+        cached_rows = []
+        for entry in remote_entries:
+            row = await session.get(Commitment, uuid.UUID(entry["id"]))
+            line = ((row.data or {}).get("brief_line")
+                    if row is not None else None)
+            if not (isinstance(line, dict)
+                    and line.get("source") == "model"
+                    and line.get("prompt_version") == PHRASE_PROMPT_VERSION
+                    and line.get("hash") == _hash(
+                        f"{entry['title']}|{entry['due_date'] or ''}")):
+                cached_rows = None
+                break
+            cached_rows.append((row, line))
+        if cached_rows is not None:
+            for row, line in cached_rows:
+                row.data = {**(row.data or {}), "brief_line": {
+                    **line, "for_date": moment.date().isoformat(),
+                    "revalidated_at": moment.isoformat()}}
+                session.add(row)
+            await session.flush()
+            return {"status": "complete", "lines": len(cached_rows),
+                    "source": "model_cached", "rejected": []}
     if not is_stub and remote_entries:
         from app.services.model_lanes import lane_budget_gate
 

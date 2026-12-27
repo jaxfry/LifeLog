@@ -30,6 +30,7 @@ Hard rules enforced here, in code, before/after any model call:
 """
 
 import hashlib
+import inspect
 import json
 import re
 import uuid
@@ -416,13 +417,64 @@ class ModelResponse:
     served_model: str | None = None
 
 
+# DV: right-sized output budgets per lane purpose. Every cheap-lane
+# call used to inherit one 8192 ceiling, and reasoning burned it:
+# smoke c26 nightly replies came back empty/truncated about half the
+# time at p95 11s. With reasoning off (fireworks_client) these budgets
+# are pure answer room -- generous for the JSON shape each lane
+# returns, small enough that a runaway reply ends in seconds.
+PURPOSE_MAX_TOKENS: dict[str, int] = {
+    "nightly_inference": 4096,       # structures + merge verdicts
+    "obligation_extraction": 1536,   # one capture's obligations
+    "obligation_extraction_batch": 3072,  # <=8 captures, one call
+    "structure_labelling": 768,      # <=12 labels, one call
+    "stakes_tier": 768,              # <=40 tier verdicts
+    "brief_phrasing": 1024,          # admitted lines only
+}
+DEFAULT_MAX_TOKENS = 2048
+
+
+def purpose_max_tokens(purpose: str | None) -> int:
+    return PURPOSE_MAX_TOKENS.get(purpose or "", DEFAULT_MAX_TOKENS)
+
+
 class ModelClient(Protocol):
     provider: str
     model: str
     remote: bool
 
     async def complete(self, packet: EvidencePacket,
-                       prompt: str | None = None) -> ModelResponse: ...
+                       prompt: str | None = None,
+                       purpose: str | None = None) -> ModelResponse: ...
+
+
+def _accepted_kwargs(fn, wanted: dict) -> dict:
+    """Kwargs ``fn`` accepts (injected test/harness fakes may predate
+    the ``purpose`` parameter; they keep working, unbudgeted)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return wanted
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD
+           for p in params.values()):
+        return wanted
+    return {k: v for k, v in wanted.items() if k in params}
+
+
+async def complete_packet(client, packet: EvidencePacket,
+                          prompt: str | None = None,
+                          purpose: str | None = None) -> ModelResponse:
+    return await client.complete(
+        packet, **_accepted_kwargs(
+            client.complete, {"prompt": prompt, "purpose": purpose}))
+
+
+async def complete_prompt(client, prompt: str,
+                          purpose: str | None = None) -> ModelResponse:
+    """Stakes-protocol twin of complete_packet (prompt-only clients)."""
+    return await client.complete(
+        prompt, **_accepted_kwargs(client.complete,
+                                   {"purpose": purpose}))
 
 
 def build_prompt(packet: EvidencePacket) -> str:
@@ -480,10 +532,13 @@ class FakeModelClient:
         self._responses = responses
         self.calls: list[EvidencePacket] = []
         self.prompts: list[str | None] = []
+        self.purposes: list[str | None] = []
 
     async def complete(self, packet: EvidencePacket,
-                       prompt: str | None = None) -> ModelResponse:
+                       prompt: str | None = None,
+                       purpose: str | None = None) -> ModelResponse:
         self.calls.append(packet)
+        self.purposes.append(purpose)
         self.prompts.append(prompt)
         if isinstance(self._responses, Exception):
             raise self._responses
@@ -502,7 +557,8 @@ class StubModelClient:
     remote = False
 
     async def complete(self, packet: EvidencePacket,
-                       prompt: str | None = None) -> ModelResponse:
+                       prompt: str | None = None,
+                       purpose: str | None = None) -> ModelResponse:
         raw = json.dumps({"structures": [], "abstentions": [
             {"topic": "all", "why": "no model configured"}]})
         return ModelResponse(raw, self.provider, self.model)
@@ -536,7 +592,8 @@ class DeepSeekModelClient:
         self.model = self.config.model
 
     async def complete(self, packet: EvidencePacket,
-                       prompt: str | None = None) -> ModelResponse:
+                       prompt: str | None = None,
+                       purpose: str | None = None) -> ModelResponse:
         if not self.config.api_key:
             raise ModelUnavailable("deepseek api key not configured")
         import httpx  # local: tests never import the network path
@@ -548,6 +605,7 @@ class DeepSeekModelClient:
                     f"{self.config.base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {self.config.api_key}"},
                     json={"model": self.model, "temperature": 0,
+                          "max_tokens": purpose_max_tokens(purpose),
                           "response_format": {"type": "json_object"},
                           "messages": [{"role": "user",
                                         "content": prompt or build_prompt(packet)}]})
@@ -813,6 +871,28 @@ async def run_nightly(
 ) -> dict:
     """One T1 run. Returns counts; cards are pending, never auto-applied."""
     moment = now or _now()
+    # DV identical-packet cache: same packet + prompt version already
+    # adjudicated to completion means the same proposals are already
+    # carded (source_ids are packet-hash derived, idempotent). Skip
+    # the call AND the egress row -- nothing leaves. A queued/failed
+    # prior run does not count; only model_run_complete does.
+    prior = list((await session.execute(select(AgentAuditEvent).where(
+        AgentAuditEvent.owner_user_id == owner_id,
+        AgentAuditEvent.action == "model_run_complete",
+    ).order_by(col(AgentAuditEvent.created_at).desc()).limit(50))).scalars())
+    if any((r.detail or {}).get("packet_hash") == packet.packet_hash
+           and (r.detail or {}).get("prompt_version") == PROMPT_VERSION
+           for r in prior):
+        return {"status": "cached", "cards": 0, "deferred": 0,
+                "demoted": [], "rejected": [], "abstentions": [],
+                "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+                "latency_ms": 0, "served_model": None,
+                "merge_verdicts": [], "merge_rejected": [],
+                "model_snapshot": {"provider": client.provider,
+                                   "model": client.model,
+                                   "prompt_version": PROMPT_VERSION,
+                                   "packet_hash": packet.packet_hash,
+                                   "cached": True}}
     payload = build_prompt(packet)
     # DL x DI (integration-24): screening fields on the nightly
     # egress row too -- detected categories in the packet that
@@ -841,7 +921,8 @@ async def run_nightly(
         "sensitive_categories": list(_detected),
     }, now=moment)
     try:
-        response = await client.complete(packet)
+        response = await complete_packet(
+            client, packet, purpose="nightly_inference")
         parsed = parse_proposals(response.raw_text)
     except (ModelUnavailable, ValueError) as exc:
         await _audit(session, owner_id, "model_queue", {

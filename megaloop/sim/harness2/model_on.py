@@ -118,12 +118,18 @@ class FakeCheapClient:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def complete(self, packet=None, prompt: str | None = None):
+    async def complete(self, packet=None, prompt: str | None = None,
+                       purpose: str | None = None):
         if isinstance(packet, str) and prompt is None:
             prompt, packet = packet, None
         text = prompt or ""
-        if "You label one proposed life-structure" in text:
+        if "You label proposed life-structure clusters" in text:
+            raw, purpose = self._labelling_batch(text), "structure_labelling"
+        elif "You label one proposed life-structure" in text:
             raw, purpose = self._labelling(text), "structure_labelling"
+        elif "separate captures" in text:
+            raw, purpose = self._extraction_batch(text), \
+                "obligation_extraction_batch"
         elif "obligation-extraction layer" in text:
             raw, purpose = '{"obligations": []}', "obligation_extraction"
         elif "Judge the stakes" in text:
@@ -148,6 +154,27 @@ class FakeCheapClient:
             "label": req.get("label") or "Unnamed cluster",
             "label_confidence": 0.8,
             "rationale": "fake echo of deterministic label"})
+
+    @staticmethod
+    def _labelling_batch(prompt: str) -> str:
+        try:
+            reqs = json.loads(prompt.rsplit("\n", 1)[-1])
+        except (ValueError, IndexError):
+            reqs = []
+        return json.dumps({"labels": [{
+            "structure_id": r.get("structure_id"),
+            "kind": r.get("kind") or "project",
+            "label": r.get("label") or "Unnamed cluster",
+            "label_confidence": 0.8,
+            "rationale": "fake echo of deterministic label",
+        } for r in reqs if isinstance(r, dict)]})
+
+    @staticmethod
+    def _extraction_batch(prompt: str) -> str:
+        idx = sorted({int(m) for m in
+                      re.findall(r'<capture index="(\d+)"', prompt)})
+        return json.dumps({"captures": [
+            {"index": i, "obligations": []} for i in idx]})
 
     @staticmethod
     def _stakes(prompt: str) -> str:
