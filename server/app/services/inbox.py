@@ -3390,6 +3390,31 @@ async def decide_review_item(
     *,
     gate_context: dict | None = None,
 ) -> None:
+    # FJ: undo is the one decision allowed on a decided
+    # attribution card -- it reverses the recorded decision
+    # (re-quarantine + alias removal) instead of re-deciding it.
+    if item.kind == "attribution_correction" \
+            and decision == "attribution_undo" \
+            and item.status in {"accepted", "rejected"}:
+        from app.services.shared_device import undo_attribution_decision
+
+        payload = item.payload or {}
+        decision_id = str(
+            (payload.get("batch_result") or {}).get("decision_id")
+            or (value or {}).get("decision_id") or "")
+        if not decision_id:
+            raise ValueError(
+                "No recorded attribution decision to undo on this card")
+        result = await undo_attribution_decision(
+            session, item.user_id, decision_id)
+        item.payload = {**payload, "resolved_by": "attribution_undone",
+                        "undo_result": result, "capture_ids": []}
+        item.status = "dismissed"
+        item.decided_at = _now()
+        item.updated_at = _now()
+        session.add(item)
+        await session.flush()
+        return
     if item.status != "pending":
         # ED idempotent decide (c28: 19/8 http_409 already-decided).
         # A triage list is a snapshot: deciding one card settles its
@@ -3641,8 +3666,13 @@ async def decide_review_item(
                            "skipped_already_decided": skipped}
             capture_ids = [i for i in capture_ids if i in undecided]
         if decision == "attribution_mine":
+            # FJ: value.claim_confirmation carries type-the-name /
+            # consequence ack for a named-other pile; without it
+            # batch_correct raises and the pile stays held.
             result = await batch_correct(
-                session, item.user_id, capture_ids, actor_kind="owner")
+                session, item.user_id, capture_ids, actor_kind="owner",
+                claim_confirmation=value.get("claim_confirmation"),
+                learn_alias=value.get("learn_alias", True) is not False)
             item.payload = {**payload, "resolved_by": "attribution_owner",
                             "batch_result": result}
             item.status = "accepted"

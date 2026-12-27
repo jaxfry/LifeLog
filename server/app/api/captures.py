@@ -1054,6 +1054,10 @@ class AttributionUpdate(BaseModel):
     subject_kind: Literal["self", "other", "unknown"] | None = None
     subject_label: str | None = Field(default=None, max_length=200)
     subject_id: uuid.UUID | None = None
+    # FJ: type-the-name / consequence ack when claiming a capture
+    # addressed to someone other than the account name.
+    claim_confirmation: str | None = Field(default=None, max_length=500)
+    learn_alias: bool = True
 
 
 @router.patch("/captures/{capture_id}/attribution", response_model=CaptureDetail)
@@ -1078,6 +1082,30 @@ async def update_capture_attribution(
         if _proposal.get("reason") in {"textual_cue", "pre_bx_backfill"} \
         else ""
     updates = body.model_dump(exclude_unset=True)
+    claim_confirmation = updates.pop("claim_confirmation", None)
+    learn_alias = updates.pop("learn_alias", True)
+    # FJ: claiming a greeting-quarantined capture addressed to a
+    # named other goes through the one gated door (batch_correct:
+    # proportional confirmation, scoped alias, same-name expansion,
+    # decision ledger, undo) instead of learning the alias here.
+    _effective_actor = updates.get("actor_kind") or capture.actor_kind
+    _effective_subject = updates.get("subject_kind") or capture.subject_kind
+    if guessed_label and "subject_id" not in updates \
+            and _effective_actor == "owner" \
+            and (_effective_subject or "self") == "self":
+        from app.services.shared_device import batch_correct
+
+        try:
+            await batch_correct(
+                session, actor.user.id, [capture.id],
+                actor_kind="owner", subject_kind="self",
+                claim_confirmation=claim_confirmation,
+                learn_alias=learn_alias)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=str(exc)) from None
+        await session.refresh(capture)
+        return await _detail(session, capture)
     if "subject_id" in updates:
         # Moving partitions goes through the wall service so search
         # projections follow and consent is checked.
@@ -1101,41 +1129,12 @@ async def update_capture_attribution(
     # commitments (pushes cancelled) and pending digest cards to
     # match, so brief/push/digest never name quarantined work.
     from app.services.shared_device import (
-        batch_correct,
         forget_owner_label,
-        remember_owner_label,
         sync_capture_surfaces,
     )
 
-    # CB: confirming a greeting-quarantined capture is the owner's
-    # learns that greeting name as a removable owner alias and
-    # releases the matching pile; confirming it is someone else's
-    # forgets any such alias. Derived rows follow either way.
-    if capture.actor_kind == "owner" \
-            and (capture.subject_kind or "self") == "self" and guessed_label:
-        hints = dict(capture.context_hints or {})
-        hints.pop("attribution_proposal", None)
-        capture.context_hints = hints
-        session.add(capture)
-        await remember_owner_label(session, actor.user.id, guessed_label)
-        await sync_capture_surfaces(session, capture, force_hold=True)
-        from app.services.subjects import retag_derived_for_source
-
-        await retag_derived_for_source(
-            session, owner_user_id=actor.user.id,
-            source_type="capture", source_id=capture.id)
-        await session.commit()
-        pile = list((await session.execute(select(Capture).where(
-            Capture.user_id == actor.user.id,
-            Capture.actor_kind == "unknown"))).scalars())
-        matching = [c.id for c in pile if str(((c.context_hints or {}).get(
-            "attribution_proposal") or {}).get(
-            "guessed_label") or "").strip().casefold()
-            == guessed_label.casefold()]
-        if matching:
-            await batch_correct(session, actor.user.id, matching,
-                                actor_kind="owner")
-        return await _detail(session, capture)
+    # Confirming it is someone else's forgets any alias learned for
+    # that name. Derived rows follow either way.
     if capture.actor_kind == "other":
         await forget_owner_label(
             session, actor.user.id, capture.actor_label or guessed_label)

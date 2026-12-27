@@ -178,7 +178,8 @@ async def test_attribution_surfaces_day0_and_sequential_piles(
     await session.commit()
     assert entry is not None and reason is None
 
-    await decide_review_item(session, by_label["Maya Chen"], "attribution_mine")
+    await decide_review_item(session, by_label["Maya Chen"], "attribution_mine",
+                             {"claim_confirmation": "Maya Chen"})  # FJ
     await session.commit()
     cards = await ensure_attribution_review_cards(
         session, mock_user.id, now=BASE + timedelta(days=8))
@@ -186,7 +187,8 @@ async def test_attribution_surfaces_day0_and_sequential_piles(
     robin = [c for c in cards if c.status == "pending"
              and (c.payload or {}).get("guessed_label") == "Robin Ashford"]
     assert robin and not (robin[0].payload or {}).get("ask_deferred"), robin
-    await decide_review_item(session, robin[0], "attribution_mine")
+    await decide_review_item(session, robin[0], "attribution_mine",
+                             {"claim_confirmation": "Robin Ashford"})  # FJ
     await session.commit()
 
     # Structure keeps surfacing after decisions, recorded exactly.

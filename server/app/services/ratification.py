@@ -631,7 +631,8 @@ async def _decide_roster(session: AsyncSession, user: User,
 
 
 async def _decide_attribution(session: AsyncSession, user: User,
-                              proposal_id: str, decision: str) -> dict:
+                              proposal_id: str, decision: str,
+                              value: dict | None = None) -> dict:
     try:
         capture_id = uuid.UUID(proposal_id)
     except ValueError:
@@ -670,9 +671,13 @@ async def _decide_attribution(session: AsyncSession, user: User,
         actor_kind, actor_label, subject_kind = "other", None, None
     from app.services.shared_device import batch_correct
 
+    # FJ: claiming a named-other capture here needs the same
+    # proportional confirmation as the inbox card.
     result = await batch_correct(
         session, user.id, [capture.id], actor_kind=actor_kind,
-        actor_label=actor_label, subject_kind=subject_kind)
+        actor_label=actor_label, subject_kind=subject_kind,
+        claim_confirmation=(value or {}).get("claim_confirmation"),
+        learn_alias=(value or {}).get("learn_alias", True) is not False)
     # batch_correct also drops a now-answered deferral with the proposal;
     # clear it explicitly so a corrected capture never looks snoozed.
     capture = await session.get(Capture, capture_id)
@@ -738,7 +743,7 @@ async def decide_ratification(
             session, user, proposal_id, decision, value)
     elif kind == "attribution":
         result = await _decide_attribution(
-            session, user, proposal_id, decision)
+            session, user, proposal_id, decision, value)
     elif kind == "structure":
         result = await _decide_structure(
             session, user, proposal_id, decision)

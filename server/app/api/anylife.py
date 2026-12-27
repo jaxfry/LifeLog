@@ -206,6 +206,16 @@ class AttributionBatchRequest(BaseModel):
     actor_label: str | None = Field(default=None, max_length=200)
     subject_kind: str | None = Field(default=None, max_length=20)
     subject_label: str | None = Field(default=None, max_length=200)
+    # FJ: type-the-name / consequence ack for claiming a pile that
+    # names someone other than the account name; learn_alias=False
+    # scopes the claim to this pile (no alias, no expansion).
+    claim_confirmation: str | None = Field(default=None, max_length=500)
+    learn_alias: bool = True
+
+
+class AttributionUndoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision_id: str = Field(min_length=1, max_length=100)
 
 
 @router.post("/anylife/attribution/propose")
@@ -266,7 +276,9 @@ async def batch_correct_endpoint(
         result = await batch_correct(
             session, user.id, body.capture_ids, actor_kind=body.actor_kind,
             actor_label=body.actor_label, subject_kind=body.subject_kind,
-            subject_label=body.subject_label)
+            subject_label=body.subject_label,
+            claim_confirmation=body.claim_confirmation,
+            learn_alias=body.learn_alias)
         if body.actor_kind == "owner":
             # Reading was held while quarantined; correction requeues it.
             from app.models.captures import Capture
@@ -278,6 +290,25 @@ async def batch_correct_endpoint(
                     await ensure_note_reading_job(session, capture)
             await session.commit()
         return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.post("/anylife/attribution/undo")
+@limiter.limit("30/minute")
+async def undo_attribution_endpoint(
+    request: Request, response: Response, body: AttributionUndoRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Undo one attribution decision (FJ): re-quarantine the pile,
+    re-hold its obligations, remove any alias it learned."""
+    from app.services.shared_device import undo_attribution_decision
+
+    response.headers.update(NO_STORE)
+    try:
+        return await undo_attribution_decision(
+            session, user.id, body.decision_id)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
@@ -359,12 +390,16 @@ async def update_owner_label_endpoint(
             status_code=422,
             detail="That is already your username label.")
     released = 0
+    decision_id = None
     if body.remove:
         changed = await forget_owner_label(session, user.id, label)
         await session.commit()
     else:
-        changed = await remember_owner_label(session, user.id, label)
-        await session.commit()
+        # FJ: typing the label here is itself the explicit act, so
+        # it satisfies claim friction as type-the-name; routing the
+        # release through batch_correct learns the alias scoped to
+        # that recorded, undoable decision instead of pre-learning
+        # it unscoped.
         pile = list((await session.execute(sa_select(Capture).where(
             Capture.user_id == user.id,
             Capture.actor_kind == "unknown"))).scalars())
@@ -373,7 +408,14 @@ async def update_owner_label_endpoint(
             "guessed_label") or "").strip().casefold() == label.casefold()]
         if matching:
             result = await batch_correct(
-                session, user.id, matching, actor_kind="owner")
+                session, user.id, matching, actor_kind="owner",
+                claim_confirmation=label)
             released = result["corrected"]
+            decision_id = result.get("decision_id")
+            changed = label in result.get("owner_labels_learned", [])
+        else:
+            changed = await remember_owner_label(session, user.id, label)
+            await session.commit()
     return {"owner_labels": await load_owner_labels(session, user),
-            "changed": changed, "released": released}
+            "changed": changed, "released": released,
+            "decision_id": decision_id}

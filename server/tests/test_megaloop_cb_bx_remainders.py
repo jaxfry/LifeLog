@@ -161,7 +161,8 @@ async def test_owner_real_name_alias_learned_released_removable(
     # One correction learns the alias and releases the whole pile.
     fixed = (await async_client.post(
         "/api/v1/anylife/attribution/batch-correct", json={
-            "capture_ids": [ids[0]], "actor_kind": "owner"})).json()
+            "capture_ids": [ids[0]], "actor_kind": "owner",
+            "claim_confirmation": "Jaxon"})).json()  # FJ typed name
     assert fixed["corrected"] == 2
     assert fixed["owner_labels_learned"] == ["Jaxon"]
     for cid in ids:
@@ -264,7 +265,8 @@ async def test_pre_bx_backfill_retags_claims_explicit_stands(
     # Batched correction restores capture, derived tags, obligation.
     fixed = (await async_client.post(
         "/api/v1/anylife/attribution/batch-correct", json={
-            "capture_ids": [str(legacy.id)], "actor_kind": "owner"})).json()
+            "capture_ids": [str(legacy.id)], "actor_kind": "owner",
+            "claim_confirmation": "Robin Ashford"})).json()  # FJ
     assert fixed["corrected"] >= 1
     for row in (legacy, claim, reading):
         await session.refresh(row)

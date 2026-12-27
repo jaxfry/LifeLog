@@ -140,7 +140,8 @@ async def test_post_mine_returns_everywhere_counts_honest_zero(
     session.add(own)
     await session.commit()
     await batch_correct(session, mock_user.id, [capture.id],
-                        actor_kind="owner")
+                        actor_kind="owner",
+                        claim_confirmation="Robin Ashford")  # FJ
     result = await current_workload(session, owner_user_id=mock_user.id)
     titles = [i["title"] for i in result["items"]]
     assert HELD_TITLE in titles and OWN_TITLE in titles

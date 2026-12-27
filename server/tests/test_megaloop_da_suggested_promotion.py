@@ -240,7 +240,8 @@ async def test_attribution_card_releases_held_pile_and_learns_alias(
         AskLedgerEntry.owner_user_id == mock_user.id))).scalars())
     assert ask_load_summary(ledger)["cards"] == 1
 
-    await decide_review_item(session, card, "attribution_mine")
+    await decide_review_item(session, card, "attribution_mine",
+                             {"claim_confirmation": "Maya Chen"})  # FJ typed name
     await session.commit()
     await session.refresh(held)
     assert held.status == "planned"

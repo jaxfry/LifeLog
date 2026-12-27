@@ -196,7 +196,8 @@ async def test_owner_obligation_caught_in_quarantine_promotes(
 
     fixed = (await async_client.post(
         "/api/v1/anylife/attribution/batch-correct", json={
-            "capture_ids": [str(cap.id)], "actor_kind": "owner"})).json()
+            "capture_ids": [str(cap.id)], "actor_kind": "owner",
+            "claim_confirmation": "Jaxon"})).json()  # FJ typed name
     assert fixed["obligations_promoted"] == 1
     await session.refresh(held[0])
     assert held[0].status == "planned"

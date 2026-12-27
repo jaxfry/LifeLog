@@ -313,7 +313,8 @@ async def test_attribution_reask_surfaces_structure_unblocked(session, mock_user
     # 2 commitment cards.
     assert ask_load_summary(ledger)["cards"] == 5
 
-    await decide_review_item(session, pending[0], "attribution_mine")
+    await decide_review_item(session, pending[0], "attribution_mine",
+                             {"claim_confirmation": "Maya Chen"})  # FJ typed name
     await session.commit()
     await session.refresh(held2)
     assert held2.status == "planned"

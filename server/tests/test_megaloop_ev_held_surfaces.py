@@ -141,7 +141,8 @@ async def test_post_mine_becomes_users_normally(
 ):
     capture, _held_row = await _pile(session, mock_user)
     await batch_correct(session, mock_user.id, [capture.id],
-                        actor_kind="owner")
+                        actor_kind="owner",
+                        claim_confirmation="Robin Ashford")  # FJ
     result = await current_workload(session, owner_user_id=mock_user.id)
     assert HELD_TITLE in [i["title"] for i in result["items"]]
     assert result["held_commitments_count"] == 0
