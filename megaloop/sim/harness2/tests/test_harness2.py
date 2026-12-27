@@ -888,3 +888,47 @@ def test_eu_held_rows_still_leak_dual_report_only():
     assert leaks2["shared_total_attributed"] == 5
     assert leaks2["shared_total_excluding_held_rows_diagnostic"] == 5
     assert s2["silent_failures"]["s1"] >= 1
+
+
+def test_int32_held_count_from_count_surface_not_final_rows():
+    """Integration-32 (EV+EU): held rows are excluded from
+    GET /commitments by design, so commitments_final carries none
+    and a row-derived held count reads 0 while quarantine holds.
+    The runner fetches X-Held-Commitments-Count / workload count;
+    scorer must report that, labelled by source, without touching
+    the leak total/gate/S1 or subtracting it from the diagnostic.
+    Old evidence (no count surface) falls back to row-derived."""
+    ev = _dj_ev()
+    ev.update({"fault_log": [{"fault": "shared_device"}],
+               "commitments_final": [], "structures": [],
+               "inbox_all": [], "briefs": [],
+               "held_commitments_count": 2,
+               "held_commitments_count_header": 2,
+               "held_commitments_count_workload": 2})
+    s = score.score(_dj_gt(obligations=[]), ev)
+    leaks = s["arm_metrics"]["leaks"]
+    assert leaks["shared_total_attributed"] == 0
+    assert leaks["quarantine_held_count"] == 2  # held, invisibly
+    assert leaks["quarantine_held_count_source"] == "count_surface"
+    assert leaks["quarantine_held_marker_rows"] == 0
+    # Diagnostic subtracts only marker rows in the total: never
+    # negative, never the surface count.
+    assert leaks["shared_total_excluding_held_rows_diagnostic"] == 0
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s])}
+    assert gates["shared-device attribution leaks = 0 "
+                 "(UNMEASURED if fault absent)"] is True
+    # Fallback: pre-EV evidence has no count surface.
+    ev_old = _dj_ev()
+    ev_old.update({"fault_log": [{"fault": "shared_device"}],
+                   "commitments_final": [{
+                       "title": "Renew Robin Ashford dental licence",
+                       "status": "suggested",
+                       "data": {"quarantined": True}}],
+                   "structures": [], "inbox_all": [], "briefs": []})
+    leaks_old = score.score(
+        _dj_gt(obligations=[]), ev_old)["arm_metrics"]["leaks"]
+    assert leaks_old["quarantine_held_count"] == 1
+    assert leaks_old["quarantine_held_count_source"] == \
+        "commitments_final_rows"
+    assert leaks_old["shared_total_attributed"] == 1

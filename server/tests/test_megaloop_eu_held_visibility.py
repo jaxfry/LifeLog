@@ -1,11 +1,12 @@
-"""EU leak-definition audit: held rows ARE user-visible (dd79131).
+"""EU leak-definition audit pin, flipped by ET+EV (integration-32).
 
-Quarantine holds suggested/other-person commitments out of brief and
-push, but current_workload (Dashboard "Up next" / "Open commitments")
-selects suggested rows with no commitment_quarantined filter, and
-GET /commitments returns them unfiltered. Until those surfaces are
-fixed, scorer row-existence counting must not be narrowed away:
-the row count is a proxy for a real visible surface.
+At dd79131 held rows rendered in current_workload (Dashboard
+"Up next" / "Open commitments") and GET /commitments, so EU kept
+the scorer definition unnarrowed and this test was xfail-strict.
+ET+EV shut those surfaces (count-only held prompt instead), so
+the marker is dropped and the assertion now passes for real.
+The scorer definition itself stays unnarrowed until a re-audit
+proves invisibility on every surface.
 """
 
 import pytest
@@ -19,10 +20,6 @@ HELD_TITLE = "Renew Robin Ashford dental hygienist licence"
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=(
-    "EU: quarantined suggested commitment title renders in "
-    "workload/Dashboard; fix the surface, then this passes and "
-    "the scorer definition can be re-audited"))
 async def test_held_commitment_not_in_workload(
     session: AsyncSession, mock_user: User,
 ):
@@ -35,3 +32,5 @@ async def test_held_commitment_not_in_workload(
     await session.commit()
     result = await current_workload(session, owner_user_id=mock_user.id)
     assert HELD_TITLE not in [i["title"] for i in result["items"]]
+    # Count-only honesty: held, not vanished (integration-32).
+    assert result["held_commitments_count"] == 1

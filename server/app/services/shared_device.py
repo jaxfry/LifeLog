@@ -589,6 +589,7 @@ async def held_commitment_ids(
     Deterministic code, never a model instruction. Rows are
     Commitment-like (id/data/mapping_key/title).
     """
+    rows = list(rows)
     held = set()
     for row in rows:
         if await commitment_link_quarantined(
@@ -596,6 +597,11 @@ async def held_commitment_ids(
                 getattr(row, "mapping_key", None),
                 title=getattr(row, "title", None)):
             held.add(row.id)
+    # Integration-32 union: EV's identity-twin wall (plain copy of a
+    # held obligation under a non-naming title) applies on ET
+    # surfaces too -- one held set everywhere, stricter wall wins.
+    held |= await surface_held_commitment_ids(
+        session, owner_user_id, rows)
     return held
 
 
@@ -1596,6 +1602,13 @@ async def surface_held_commitment_ids(
         if label:
             labels.setdefault(label.casefold(), label)
     labels = sorted(labels.values())
+    # Integration-32 union: ET's decided-other wall survives the
+    # not-mine decision on EV surfaces too (commitments API,
+    # anylife, plan/notifications, experience, school). A plain
+    # post-decision row naming the decided-other person is held
+    # forever; an explicitly owner-confirmed row naming them is
+    # the owner's own work and still surfaces (ET exemption).
+    decided_labels = await decided_other_labels(session, owner_user_id)
 
     def linked_capture_ids(row) -> set[str]:
         data = row.data or {}
@@ -1630,6 +1643,12 @@ async def surface_held_commitment_ids(
             return True
         if labels and any(text_names_label(row.title, label)
                           for label in labels):
+            return True
+        data = row.data or {}
+        if decided_labels and not _commitment_explicit(data) \
+                and not data.get("attribution_confirmed") \
+                and any(text_names_label(row.title, label)
+                        for label in decided_labels):
             return True
         return bool(linked_capture_ids(row) & quarantined_captures)
 

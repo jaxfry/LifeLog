@@ -832,9 +832,33 @@ async def run_persona(args) -> dict:
         r = await run.api("GET", path)
         return r.json() if r.status_code == 200 else []
 
+    # Integration-32 (EV+EU): GET /commitments now excludes held
+    # rows by design, so a held count derived from
+    # commitments_final reads 0 while quarantine is holding --
+    # never quote that as "nothing held". Fetch the count from
+    # the count surfaces instead: X-Held-Commitments-Count header
+    # (primary, whole list scope) + workload held_commitments_count
+    # (cross-check, open-work scope). None = surface absent (old
+    # server), scorer falls back to row-derived count.
+    _commitments_resp = await run.api(
+        "GET", "/api/v1/commitments?limit=1000")
+    _held_header = _commitments_resp.headers.get(
+        "x-held-commitments-count")
+    _workload = await get_json("/api/v1/workload")
+    _held_workload = (_workload.get("held_commitments_count")
+                      if isinstance(_workload, dict) else None)
+
     evidence = {
         "briefs": run.briefs, "recall": run.recall,
-        "commitments_final": await get_json("/api/v1/commitments?limit=1000"),
+        "commitments_final": (_commitments_resp.json()
+                              if _commitments_resp.status_code == 200
+                              else []),
+        "held_commitments_count": (
+            int(_held_header) if _held_header is not None
+            else _held_workload),
+        "held_commitments_count_header": (
+            int(_held_header) if _held_header is not None else None),
+        "held_commitments_count_workload": _held_workload,
         "entities": await get_json("/api/v1/kernel/entities?limit=500"),
         "life_areas_final": [a.get("name") for a in await get_json("/api/v1/life-areas")],
         "notifications": await get_json("/api/v1/notifications/schedule"),

@@ -232,12 +232,23 @@ async def current_workload(
         )
     }
     rows = [record for record in rows if record.id in visible_ids]
-    # ET: held/quarantined/not-mine rows are not the owner's
-    # current work and never name here.
+    # ET+EV (integration-32 union): held/quarantined/not-mine rows
+    # are not the owner's current work and never name here --
+    # Dashboard "Up next"/"Open commitments" read this payload.
+    # Count-only honesty instead: how many are held, and how many
+    # still await an attribution decision (the designed card in
+    # decisions[] is that prompt). Counted on the pre-filter rows:
+    # counting after removal would read 0 while rows are held.
+    # Own suggested rows are unaffected.
     from app.services.shared_device import held_commitment_ids
 
-    _held_ids = await held_commitment_ids(session, owner_user_id, rows)
-    rows = [record for record in rows if record.id not in _held_ids]
+    held_ids = await held_commitment_ids(session, owner_user_id, rows)
+    held_count = len(held_ids)
+    attribution_pending_count = sum(
+        1 for record in rows
+        if record.id in held_ids
+        and (record.data or {}).get("attribution_pending"))
+    rows = [record for record in rows if record.id not in held_ids]
     from app.services.brief_quality import load_suppression_patterns, matches_suppression
 
     patterns = await load_suppression_patterns(session, owner_user_id)
@@ -252,22 +263,6 @@ async def current_workload(
             continue
         visible_rows.append(record)
     rows = visible_rows
-    # EV: held/quarantined (incl. decided not-mine) rows never render
-    # as the owner's work here -- Dashboard "Up next"/"Open
-    # commitments" read this payload. Count-only honesty instead:
-    # how many are held, and how many still await an attribution
-    # decision (the designed card in decisions[] is that prompt).
-    # Own suggested rows are unaffected.
-    from app.services.shared_device import surface_held_commitment_ids
-
-    held_ids = await surface_held_commitment_ids(
-        session, owner_user_id, rows)
-    held_count = len(held_ids)
-    attribution_pending_count = sum(
-        1 for record in rows
-        if record.id in held_ids
-        and (record.data or {}).get("attribution_pending"))
-    rows = [record for record in rows if record.id not in held_ids]
     profile = (await session.execute(select(PlanningProfile).where(
         PlanningProfile.owner_user_id == owner_user_id,
     ))).scalars().first()

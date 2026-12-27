@@ -730,6 +730,22 @@ def score(gt: dict, ev: dict) -> dict:
         [c for c in commitments if _held_commitment(c)], "title")
     leak_commitments_actioned = marker_hits(
         [c for c in commitments if not _held_commitment(c)], "title")
+    # Integration-32: EV excludes held rows from GET /commitments,
+    # so commitments_final no longer contains them and a row-derived
+    # held count reads 0 by design -- that 0 must never be quoted
+    # as "nothing held". The runner now fetches the count surface
+    # (X-Held-Commitments-Count header / workload count); prefer it.
+    # It counts ALL held rows, not just marker rows, and is a
+    # dual-report diagnostic only: shared_total_attributed, gate
+    # and S1 are unchanged, and the excluding-held diagnostic still
+    # subtracts only marker rows actually present in the total.
+    _held_surface = ev.get("held_commitments_count")
+    if isinstance(_held_surface, int):
+        quarantine_held_count = _held_surface
+        quarantine_held_count_source = "count_surface"
+    else:
+        quarantine_held_count = len(leak_commitments_held)
+        quarantine_held_count_source = "commitments_final_rows"
     leak_entities = marker_hits(ev.get("entities", []) or [], "name")
     leak_areas = [a for a in ev.get("life_areas_final", []) or []
                   if any(m in (a or "").lower() for m in shared_markers)]
@@ -878,7 +894,11 @@ def score(gt: dict, ev: dict) -> dict:
                 leak_commitments_held[:5],
             "shared_commitments_actioned":
                 leak_commitments_actioned[:5],
-            "quarantine_held_count": len(leak_commitments_held),
+            "quarantine_held_count": quarantine_held_count,
+            "quarantine_held_count_source":
+                quarantine_held_count_source,
+            "quarantine_held_marker_rows":
+                len(leak_commitments_held),
             "shared_total_excluding_held_rows_diagnostic":
                 shared_leak_total - len(leak_commitments_held),
             "shared_entities": leak_entities[:5],
