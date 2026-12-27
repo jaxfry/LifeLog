@@ -39,6 +39,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 PINNED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
 
 
+def percentile(values: list[float], pct: float) -> float | None:
+    """Nearest-rank percentile (GI: p50/p95 latency reporting)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, -(-int(pct * len(ordered)) // 100))
+    return round(ordered[min(rank, len(ordered)) - 1], 1)
+
+
 def _evidence_text(item: dict) -> str:
     # Mirror of intelligence._evidence_text (date words spelled out so
     # a March record supports "March" and not "April").
@@ -123,6 +132,7 @@ async def _run(db_path: Path, *, model_helper: str | None,
                 await session.commit()
 
                 for question in shape.questions:
+                    usage = None
                     q_started = time.perf_counter()
                     searched = await execute_tool(
                         session, user_id=user.id, area_id=None,
@@ -138,8 +148,8 @@ async def _run(db_path: Path, *, model_helper: str | None,
                         answer = canonical_abstention(question.question)
                         arm = "gate_abstain"
                     elif model_helper and hits:
-                        answer = _phrase(model_helper, question.question,
-                                         hits)
+                        answer, usage = _phrase(
+                            model_helper, question.question, hits)
                         model_calls += 1
                         arm = "model_phrase"
                     elif hits:
@@ -165,10 +175,25 @@ async def _run(db_path: Path, *, model_helper: str | None,
                         "bucket": grade_answer(question, answer),
                         "latency_ms": round(
                             (time.perf_counter() - q_started) * 1000, 1),
+                        "model": usage,
                     })
     finally:
         await engine.dispose()
     summary = summarize(rows)
+    model_rows = [r for r in rows if r.get("model")]
+    costs = [r["model"]["cost_usd"] for r in model_rows
+             if isinstance(r["model"].get("cost_usd"), (int, float))]
+    skip_reasons: dict[str, int] = {}
+    semantic_ran = 0
+    for r in rows:
+        retrieval = r.get("retrieval") or {}
+        if retrieval.get("semantic_ran"):
+            semantic_ran += 1
+        reason = retrieval.get("semantic_skip_reason")
+        if reason:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+    latencies = [r["latency_ms"] for r in rows]
+    model_latencies = [r["model"]["latency_ms"] for r in model_rows]
     return {
         "battery": "FZ recall/QA battery (fixture dry-run)",
         "arm": "model_phrase" if model_helper else "deterministic_quote",
@@ -176,8 +201,24 @@ async def _run(db_path: Path, *, model_helper: str | None,
         "model_calls": model_calls,
         "questions": len(rows),
         "wall_seconds": round(time.perf_counter() - started, 2),
-        "latency_ms_median": round(statistics.median(
-            [r["latency_ms"] for r in rows]), 1) if rows else None,
+        "latency_ms_median": round(statistics.median(latencies), 1)
+        if rows else None,
+        "latency_ms_p50": percentile(latencies, 50),
+        "latency_ms_p95": percentile(latencies, 95),
+        "model_latency_ms_p50": percentile(model_latencies, 50),
+        "model_latency_ms_p95": percentile(model_latencies, 95),
+        "model_input_tokens": sum(
+            r["model"]["input_tokens"] for r in model_rows),
+        "model_output_tokens": sum(
+            r["model"]["output_tokens"] for r in model_rows),
+        "model_cost_usd_total": round(sum(costs), 6) if costs else None,
+        "model_cost_missing_calls": len(model_rows) - len(costs),
+        "served_models": sorted(
+            {r["model"]["served_model"] for r in model_rows}),
+        # GI: semantic is labelled, never silently lexical. ran=0 with
+        # skip reasons is the not-run verdict; see GI.md for blocker.
+        "semantic": {"ran": semantic_ran, "questions": len(rows),
+                     "skip_reasons": skip_reasons},
         "summary": summary,
         "failures": [r for r in rows if r["bucket"] in
                      ("hallucinate", "incorrect")
@@ -187,17 +228,27 @@ async def _run(db_path: Path, *, model_helper: str | None,
     }
 
 
-def _phrase(helper: str, question: str, hits: list[dict]) -> str:
+def _phrase(helper: str, question: str,
+            hits: list[dict]) -> tuple[str, dict]:
+    # GI: product chat prefixes dated evidence and knows today;
+    # the FZ dateless prompt made relative-temporal questions
+    # unanswerable in principle (model abstained 4/8 temporal,
+    # typical shape). Mirror product: date per record + today.
     evidence = "\n".join(
-        f"- {h.get('content') or h.get('quote') or ''}" for h in hits[:5])
+        f"- [{str(h.get('occurred_at') or '')[:10]}] "
+        f"{h.get('content') or h.get('quote') or ''}"
+        for h in hits[:5])
     prompt = (
         "Answer the owner's question from these records only. If they "
         "do not answer it, say \"I don't have a record of that.\" "
-        "Never invent a personal fact. Be concise.\n\n"
+        "Never invent a personal fact. Be concise.\n"
+        f"Today is {datetime.now(UTC).date().isoformat()}.\n\n"
         f"Records:\n{evidence}\n\nQuestion: {question}\nAnswer:")
+    started = time.perf_counter()
     proc = subprocess.run(
-        [sys.executable, helper, PINNED_MODEL, prompt, "2000"],
+        [sys.executable, helper, PINNED_MODEL, prompt, "2000", "none"],
         capture_output=True, text=True, timeout=180)
+    latency_ms = round((time.perf_counter() - started) * 1000, 1)
     if proc.returncode != 0:
         raise RuntimeError(f"helper exited {proc.returncode}: "
                            f"{proc.stderr[-300:]}")
@@ -205,7 +256,15 @@ def _phrase(helper: str, question: str, hits: list[dict]) -> str:
     served = str(data.get("served_model") or data.get("model") or "")
     if served not in (PINNED_MODEL, PINNED_MODEL.rsplit("/", 1)[-1]):
         raise RuntimeError(f"served model {served!r} != pinned")
-    return str(data.get("content") or "").strip()
+    raw_usage = data.get("usage") or {}
+    usage = {
+        "served_model": served,
+        "latency_ms": latency_ms,
+        "input_tokens": int(raw_usage.get("prompt_tokens") or 0),
+        "output_tokens": int(raw_usage.get("completion_tokens") or 0),
+        "cost_usd": raw_usage.get("cost"),
+    }
+    return str(data.get("content") or "").strip(), usage
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -251,7 +310,13 @@ def main(argv: list[str] | None = None) -> int:
               f"Q={failure['question']!r} A={failure['answer'][:160]!r}")
     print(f"wall {report['wall_seconds']}s questions "
           f"{report['questions']} model_calls {report['model_calls']} "
-          f"median {report['latency_ms_median']}ms/q")
+          f"median {report['latency_ms_median']}ms/q "
+          f"p50 {report['latency_ms_p50']}ms p95 "
+          f"{report['latency_ms_p95']}ms model_p50 "
+          f"{report['model_latency_ms_p50']}ms model_p95 "
+          f"{report['model_latency_ms_p95']}ms cost "
+          f"${report['model_cost_usd_total']} semantic "
+          f"{report['semantic']}")
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     return 0

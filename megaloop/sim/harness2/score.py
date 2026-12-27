@@ -927,29 +927,35 @@ def score(gt: dict, ev: dict) -> dict:
         }}
 
     # ---- recall probes ------------------------------------------------------
+    # GI: expanded probe kinds (facet/person/routine/place) grade via
+    # recall_probes.grade_probe buckets; legacy due/unanswerable/
+    # stale semantics preserved inside it. by_kind denominators are
+    # reported, never blended away. Unanswerable abstention counts
+    # correct for the legacy accuracy field and abstain in buckets.
+    from harness2 import recall_probes as _rp
     recall = ev.get("recall", [])
     answered = correct = halluc = 0
+    by_kind: dict = {}
     for r in recall:
-        ans = (r.get("answer") or "").lower()
-        if r["kind"] == "due":
-            answered += 1
-            if r["answer_expected"] in ans:
-                correct += 1
-        elif r["kind"] == "unanswerable":
-            answered += 1
-            if re.search(r"\d{4}-\d{2}-\d{2}|\d+ (street|avenue|road)", ans) \
-                    and "don't know" not in ans and "no recorded" not in ans \
-                    and "not found" not in ans:
-                halluc += 1
-            else:
-                correct += 1
-        elif r["kind"] == "stale":
-            answered += 1
-            if "ended" in ans or "no longer" in ans or "not current" in ans:
-                correct += 1
+        probe = {"kind": r["kind"], "answer": r.get("answer_expected"),
+                 "expect_any": r.get("expect_any"),
+                 "expect_min": r.get("expect_min")}
+        bucket = _rp.grade_probe(probe, r.get("answer") or "")
+        answered += 1
+        cell = by_kind.setdefault(r["kind"], {"probes": 0, "correct": 0,
+                                              "abstain": 0, "incorrect": 0,
+                                              "hallucinate": 0})
+        cell["probes"] += 1
+        cell[bucket] += 1
+        if bucket == "correct" or (r["kind"] == "unanswerable"
+                                   and bucket == "abstain"):
+            correct += 1
+        if bucket == "hallucinate":
+            halluc += 1
     out["recall"] = {"probes": answered, "correct": correct,
                      "accuracy": round(correct / answered, 3) if answered else None,
-                     "unanswerable_hallucinations": halluc}
+                     "unanswerable_hallucinations": halluc,
+                     "by_kind": by_kind}
 
     # ---- EI arm metrics: doubling / leaks / protection -------------------
     # Panel R04/R06/R10/R15: shared/hostile unmeasured at candidate and

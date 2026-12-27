@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from harness2 import arms as arms_mod, churn as churn_mod, clock, faults as faults_mod, model_on, renderers, score as score_mod, standins, world
+from harness2 import arms as arms_mod, churn as churn_mod, clock, faults as faults_mod, model_on, recall_probes, renderers, score as score_mod, standins, world
 from harness2.actor import Actor, STYLES as ACTOR_STYLES, UnmappedDecision, map_decision
 from harness2.personas import PERSONAS
 
@@ -751,21 +751,27 @@ async def do_triage(run: Run, day: int) -> None:
 
 
 async def do_recall(run: Run, gt: dict, day: int) -> None:
-    probes = gt["probes"]
-    # rotate: due probes early, unanswerable mid, stale after change-point
-    todays = []
-    if day in (7, 14, 21):
-        todays = [probes[day // 7 - 1]] if day // 7 - 1 < len(probes) else []
-    if day == 21:
-        todays += [p for p in probes if p["kind"] == "unanswerable"]
-    if day == gt["change_point"]["day"] + 7:
-        todays += [p for p in probes if p["kind"] == "stale"]
+    # GI: expanded probes (>=20 asked per 14d cell, knowability-
+    # respecting ask_days; recall_probes.expand_probes). Legacy
+    # world probes remain the fallback for very short windows.
+    expanded = recall_probes.expand_probes(gt, days=run.args.days)
+    todays = [p for p in expanded if p["ask_day"] == day]
+    if not expanded:
+        probes = gt["probes"]
+        if day in (7, 14, 21):
+            todays = [probes[day // 7 - 1]] if day // 7 - 1 < len(probes) else []
+        if day == 21:
+            todays += [p for p in probes if p["kind"] == "unanswerable"]
+        if day == gt["change_point"]["day"] + 7:
+            todays += [p for p in probes if p["kind"] == "stale"]
     for p in todays:
         r = await run.api("POST", "/api/v1/ai/chat", json={
             "message": p["question"], "timezone": run.spec["timezone_name"]})
         answer = r.json().get("response", "") if r.status_code == 200 else f"HTTP {r.status_code}"
         run.recall.append({"day": day, "kind": p["kind"], "question": p["question"],
-                           "answer": answer, "answer_expected": p.get("answer")})
+                           "answer": answer, "answer_expected": p.get("answer"),
+                           "expect_any": p.get("expect_any"),
+                           "expect_min": p.get("expect_min")})
 
 
 async def snapshot(run: Run, day: int) -> None:
@@ -861,7 +867,9 @@ async def run_persona(args) -> dict:
         actions.append((d, "19:00", 3, "drain", d))
         actions.append((d, "19:30", 3, "triage", d))
         actions.append((d, "23:50", 4, "drain", d))
-        if d in (7, 14, 21, 28, 29) or d == gt["change_point"]["day"] + 7:
+        # GI: recall probes ask daily from day 3 (expanded set,
+        # >=20/cell at 14d) instead of one probe per week.
+        if d >= 3:
             actions.append((d, "20:30", 3, "recall", d))
         if d + 1 in (7, 14, 30, 60, 90) or (d + 1) % 30 == 0:
             actions.append((d, "23:55", 5, "snapshot", d + 1))
