@@ -26,6 +26,7 @@ builder withholds means zero model calls.
 """
 
 import hashlib
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -314,29 +315,61 @@ async def _apply_extraction_result(
             obligation_identity_match,
         )
 
+        # EL (c29): terminal twins count too -- re-minting a
+        # completed/cancelled identity resurrects it as a fresh
+        # suggested push (p2 daycare). And an exact-title tracked
+        # rival at a different due blocks a BN mint whose date rests
+        # on a redacted/weekday-only phrase ("due [phone] (Sunday)"
+        # resolved to the wrong week, p3 tax Jan 10 vs tracked
+        # Jan 17): a weekday cannot pick its week, so the tracked
+        # record stands and no misdated duplicate is born. An
+        # explicit calendar date in the phrase is a real moved-
+        # deadline reading and still mints for adjudication.
+        # Silence ratifies nothing either way: the tracked record
+        # is untouched.
         twins = list((await session.execute(select(Commitment).where(
             Commitment.owner_user_id == owner_id,
             col(Commitment.status).in_(
-                ["suggested", "planned", "in_progress"])))).scalars())
+                ["suggested", "planned", "in_progress",
+                 "completed", "cancelled"])))).scalars())
         def _norm_title(title: str) -> str:
             return " ".join(
                 "".join(ch if ch.isalnum() else " "
                         for ch in title.casefold()).split())
 
+        phrase = str(data.get("date_phrase") or "")
+        explicit_date = bool(re.search(
+            r"\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}|"
+            r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec",
+            phrase, re.IGNORECASE))
         if any(
-            (obligation_identity_match(
-                twin.title, commitment_local_due_date(twin),
-                data["title"], data["committed_due_date"],
-                shared_source=str(capture.id)
-                in commitment_capture_ids(twin))
-             # EK: dateless identity otherwise requires a shared
-             # source, so a second capture re-minted the same undated
-             # obligation (c29 Daycare drop-off x2). Exact normalized
-             # title with both sides dateless is already tracked.
-             or (commitment_local_due_date(twin) is None
-                 and data["committed_due_date"] is None
-                 and _norm_title(twin.title)
-                 == _norm_title(data["title"])))
+            (
+                obligation_identity_match(
+                    twin.title, commitment_local_due_date(twin),
+                    data["title"], data["committed_due_date"],
+                    shared_source=str(capture.id)
+                    in commitment_capture_ids(twin))
+                # EK: dateless identity otherwise requires a shared
+                # source, so a second capture re-minted the same undated
+                # obligation (c29 Daycare drop-off x2). Exact normalized
+                # title with both sides dateless is already tracked
+                # (terminal twins included, per EL: no resurrection).
+                or (commitment_local_due_date(twin) is None
+                    and data["committed_due_date"] is None
+                    and _norm_title(twin.title)
+                    == _norm_title(data["title"]))
+                or (
+                    not explicit_date
+                    and twin.status in (
+                        "suggested", "planned", "in_progress")
+                    and commitment_local_due_date(twin)
+                    and data["committed_due_date"]
+                    and commitment_local_due_date(twin)
+                    != data["committed_due_date"]
+                    and " ".join(twin.title.casefold().split())
+                    == " ".join(data["title"].casefold().split())
+                )
+            )
             and not (
                 twin.subject_id is not None
                 and twin.subject_id != capture.subject_id

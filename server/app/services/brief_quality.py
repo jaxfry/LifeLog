@@ -1169,6 +1169,37 @@ def render_compact(
         if needed > effective_max:
             effective_max = min(1200, needed)
             limit = effective_max - _budget_reserve(effective_max)
+    # EL (c29 p3): overdue provisional (unaccepted) names yield
+    # before a tracked due-tomorrow/due-today name is counted away.
+    # Day 12 named 4 overdue provisionals (incl. a misdated
+    # duplicate) while both Jan-17 obligations fell into overflow;
+    # day 13 counted a due-today consent the same way. Oldest
+    # overdue provisional first, counted in overflow, and at least
+    # one provisional stays named (escalation honesty; silence
+    # ratifies nothing -- the count and remaining name carry it).
+    def _pop_oldest_unaccepted_overdue() -> bool:
+        provisional = brief.get("unaccepted_due") or []
+        if len(provisional) <= 1:
+            return False
+        overdue_idx = [
+            i for i, e in enumerate(provisional)
+            if _entry_bucket(e, today) == "overdue"]
+        if not overdue_idx:
+            return False
+        idx = min(
+            overdue_idx,
+            key=lambda i: str(provisional[i].get("due") or "9999"))
+        provisional.pop(idx)
+        counts["overdue"] = counts.get("overdue", 0) + 1
+        counts["unaccepted_due"] = counts.get("unaccepted_due", 0) + 1
+        sync_overflow()
+        return True
+
+    while _trim_size() > limit and any(
+            _entry_bucket(e, today) in {"due_today", "due_tomorrow"}
+            for e in brief["open_commitments"]) \
+            and _pop_oldest_unaccepted_overdue():
+        pass
     while _trim_size() > limit and _pop_worst_open(("due_tomorrow",)):
         pass
     # Shortening is the last resort, and at speakable budgets it never
@@ -1195,6 +1226,11 @@ def render_compact(
         # Strictly shrink every iteration (ellipsis included) or this loops.
         cut = max(title_floor, len(longest["title"]) - 9)
         longest["title"] = longest["title"][:cut].rstrip() + "…"
+    # EL: same rule at the last resort -- a due-today tracked name
+    # outranks stale overdue provisional names (c29 p3 day 13).
+    while _trim_size() > limit and brief["open_commitments"] \
+            and _pop_oldest_unaccepted_overdue():
+        pass
     while _trim_size() > limit and brief["open_commitments"]:
         entry = brief["open_commitments"].pop()
         counts[_entry_bucket(entry, today)] = counts.get(_entry_bucket(entry, today), 0) + 1

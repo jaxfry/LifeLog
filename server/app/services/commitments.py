@@ -1141,6 +1141,21 @@ def obligation_identity_match(
     if commitment_identity_tokens(existing_title) == \
             commitment_identity_tokens(title):
         return True
+    # EL (c29 p2): extraction dropped the instance number ("Pay
+    # daycare invoice" for "...invoice 1", same due) and identity
+    # said no, minting a duplicate that later swallowed invoice 2
+    # via a merge card. Token sets differing only by numeric tokens
+    # are the same obligation at the same due (due equality is
+    # enforced above); numbers present on both sides and differing
+    # still fail below.
+    _existing_tokens = set(commitment_identity_tokens(existing_title))
+    _title_tokens = set(commitment_identity_tokens(title))
+    if _existing_tokens != _title_tokens and all(
+            token.isdigit()
+            for token in _existing_tokens ^ _title_tokens) and (
+            _existing_tokens < _title_tokens
+            or _title_tokens < _existing_tokens):
+        return True
     existing_numbers = _numeric_tokens(existing_title)
     title_numbers = _numeric_tokens(title)
     if existing_numbers and title_numbers and \

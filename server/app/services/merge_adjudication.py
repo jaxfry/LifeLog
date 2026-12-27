@@ -300,6 +300,25 @@ async def commitment_candidate_pairs(
             possible = str((a.data or {}).get("possible_duplicate_of")) \
                 == str(b.id) or str(
                     (b.data or {}).get("possible_duplicate_of")) == str(a.id)
+            # EL (c29 p2): non-exact lookalikes at different known
+            # dues, or with differing instance numbers, are distinct
+            # work ("Pay daycare invoice" Jan 8 vs "...invoice 2"
+            # Jan 15) -- never a merge card. Accepting that card
+            # swallowed the S1 invoice 2 into the stale duplicate
+            # and its pushes vanished. Exact-title pairs keep the
+            # moved-deadline adjudication below.
+            _due_a = (a.data or {}).get("due_date") or \
+                (a.data or {}).get("due_local_date")
+            _due_b = (b.data or {}).get("due_date") or \
+                (b.data or {}).get("due_local_date")
+            _nums_a = {t for t in a.title.casefold().split()
+                       if t.isdigit()}
+            _nums_b = {t for t in b.title.casefold().split()
+                       if t.isdigit()}
+            if not exact and (
+                    (_due_a and _due_b and _due_a != _due_b)
+                    or (_nums_a and _nums_b and _nums_a != _nums_b)):
+                continue
             if exact:
                 # Two existing records, one exact title: rename/move,
                 # conflict, or same-title distinct work. Adjudicate.
