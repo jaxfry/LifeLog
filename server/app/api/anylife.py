@@ -251,9 +251,40 @@ async def batch_correct_endpoint(
 
     response.headers.update(NO_STORE)
     try:
-        return await batch_correct(
+        result = await batch_correct(
             session, user.id, body.capture_ids, actor_kind=body.actor_kind,
             actor_label=body.actor_label, subject_kind=body.subject_kind,
             subject_label=body.subject_label)
+        if body.actor_kind == "owner":
+            # Reading was held while quarantined; correction requeues it.
+            from app.models.captures import Capture
+            from app.services.note_reading import ensure_note_reading_job
+
+            for capture_id in body.capture_ids:
+                capture = await session.get(Capture, capture_id)
+                if capture is not None and capture.user_id == user.id:
+                    await ensure_note_reading_job(session, capture)
+            await session.commit()
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.post("/anylife/attribution/shared-sources")
+@limiter.limit("30/minute")
+async def shared_sources_endpoint(
+    request: Request, response: Response,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Detect shared mailbox/calendar sources; quarantine the un-attributed.
+
+    Multiple named actors in one source defeats account-alone
+    attribution for the whole source (BX): non-explicit, non-owner-named
+    captures become unknown/quarantine proposals, obligations held.
+    Correction stays the one batched decision above.
+    """
+    from app.services.shared_device import sweep_shared_sources
+
+    response.headers.update(NO_STORE)
+    return await sweep_shared_sources(session, user.id, user.username)

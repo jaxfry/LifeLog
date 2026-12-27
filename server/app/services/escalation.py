@@ -486,13 +486,20 @@ async def _annotate_partitions(session, items, entries) -> None:
                 record = commitments.get(uuid.UUID(str(raw)))
             except (ValueError, TypeError):
                 record = None
+        quarantined = False
         if record is not None:
             subject_id = record.subject_id
             subject_kind = "other" if subject_id else "self"
+            from app.services.shared_device import commitment_quarantined
+
+            quarantined = commitment_quarantined(record.data)
         elif item is not None and item.capture_id in captures:
             capture = captures[item.capture_id]
             subject_id = capture.subject_id
             subject_kind = capture.subject_kind or "self"
+            # BX: unknown/other actor without an open partition is
+            # quarantined from brief/push even if subject reads self.
+            quarantined = capture.actor_kind != "owner" and subject_id is None
         if subject_id is not None:
             subject = subjects.get(subject_id)
             is_open = subject is not None and subject_is_open(subject)
@@ -502,7 +509,8 @@ async def _annotate_partitions(session, items, entries) -> None:
             is_open = subject_kind == "self"
         entry["subject_id"] = str(subject_id) if subject_id else None
         entry["subject_kind"] = subject_kind
-        entry["subject_open"] = is_open
+        entry["subject_open"] = is_open and not quarantined
+        entry["attribution_quarantined"] = quarantined
 
 
 async def pending_escalations(

@@ -1,4 +1,14 @@
-"""Shared-device attribution: weak signals propose, quarantine holds (AZ).
+"""Shared-device attribution: weak signals propose, quarantine holds (AZ/BX).
+
+BX closes the default-self hole (sim c6 headline 2, BS row 23): account
+alone is not attribution. Owner/self is trusted only with a recorded
+attribution source *and* confidence; textual cues naming another person
+("Hi Robin Ashford", "for Robin, not for you", "Robin here") and
+shared-source detection (multiple named actors in one mailbox/calendar)
+route a capture to ``unknown`` quarantine as a *proposal* -- never an
+asserted other-person attribution. Quarantined material is excluded
+from brief and push; its obligation is still held-tracked so an
+owner obligation caught in quarantine cannot vanish silently.
 
 A family tablet / shared phone produces captures whose actor is genuinely
 uncertain. Rules, end to end:
@@ -78,6 +88,8 @@ def propose_attribution(capture: Capture, signals: dict) -> dict:
                     "sentence": "Not sure whose this is, so it is held out "
                                 "of your brief until you say."}
         capture.actor_kind = "unknown"
+        if capture.subject_id is None:
+            capture.subject_kind = "unknown"
         capture.attribution_source = "inferred"
         capture.attribution_confidence = confidence
         capture.context_hints = {**(capture.context_hints or {}),
@@ -106,10 +118,10 @@ async def track_owner_obligation(session: AsyncSession, capture: Capture,
     text = capture.text_content or capture.intent or ""
     if not _OBLIGATION_RE.search(text):
         return None
-    addressed_to_owner = bool(owner_label) and owner_label.casefold() in text.casefold()
-    if capture.actor_kind != "owner" and not addressed_to_owner \
-            and capture.subject_kind != "self":
-        return None
+    # BX: a quarantined obligation is always held-tracked, whoever it
+    # turns out to belong to -- brief/push exclude it, but it cannot
+    # vanish while attribution is undecided (owner-addressed or not:
+    # the owner's greeting name need not match their username).
     key = f"shared-device:{capture.id}"
     existing = (await session.execute(select(Commitment).where(
         Commitment.owner_user_id == capture.user_id,
@@ -120,13 +132,16 @@ async def track_owner_obligation(session: AsyncSession, capture: Capture,
     match = _DATE_RE.search(text)
     if match:
         due = datetime(int(match[1]), int(match[2]), int(match[3]), 23, 59)
-    held = capture.actor_kind != "owner"
+    held = capture_quarantined(capture)
+    title = (capture.intent or "").strip()
+    if not title or title.casefold() in {"clip", "mail", "calendar"}:
+        title = " ".join(text.split())[:160]
     commitment = Commitment(
-        owner_user_id=capture.user_id, title=" ".join(text.split())[:160],
+        owner_user_id=capture.user_id, title=title[:160],
         status="suggested" if held else "planned", due_at=due,
         mapping_key=key, confidence=capture.attribution_confidence,
         data={"source_capture_id": str(capture.id),
-              "attribution_pending": held,
+              "attribution_pending": held, "quarantined": held,
               "held_reason": "shared-device attribution unconfirmed" if held else None})
     session.add(commitment)
     await session.flush()
@@ -154,6 +169,15 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         if subject_kind:
             capture.subject_kind = subject_kind
             capture.subject_label = subject_label
+        elif actor_kind == "owner" and capture.subject_kind == "unknown":
+            capture.subject_kind = "self"
+            capture.subject_label = None
+        elif actor_kind == "other" and capture.subject_kind == "unknown":
+            capture.subject_kind = "other"
+            capture.subject_label = actor_label
+        hints = dict(capture.context_hints or {})
+        hints.pop("attribution_proposal", None)
+        capture.context_hints = hints
         capture.attribution_source = "explicit"
         capture.attribution_confidence = 1.0
         capture.updated_at = now
@@ -165,12 +189,17 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             if actor_kind == "owner" and capture.subject_kind == "self":
                 commitment.status = "planned"
                 commitment.data = {**(commitment.data or {}),
-                                   "attribution_pending": False, "held_reason": None}
+                                   "attribution_pending": False,
+                                   "quarantined": False, "held_reason": None}
                 promoted += 1
             else:
                 # Still tracked, still not the owner's to be briefed on.
+                # Tracked, quarantined forever from owner brief/push.
                 commitment.data = {**(commitment.data or {}),
-                                   "attribution_pending": False,
+                                   "attribution_pending": actor_kind == "unknown",
+                                   "quarantined": True,
+                                   "subject": {"kind": "other",
+                                               "label": actor_label or subject_label},
                                    "subject_label": actor_label or subject_label}
                 kept_held += 1
             commitment.updated_at = now
@@ -179,3 +208,230 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     return {"corrected": len(captures), "missing": missing,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
             "obligations_kept_tracked": kept_held}
+
+
+# --- BX: default-self hole -------------------------------------------------
+# Sources that may carry owner/self trust. "default"/missing is not a
+# source: it is the absence of attribution (BS row 23).
+TRUSTED_SOURCES = frozenset({
+    "explicit", "owner_authored", "device", "mcp_client", "source", "clip",
+})
+_NAME = r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}"
+_STOP_NAMES = frozenset({
+    "thanks", "thank", "reminder", "subject", "from", "calendar", "mail",
+    "hello", "dear", "hi", "hey", "team", "all", "everyone", "there",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+})
+# (pattern, evidence, external_only) -- greeting/for/title cues only mean
+# "addressed to someone else" on an external channel (mail/calendar/clip);
+# in the owner's own note "for Maya" is the owner talking about Maya.
+# Self-identification means the actor is that person on any channel,
+# including a shared device logged in as the owner.
+_CUE_PATTERNS = (
+    (re.compile(rf"\b({_NAME})\s+here\b"), "speaker named themselves", False),
+    (re.compile(rf"\b[Tt]his is\s+({_NAME})\b"), "speaker named themselves", False),
+    (re.compile(rf"\bI(?:'m| am)\s+({_NAME})\b"), "speaker named themselves", False),
+    (re.compile(rf"(?m)^\s*(?:Hi|Hello|Dear|Hey)\s+({_NAME})\s*[,!]"),
+     "addressed to a named person", True),
+    (re.compile(rf"\bfor\s+({_NAME})\b"), "stated to be for a named person", True),
+    (re.compile(rf"(?m)^\s*({_NAME})\s*:"), "titled with a named person", True),
+    (re.compile(rf"\b({_NAME})'s\s+(?:appointment|licence|license|insurance|"
+                r"timesheet|shift|shifts|retreat|deadline|renewal|premium)\b"),
+     "possessive obligation of a named person", True),
+    (re.compile(rf"(?m)^\s*(?:Renew|Pay|Submit|Book|Call|Collect|Return)\s+"
+                rf"({_NAME})\b"), "obligation titled for a named person", True),
+)
+_FROM_RE = re.compile(rf"(?m)^From:\s*({_NAME})\s*<[^>]+>")
+_SIGNOFF_RE = re.compile(rf"(?m)[\u2014\u2013-]\s*({_NAME})\s*$")
+_FIRST_PERSON_RE = re.compile(r"\b(my|I|me)\b")
+
+
+def _clean_name(raw: str) -> str | None:
+    words = [w for w in raw.split() if w.casefold() not in _STOP_NAMES]
+    # A cue name must start with a non-stopword; trailing stopwords trim.
+    if not words or raw.split()[0].casefold() in _STOP_NAMES:
+        return None
+    return " ".join(words[:3])
+
+
+def _is_owner_name(name: str, owner_labels) -> bool:
+    tokens = {t.casefold() for label in owner_labels or [] if label
+              for t in re.split(r"[^A-Za-z]+", str(label)) if t}
+    return bool(tokens) and any(
+        part.casefold() in tokens for part in name.split())
+
+
+def textual_cues(text: str | None, *, owner_labels=(),
+                 external: bool = True) -> dict:
+    """Named-person cues in text: {other: [(name, evidence)], owner: bool}.
+
+    Deterministic and propose-only: a cue never asserts the other
+    person, it only defeats default-self. Sender headers alone are not
+    a cue (reminders@ sends the owner's mail too); a named sender with
+    first-person body / matching sign-off is the actor speaking.
+    """
+    body = text or ""
+    other: list[tuple[str, str]] = []
+    owner_named = False
+    seen: set[str] = set()
+    for pattern, evidence, external_only in _CUE_PATTERNS:
+        if external_only and not external:
+            continue
+        for match in pattern.finditer(body):
+            name = _clean_name(match.group(1))
+            if not name:
+                continue
+            if _is_owner_name(name, owner_labels):
+                owner_named = True
+            elif name.casefold() not in seen:
+                seen.add(name.casefold())
+                other.append((name, evidence))
+    sender = _FROM_RE.search(body)
+    if sender and _FIRST_PERSON_RE.search(body):
+        name = _clean_name(sender.group(1))
+        signoff = _SIGNOFF_RE.search(body)
+        signed = _clean_name(signoff.group(1)) if signoff else None
+        if name and (signed is None or signed.casefold() == name.casefold()):
+            if _is_owner_name(name, owner_labels):
+                owner_named = True
+            elif name.casefold() not in seen:
+                other.append((name, "named sender speaking in first person"))
+    if owner_labels and any(
+            str(label).casefold() in body.casefold()
+            for label in owner_labels if label):
+        owner_named = True
+    return {"other": other, "owner_named": owner_named,
+            "not_for_you": "not for you" in body.casefold()}
+
+
+def needs_attribution_check(capture) -> bool:
+    """Owner/self without source+confidence is never silently trusted."""
+    if getattr(capture, "actor_kind", None) != "owner":
+        return True
+    if getattr(capture, "subject_kind", None) == "unknown":
+        return True
+    source = getattr(capture, "attribution_source", None)
+    if not source or source == "default" or source == "inferred":
+        return True
+    confidence = getattr(capture, "attribution_confidence", None)
+    return confidence is None or confidence < 0.6
+
+
+def capture_quarantined(capture) -> bool:
+    """Held out of brief/push/inference until attribution is corrected."""
+    if getattr(capture, "actor_kind", "owner") != "owner":
+        return True
+    return getattr(capture, "subject_kind", "self") != "self" \
+        and getattr(capture, "subject_id", None) is None
+
+
+def commitment_quarantined(data: dict | None) -> bool:
+    """Held/other-person commitment: tracked, never briefed or pushed."""
+    data = data or {}
+    # Subject-other alone is not quarantine: an owner's commitment
+    # about their baby briefs with its subject. Only unresolved or
+    # corrected-to-other attribution (pending/quarantined flags) holds.
+    return bool(data.get("attribution_pending") or data.get("quarantined"))
+
+
+def quarantine_proposal(capture: Capture, *, guessed_label: str | None,
+                        evidence: list[str], reason: str) -> dict:
+    """Route to unknown/quarantine as a proposal (never asserted other)."""
+    proposal = {
+        "actor_kind": "unknown", "actor_label": None,
+        "guessed_label": guessed_label, "confidence": WEAK_CAP,
+        "evidence": evidence, "quarantined": True, "reason": reason,
+        "sentence": "This names someone else, so it is held out of "
+                    "your brief until you say whose it is."
+                    if guessed_label else
+                    "This source looks shared, so it is held out of "
+                    "your brief until you say whose it is.",
+    }
+    capture.actor_kind = "unknown"
+    capture.actor_label = None
+    if capture.subject_id is None:
+        capture.subject_kind = "unknown"
+        capture.subject_label = None
+    capture.attribution_source = "inferred"
+    capture.attribution_confidence = WEAK_CAP
+    capture.context_hints = {**(capture.context_hints or {}),
+                             "attribution_proposal": proposal}
+    return proposal
+
+
+def source_key(capture) -> str | None:
+    """Mailbox/calendar grouping key for shared-source detection."""
+    if getattr(capture, "source_connection_id", None):
+        return f"connection:{capture.source_connection_id}"
+    hints = getattr(capture, "context_hints", None) or {}
+    app = hints.get("source_app") or hints.get("source")
+    return f"app:{str(app).casefold()}" if app else None
+
+
+def named_actors(capture, *, owner_labels=()) -> set[str]:
+    """Distinct named actors a capture's text states (owner included)."""
+    text = "\n".join(filter(None, [getattr(capture, "intent", None),
+                                   getattr(capture, "text_content", None)]))
+    cues = textual_cues(text, owner_labels=owner_labels, external=True)
+    names = {name.casefold() for name, _ in cues["other"]}
+    if cues["owner_named"]:
+        names.add("__owner__")
+    label = getattr(capture, "actor_label", None)
+    if label:
+        names.add(str(label).casefold())
+    return names
+
+
+def detect_shared_sources(captures, *, owner_labels=()) -> dict[str, dict]:
+    """Groups (mailbox/calendar) naming >=2 distinct actors = shared."""
+    groups: dict[str, dict] = {}
+    for capture in captures:
+        key = source_key(capture)
+        if key is None:
+            continue
+        group = groups.setdefault(key, {"actors": set(), "captures": []})
+        group["actors"] |= named_actors(capture, owner_labels=owner_labels)
+        group["captures"].append(capture)
+    return {key: {"actors": sorted(g["actors"]),
+                  "capture_ids": [str(c.id) for c in g["captures"]]}
+            for key, g in groups.items() if len(g["actors"]) >= 2}
+
+
+async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
+                               owner_label: str | None = None) -> dict:
+    """Quarantine un-attributed captures from now-known shared sources.
+
+    Explicit corrections are never overridden; owner-named captures in
+    a shared mailbox stay the owner's. Everything else external in the
+    group becomes an unknown/quarantine proposal with its obligation
+    held-tracked. Returns the shared groups + quarantined count.
+    """
+    captures = list((await session.execute(select(Capture).where(
+        Capture.user_id == user_id).order_by(
+        Capture.captured_at.desc()).limit(500))).scalars())  # type: ignore[attr-defined]
+    shared = detect_shared_sources(captures, owner_labels=[owner_label])
+    quarantined = held = 0
+    for capture in captures:
+        key = source_key(capture)
+        if key not in shared or capture.attribution_source == "explicit":
+            continue
+        if capture_quarantined(capture):
+            continue
+        text = "\n".join(filter(None, [capture.intent, capture.text_content]))
+        cues = textual_cues(text, owner_labels=[owner_label], external=True)
+        if cues["owner_named"] and not cues["other"]:
+            continue
+        guessed = cues["other"][0][0] if cues["other"] else None
+        evidence = [e for _, e in cues["other"]] or [
+            "multiple named actors use this source"]
+        quarantine_proposal(capture, guessed_label=guessed,
+                            evidence=evidence, reason="shared_source")
+        session.add(capture)
+        quarantined += 1
+        if await track_owner_obligation(session, capture, owner_label):
+            held += 1
+    await session.commit()
+    return {"shared_sources": shared, "quarantined": quarantined,
+            "obligations_held": held}

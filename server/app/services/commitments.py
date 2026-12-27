@@ -578,6 +578,8 @@ async def ensure_due_reminder(
     )
     if (
         scheduled is None or terminal or commitment.status == "suggested"
+        # BX: held/quarantined attribution never pushes.
+        or data.get("attribution_pending") or data.get("quarantined")
         or stakes_no_push
         or data.get("requires_review")
         # A deadline already past at capture is flagged for review, not
