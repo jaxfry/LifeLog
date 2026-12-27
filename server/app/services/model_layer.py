@@ -1455,12 +1455,18 @@ async def run_nightly(
                 validated.demoted.append(
                     {"kind": prop.kind, "label": prop.label,
                      "reason": f"already_known_{verdict}"})
-            elif not prop.user_only and (
-                    (weak and any(
+            elif not prop.user_only and weak and (
+                    # FR (c34): convergence only against a live
+                    # question. A weak twin of a system-dismissed
+                    # subject is a distinct claim (FG still bars
+                    # variants of a user-rejected subject) -- demoting it
+                    # nightly forever orphans it. Same-batch demote
+                    # is weak-evidence only too: a certain/likely
+                    # multi-ref variant cards (planner batches).
+                    any(
                         _contains(_tokens(prop.label), known)
-                        and (prop.confidence == "possible"
-                             or known_verdict in {"pending", "accepted"})
-                        for known, known_verdict in known_token_sets))
+                        and known_verdict in {"pending", "accepted"}
+                        for known, known_verdict in known_token_sets)
                     or any(
                         other is not prop and not other.user_only
                         and _contains(_tokens(prop.label),
