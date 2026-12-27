@@ -47,10 +47,21 @@ class AccountedModel(WrapperModel):
     also lets Pydantic AI enforce its existing cost limits for uncatalogued models.
     """
 
-    def __init__(self, model: Model, provider: str, *, request_limit: int | None = None) -> None:
+    def __init__(self, model: Model, provider: str, *, request_limit: int | None = None,
+                 egress_session: AsyncSession | None = None,
+                 egress_owner_user_id: uuid.UUID | None = None,
+                 egress_purpose: str | None = None,
+                 egress_model: str | None = None) -> None:
         super().__init__(model)
         self.accounting_provider = provider
         self.request_limit = request_limit
+        # CN packet ledger context. All three or none: a caller that
+        # cannot name its owner/purpose gets no ledger row, and the
+        # egress coverage statement says so instead of hiding it.
+        self.egress_session = egress_session
+        self.egress_owner_user_id = egress_owner_user_id
+        self.egress_purpose = egress_purpose
+        self.egress_model = egress_model
         self.output_limit: int | None = None
         self.request_latencies: list[int] = []
         self.responses: list[ModelResponse] = []
@@ -90,6 +101,38 @@ class AccountedModel(WrapperModel):
                                    "max_tokens": (model_settings or {}).get("max_tokens"),
                                    "started_at": datetime.now(UTC).replace(tzinfo=None)}
         self.attempts.append(attempt)
+        if self.egress_purpose is not None:
+            # CN packet ledger BEFORE the provider attempt (the 402
+            # retry re-enters here and ledger its own row: it egresses
+            # too). Hash/counts only -- messages are serialized solely
+            # to hash them, never stored. Outside the try below: if
+            # the ledger write fails, nothing leaves.
+            import json
+
+            from app.services.egress_ledger import (
+                is_remote_endpoint,
+                record_model_egress,
+            )
+
+            def _dump(value: Any) -> Any:
+                dump = getattr(value, "model_dump", None)
+                return dump(mode="json") if callable(dump) else str(value)
+
+            payload = json.dumps(
+                {"messages": [_dump(m) for m in messages],
+                 "parameters": _dump(model_request_parameters)},
+                sort_keys=True, default=str).encode()
+            await record_model_egress(
+                self.egress_session, self.egress_owner_user_id,
+                purpose=self.egress_purpose,
+                provider=self.accounting_provider,
+                model=self.egress_model,
+                # No base URL reaches this wrapper; known test/fake
+                # providers are local, everything else counts remote.
+                remote=is_remote_endpoint(None, self.accounting_provider),
+                payload=payload, evidence_items=len(messages),
+                message_count=len(messages),
+                operation=self.egress_purpose)
         try:
             response = await self.wrapped.request(messages, model_settings, model_request_parameters)
             cost, known, _pricing = response_price(response, self.accounting_provider)

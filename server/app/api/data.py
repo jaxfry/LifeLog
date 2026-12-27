@@ -311,9 +311,11 @@ async def get_account_egress(
     Aggregates the content-free ``model_egress`` audit rows written
     BEFORE each model call (purpose/provider/model/remote/bytes/items/
     exclusions/hashes -- never payload text), plus withheld/queued
-    counts and AIUsage operation totals for the legacy interpretation
-    path, which is usage-accounted but not packet-ledgered (named in
-    ``coverage`` so the gap is visible, not hidden).
+    counts and AIUsage operation totals. Legacy interpretation/
+    embedding/transcription and agent model requests are packet-
+    ledgered at their choke points (CN); ``coverage`` names what is
+    ledgered, what is usage-accounted only (pre-ledgering rows,
+    ownerless/sessionless calls), and what is out of scope.
     """
     from app.services.egress_ledger import egress_summary
 

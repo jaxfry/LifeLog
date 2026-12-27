@@ -1498,7 +1498,9 @@ async def run_interactive_assistant(
             limitation=limitation, citations=deps.ledger.citations, tools_used=[],
             usage={"requests": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0},
         )
-    model = AccountedModel(model, provider)
+    model = AccountedModel(model, provider, egress_session=session,
+                           egress_owner_user_id=user_id,
+                           egress_purpose="interactive_assistant", egress_model=model_name)
     usage = RunUsage()
     incomplete = False
     limitation = None
