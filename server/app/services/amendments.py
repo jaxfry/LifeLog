@@ -108,6 +108,14 @@ def provenance_from_units(units: list) -> dict:
         "shared_only": bool(units) and all(
             getattr(u, "shared_attribution", False) for u in units
         ),
+        # DT: DH weak-tagged capture units (seed no personal
+        # structure, ceiling <=0.69 capture-derived).
+        "attribution_weak_only": bool(units) and all(
+            getattr(u, "attribution_weak", False) for u in units
+        ),
+        "attribution_weak_days": len({
+            u.day for u in units
+            if getattr(u, "attribution_weak", False)}),
     }
 
 
@@ -134,6 +142,8 @@ def evidence_holds(
         holds.append("inbound_only")
     if provenance.get("shared_only"):
         holds.append("shared_attribution_only")
+    if provenance.get("attribution_weak_only"):
+        holds.append("attribution_weak_only")
     if provenance.get("automated_only"):
         holds.append("automated_sender_only")
     return tuple(holds)

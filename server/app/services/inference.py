@@ -3327,6 +3327,10 @@ def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
     holds: list[str] = []
     if pattern.get("descriptive_only"):
         holds.append("descriptive_only")
+    # DT: weak-only structure is never asked as the owner's, any kind.
+    if pattern.get("attribution_weak_only") or \
+            "attribution_weak_only" in (pattern.get("evidence_holds") or []):
+        holds.append("attribution_weak_only")
     # Consequential identity from inbound/shared/automated evidence
     # alone is a named quality hold: persist tentative, never ask
     # the user to ratify a job/relationship only other people (or
@@ -3986,6 +3990,13 @@ def _proposed_or_candidate(
         return "candidate"
     if pattern.get("descriptive_only"):
         return "candidate"
+    # DT: weak-tagged captures seed no personal structure, any kind.
+    # A weak-only candidate (defense-in-depth: seeding excludes weak
+    # units, so this is for legacy/direct candidates) stays tentative
+    # and unasked until strong evidence or owner correction arrives.
+    if pattern.get("attribution_weak_only") or \
+            "attribution_weak_only" in (pattern.get("evidence_holds") or []):
+        return "candidate"
     if is_consequential_kind(structure.kind) and {
             "no_user_side_evidence", "inbound_only",
             "shared_attribution_only", "automated_sender_only",
@@ -4082,6 +4093,11 @@ async def run_inference(
             if c.subject_id is None or c.subject_id in self_ids
         ]
     real_event_ids = {event.id for event in events}
+    # DT: read the DH attribution_weak tag into capture-derived
+    # inference. The normalized tag rides the synthetic event data;
+    # inference_signals splits weak facets into their own units.
+    from app.services.shared_device import attribution_weak_tag
+
     capture_events = [
         Event(
             id=capture.id,
@@ -4097,6 +4113,8 @@ async def run_inference(
                 "text": capture.text_content or "",
                 "app": (capture.context_hints or {}).get("source_app"),
                 "capture_id": str(capture.id),
+                **({"attribution_weak": tag}
+                   if (tag := attribution_weak_tag(capture)) else {}),
             },
         )
         for capture in captures
@@ -4106,7 +4124,17 @@ async def run_inference(
         max((u.end for u in units), default=None) or _now()
     )
     constraints = await _active_constraints(session, owner_user_id)
-    candidates = detect_all(units) if units else []
+    # DT seeding wall: weak captures seed no personal structure.
+    # Detectors run on non-weak units only, so a housemate's cue-less
+    # recurring items (owner-surfaced, hedged, per DH) cannot mint a
+    # person/project/routine/org structure, and weak evidence cannot
+    # inflate a strong candidate's days/score. Weak units remain for
+    # membership assignment to already-seeded structures, capped at
+    # their ceiling there. Owner naming / grant / model walls are
+    # untouched: this only governs structure seeding.
+    seeding_units = [u for u in units if not u.attribution_weak]
+    weak_units = [u for u in units if u.attribution_weak]
+    candidates = detect_all(seeding_units) if seeding_units else []
     work_place_keys = _work_place_keys(candidates)
     claim_signals = await _load_claim_signals(session, owner_user_id)
 
@@ -4278,6 +4306,29 @@ async def run_inference(
             holds.append("merge_candidate")
         pattern["evidence_holds"] = holds
         components["evidence_holds"] = holds
+        # DT ceiling, capture-derived only (not DK's general
+        # provenance ceilings, which stay named holds): seeding
+        # already excludes weak units, so this is defense-in-depth
+        # for any candidate that nevertheless carries weak capture
+        # evidence -- existence caps at the tag ceiling (<=0.69),
+        # weak-only stays tentative/unasked via the hold above.
+        # Owner-ratified/user-named structure is an explicit verdict
+        # and is never re-capped by a weak tag.
+        weak_candidate_units = [
+            u for u in candidate.units if u.attribution_weak]
+        if weak_candidate_units:
+            ceiling = min(
+                u.inference_ceiling or 0.69
+                for u in weak_candidate_units)
+            pattern["attribution_weak_ceiling"] = ceiling
+            pattern["attribution_weak_only"] = bool(
+                provenance.get("attribution_weak_only"))
+            components["attribution_weak_ceiling"] = ceiling
+            if structure is None or (
+                structure.state not in {"ratified", "ended"}
+                and structure.label_source != "user"
+            ):
+                existence = min(existence, ceiling)
         components["band"] = confidence_band(existence)
         pattern["propose_threshold"] = propose_threshold_for(candidate.kind)
         if structure is None:
@@ -4415,6 +4466,28 @@ async def run_inference(
     # claims are invalidated, non-consented sensitive unratified
     # structures are withdrawn with mechanical labels.
     touched_ids = {structure.id for structure, _candidate in touched}
+    # DT retroactive: a structure seeded before this wiring whose
+    # recorded evidence is entirely weak captures is weak-only --
+    # demote/cap it in the sweep below instead of letting it card as
+    # the owner's. Any strong evidence target (incl. a candidate
+    # touched this run) keeps it out of this set; ratified/user rows
+    # are skipped by the sweep's state/label guards.
+    weak_capture_ids = {
+        event_id for u in weak_units for event_id in u.event_ids}
+    weak_only_structure_ids: set[uuid.UUID] = set()
+    if weak_capture_ids and existing_rows:
+        evidence_targets: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+        for row in (await session.execute(
+            select(StructureEvidence).where(
+                col(StructureEvidence.structure_id).in_(
+                    [s.id for s in existing_rows]))
+        )).scalars():
+            evidence_targets[row.structure_id].add(row.target_id)
+        weak_only_structure_ids = {
+            structure_id for structure_id, targets
+            in evidence_targets.items()
+            if targets and targets <= weak_capture_ids
+        }
     sweep_work_place_keys = set(work_place_keys) | {
         str((s.pattern or {}).get("place_key"))
         for s in existing_rows
@@ -4445,6 +4518,36 @@ async def run_inference(
             and structure.label_source != "user"
             and structure.state in {"proposed", "candidate"}
         ):
+            # DT retroactive weak-only demotion (see above): tentative,
+            # capped, stamped -- never withdrawn/deleted, and strong
+            # evidence in a later run re-seeds it through detectors.
+            if structure.id in weak_only_structure_ids:
+                ceiling = min(
+                    u.inference_ceiling or 0.69 for u in weak_units)
+                structure.state = "candidate"
+                structure.existence_confidence = min(
+                    structure.existence_confidence, ceiling)
+                holds = sorted({
+                    *(pattern.get("evidence_holds") or []),
+                    "attribution_weak_only"})
+                structure.pattern = {
+                    **pattern,
+                    "attribution_weak_only": True,
+                    "attribution_weak_ceiling": ceiling,
+                    "evidence_holds": holds,
+                    "proposal_holds": ["attribution_weak_only"],
+                }
+                structure.confidence_components = {
+                    **(structure.confidence_components or {}),
+                    "attribution_weak_ceiling": ceiling,
+                    "evidence_holds": holds,
+                }
+                structure.updated_at = _now()
+                session.add(structure)
+                # No continue: sensitive sweep below must still run;
+                # refresh the local pattern so later spreads keep
+                # the weak stamp.
+                pattern = structure.pattern
             # A junk project minted before its org anchor formed
             # ("Mary"/"Hospital" before St. Mary Hospital employment)
             # is superseded once the org exists; left alone it stays
@@ -4572,6 +4675,8 @@ async def run_inference(
     by_kind = Counter(s.kind for s in all_structures)
     return {
         "units": len(units),
+        "seeding_units": len(seeding_units),
+        "attribution_weak_units": len(weak_units),
         "candidates": len(candidates),
         "suppressed_by_correction": suppressed,
         "suppressed_sensitive": suppressed_sensitive,
@@ -4722,6 +4827,20 @@ async def _assign_memberships(
             if structure.valid_until and unit.start > structure.valid_until \
                     and structure.state == "ended":
                 p = 0.0
+            # DT: weak capture may support an already-seeded
+            # structure only up to its ceiling (<=0.69); it seeds
+            # nothing (detectors never saw it) and its membership
+            # is never certain. An explicit user pin below outranks
+            # the tag, as owner correction clears it.
+            if unit.attribution_weak:
+                ceiling = unit.inference_ceiling or 0.69
+                if p > ceiling:
+                    p = ceiling
+                components = {
+                    **components,
+                    "attribution_weak": True,
+                    "inference_ceiling": ceiling,
+                }
             scored[(structure.id, unit.target_id)] = (p, components, unit)
             # BO: a merge-candidate weaker twin does not compete with
             # its keeper in the margin rule — it is the same evidence

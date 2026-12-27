@@ -262,6 +262,12 @@ class Facets:
     inbound_only: bool = False
     automated: bool = False
     shared_attribution: bool = False
+    # DT: DH attribution_weak capture tag, carried into inference.
+    # Weak facets seed no personal structure and cap capture-derived
+    # inference at inference_ceiling (<=0.69); see build_units split
+    # and run_inference seeding exclusion / membership cap.
+    attribution_weak: bool = False
+    inference_ceiling: float | None = None
 
 
 _USER_SIDE_SOURCES = frozenset({
@@ -367,6 +373,13 @@ def facets_for_event(event: Event) -> Facets:
         None,
     )
     user_side, inbound_only, automated, shared = _provenance_for_event(event, data)
+    # DT: capture-derived synthetic events carry the DH tag in data;
+    # the shared_device parser is the single normalization/clamp.
+    from app.services.shared_device import attribution_weak_tag
+
+    weak_tag = attribution_weak_tag(data)
+    if weak_tag:
+        shared = True
     status = str(data.get("status") or data.get("state") or "").casefold()
     is_afk = bool(data.get("afk") or data.get("is_afk") or status in {"afk", "idle", "away"})
     return Facets(
@@ -398,6 +411,9 @@ def facets_for_event(event: Event) -> Facets:
         inbound_only=inbound_only,
         automated=automated,
         shared_attribution=shared,
+        attribution_weak=bool(weak_tag),
+        inference_ceiling=(
+            weak_tag["inference_ceiling"] if weak_tag else None),
     )
 
 
@@ -437,6 +453,10 @@ class UnitFeatures:
     inbound_only: bool = False
     automated: bool = False
     shared_attribution: bool = False
+    # DT: every facet weak (build_units splits weak facets out, so a
+    # weak unit is never mixed with strong evidence).
+    attribution_weak: bool = False
+    inference_ceiling: float | None = None
 
     @property
     def day(self) -> str:
@@ -521,6 +541,18 @@ def _unit_from_facets(
         unit.shared_attribution = False
     if any(f.user_side and not f.automated for f in facets):
         unit.automated = False
+    # DT: weak only when every live facet is weak. build_units splits
+    # weak facets into their own units, so in practice a weak unit is
+    # one weak capture; a hand-built mixed unit is not weak-only and
+    # its strong facet governs (seeding exclusion keys on this flag).
+    live = [f for f in facets if not f.cancelled]
+    unit.attribution_weak = bool(live) and all(
+        f.attribution_weak for f in live)
+    if unit.attribution_weak:
+        ceilings = [f.inference_ceiling for f in live
+                    if f.inference_ceiling is not None]
+        unit.inference_ceiling = min(ceilings) if ceilings else 0.69
+        unit.shared_attribution = True
     if unit.end <= unit.start:
         unit.end = unit.start + timedelta(minutes=1)
     return unit
@@ -538,9 +570,18 @@ def build_units(events: list[Event], *, gap_minutes: int = 30) -> list[UnitFeatu
     usable.sort(key=lambda e: (e.start_time, str(e.id)))
     by_session: dict[uuid.UUID, list[Facets]] = {}
     loose: list[Event] = []
+    weak_units: list[UnitFeatures] = []
     for event in usable:
-        if event.session_id is not None:
-            by_session.setdefault(event.session_id, []).append(facets_for_event(event))
+        facet = facets_for_event(event)
+        # DT: a weak capture never merges into a strong unit (its
+        # tokens/people would seed personal structure through the
+        # neighbour) and a strong neighbour never launders it. Each
+        # weak facet is its own unit: excluded from detector seeding
+        # in run_inference, membership-capped at its ceiling.
+        if facet.attribution_weak:
+            weak_units.append(_unit_from_facets("event", event.id, [facet]))
+        elif event.session_id is not None:
+            by_session.setdefault(event.session_id, []).append(facet)
         else:
             loose.append(event)
     units = [
@@ -572,6 +613,6 @@ def build_units(events: list[Event], *, gap_minutes: int = 30) -> list[UnitFeatu
         group.append(facet)
         group_end = max(group_end or facet.end, facet.end)
     flush()
-    units = [u for u in units if u.event_ids]
+    units = [u for u in [*units, *weak_units] if u.event_ids]
     units.sort(key=lambda u: (u.start, str(u.target_id)))
     return units

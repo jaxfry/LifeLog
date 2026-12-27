@@ -94,6 +94,52 @@ def tag_attribution_weak(capture: Capture, *, reason: str,
     capture.context_hints = hints
 
 
+def attribution_weak_tag(capture_or_hints) -> dict | None:
+    """DT: read the DH weak tag (capture, hints dict, or raw tag).
+
+    Presence of the tag is the signal; a malformed/forged-shaped tag
+    still fails closed as weak (ceiling clamped to INFERENCE_CEILING,
+    never seeds), because the tag is server-owned (reserved hint)
+    and a shape error must not launder weak attribution into strong.
+    Returns a normalized dict, or None when no tag is present.
+    """
+    raw = capture_or_hints
+    hints = getattr(raw, "context_hints", None)
+    present = False
+    if isinstance(hints, dict):
+        present = "attribution_weak" in hints
+        raw = hints.get("attribution_weak")
+    elif isinstance(raw, dict) and "attribution_weak" in raw:
+        present = True
+        raw = raw.get("attribution_weak")
+    elif isinstance(raw, dict) and not (
+            set(raw) <= {"reason", "about_label", "inference_ceiling",
+                         "seeds_personal_structure"}):
+        # A hints/event-data dict with no tag key is not a raw tag.
+        return None
+    if raw is None or raw is False or (not raw and not present):
+        return None
+    if not isinstance(raw, dict):
+        raw = {}
+    ceiling = raw.get("inference_ceiling")
+    if not isinstance(ceiling, (int, float)) \
+            or isinstance(ceiling, bool) or float(ceiling) <= 0:
+        ceiling = INFERENCE_CEILING
+    return {
+        "reason": raw.get("reason"),
+        "about_label": raw.get("about_label"),
+        # A stored ceiling above the §7 cap never raises it.
+        "inference_ceiling": min(float(ceiling), INFERENCE_CEILING),
+        "seeds_personal_structure": False,
+    }
+
+
+def capture_inference_ceiling(capture_or_hints) -> float | None:
+    """Ceiling for capture-derived inference, or None if not weak."""
+    tag = attribution_weak_tag(capture_or_hints)
+    return tag["inference_ceiling"] if tag else None
+
+
 # --- CB: owner real-name / username labels ------------------------------
 # The username is often not the name mail greets ("Hi Jaxon" vs login
 # "regular"). Confirmed owner aliases live per-user in SystemConfig
@@ -612,6 +658,12 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             capture.subject_label = actor_label
         hints = dict(capture.context_hints or {})
         hints.pop("attribution_proposal", None)
+        # DT: an explicit owner decision settles attribution, so the
+        # weak tag (ceiling + no-seed) must not outlive it -- an
+        # owner-confirmed capture seeds/caps like any strong capture,
+        # and a capture corrected to other/unknown is quarantined by
+        # actor/subject, not by a stale weak tag.
+        hints.pop("attribution_weak", None)
         capture.context_hints = hints
         capture.attribution_source = "explicit"
         capture.attribution_confidence = 1.0
