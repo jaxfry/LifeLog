@@ -35,7 +35,7 @@ from app.models.evidence import EvidenceDocument, EvidenceSpan
 from app.models.ingest import Event, RawLog
 from app.models.intelligence import DerivationRun, DirtyScope, MemoryDependency, MemoryReading
 from app.services import question_recall
-from app.services.context import copy_context, copy_policy, lineage_permits, target_visible
+from app.services.context import copy_context, copy_policy, target_visible, visible_targets
 from app.services.derivations import complete_derivation, fail_derivation, fingerprint, start_derivation
 from app.services.document_budget import DocumentCapacityError, document_budget, estimate_text_tokens
 from app.services.jobs import complete_job
@@ -58,6 +58,22 @@ PROCESSOR = "core.incremental_interpretation"
 VERSION = "5"
 MAX_SOURCES = 1000
 MAX_BUNDLE_CHARS = 24000
+
+_INTERPRETATION_SCHEMA_JSON: str | None = None
+
+
+def _interpretation_schema_json() -> str:
+    """Cached Interpretation JSON schema (DX perf).
+
+    model_json_schema() regenerated the full schema on every
+    incremental job (twice per job; ~6s of a 14d cell). The schema is
+    a pure function of the model class, so compute it once.
+    """
+    global _INTERPRETATION_SCHEMA_JSON
+    if _INTERPRETATION_SCHEMA_JSON is None:
+        _INTERPRETATION_SCHEMA_JSON = json.dumps(
+            Interpretation.model_json_schema())
+    return _INTERPRETATION_SCHEMA_JSON
 
 
 def _now() -> datetime:
@@ -101,8 +117,12 @@ async def record_evidence_change(
     if not await target_visible(session, user_id=owner, target_type=kind, target_id=identifier,
                                 area_id=uuid.UUID(area) if area else None):
         return None
-    if not await lineage_permits(session, owner, kind, identifier, None, processing=True):
-        return None
+    # DX perf: no second lineage_permits(processing=True) walk here.
+    # target_visible above already ran lineage_permits(area) with
+    # processing=False, which is strictly stronger (it also blocks
+    # selected_areas upstream); private/excluded/capture/superseded
+    # verdicts are area-independent, so the processing walk could
+    # never change the outcome.
     live_statuses = ["pending", "queued"] if requeue else None
     previous_query = select(MemoryDependency.target_id).where(
         MemoryDependency.owner_user_id == owner, MemoryDependency.source_type == kind,
@@ -684,17 +704,46 @@ async def _event_span(session: AsyncSession, event: Event) -> EvidenceSpan:
     return span
 
 
+async def _visible_ref_keys(
+    session: AsyncSession, owner: uuid.UUID, refs: list[dict[str, Any]],
+) -> set[tuple[str, str, str | None]]:
+    """Bulk visibility verdicts for scope refs (DX perf).
+
+    Same verdicts as target_visible per ref (visible_targets is the
+    bulk form, equivalence-tested in context), but one upstream
+    lineage walk per area group instead of a recursive CTE plus
+    policy lookup per ref. Keys are (type, id, area_id).
+    """
+    by_area: dict[str | None, list[tuple[str, uuid.UUID]]] = {}
+    for ref in refs:
+        by_area.setdefault(ref.get("area_id"), []).append(
+            (ref["type"], uuid.UUID(ref["id"])))
+    visible: set[tuple[str, str, str | None]] = set()
+    for area_key, targets in by_area.items():
+        area_ids = [uuid.UUID(area_key)] if area_key else None
+        for kind, identifier in await visible_targets(
+                session, user_id=owner, targets=targets, area_ids=area_ids):
+            visible.add((kind, str(identifier), area_key))
+    return visible
+
+
 async def _source_spans(
     session: AsyncSession, owner: uuid.UUID, ref: dict[str, Any],
+    *, visible: bool | None = None,
 ) -> list[EvidenceSpan]:
     kind, identifier = ref["type"], uuid.UUID(ref["id"])
     if await source_owner(session, kind, identifier) != owner:
         return []
     area = uuid.UUID(ref["area_id"]) if ref.get("area_id") else None
-    if not await target_visible(session, user_id=owner, target_type=kind, target_id=identifier, area_id=area):
+    if visible is None:
+        visible = await target_visible(
+            session, user_id=owner, target_type=kind,
+            target_id=identifier, area_id=area)
+    if not visible:
         return []
-    if not await lineage_permits(session, owner, kind, identifier, area, processing=True):
-        return []
+    # DX perf: target_visible's lineage walk (processing=False) is
+    # strictly stronger than lineage_permits(processing=True); see
+    # record_evidence_change.
     if kind == "event":
         return [await _event_span(session, await session.get(Event, identifier))]
     if kind == "capture":
@@ -824,7 +873,7 @@ async def _flood_selection(
 
     if ":document:" in scope.reason or ":requested" in scope.reason:
         return set(), [], {"skipped": "explicit_read"}
-    by_area: dict[str | None, list[tuple[dict[str, Any], Event]]] = {}
+    candidates: list[tuple[dict[str, Any], Event]] = []
     for ref in scope.source_refs:
         if ref.get("type") != "event":
             continue
@@ -832,16 +881,18 @@ async def _flood_selection(
         if event is None or event.event_type not in CONNECTOR_EVENT_TYPES \
                 or event.event_type in DIGEST_EVENT_TYPES:
             continue
-        area = uuid.UUID(ref["area_id"]) if ref.get("area_id") else None
         if await source_owner(session, "event", event.id) != scope.owner_user_id:
             continue
-        if not await target_visible(session, user_id=scope.owner_user_id,
-                                    target_type="event", target_id=event.id, area_id=area):
-            continue
-        if not await lineage_permits(session, scope.owner_user_id, "event",
-                                     event.id, area, processing=True):
-            continue
-        by_area.setdefault(ref.get("area_id"), []).append((ref, event))
+        candidates.append((ref, event))
+    # DX perf: one bulk lineage walk per area group instead of a
+    # recursive CTE per candidate event (same verdicts; see
+    # _visible_ref_keys).
+    visible_refs = await _visible_ref_keys(
+        session, scope.owner_user_id, [ref for ref, _ in candidates])
+    by_area: dict[str | None, list[tuple[dict[str, Any], Event]]] = {}
+    for ref, event in candidates:
+        if ("event", ref["id"], ref.get("area_id")) in visible_refs:
+            by_area.setdefault(ref.get("area_id"), []).append((ref, event))
     digested_ids: set[uuid.UUID] = set()
     digest_items: list[tuple[Any, dict[str, Any], dict[uuid.UUID, Event]]] = []
     stats: dict[str, Any] = {"input_events": 0, "digested_events": 0, "digest_events": 0,
@@ -908,6 +959,7 @@ async def _bundle(
                                  page_number=span.page_number,
                                  sequence=span.sequence, locator=span.locator)
         size += len(span.text)
+    visible_refs = await _visible_ref_keys(session, scope.owner_user_id, scope.source_refs)
     for ref in scope.source_refs:
         if ref.get("type") == "event" and uuid.UUID(ref["id"]) in digested_ids:
             # Represented by its flood digest below; no per-event span is
@@ -915,7 +967,9 @@ async def _bundle(
             # raw Event itself is untouched evidence.
             deps.supplied_ids.add(uuid.UUID(ref["id"]))
             continue
-        original_spans = await _source_spans(session, scope.owner_user_id, ref)
+        original_spans = await _source_spans(
+            session, scope.owner_user_id, ref,
+            visible=(ref["type"], ref["id"], ref.get("area_id")) in visible_refs)
         spans = []
         for original in original_spans:
             # Fragment rows are reusable, not appended to the original document's
@@ -1244,7 +1298,7 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
         pages = {(item["document_id"], item["page_number"] or 1) for item in bundle}
         try:
             budget = document_budget(prompt + INTERPRETATION_INSTRUCTIONS
-                + json.dumps(Interpretation.model_json_schema()), pages=len(pages), tool_schema_allowance=4096)
+                + _interpretation_schema_json(), pages=len(pages), tool_schema_allowance=4096)
         except DocumentCapacityError as exc:
             job.status, job.error_type, job.error_message = "failed", type(exc).__name__, str(exc)
             job.lease_token, job.lease_expires_at = None, None
@@ -1256,7 +1310,7 @@ async def run_incremental_job(session: AsyncSession, job: ProcessingJob) -> None
             await report_interpretation_failure(session, scope, exc)
             return
     estimated_input = estimate_text_tokens(prompt + INTERPRETATION_INSTRUCTIONS
-        + json.dumps(Interpretation.model_json_schema())) + 4096
+        + _interpretation_schema_json()) + 4096
     run_tokens = (budget.max_total_tokens if budget else min(settings.INTELLIGENCE_MAX_TOKENS,
                   3 * (estimated_input + settings.INTELLIGENCE_MAX_OUTPUT_TOKENS)))
     model, provider, model_name = _configured_model(ModelRole.EXTRACTION)

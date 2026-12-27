@@ -4,9 +4,6 @@ import time
 import uuid
 from typing import Any, Union
 
-import litellm
-import tiktoken
-from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -39,6 +36,26 @@ __all__ = ["DailyBudgetReached", "ModelProvidersUnavailable",
            "SensitiveEgressBlocked"]
 
 logger = get_logger(__name__)
+
+# DX perf: litellm/tiktoken/openai are imported lazily at their call
+# sites (see __getattr__ below). Importing litellm alone cost ~15s of
+# every process boot (measured in a harness cell profile), and most
+# requests/jobs never call a model. Behaviour is unchanged: the same
+# modules load on first actual use.
+
+def __getattr__(name: str):  # PEP 562 lazy module attributes (DX perf)
+    if name in {"litellm", "tiktoken"}:
+        import importlib
+
+        module = importlib.import_module(name)
+        globals()[name] = module
+        return module
+    if name == "AsyncOpenAI":
+        from openai import AsyncOpenAI
+
+        globals()[name] = AsyncOpenAI
+        return AsyncOpenAI
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _PROVIDERS: list[dict[str, Any]] = []  # Explicit compatibility/test override.
 _CIRCUITS: dict[tuple[str, str], tuple[int, float]] = {}
@@ -158,6 +175,8 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
             sensitive_screening="consent_checked",
             sensitive_categories=detected)
         try:
+            from openai import AsyncOpenAI
+
             client = AsyncOpenAI(
                 api_key=deployment.api_key,
                 base_url=deployment.api_base,
@@ -203,9 +222,19 @@ async def embeddings_with_fallback(texts: list[str], *, db_session: AsyncSession
     raise RuntimeError(f"All embedding deployments failed. Last error: {last_error}") from last_error
 
 
+_TOKEN_ENCODINGS: dict[str, object] = {}
+
+
 def count_tokens(text: str, model: str = "gpt-4") -> int:
+    # DX perf: cache the tiktoken encoding per model instead of
+    # resolving it on every call (~2.7s of a 14d cell).
     try:
-        enc = tiktoken.encoding_for_model(model)
+        enc = _TOKEN_ENCODINGS.get(model)
+        if enc is None:
+            import tiktoken
+
+            enc = tiktoken.encoding_for_model(model)
+            _TOKEN_ENCODINGS[model] = enc
         return len(enc.encode(text))
     except Exception:
         return len(text) // 4
@@ -351,6 +380,8 @@ async def call_llm(
                 completion_kwargs["response_format"] = response_format
             if provider.get("extra_body"):
                 completion_kwargs["extra_body"] = provider["extra_body"]
+            import litellm
+
             response = await litellm.acompletion(
                 **completion_kwargs,
             )
@@ -547,6 +578,8 @@ async def transcribe_audio(
                     model = provider["model"].removeprefix("openrouter/")
                     if "/" not in model:
                         model = f"openai/{model}"
+                    from openai import AsyncOpenAI
+
                     client = AsyncOpenAI(
                         api_key=provider.get("api_key"), base_url=provider.get("api_base"),
                         max_retries=0, timeout=60,
@@ -555,6 +588,8 @@ async def transcribe_audio(
                         model=model, file=audio_file, **({"language": language} if language else {}),
                     )
                 else:
+                    import litellm
+
                     response = await litellm.atranscription(
                         model=provider["model"], file=audio_file, language=language, timeout=60,
                         num_retries=0, api_key=provider.get("api_key"), api_base=provider.get("api_base"),
@@ -667,6 +702,8 @@ def estimate_model_cost(
         return 0.0
     model_name = f"openrouter/{model}" if provider == "openrouter" else model
     try:
+        import litellm
+
         input_cost, output_cost = litellm.cost_per_token(
             model=model_name,
             prompt_tokens=input_tokens,

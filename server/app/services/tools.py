@@ -350,8 +350,16 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
 }
 
 
+_TOOL_CATALOG: str | None = None
+
+
 def tool_catalog() -> str:
     """Compact JSON catalog of tool names, descriptions, and argument schemas."""
+    # DX perf: catalog is static per process; regenerating every tool
+    # schema per call was pure repeat cost.
+    global _TOOL_CATALOG
+    if _TOOL_CATALOG is not None:
+        return _TOOL_CATALOG
     catalog = {}
     for name, args_model in TOOL_ARGS.items():
         if name not in _HANDLERS:
@@ -361,7 +369,8 @@ def tool_catalog() -> str:
             "description": TOOL_DESCRIPTIONS[name],
             "parameters": {"properties": schema.get("properties", {}), "required": schema.get("required", [])},
         }
-    return json.dumps(catalog)
+    _TOOL_CATALOG = json.dumps(catalog)
+    return _TOOL_CATALOG
 
 
 async def _resolve_entity(
