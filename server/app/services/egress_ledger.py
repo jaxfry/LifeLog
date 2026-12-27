@@ -1,4 +1,4 @@
-"""Owner-visible egress ledger: writer + summary (CE R10-1, CN).
+"""Owner-visible egress ledger: writer + summary (CE R10-1, CN, DL).
 
 The model lanes (BF/BU/BQ/BN) already write a content-free
 ``model_egress`` audit row BEFORE each call. CN closes the legacy gap
@@ -10,6 +10,18 @@ synthesis) -- now write the same packet-ledger row (purpose/provider/
 model/remote/bytes/items/SHA-256 of the exact payload) BEFORE each
 provider attempt, fallback attempts included. AIUsage remains the
 after-the-call cost record; it is no longer the only record.
+
+DL promise, stated exactly: text that the sensitive screen detects
+in a category goes to a *remote* model only under explicit
+per-category consent -- derived packets and legacy raw text alike,
+screened at their choke points before egress, with a local/template
+fallback or a ``model_withheld`` ledger row when consent is absent.
+The screen is a lexicon floor, not a proof of absence: a row says
+``sensitive_screening=consent_checked`` and lists detected
+categories, never "clean". Media that cannot be lexicon-screened
+before egress (audio transcription, image vision) is ledgered as
+``sensitive_screening=unscreenable_media`` -- explicitly not
+screened, never claimed otherwise.
 
 No payload text is ever stored or returned: the writer below accepts
 only counts and a payload to hash (never a free-form detail dict, so
@@ -42,6 +54,9 @@ _SAFE_DETAIL_KEYS = (
     "admitted", "skipped_sensitive", "lines", "rejected",
     # CN legacy packet ledger: counts + operation name, same rule.
     "role", "message_count", "document_count", "operation",
+    # DL: screening verdict (categories are owner-visible labels,
+    # never content) + fallback name on withheld rows.
+    "sensitive_screening", "sensitive_categories", "fallback",
 )
 
 _COVERAGE = {
@@ -61,6 +76,16 @@ _COVERAGE = {
         "provider/model/tokens only, without a pre-egress packet "
         "hash; their totals are included below, but exact-payload "
         "audit does not cover those rows"
+    ),
+    "sensitive_screening": (
+        "detected sensitive-category text goes to a remote model "
+        "only under explicit per-category consent (derived packets "
+        "and legacy raw paths screened at their choke points; "
+        "absent consent = local/template fallback or a withheld "
+        "ledger row). The lexicon screen is a floor, not a proof "
+        "of absence. Audio/image media cannot be lexicon-screened "
+        "before egress and is ledgered unscreenable_media, never "
+        "claimed screened"
     ),
     "not_covered": (
         "connector pollers talk to their own providers with the "
@@ -97,6 +122,111 @@ def is_remote_endpoint(
         or host.startswith("127."))
 
 
+class SensitiveEgressBlocked(RuntimeError):
+    """Remote egress withheld: detected sensitive category, no consent.
+
+    Callers with a local/template/deterministic fallback should catch
+    this (or its provider-unavailable supertype where wrapped) and
+    use it; the withheld attempt is ledgered before this is raised
+    whenever an owner/session exists to ledger against.
+    """
+
+    def __init__(self, categories: tuple[str, ...] = ()):
+        self.categories = tuple(categories)
+        super().__init__(
+            "sensitive egress withheld without category consent: "
+            + ", ".join(self.categories or ("unknown",)))
+
+
+def sensitive_egress_decision(
+    texts: list[str] | tuple[str, ...],
+    consent: dict[str, bool] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(detected, blocked) categories for raw text at a choke point.
+
+    ``consent=None`` is consent absent. Detection is the lexicon
+    floor: no detected category is not a proof of absence.
+    """
+    from app.services.amendments import (
+        sensitive_blocks_remote,
+        sensitive_categories_for,
+    )
+
+    detected: list[str] = []
+    for text in texts:
+        if not text:
+            continue
+        for category in sensitive_categories_for(None, str(text)):
+            if category not in detected:
+                detected.append(category)
+    blocked = tuple(
+        c for c in detected if sensitive_blocks_remote(c, consent))
+    return tuple(detected), blocked
+
+
+async def _write_ledger_row(
+    session: AsyncSession | None,
+    owner_user_id: uuid.UUID | None,
+    *, action: str, purpose: str, detail: dict[str, Any],
+) -> bool:
+    if session is None or owner_user_id is None:
+        return False
+    row = AgentAuditEvent(
+        owner_user_id=owner_user_id, actor_type="system",
+        action=action, target_type=purpose[:80], detail=detail)
+    bind = getattr(session, "bind", None)
+    if isinstance(bind, AsyncEngine):
+        factory = async_sessionmaker(bind, class_=AsyncSession,
+                                     expire_on_commit=False)
+        try:
+            async with factory() as ledger_session:
+                ledger_session.add(row)
+                await ledger_session.commit()
+            return True
+        except OperationalError as exc:
+            # SQLite single-writer fallback (see record_model_egress).
+            if "locked" not in str(exc).casefold():
+                raise
+    session.add(row)
+    await session.flush()
+    return True
+
+
+async def record_model_withheld(
+    session: AsyncSession | None,
+    owner_user_id: uuid.UUID | None,
+    *,
+    purpose: str,
+    provider: str | None,
+    model: str | None,
+    remote: bool,
+    sensitive_categories: list[str] | tuple[str, ...] = (),
+    fallback: str | None = None,
+    operation: str | None = None,
+) -> bool:
+    """Ledger a withheld remote attempt. Content-free by type.
+
+    No egress happened; the row exists so the ledger promise matches
+    reality -- blocked sensitive egress is visible, not silent.
+    """
+    detail: dict[str, Any] = {
+        "purpose": purpose,
+        "provider": provider or "unknown",
+        "model": model or "unknown",
+        "remote": bool(remote),
+        "sensitive_screening": "consent_checked",
+        "sensitive_categories": [
+            str(c)[:40] for c in sensitive_categories][:12],
+    }
+    if fallback is not None:
+        detail["fallback"] = str(fallback)[:60]
+    if operation is not None:
+        detail["operation"] = operation
+    return await _write_ledger_row(
+        session, owner_user_id, action="model_withheld",
+        purpose=purpose, detail=detail)
+
+
 async def record_model_egress(
     session: AsyncSession | None,
     owner_user_id: uuid.UUID | None,
@@ -113,6 +243,8 @@ async def record_model_egress(
     operation: str | None = None,
     message_count: int | None = None,
     document_count: int | None = None,
+    sensitive_screening: str | None = None,
+    sensitive_categories: list[str] | tuple[str, ...] | None = None,
 ) -> bool:
     """Write the pre-egress packet-ledger row. Content-free by type.
 
@@ -151,31 +283,19 @@ async def record_model_egress(
         detail["message_count"] = int(message_count)
     if document_count is not None:
         detail["document_count"] = int(document_count)
-    row = AgentAuditEvent(
-        owner_user_id=owner_user_id, actor_type="system",
-        action="model_egress", target_type=purpose[:80],
-        detail=detail)
-    bind = getattr(session, "bind", None)
-    if isinstance(bind, AsyncEngine):
-        factory = async_sessionmaker(bind, class_=AsyncSession,
-                                     expire_on_commit=False)
-        try:
-            async with factory() as ledger_session:
-                ledger_session.add(row)
-                await ledger_session.commit()
-            return True
-        except OperationalError as exc:
-            # SQLite single-writer: the caller already holds an
-            # uncommitted write transaction (e.g. budget reservation),
-            # so the side session cannot write yet. Fall back to the
-            # caller's transaction -- ordering (row before egress)
-            # still holds; only the lock-holding window returns, on
-            # SQLite only. Any other ledger failure still blocks.
-            if "locked" not in str(exc).casefold():
-                raise
-    session.add(row)
-    await session.flush()
-    return True
+    if sensitive_screening is not None:
+        detail["sensitive_screening"] = str(sensitive_screening)[:40]
+    if sensitive_categories:
+        # Category names only (closed vocabulary), never content.
+        detail["sensitive_categories"] = [
+            str(c)[:40] for c in sensitive_categories][:12]
+    # Side-session commit when possible so the row survives a caller
+    # rollback; SQLite single-writer falls back to the caller's
+    # transaction (ordering -- row before egress -- still holds).
+    # Any other ledger failure still blocks egress.
+    return await _write_ledger_row(
+        session, owner_user_id, action="model_egress",
+        purpose=purpose, detail=detail)
 
 
 def _safe_detail(detail: dict | None) -> dict[str, Any]:

@@ -396,12 +396,24 @@ async def test_cz_cp_hypothetical_and_sensitive_no_mint_push_egress(
     ])
     await session.commit()
 
-    assert await pending_escalations(session, mock_user.id, now=NOW) == []
+    # DL: sensitive rows surface hedged to the owner, labelled
+    # owner-only; the push rung is count-only (no title/category).
+    entries = await pending_escalations(session, mock_user.id, now=NOW)
+    assert {e["title"] for e in entries} == {
+        "Pay union dues invoice 4",
+        "Visa renewal appointment paperwork"}
+    assert all(e["owner_only"] and not e["broadcast_safe"]
+               for e in entries)
     result = await run_push_plan_sweep(
         session, now=NOW, owner_ids=[mock_user.id],
         daily_cap=5, weekly_cap=10)
-    assert result["materialized"] == 0, result
-    assert await _notifications(session, mock_user) == []
+    assert result["materialized"] == 1, result
+    notices = await _notifications(session, mock_user)
+    assert len(notices) == 1, notices
+    blob = f"{notices[0].title} {notices[0].body} {notices[0].payload}"
+    assert "union" not in blob.casefold(), blob
+    assert "visa" not in blob.casefold(), blob
+    assert "private deadline" in blob, blob
 
     client = _FakeStakesClient()
     await classify_stakes_candidates([

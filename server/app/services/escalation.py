@@ -148,11 +148,14 @@ def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
     # §11); conflict/unknown have no date to hedge and hold.
     if preview.get("date_status") in {"conflict", "unknown"}:
         return False
-    from app.services.amendments import sensitive_category_for
     from app.services.naming_gate import hedged_nameable
 
-    if sensitive_category_for(None, title) is not None:
-        return False
+    # DL x DK: a sensitive title is not unsafe for the owner (the
+    # screen gates inference minting / tier-0 broadcast / grant /
+    # egress; entries carry owner_sensitive_annotation so push and
+    # grant surfaces count-only / exclude instead of naming), but
+    # the reading judgement is still DK's one predicate --
+    # conditional/negated/weak readings hold even when sensitive.
     return hedged_nameable(
         title=title,
         modality=preview.get("modality"),
@@ -161,6 +164,12 @@ def _provisionally_safe(item: ReviewItem, preview: dict, title: str) -> bool:
         flags=[*(preview.get("flags") or []),
                *(preview.get("blockers") or [])],
     )
+
+
+def _owner_annotation(title: str) -> dict:
+    from app.services.amendments import owner_sensitive_annotation
+
+    return owner_sensitive_annotation(title)
 
 
 def _utcnow() -> datetime:
@@ -295,6 +304,7 @@ def escalation_entries(
             # direct entries already do.
             **({"s1_metadata": preview["s1_metadata"]}
                if preview.get("s1_metadata") else {}),
+            **_owner_annotation(title),
         })
     rank = {"overdue": 0, "due_today": 1, "due_tomorrow": 2,
             "due_within_48h": 3, "due_within_lead_window": 4}
@@ -739,15 +749,17 @@ async def _suggested_commitment_entries(
     card entries for the same obligation (one naming, whichever
     surface saw it first), and under the same safety walls:
     quarantine, closure-pending, unresolved/conflicting date,
-    conditional/negated reading, sensitive title, and a measured
-    weak reading all hold it (DK naming predicate; ambiguous dates
-    name hedged on their provisional date). Unknown reading names
-    hedged; lead eligibility is consequential-as-proposed plus the
-    same predicate, bounded by caps/quiet. Nothing here ratifies
-    or charges an ask.
+    conditional/negated reading, and a measured weak reading all
+    hold it (DK naming predicate; ambiguous dates name hedged on
+    their provisional date). A sensitive title does not hold it
+    for the owner (DL): the entry is annotated owner-only /
+    not broadcast-safe, so push counts it and grants exclude it.
+    Unknown reading names hedged; lead eligibility is
+    consequential-as-proposed plus the same predicate (and, for
+    sensitive entries, never a named lead -- tier-0 wall),
+    bounded by caps/quiet. Nothing here ratifies or charges an ask.
     """
     from app.models.files import Commitment
-    from app.services.amendments import sensitive_category_for
     from app.services.shared_device import (
         commitment_link_quarantined,
         commitment_quarantined,
@@ -792,8 +804,10 @@ async def _suggested_commitment_entries(
             continue
         data = row.data or {}
         title = str(row.title or "").strip()
-        if not title or sensitive_category_for(None, title) is not None:
+        if not title:
             continue
+        # DL: sensitive titles surface to the owner hedged+labelled;
+        # broadcast/grant consumers read the annotation below.
         if commitment_quarantined(data) or data.get("cancellation"):
             continue
         if data.get("date_status") in {"conflict", "unknown"}:
@@ -926,6 +940,7 @@ async def _suggested_commitment_entries(
             # lead allocation can order/displace by tier; direct
             # entries have no card row to stamp from.
             **({"s1_metadata": meta} if meta_matches else {}),
+            **_owner_annotation(title),
         })
     return entries
 
@@ -1204,6 +1219,9 @@ async def schedule_provisional_leads(
         entry for entry in entries
         if entry.get("consequential")
         and entry.get("days_until_due", 0) >= -1
+        # DL tier-0 wall: a named lead is a lock-screen broadcast;
+        # sensitive entries never name there (count-only digest).
+        and entry.get("broadcast_safe", True)
     ]
     # CA anti-starvation: stamp each candidate's S1 metadata and
     # allocate in stakes order, so a first-come low-tier lead cannot
@@ -1562,6 +1580,18 @@ async def sweep_inbox_escalations(
     await ensure_suggested_commitment_cards(
         session, owner_user_id, now=moment)
     entries = await pending_escalations(session, owner_user_id, now=moment)
+    # DL tier-0 split: sensitive entries name only on owner surfaces;
+    # the push digest (lock screen / APNs) carries them count-only --
+    # no title, no category. Broadcast entries name as before.
+    broadcast_entries = [
+        e for e in entries if e.get("broadcast_safe", True)]
+    sensitive_entries = [
+        e for e in entries if not e.get("broadcast_safe", True)]
+    sensitive_count_line = (
+        f"{len(sensitive_entries)} possible private deadline"
+        f"{'s' if len(sensitive_entries) != 1 else ''} "
+        f"(not confirmed) -- open LifeLog to see"
+        if sensitive_entries else None)
     # DC: count-only held-due hedge rides the same digest -- same
     # proactive caps, quiet/night clamp, and attention-off wall as
     # named provisional entries; never a held title/label.
@@ -1872,10 +1902,14 @@ async def sweep_inbox_escalations(
     body = "; ".join(
         f"Possible deadline (not confirmed): {entry['title']} "
         f"due {entry['due_date']}"
-        for entry in entries[:5]
+        for entry in broadcast_entries[:5]
     )
-    if len(entries) > 5:
-        body += f"; +{len(entries) - 5} more possible deadlines"
+    if len(broadcast_entries) > 5:
+        body += (f"; +{len(broadcast_entries) - 5} "
+                 "more possible deadlines")
+    if sensitive_count_line:
+        body = f"{body}; {sensitive_count_line}" if body \
+            else sensitive_count_line
     if held_due:
         body = f"{body}; {held_due['message']}" if body \
             else held_due["message"]
@@ -1894,7 +1928,15 @@ async def sweep_inbox_escalations(
         if _item is not None and _item.user_id == owner_user_id:
             entry["s1_metadata"] = await stamp_review_item_s1_metadata(
                 session, _item, now=moment)
-    payload = escalation_payload(entries, now=moment)
+    payload = escalation_payload(broadcast_entries, now=moment)
+    if sensitive_entries:
+        # Count + ids + due dates only: titles/categories stay on
+        # owner surfaces, never in a push payload.
+        payload["sensitive_owner_count"] = len(sensitive_entries)
+        payload["sensitive_review_item_ids"] = [
+            e["review_item_id"] for e in sensitive_entries]
+        payload["sensitive_due_dates"] = [
+            e["due_date"] for e in sensitive_entries]
     if held_due:
         payload["held_due"] = held_due
     if held_standalone:
@@ -1932,8 +1974,11 @@ async def sweep_inbox_escalations(
             payload = {**(existing.payload or {}), **payload,
                        "items": (existing.payload or {}).get("items") or []}
     else:
-        title = _digest_title(entries) if entries else held_due.get(
-            "undecided_message", held_due["message"])
+        title = (
+            _digest_title(broadcast_entries) if broadcast_entries
+            else sensitive_count_line if sensitive_entries
+            else held_due.get(
+                "undecided_message", held_due["message"]))
     if existing is not None:
         if existing.status != "pending":
             # A delivered/dismissed digest is never resurrected; the brief
@@ -2086,9 +2131,23 @@ async def prune_escalation_digests(
                 item for item in items
                 if str(item.get("review_item_id")) not in removed
             ]
-        if len(kept) == len(items):
+        sensitive_ids = list(
+            (notice.payload or {}).get("sensitive_review_item_ids") or [])
+        if keep_review_item_ids is not None:
+            kept_sensitive = [
+                i for i in sensitive_ids if i in keep_review_item_ids]
+        else:
+            removed_ids = remove_review_item_ids or set()
+            kept_sensitive = [
+                i for i in sensitive_ids if i not in removed_ids]
+        if len(kept) == len(items) and \
+                len(kept_sensitive) == len(sensitive_ids):
             continue
-        notice.payload = {**(notice.payload or {}), "items": kept}
+        notice.payload = {
+            **(notice.payload or {}), "items": kept,
+            "sensitive_review_item_ids": kept_sensitive,
+            "sensitive_owner_count": len(kept_sensitive),
+        }
         if kept:
             notice.title = _digest_title(kept)
             notice.body = "; ".join(
@@ -2096,6 +2155,13 @@ async def prune_escalation_digests(
                 f"due {item['due_date']}"
                 for item in kept[:5]
             )
+        elif kept_sensitive:
+            # DL: broadcast members decided, private count remains.
+            notice.title = (
+                f"{len(kept_sensitive)} possible private deadline"
+                f"{'s' if len(kept_sensitive) != 1 else ''} "
+                "(not confirmed) -- open LifeLog to see")
+            notice.body = notice.title
         else:
             notice.status = "cancelled"
             notice.title = "Inbox deadlines handled"

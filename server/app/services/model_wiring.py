@@ -205,6 +205,9 @@ async def run_capture_extraction(
     # Pre-build the same packet extract_obligations will build, so the
     # egress ledger row lands BEFORE the call (and only when a call
     # will actually happen: a withheld packet ledgers no egress).
+    from app.services.amendments import sensitive_consent
+
+    consent = await sensitive_consent(session, owner_id)
     packet = build_evidence_packet(
         [EvidenceItem(
             source_ref=f"capture:{capture.id}", text=text,
@@ -212,7 +215,8 @@ async def run_capture_extraction(
             subject_id=str(capture.subject_id)
             if capture.subject_id else None,
             partition_state=partition_state)],
-        remote=model_client.remote, max_snippet_chars=8000)
+        remote=model_client.remote, max_snippet_chars=8000,
+        sensitive_consent=consent)
     if not packet.items:
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
@@ -245,7 +249,7 @@ async def run_capture_extraction(
         source_ref=f"capture:{capture.id}", source_kind="capture",
         subject_kind=capture.subject_kind,
         subject_id=str(capture.subject_id) if capture.subject_id else None,
-        partition_state=partition_state)
+        partition_state=partition_state, sensitive_consent=consent)
     if result["status"] != "complete":
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
@@ -480,19 +484,26 @@ async def run_brief_phrasing_for_owner(
     stakes_client = client or default_stakes_client()
     is_stub = isinstance(stakes_client, StubStakesClient)
     patterns = await load_suppression_patterns(session, owner_id)
-    # CC: sensitive-title entries never egress to a remote model for
-    # phrasing (stakes already gates this; phrasing did not). They get
+    # CC+DL: sensitive-title entries egress to a remote model for
+    # phrasing only under per-category consent. Without it they get
     # the deterministic template locally, counted, not dropped, and
     # cached as template -- never labelled model phrasing.
     remote_entries = admitted
     sensitive_entries: list[dict[str, Any]] = []
     if getattr(stakes_client, "remote", False) and not is_stub:
-        from app.services.amendments import sensitive_category_for
+        from app.services.amendments import (
+            sensitive_blocks_remote,
+            sensitive_category_for,
+            sensitive_consent,
+        )
         from app.services.stakes_gate import _template_line
 
+        consent = await sensitive_consent(session, owner_id)
         remote_entries = []
         for entry in admitted:
-            if sensitive_category_for("commitment", entry["title"]):
+            if sensitive_blocks_remote(
+                    sensitive_category_for(
+                        "commitment", entry["title"]), consent):
                 sensitive_entries.append({
                     "id": entry["id"], "text": _template_line(entry),
                     "source": "template"})
@@ -519,8 +530,20 @@ async def run_brief_phrasing_for_owner(
                     "prompt_version": PHRASE_PROMPT_VERSION,
                     "admitted": len(remote_entries),
                     "skipped_sensitive": len(sensitive_entries),
+                    "sensitive_screening": "consent_checked",
                     "admitted_ids_hash": _hash(
                         ",".join(sorted(e["id"] for e in remote_entries)))})
+    if not is_stub and not remote_entries and sensitive_entries:
+        await record_audit(
+            session, owner_user_id=owner_id, actor_type="system",
+            action="model_withheld", target_type="brief_phrasing",
+            detail={"purpose": "brief_phrasing",
+                    "provider": stakes_client.provider,
+                    "model": stakes_client.model,
+                    "remote": stakes_client.remote,
+                    "skipped_sensitive": len(sensitive_entries),
+                    "sensitive_screening": "consent_checked",
+                    "fallback": "local_template"})
     if remote_entries:
         result = await phrase_admitted_brief(
             remote_entries, stakes_client,

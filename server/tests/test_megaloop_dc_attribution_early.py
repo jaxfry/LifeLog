@@ -220,8 +220,8 @@ async def test_structure_surfaces_while_attribution_pending(
 async def test_brief_held_due_hedge_count_only(session, mock_user):
     """Still-held due items: count + window, never title/label.
 
-    Two held obligations due tomorrow (plus an identity twin and a
-    sensitive held row, both excluded from the count) surface as a
+    Held obligations due tomorrow (plus an identity twin excluded;
+    DL: a sensitive held row counts, count-only) surface as a
     hedged held_due signal in full and compact briefs, credited in
     overflow.unaccepted_due for the scorer's overflow-credit rule.
     """
@@ -241,9 +241,9 @@ async def test_brief_held_due_hedge_count_only(session, mock_user):
         brief = await compile_context_brief(
             session, grant, max_chars=4000, now=BASE, **mode_kwargs)
         held = brief.get("held_due") or {}
-        assert held.get("count") == 2, brief
+        assert held.get("count") == 3, brief
         assert held.get("window") == "tomorrow", held
-        assert "2 held items due tomorrow" in held.get("message", "")
+        assert "3 held items due tomorrow" in held.get("message", "")
         assert "decide attribution" in held.get("message", "")
         assert (brief.get("overflow") or {}).get(
             "unaccepted_due", 0) >= 2, brief.get("overflow")

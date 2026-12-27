@@ -272,6 +272,7 @@ async def extract_obligations(
     timezone_name: str = "UTC", source_ref: str = "capture",
     source_kind: str = "capture", subject_kind: str = "unknown",
     subject_id: str | None = None, partition_state: str = "open",
+    sensitive_consent: dict[str, bool] | None = None,
 ) -> dict:
     """One scoped extraction call through the BF model layer.
 
@@ -284,7 +285,8 @@ async def extract_obligations(
                       source_kind=source_kind, subject_kind=subject_kind,
                       subject_id=subject_id,
                       partition_state=partition_state)],
-        remote=client.remote, max_snippet_chars=8000)
+        remote=client.remote, max_snippet_chars=8000,
+        sensitive_consent=sensitive_consent)
     if not packet.items:
         return {"status": "withheld", "proposals": [],
                 "excluded": packet.excluded,

@@ -219,13 +219,19 @@ async def run_model_nightly_for_owner(
     seeds = await l2_seed_candidates(session, owner_id)
     corrections = await collect_corrections(session, owner_id)
     pairs = await all_candidate_pairs(session, owner_id)
+    # DL: consent checked before the packet is built; absent
+    # consent blocks sensitive egress even if the model is on.
+    from app.services.amendments import sensitive_consent
+
+    consent = await sensitive_consent(session, owner_id)
     packet = build_evidence_packet(
         items, scope_subject_id=None, candidates=seeds,
         corrections=corrections,
         merge_pairs=[pair for _key, pair, _records in pairs],
-        remote=model_client.remote)
+        remote=model_client.remote, sensitive_consent=consent)
     result = await run_nightly(
-        session, owner_id, packet, model_client, now=moment)
+        session, owner_id, packet, model_client, now=moment,
+        sensitive_consent=consent)
     if result["status"] != "complete":
         return {**result, "pairs": len(pairs),
                 "evidence_items": len(packet.items),

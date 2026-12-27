@@ -376,21 +376,29 @@ def _folded_tokens(haystack: str) -> frozenset[str]:
     return frozenset(re.findall(r"[a-z0-9]+", folded))
 
 
-def _second_signal_category(haystack: str) -> str | None:
-    """CP row-20 second signal: stems/exact tokens/pairs, union-only."""
+def _second_signal_categories(haystack: str) -> tuple[str, ...]:
     tokens = _folded_tokens(haystack)
     if not tokens:
-        return None
+        return ()
+    found = []
     for category in SENSITIVE_CATEGORIES:
         if tokens & _SECOND_SIGNAL_TOKENS.get(category, frozenset()):
-            return category
+            found.append(category)
+            continue
         stems = _SECOND_SIGNAL_STEMS.get(category, ())
         if stems and any(t.startswith(s) for t in tokens for s in stems):
-            return category
-        for left, right in _SECOND_SIGNAL_PAIRS.get(category, ()):
-            if tokens & left and tokens & right:
-                return category
-    return None
+            found.append(category)
+            continue
+        if any(tokens & left and tokens & right
+               for left, right in _SECOND_SIGNAL_PAIRS.get(category, ())):
+            found.append(category)
+    return tuple(found)
+
+
+def _second_signal_category(haystack: str) -> str | None:
+    """CP row-20 second signal: stems/exact tokens/pairs, union-only."""
+    found = _second_signal_categories(haystack)
+    return found[0] if found else None
 
 
 def sensitive_category_for(
@@ -420,6 +428,114 @@ def sensitive_category_for(
 
 def is_sensitive_text(text: str | None, kind: str | None = None) -> bool:
     return sensitive_category_for(kind, text) is not None
+
+
+def sensitive_categories_for(
+    kind: str | None,
+    label: str | None = None,
+    texts: list[str] | tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """Every category the screen detects (egress needs all, not first).
+
+    DL: the lexicon + second signal are a floor, not a proof of
+    absence -- BS measured 9/9 novel labels passing the closed
+    lexicon before CP, and novel euphemisms will pass again. Callers
+    must not claim "screened clean"; they claim "no category
+    detected", and uncertain/unknown category tags fail closed via
+    ``sensitive_consent_allows``.
+    """
+    found: list[str] = []
+    kind_key = str(kind or "").strip().casefold().replace(" ", "_")
+    if kind_key in _KIND_CATEGORY:
+        found.append(_KIND_CATEGORY[kind_key])
+    haystack = " ".join(
+        str(t) for t in [label or "", kind or "", *texts] if t
+    )
+    if haystack.strip():
+        for category in SENSITIVE_CATEGORIES:
+            if category in found:
+                continue
+            if any(p.search(haystack) for p in _COMPILED_TERMS[category]):
+                found.append(category)
+        if kind_key not in _WORK_KINDS and "health" not in found and any(
+            p.search(haystack) for p in _COMPILED_CONDITIONAL
+        ):
+            found.append("health")
+        for category in _second_signal_categories(haystack):
+            if category not in found:
+                found.append(category)
+    return tuple(c for c in SENSITIVE_CATEGORIES if c in found)
+
+
+# Legacy stored aliases for canonical categories. An unrecognised
+# non-empty category tag is NOT in this map and never consented:
+# unknown sensitive tags fail closed (DL novel-label rule).
+SENSITIVE_CATEGORY_ALIASES = {
+    "finance": "finances",
+    "politics": "politics_union",
+    "banking": "finances",
+}
+
+
+def canonical_sensitive_category(category: str | None) -> str | None:
+    """Canonical category, the raw tag if unknown, None if absent."""
+    raw = str(category or "").strip().casefold().replace(" ", "_")
+    if not raw:
+        return None
+    if raw in SENSITIVE_CATEGORIES:
+        return raw
+    return SENSITIVE_CATEGORY_ALIASES.get(raw, raw)
+
+
+def sensitive_consent_allows(
+    category: str | None,
+    consent: dict[str, bool] | None,
+) -> bool:
+    """True only for no category, or a canonical category consented on.
+
+    ``consent=None`` is consent absent (default-off), never consent
+    assumed -- a default-on model (DI) must compose with this gate,
+    not override it. Unknown category tags are never allowed.
+    """
+    canonical = canonical_sensitive_category(category)
+    if canonical is None:
+        return True
+    if canonical not in SENSITIVE_CATEGORIES:
+        return False
+    return bool((consent or {}).get(canonical))
+
+
+def sensitive_blocks_remote(
+    category: str | None,
+    consent: dict[str, bool] | None = None,
+) -> bool:
+    """Remote-egress wall for one category under category consent."""
+    return not sensitive_consent_allows(category, consent)
+
+
+def owner_sensitive_annotation(
+    title: str | None,
+    kind: str | None = None,
+) -> dict:
+    """DL scope narrowing: label, don't ban, on owner surfaces.
+
+    The screen gates minting a sensitive label/structure, tier-0
+    broadcast (push/voice/lock), scoped-grant payloads, and remote
+    egress. It does not gate the authenticated owner seeing or
+    accepting their own explicit obligation, hedged. Entries carry
+    this annotation so every downstream surface can tell owner-tier
+    naming from broadcast-safe naming without re-screening.
+    """
+    category = sensitive_category_for(kind, title)
+    if category is None:
+        return {}
+    return {
+        "sensitive_category": category,
+        "audience": "owner",
+        "surface_privacy_tier": 2,
+        "owner_only": True,
+        "broadcast_safe": False,
+    }
 
 
 async def sensitive_consent(

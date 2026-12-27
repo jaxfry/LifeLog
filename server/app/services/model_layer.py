@@ -11,7 +11,10 @@ keep recall, the model supplies the judgement keyword logits were faking
 Hard rules enforced here, in code, before/after any model call:
 - Walls + sensitive screen run in T0 *before egress*, fail-closed:
   sealed/revoked/ended/pending partitions and out-of-scope subjects
-  never enter a packet; sensitive categories never go to a remote model.
+  never enter a packet; sensitive categories go to a remote model
+  only under explicit per-category consent (DL; default off, and a
+  default-on model never overrides consent). Unknown category tags
+  fail closed. The lexicon is a floor, not a proof of absence.
 - Quote-or-demote: evidence refs must exist in the packet (hallucinated
   refs reject the proposal); a label with no token quoted in its cited
   evidence is demoted, not proposed.
@@ -42,7 +45,9 @@ from app.models.context import ReviewItem
 from app.models.ownership import AgentAuditEvent
 from app.services.amendments import (
     SENSITIVE_CATEGORIES,
+    canonical_sensitive_category,
     check_and_record_ask,
+    sensitive_blocks_remote,
     sensitive_category_for,
 )
 
@@ -245,8 +250,19 @@ def build_evidence_packet(
     max_items: int = 400,
     max_snippet_chars: int = 280,
     max_pairs: int = 40,
+    sensitive_consent: dict[str, bool] | None = None,
 ) -> EvidencePacket:
-    """Fail-closed packet: walls/sensitive screen before anything leaves."""
+    """Fail-closed packet: walls/sensitive screen before anything leaves.
+
+    DL: ``sensitive_consent=None`` is consent absent (every category
+    off). Consent-on for a category restores that category's
+    evidence/corrections/pairs to a remote packet; sealed partitions
+    and lineage walls are never consent-restorable here.
+    """
+
+    def _blocked(category: str | None) -> bool:
+        return remote and sensitive_blocks_remote(
+            category, sensitive_consent)
     excluded: dict[str, int] = {}
 
     def drop(reason: str) -> None:
@@ -266,9 +282,12 @@ def build_evidence_packet(
         if scope_subject_id is None and item.subject_kind != "self":
             drop("out_of_scope_subject")
             continue
-        category = item.sensitive_category or sensitive_category_for(
+        # An explicit tag governs even when the lexicon would miss
+        # the text; an unknown tag fails closed (never consented).
+        category = canonical_sensitive_category(
+            item.sensitive_category) or sensitive_category_for(
             None, item.text)
-        if remote and category in REMOTE_BLOCKED_SENSITIVE:
+        if _blocked(category):
             drop(f"sensitive_{category}")
             continue
         if len(kept) >= max_items:
@@ -285,16 +304,24 @@ def build_evidence_packet(
     cand_dicts = []
     for c in candidates or []:
         refs = [by_source[r] for r in c.evidence_refs if r in by_source]
+        label_hint = redact(c.label_hint) if c.label_hint else None
+        # DL: candidate labels are content too -- an unscreened
+        # sensitive label_hint egressed even when its evidence was
+        # dropped. Strip the hint, keep the candidate seed.
+        if label_hint and _blocked(sensitive_category_for(
+                c.kind_hint, label_hint)):
+            drop("sensitive_candidate_label")
+            label_hint = None
         cand_dicts.append({
             "candidate_id": c.candidate_id, "kind_hint": c.kind_hint,
-            "label_hint": redact(c.label_hint) if c.label_hint else None,
+            "label_hint": label_hint,
             "evidence": refs, "stats": c.stats,
         })
     # Corrections are label/kind/verdict only; re-screen before egress.
     corr = []
     for c in corrections or []:
         label = redact(str(c.get("label") or ""))[:120]
-        if remote and sensitive_category_for(c.get("kind"), label):
+        if _blocked(sensitive_category_for(c.get("kind"), label)):
             drop("sensitive_correction")
             continue
         corr.append({"kind": c.get("kind"), "label": label,
@@ -310,19 +337,23 @@ def build_evidence_packet(
             drop("over_pair_cap")
             continue
 
-        def _side(side: dict) -> dict | None:
+        def _side(side: dict, pair_kind: str = pair.pair_kind) -> dict | None:
             out = {}
             for key, value in side.items():
                 if isinstance(value, str):
                     text = redact(value)[:200]
-                    if remote and sensitive_category_for(
-                            pair.pair_kind, text):
+                    if _blocked(sensitive_category_for(
+                            pair_kind, text)):
                         return None
                     out[key] = text
                 elif isinstance(value, (int, float, bool)) or value is None:
                     out[key] = value
                 elif isinstance(value, (list, tuple)):
-                    out[key] = [redact(str(v))[:120] for v in value][:8]
+                    values = [redact(str(v))[:120] for v in value][:8]
+                    if any(_blocked(sensitive_category_for(
+                            pair_kind, v)) for v in values):
+                        return None
+                    out[key] = values
             return out
 
         left, right = _side(pair.left), _side(pair.right)
@@ -332,7 +363,7 @@ def build_evidence_packet(
         timeline = []
         for event in pair.status_timeline:
             text = redact(str(event.get("text") or ""))[:200]
-            if remote and sensitive_category_for(pair.pair_kind, text):
+            if _blocked(sensitive_category_for(pair.pair_kind, text)):
                 drop("sensitive_merge_pair")
                 timeline = None
                 break
@@ -343,10 +374,14 @@ def build_evidence_packet(
             })
         if timeline is None:
             continue
+        reason = redact(pair.reason)[:160]
+        if _blocked(sensitive_category_for(pair.pair_kind, reason)):
+            drop("sensitive_merge_pair")
+            continue
         pair_dicts.append({
             "pair_id": pair.pair_id, "pair_kind": pair.pair_kind,
             "left": left, "right": right,
-            "reason": redact(pair.reason)[:160],
+            "reason": reason,
             "similarity": pair.similarity,
             "evidence": [by_source[r] for r in pair.evidence_refs
                          if r in by_source],
@@ -567,7 +602,10 @@ def _label_tokens(label: str) -> set[str]:
             if len(t) > 2 and t not in _STOPWORDS}
 
 
-def validate_proposals(data: dict, packet: EvidencePacket) -> ValidationResult:
+def validate_proposals(
+    data: dict, packet: EvidencePacket,
+    *, sensitive_consent: dict[str, bool] | None = None,
+) -> ValidationResult:
     result = ValidationResult()
     for ab in data.get("abstentions") or []:
         if isinstance(ab, dict):
@@ -619,6 +657,18 @@ def validate_proposals(data: dict, packet: EvidencePacket) -> ValidationResult:
             result.demoted.append(
                 {**base, "reason": "low_confidence_word",
                  "confidence": confidence})
+            continue
+        # DL novel-label fail-closed: the lexicon is a floor, so a
+        # model-minted sensitive label is screened again at minting.
+        # Without category consent it is demoted, never carded --
+        # sensitive inference stays default-off even when the model
+        # (default-on or not) proposes it from consented evidence.
+        category = sensitive_category_for(kind, label)
+        if category is not None and sensitive_blocks_remote(
+                category, sensitive_consent):
+            result.demoted.append(
+                {**base, "reason": "sensitive_without_consent",
+                 "sensitive_category": category})
             continue
         seen.add(key)
         user_only_reason = None
@@ -753,6 +803,7 @@ async def collect_corrections(session: AsyncSession,
 async def run_nightly(
     session: AsyncSession, owner_id: uuid.UUID, packet: EvidencePacket,
     client: ModelClient, *, now: datetime | None = None,
+    sensitive_consent: dict[str, bool] | None = None,
 ) -> dict:
     """One T1 run. Returns counts; cards are pending, never auto-applied."""
     moment = now or _now()
@@ -780,7 +831,8 @@ async def run_nightly(
             "retry_after": (moment + timedelta(hours=1)).isoformat(),
         }, now=moment)
         return {"status": "queued", "reason": str(exc), "cards": 0}
-    validated = validate_proposals(parsed, packet)
+    validated = validate_proposals(
+        parsed, packet, sensitive_consent=sensitive_consent)
     # Deterministic correction backstop: a kind+label the user already
     # rejected never re-cards, whatever the model re-proposes (the
     # packet correction note is advice to the model; this is law).
