@@ -1255,7 +1255,7 @@ async def compile_context_brief(
         select(
             ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
             ReviewItem.source_id, ReviewItem.capture_id,
-            ReviewItem.life_area_id, ReviewItem.title,
+            ReviewItem.life_area_id, ReviewItem.title, ReviewItem.payload,
         ).where(ReviewItem.user_id == owner, ReviewItem.status == "pending")
     )).all())
     _anchor_types = {

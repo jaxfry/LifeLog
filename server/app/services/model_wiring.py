@@ -267,15 +267,34 @@ async def run_capture_extraction(
             Commitment.mapping_key == mapping_key))).scalars().first()
         if existing is not None:
             continue
-        # The reader path may already track this exact obligation;
-        # an exact title+date twin is a duplicate, not a second ask.
+        # The reader path may already track this obligation (BU
+        # double path): an identity twin -- title core + due +
+        # subject partition, or the same source capture -- is a
+        # duplicate, not a second ask. Exact-title-only twin checks
+        # minted paraphrase duplicates (CZ1).
+        from app.services.commitments import (
+            commitment_capture_ids,
+            commitment_local_due_date,
+            obligation_identity_match,
+        )
+
         twins = list((await session.execute(select(Commitment).where(
             Commitment.owner_user_id == owner_id,
             col(Commitment.status).in_(
                 ["suggested", "planned", "in_progress"])))).scalars())
-        if any(twin.title.casefold() == data["title"].casefold()
-               and (twin.data or {}).get("due_date")
-               == data["committed_due_date"] for twin in twins):
+        if any(
+            obligation_identity_match(
+                twin.title, commitment_local_due_date(twin),
+                data["title"], data["committed_due_date"],
+                shared_source=str(capture.id)
+                in commitment_capture_ids(twin))
+            and not (
+                twin.subject_id is not None
+                and twin.subject_id != capture.subject_id
+                and (capture.subject_id is not None
+                     or (capture.subject_kind or "self") == "self"))
+            for twin in twins
+        ):
             continue
         due_at = None
         if data["committed_due_at"]:

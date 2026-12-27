@@ -421,6 +421,42 @@ async def track_owner_obligation(session: AsyncSession, capture: Capture,
     title = (capture.intent or "").strip()
     if not title or title.casefold() in {"clip", "mail", "calendar"}:
         title = " ".join(text.split())[:160]
+    # CZ1: never mint a held twin beside an existing copy of the same
+    # obligation (c8 shared: plain + "Robin Ashford: ..." held, 8/8).
+    # A commitment already linked to this capture, or identity-matching
+    # it across captures (title core + due + owner partition), is held
+    # in place instead; linking this capture keeps link-quarantine and
+    # batched correction governing it even when the row was explicit.
+    from app.services.commitments import (
+        commitment_local_due_date,
+        obligation_identity_match,
+    )
+
+    reuse = await linked_commitments(session, capture)
+    if not reuse and due is not None:
+        rows = list((await session.execute(select(Commitment).where(
+            Commitment.owner_user_id == capture.user_id,
+            Commitment.status.in_(  # type: ignore[attr-defined]
+                ["suggested", "planned", "in_progress"])))).scalars())
+        reuse = [
+            row for row in rows
+            if row.subject_id is None
+            and obligation_identity_match(
+                row.title, commitment_local_due_date(row),
+                title, due.date().isoformat())
+        ]
+    if reuse:
+        tracked = reuse[0]
+        data = dict(tracked.data or {})
+        data["capture_ids"] = sorted(
+            {str(raw) for raw in (data.get("capture_ids") or [])}
+            | {str(capture.id)})
+        tracked.data = data
+        session.add(tracked)
+        if held:
+            await hold_commitment(session, tracked)
+        await session.flush()
+        return tracked
     commitment = Commitment(
         owner_user_id=capture.user_id, title=title[:160],
         status="suggested" if held else "planned", due_at=due,

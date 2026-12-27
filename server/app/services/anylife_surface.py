@@ -493,6 +493,38 @@ async def accept_shape_proposal(
     shape = dict(match["shape"])
     due_at, not_before, shape = normalize_shape_columns(
         shape, due_at=None, not_before=None, now=_now())
+    # CZ1: ratifying a shape the reader already tracks (paraphrase,
+    # same due + subject, or same source capture) converges on that
+    # row instead of minting a twin.
+    from app.services.commitments import (
+        commitment_capture_ids,
+        commitment_local_due_date,
+        obligation_identity_match,
+    )
+
+    shape_due = due_at.date().isoformat() if due_at else None
+    twin = next(
+        (row for row in (await session.execute(
+            select(Commitment).where(
+                Commitment.owner_user_id == user_id,
+                Commitment.status.in_(  # type: ignore[attr-defined]
+                    ["suggested", "planned", "in_progress"])))
+        ).scalars()
+         if row.subject_id == subject_id
+         and obligation_identity_match(
+             row.title, commitment_local_due_date(row),
+             match["title"], shape_due,
+             shared_source=str(capture.id)
+             in commitment_capture_ids(row)
+             or (row.data or {}).get("shape_source_capture_id")
+             == str(capture.id))),
+        None,
+    )
+    if twin is not None:
+        await _resolve_shape_item(session, item, twin)
+        if commit:
+            await session.commit()
+        return twin, False
     commitment = Commitment(
         owner_user_id=user_id,
         subject_id=subject_id,

@@ -665,14 +665,17 @@ async def find_duplicate_commitment(
     timezone_name: str | None = None,
     capture_area_ids: set[uuid.UUID] | None = None,
     capture_private: bool = False,
+    subject_id: uuid.UUID | None = None,
 ) -> Commitment | None:
-    """An active obligation that already covers this title + due date.
+    """An active obligation that already covers this identity key.
 
     This is the retry/manual-entry idempotency guard: typing an obligation
     in by hand and later retrying the photo (or vice versa) must not track
-    it twice. Dated obligations match on normalized title + calendar date
-    regardless of source; dateless ones only match within the same capture,
-    so two distinct dateless tasks with the same title are not merged.
+    it twice. Dated obligations match on title core + calendar date +
+    subject partition regardless of source (CZ1: paraphrased titles and
+    held "Name: ..." copies are the same obligation, not twins);
+    dateless ones only match within the same capture, so two distinct
+    dateless tasks with the same title are not merged.
     """
     wanted = _canonical_title(title)
     if not wanted:
@@ -729,18 +732,32 @@ async def find_duplicate_commitment(
             row.id in private_rows or capture_area_ids or row_areas
         ):
             continue
-        if _canonical_title(row.title) != wanted:
+        if row.subject_id is not None and row.subject_id != subject_id:
             continue
-        row_date = (row.data or {}).get("due_date") or local_date(
-            row.due_at, (row.data or {}).get("deadline_timezone"),
+        row_date = (row.data or {}).get("due_date") or \
+            (row.data or {}).get("due_local_date") or local_date(
+                row.due_at, (row.data or {}).get("deadline_timezone"),
+            )
+        from app.services.commitments import (
+            commitment_capture_ids,
+            obligation_identity_match,
         )
+
+        shared_source = capture_id is not None and \
+            str(capture_id) in commitment_capture_ids(row)
         if wanted_date is not None:
-            if row_date == wanted_date:
+            if row_date == wanted_date and (
+                    _canonical_title(row.title) == wanted
+                    or obligation_identity_match(
+                        row.title, row_date, title, wanted_date,
+                        shared_source=shared_source)):
                 return row
         elif row_date is None and (
-            (capture_id is not None and (row.data or {}).get("capture_id") == str(capture_id))
+            shared_source
             or (file_ids and row.source_file_id in file_ids)
-        ):
+        ) and (_canonical_title(row.title) == wanted
+               or obligation_identity_match(
+                   row.title, None, title, None, shared_source=True)):
             return row
     return None
 
@@ -806,9 +823,14 @@ async def add_manual_obligations(
             session, capture.user_id, title=title, due_at=due_at, due_date=due_date,
             capture_id=capture.id, file_ids=file_ids, timezone_name=timezone_name,
             capture_area_ids=capture_area_ids, capture_private=capture_private,
+            subject_id=capture.subject_id,
         )
         if existing is not None:
-            if existing.status == "suggested":
+            if existing.status == "suggested" and not (
+                    (existing.data or {}).get("attribution_pending")
+                    or (existing.data or {}).get("quarantined")):
+                # Typing confirms the obligation, not its attribution:
+                # a held row stays held until correction (BX/CZ1).
                 # Typing it in confirms the system's earlier suggestion.
                 existing.status = "planned"
                 existing.data = {**(existing.data or {}), "user_confirmed": True,
