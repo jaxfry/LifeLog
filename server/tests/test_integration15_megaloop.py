@@ -120,7 +120,10 @@ async def test_by_interpretation_names_but_never_displaces(session, mock_user):
     # BY: interpretation 0.78 earns hedged digest naming. CA: only a
     # proven S1 (stamp/conclusion confidence >= 0.70) may cancel
     # another push. Conclusion here is 0.6474, so the tier-A digest
-    # defers counted behind the cap instead of displacing.
+    # never displaces. FX (int36): a daily-full named digest with
+    # no displacement coalesces onto the allocated push instead of
+    # deferring counted -- one interruption, both named, host and
+    # card untouched. GJ pin update at 8100a1f full suite.
     await _profile(session, mock_user, zone="UTC")
     now = datetime(2027, 1, 4, 15, 0)
     item = await _by_item(
@@ -140,9 +143,15 @@ async def test_by_interpretation_names_but_never_displaces(session, mock_user):
     plan = await plan_owner_pushes(
         session, mock_user.id, now=now, daily_cap=1, weekly_cap=5)
     assert plan.displaced == []
-    assert any(d["id"].startswith("digest:") for d in plan.deferred)
+    assert not any(d["id"].startswith("digest:") for d in plan.deferred)
+    # FX coalesce plan: digest rides the allocated push (the
+    # scheduler sweep materializes the title line; planning alone
+    # mutates no notification).
+    assert any(p.get("coalesced") and p["id"].startswith("digest:")
+               for p in plan.plans), plan.plans
     await session.refresh(low)
     assert low.status == "pending"  # never cancelled on interpretation
+    assert low.title == "Low main"
     await session.refresh(item)
     assert item.status == "pending"  # naming ratifies nothing
 
