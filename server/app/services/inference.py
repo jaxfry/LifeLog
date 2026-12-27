@@ -3389,6 +3389,67 @@ def proposal_quality_holds(structure: InferredStructure) -> tuple[str, ...]:
     return tuple(holds)
 
 
+def _weaker_twin_keeper(
+    structure: InferredStructure,
+    live_rows: list[InferredStructure],
+) -> InferredStructure | None:
+    """Live keeper if this row is a marked weaker twin (FL, c33).
+
+    FF abstains from *minting* a weaker twin's det card (keeper +
+    merge card own the question), but a card minted before the
+    marking landed stayed pending forever -- the ignorer never
+    decides it, so the pile kept every pre-marking twin. This
+    resolves the keeper for retiring that card accounted. The
+    structure itself stays proposed: silence decides nothing,
+    and if the keeper is rejected/withdrawn or adjudication says
+    different, the twin re-surfaces on the next run.
+
+    Mutual marks (same_routine_phrase pairs mark each other) must
+    not retire both asks: only the weaker side (existence, then
+    evidence days) retires. A keeper weaker than this row is not
+    a keeper -- this row is the ask that stays.
+    """
+    pattern = structure.pattern or {}
+    mark = pattern.get("merge_candidate") or {}
+    if not mark:
+        return None
+    keeper_id = str(mark.get("with_structure_id") or "")
+    keeper_label = _normalized_label(str(mark.get("with_label") or ""))
+    keeper = None
+    for row in live_rows:
+        if row.id == structure.id:
+            continue
+        if keeper_id and str(row.id) == keeper_id:
+            keeper = row
+            break
+        if keeper_label and _normalized_label(row.label) == keeper_label \
+                and (keeper is None or (
+                    row.existence_confidence, row.evidence_day_count) > (
+                    keeper.existence_confidence,
+                    keeper.evidence_day_count)):
+            keeper = row
+    if keeper is None:
+        return None
+    adjudication = pattern.get("merge_adjudication") or {}
+    if adjudication.get("verdict") == "different" and str(
+            adjudication.get("pair_key") or "").endswith(str(keeper.id)):
+        return None  # already said different: facet asks itself
+    state_rank = {"ratified": 5, "dormant": 3, "proposed": 2}
+    mine = (state_rank.get(structure.state, 0),
+            structure.existence_confidence,
+            structure.evidence_day_count)
+    theirs = (state_rank.get(keeper.state, 0),
+              keeper.existence_confidence,
+              keeper.evidence_day_count)
+    if theirs < mine:
+        return None
+    keeper_mark = (keeper.pattern or {}).get("merge_candidate") or {}
+    if str(keeper_mark.get("with_structure_id") or "") == str(
+            structure.id) and theirs == mine:
+        return None  # exact tie, mutual: keep both, merge decides
+    return keeper
+
+
 async def surface_proposals(
     session: AsyncSession, owner_user_id: uuid.UUID,
     *, labeller: Labeller | bool | None = None,
@@ -3447,6 +3508,13 @@ async def surface_proposals(
             )
         ).scalars().all()
     }
+    # FL: live keeper rows for weaker-twin card retirement below.
+    live_keeper_rows = list((await session.execute(
+        select(InferredStructure).where(
+            InferredStructure.owner_user_id == owner_user_id,
+            col(InferredStructure.state).in_(
+                ["proposed", "dormant", "ratified"]),
+        ))).scalars())
     live_pending = []
     for item in pending:
         # EY (c32 churn): this sweep retires det proposal cards
@@ -3469,6 +3537,27 @@ async def surface_proposals(
             item.updated_at = now
             session.add(item)
             continue
+        if not is_dormant_ask:
+            # FL (c33 ignorer pile): a det card minted before its
+            # structure was marked a weaker twin of a live keeper
+            # retires accounted -- FF only abstained from minting,
+            # so pre-marking twins piled undecided forever. The
+            # keeper/merge cards own the question; the structure
+            # stays proposed and re-surfaces if the keeper leaves
+            # or adjudication says different.
+            keeper = _weaker_twin_keeper(structure, live_keeper_rows)
+            if keeper is not None:
+                item.status = "dismissed"
+                item.decided_at = now
+                item.updated_at = now
+                item.payload = {
+                    **(item.payload or {}),
+                    "superseded_reason": "duplicate_of_live_structure",
+                    "superseded_by_structure": str(keeper.id),
+                    "superseded_by": "system_not_user",
+                }
+                session.add(item)
+                continue
         category = (structure.pattern or {}).get(
             "sensitive_category") or sensitive_category_for(
             structure.kind, structure.label)
@@ -3557,18 +3646,21 @@ async def surface_proposals(
             col(InferredStructure.state).in_(
                 ["proposed", "dormant", "ratified"]),
         ))).scalars())
-    live_ids = {str(row.id) for row in live_rows}
     live_identity_keys: set[str] = set()
     for row in live_rows:
         live_identity_keys |= _structure_identity_keys(row)
     for structure in waiting:
         holds = proposal_quality_holds(structure)
         mark = (structure.pattern or {}).get("merge_candidate") or {}
-        keeper_id = str(mark.get("with_structure_id") or "")
         keeper_key = str(mark.get("with_identity_key") or "")
-        if (keeper_id and keeper_id != str(structure.id)
-                and keeper_id in live_ids) or (
-                keeper_key and keeper_key in live_identity_keys
+        # FL: same strength/adjudication guard as card retirement
+        # -- a mutual mark's stronger side asks itself, and a pair
+        # adjudicated different re-asks. Identity-key-only marks
+        # (no resolvable keeper label/id) keep the FF hold.
+        if _weaker_twin_keeper(structure, live_rows) is not None or (
+                keeper_key and not mark.get("with_label")
+                and not mark.get("with_structure_id")
+                and keeper_key in live_identity_keys
                 and keeper_key not in _structure_identity_keys(structure)):
             holds = (*holds, "duplicate_of_live_structure")
         if holds:
@@ -3579,6 +3671,14 @@ async def surface_proposals(
             }
             session.add(structure)
             continue
+        if (structure.pattern or {}).get("proposal_holds"):
+            # FL: a stale hold stamp must not outlive the card it
+            # no longer blocks (ask lane reads it as held).
+            structure.pattern = {
+                **(structure.pattern or {}),
+            }
+            structure.pattern.pop("proposal_holds", None)
+            session.add(structure)
         card = proposal_card(structure)
         if validate_proposal_card(
             card, consequential=is_consequential_kind(structure.kind)

@@ -1336,6 +1336,32 @@ async def schedule_provisional_leads(
                     .astimezone(zone).date()
                 if _budget_ok(fire_day):
                     return candidate_fire
+            # FL (c33 shared p2): a provisional obligation that
+            # surfaces inside the lead window after the last rung
+            # (card Jan 13 17:30 Toronto, due Jan 16, due-3d 09:00
+            # already past) got no lead at all -- brief named it,
+            # push S1 5/6. Catch-up rung: next quiet/night-clamped
+            # moment, same one budget, never after due+1 (the
+            # candidate decay bound). Only when the latest rung is
+            # past -- a budget-blocked future rung stays blocked,
+            # catch-up must not jump the allocation queue.
+            # Silence ratifies nothing.
+            if _lead_fire_time(
+                    due, min(_LEAD_OFFSETS), zone=zone,
+                    quiet_hours=quiet_hours, now=moment) is not None:
+                return None
+            catchup = _clamp_provisional_fire(
+                moment + timedelta(minutes=15),
+                zone=zone, quiet_hours=quiet_hours)
+            fire_day = catchup.replace(tzinfo=UTC) \
+                .astimezone(zone).date()
+            # Inside 48h the digest rung owns naming (AT/DE
+            # contract: late surfacing compresses to digest, no
+            # lead); catch-up is only for the gap between the
+            # last lead rung and the digest window.
+            if catchup > moment and fire_day <= due - timedelta(days=2) \
+                    and _budget_ok(fire_day):
+                return catchup
             return None
 
         fire = _find_fire()

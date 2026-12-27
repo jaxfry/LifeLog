@@ -1391,24 +1391,48 @@ async def run_nightly(
     # (role vs project for the same org) must not re-card it.
     known_labels = {label: verdict
                     for (_kind, label), verdict in known_before.items()}
-    if known_before:
+    if validated.accepted:
         kept_props = []
         # EY quality gate by evidence strength: a "possible"
         # proposal that merely rephrases an already-asked subject
         # ("Monthly call with Aunt Rosa" beside pending "Aunt
         # Rosa") is accounted as demoted, not a second card.
-        # Likely/certain variants still card -- the model may be
-        # naming a genuinely distinct thing; only weak evidence
-        # loses to subject convergence.
+        # FL (c33 ignorer p3, model cards now live): "likely" was
+        # not strong evidence by itself -- single-ref likely
+        # containment twins ("Nova packaging mockups" 1 ref beside
+        # pending "Nova Packaging", "Leo Park" 1 ref beside "Leo
+        # Park (Nova)") carded as second asks, and same-batch
+        # variants ("Coworking studio" + "... work block") carded
+        # beside each other because convergence only read prior
+        # corrections. Weak evidence loses to subject convergence:
+        # possible any refs, likely <=1 ref, and the weaker side
+        # of a same-batch containment pair. Certain, and likely
+        # with >=2 refs against a prior subject, still card -- the
+        # model may be naming a genuinely distinct thing, and a
+        # demoted same-batch variant re-proposes next run once the
+        # keeper is the known subject (sequential, not denied).
         def _tokens(text: str) -> set[str]:
             import re as _re
 
             return {t for t in _re.findall(
                 r"[a-z0-9]+", text.casefold()) if len(t) > 1}
 
+        def _contains(a: set[str], b: set[str]) -> bool:
+            smaller, larger = (a, b) if len(a) <= len(b) else (b, a)
+            return len(smaller) >= 2 and smaller <= larger
+
         known_token_sets = [
-            _tokens(label) for label in known_labels
+            (_tokens(label), verdict)
+            for label, verdict in known_labels.items()
             if len(_tokens(label)) >= 2]
+        _word_rank = {"certain": 0, "likely": 1, "possible": 2,
+                      "guessing": 3}
+
+        def _strength(prop) -> tuple:
+            return (-_word_rank.get(prop.confidence, 3),
+                    len(prop.evidence_refs or []),
+                    -len(_tokens(prop.label)))
+
         for prop in validated.accepted:
             verdict = known_before.get(
                 (prop.kind, prop.label.casefold())) or known_labels.get(
@@ -1424,15 +1448,25 @@ async def run_nightly(
                      if v == "rejected"
                      and subject_match(prop.label, known_label)),
                     None)
+            weak = prop.confidence == "possible" or (
+                prop.confidence == "likely"
+                and len(prop.evidence_refs or []) <= 1)
             if verdict and not prop.user_only:
                 validated.demoted.append(
                     {"kind": prop.kind, "label": prop.label,
                      "reason": f"already_known_{verdict}"})
-            elif not prop.user_only and prop.confidence == "possible" \
-                    and any(
-                        known <= _tokens(prop.label)
-                        or _tokens(prop.label) <= known
-                        for known in known_token_sets):
+            elif not prop.user_only and (
+                    (weak and any(
+                        _contains(_tokens(prop.label), known)
+                        and (prop.confidence == "possible"
+                             or known_verdict in {"pending", "accepted"})
+                        for known, known_verdict in known_token_sets))
+                    or any(
+                        other is not prop and not other.user_only
+                        and _contains(_tokens(prop.label),
+                                      _tokens(other.label))
+                        and _strength(other) > _strength(prop)
+                        for other in validated.accepted)):
                 validated.demoted.append(
                     {"kind": prop.kind, "label": prop.label,
                      "reason": "already_known_subject"})
