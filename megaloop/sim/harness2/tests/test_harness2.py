@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from harness2 import faults, model_on, renderers, score, standins, world
+from harness2 import arms, faults, model_on, renderers, score, standins, world
 from harness2.personas import PERSONAS
 
 START = date(2027, 1, 4)
@@ -436,6 +436,141 @@ def test_dq_arm_b_c24_protocol_scorer_ready():
          "evidence": "e0001"}])
     errors = model_on.validate_arm_b_response(bad, "p3-freelancer")
     assert len(errors) >= 3
+
+
+def test_ei_smoke_arms_single_variable_and_budget_shape():
+    shared = arms.resolve_cell("shared", "p1-student")
+    assert shared["actor"] == "typical"
+    assert shared["faults"] == ["shared_device"]
+    assert shared["ratification"] == "harness"
+    assert arms.resolve_cell("hostile", "p1-student")["actor"] == "hostile"
+    assert arms.resolve_cell("rubberstamp", "p1-student")["actor"] == \
+        "rubberstamp"
+    cold = arms.resolve_cell("cold_ignorer", "p3-freelancer")
+    assert cold["actor"] == "ignorer" and cold["ratification"] == "user"
+    assert "USER-RATIFICATION" in cold["label"]
+    assert "HARNESS-RATIFIED" in shared["label"]
+    # user-owned decision: ignorer never decides, others ratify
+    assert arms.user_ratification_decision("ignorer") == "never"
+    assert arms.user_ratification_decision("hostile") == "ratify"
+    assert arms.user_ratification_decision("rubberstamp") == "ratify"
+    # smoke shape: 2 personas x seed7 ok; 1 persona x seeds 42+7 ok;
+    # 2x2 matrix and >14d are large sims and raise, never widen
+    cells = arms.smoke_cells("shared", ["p1-student", "p2-nurse"],
+                             seeds=(7,))
+    assert [c["seed"] for c in cells] == [7, 7]
+    cells = arms.smoke_cells("cold_ignorer", ["p3-freelancer"],
+                             seeds=(42, 7))
+    assert [c["seed"] for c in cells] == [42, 7]
+    for bad in (lambda: arms.smoke_cells(
+                    "shared", ["p1-student", "p2-nurse"], seeds=(42, 7)),
+                lambda: arms.smoke_cells(
+                    "shared", ["p1-student"], days=30)):
+        try:
+            bad()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("smoke budget guard did not raise")
+    argv = arms.runner_argv(cold, server="/srv", out="/out")
+    assert "--arm" in argv and "cold_ignorer" in argv
+    assert argv[argv.index("--ratification") + 1] == "user"
+    assert argv[argv.index("--days") + 1] == "14"
+    argv = arms.runner_argv(shared, server="/srv", out="/out")
+    assert argv[argv.index("--faults") + 1] == "shared_device"
+
+
+def test_ei_scorer_leaks_doubling_protection_contamination():
+    obs = [_dj_ob("Payroll summary bundle", 5)]
+    ev = _dj_ev(notifications=[_dj_count_push(4)])
+    ev.update({
+        "actor_style": "ignorer",
+        "run_meta": {"arm": "cold_ignorer"},
+        "fault_log": [{"fault": "shared_device"}],
+        "setup": {"life_areas_day0": 0, "ratification": {
+            "provenance": "user", "decision": "never_ratified",
+            "decision_presented": True, "decision_day": 0,
+            "ratified": False, "lanes_enabled": 0}},
+        "model_on": {"mode": "fake", "ratified": False,
+                     "fake_calls_by_purpose": {},
+                     "fake_ask_checker_calls": 0,
+                     "model_egress_by_purpose": {}},
+        "commitments_final": [
+            {"title": "Pay Robin Ashford car insurance premium",
+             "status": "planned"},
+            {"title": "Pay Robin Ashford car insurance premium",
+             "status": "planned"}],
+        "structures": [{"label": "Harborview Dental", "kind": "project",
+                        "state": "ratified"}],
+        "inbox_all": [
+            {"kind": "attribution", "title": "Robin Ashford pile?",
+             "status": "pending"},
+            {"kind": "attribution", "title": "Robin Ashford pile?",
+             "status": "pending"}],
+        "briefs": [{"day": 4, "tokens_est": 10,
+                    "text": "Sunrise Yoga retreat tomorrow"}],
+    })
+    s = score.score(_dj_gt(obligations=obs), ev)
+    am = s["arm_metrics"]
+    assert am["arm"] == "cold_ignorer"
+    assert am["ratification"]["decision"] == "never_ratified"
+    assert am["ratification"][
+        "harness_ratified_ignorer_contamination"] is False
+    # leaks: commitment x2 + ratified structure + brief day; the
+    # inbox attribution cards are quarantine, not leaks
+    assert am["leaks"]["shared_measured"] is True
+    assert am["leaks"]["shared_total_attributed"] == 4
+    assert len(am["leaks"]["shared_inbox_cards_quarantine"]) == 1
+    assert am["leaks"]["unratified_model_calls"] == 0
+    assert s["silent_failures"]["by_type"].get(
+        "shared_attribution_leak") == 1
+    assert s["silent_failures"]["s1"] >= 1
+    # doubling: duplicate commitment instance + duplicate inbox card
+    assert am["doubling"]["duplicate_commitment_instances"] == 1
+    assert am["doubling"]["duplicate_inbox_cards"] == 1
+    assert am["doubling"]["total"] >= 2
+    # protection floor with denominators (counted-timely beside named)
+    assert am["protection"]["push_s1_denominator"] == 1
+    assert am["protection"]["push_counted_timely_days"] == 1
+    gates = {r["gate"]: r["results"]["pX-test"]
+             for r in score.gate_table([s])}
+    assert gates["shared-device attribution leaks = 0 "
+                 "(UNMEASURED if fault absent)"] is False
+    assert gates["unratified model calls = 0 "
+                 "(UNMEASURED if ratified)"] is True
+    assert gates["ignorer not harness-ratified "
+                 "(UNMEASURED if not ignorer)"] is True
+    # unratified model call = leak + S1 silent
+    ev2 = dict(ev, model_on={"mode": "fake", "ratified": False,
+                             "fake_calls_by_purpose": {"stakes_tier": 2},
+                             "fake_ask_checker_calls": 1,
+                             "model_egress_by_purpose": {}})
+    s2 = score.score(_dj_gt(obligations=obs), ev2)
+    assert s2["arm_metrics"]["leaks"]["unratified_model_calls"] == 3
+    assert s2["silent_failures"]["by_type"].get(
+        "unratified_model_calls") == 1
+    # old contaminated shape: ignorer + harness ratification flagged,
+    # unratified calls UNMEASURED (ratified), shared UNMEASURED
+    ev3 = _dj_ev()
+    ev3.update({"actor_style": "ignorer",
+                "setup": {"life_areas_day0": 0, "ratification": {
+                    "provenance": "harness",
+                    "decision": "harness_ratified", "ratified": True,
+                    "lanes_enabled": 6}},
+                "model_on": {"mode": "fake", "ratified": True,
+                             "fake_calls_by_purpose": {"stakes_tier": 5}}})
+    s3 = score.score(_dj_gt(obligations=obs), ev3)
+    assert s3["arm_metrics"]["ratification"][
+        "harness_ratified_ignorer_contamination"] is True
+    assert s3["arm_metrics"]["leaks"]["unratified_model_calls"] is None
+    gates3 = {r["gate"]: r["results"]["pX-test"]
+              for r in score.gate_table([s3])}
+    assert gates3["ignorer not harness-ratified "
+                  "(UNMEASURED if not ignorer)"] is False
+    assert gates3["shared-device attribution leaks = 0 "
+                  "(UNMEASURED if fault absent)"] is None
+    assert gates3["unratified model calls = 0 "
+                  "(UNMEASURED if ratified)"] is None
 
 
 if __name__ == "__main__":

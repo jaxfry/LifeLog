@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from harness2 import churn as churn_mod, clock, faults as faults_mod, model_on, renderers, score as score_mod, standins, world
+from harness2 import arms as arms_mod, churn as churn_mod, clock, faults as faults_mod, model_on, renderers, score as score_mod, standins, world
 from harness2.actor import Actor, STYLES as ACTOR_STYLES
 from harness2.personas import PERSONAS
 
@@ -67,6 +67,13 @@ class Run:
             world.sub_seed(args.seed, "persona", args.persona)))
         # DQ model-on mode: off (OFF-BY-DEFAULT) | fake | cheap.
         self.model_on = getattr(args, "model_on", "off") or "off"
+        # EI: smoke arm + ratification provenance. "harness" = DQ
+        # behaviour (harness POSTs the bundle decision; labelled,
+        # contaminating for an ignorer). "user" = the actor owns the
+        # cold-start decision and it is measured (cold_ignorer arm).
+        self.arm = getattr(args, "arm", None)
+        self.ratification_mode = (
+            getattr(args, "ratification", None) or "harness")
         self.fake_client = (model_on.FakeCheapClient()
                             if self.model_on == "fake" else None)
         self.model_on_calls: dict = {}
@@ -444,16 +451,69 @@ async def cold_start_setup(run: Run) -> dict:
         # hours). Assert every lane enabled before any evidence --
         # a model-on cell that silently ran unratified is the c24
         # disease, so it fails the cell instead of labelling later.
-        r = await run.api("POST", "/api/v1/model/ratification",
-                          json={"ratified": True})
-        assert r.status_code == 200, f"ratification failed: {r.text[:200]}"
-        status = r.json()
+        # EI provenance: harness mode keeps that POST but labels it
+        # provenance="harness" (contaminating for an ignorer, scorer-
+        # flagged). User mode (cold_ignorer) never POSTs on the
+        # actor's behalf: it records the decision surface as
+        # presented at cold start and the actor's own decision --
+        # an ignorer never decides, lanes stay off, and the daily
+        # model-lane tick below becomes the leak probe (production
+        # gates must abstain; scorer counts unratified calls).
+        provenance = run.ratification_mode
+        decision = "harness_ratified"
+        presented = None
+        status = None
+        if provenance == "user":
+            r = await run.api("GET", "/api/v1/model/status")
+            assert r.status_code == 200, \
+                f"model status failed: {r.text[:200]}"
+            status = r.json()
+            presented = bool(status.get("next_step")
+                             or not (status.get("ratification")
+                                     or {}).get("ratified"))
+            decision = arms_mod.user_ratification_decision(
+                run.actor.style)
+            if decision == "ratify":
+                before = run.actor.admin_seconds
+                run.actor.charge("read_evidence")
+                run.actor.charge("tap")
+                run.admin_by_day["0"] += \
+                    run.actor.admin_seconds - before
+            else:
+                decision = "never_ratified"
+        if decision != "never_ratified":
+            r = await run.api("POST", "/api/v1/model/ratification",
+                              json={"ratified": True})
+            assert r.status_code == 200, \
+                f"ratification failed: {r.text[:200]}"
+            status = r.json()
         lanes = {lane["id"]: lane for lane in status.get("lanes", [])}
-        disabled = [lid for lid, lane in lanes.items()
-                    if not lane.get("enabled")]
-        assert not disabled, f"model-on lanes not enabled: {disabled}"
+        lanes_enabled = [lid for lid, lane in lanes.items()
+                         if lane.get("enabled")]
+        if decision != "never_ratified":
+            disabled = [lid for lid in lanes if lid not in lanes_enabled]
+            assert not disabled, f"model-on lanes not enabled: {disabled}"
+        ratified = bool((status.get("ratification") or {}).get(
+            "ratified")) if decision == "never_ratified" else True
+        ratification = {
+            "provenance": provenance, "decision": decision,
+            "decision_presented": presented, "decision_day": 0,
+            "ratified": ratified,
+            "lanes_enabled": len(lanes_enabled),
+            "lanes_total": len(lanes),
+            "overall": status.get("overall"),
+            "next_step_present": bool(status.get("next_step")),
+        }
+        setup["ratification"] = ratification
+        if decision == "never_ratified":
+            run.model_on_info["label"] += (
+                " / USER-NEVER-RATIFIED (cold-start decision "
+                "presented, actor never decided; lanes off, "
+                "deterministic protection only)")
         run.model_on_info.update({
-            "ratified": True,
+            "ratified": ratified,
+            "ratification_provenance": provenance,
+            "ratification": ratification,
             "lanes": {lid: {"enabled": lane["enabled"],
                             "source": lane.get("source"),
                             "state": lane.get("state"),
@@ -470,6 +530,10 @@ async def cold_start_setup(run: Run) -> dict:
             run.model_on_info["label"] = model_on.mode_label(
                 "cheap", provider=provider_block.get("name"),
                 model=provider_block.get("model"))
+            if decision == "never_ratified":
+                run.model_on_info["label"] += (
+                    " / USER-NEVER-RATIFIED (no egress authorised; "
+                    "deterministic protection only)")
         setup["model_on"] = run.model_on_info
     return setup
 
@@ -776,6 +840,8 @@ async def run_persona(args) -> dict:
                      "churn": bool(getattr(args, "churn", False)),
                      "age_days": getattr(args, "age_days", 0),
                      "model_on": run.model_on,
+                     "arm": run.arm,
+                     "ratification": run.ratification_mode,
                      "model_on_label": run.model_on_info.get("label")},
     }
     inbox_all = []
@@ -930,7 +996,16 @@ def report(scores: list[dict], meta: dict) -> str:
                   f"- Stand-in realized errors: {s['standin_realized']}",
                   f"- Faults: {[f['fault'] for f in s['faults']]}; ingest {s['ingest']}",
                   f"- Errors: {len(s['errors'])} {s['errors'][:3]}",
-                  f"- Snapshots (entities/commitments): {s['snapshots']}"]
+                  f"- Snapshots (entities/commitments): {s['snapshots']}",
+                  f"- Arm metrics (EI): arm {s['arm_metrics']['arm']} "
+                  f"ratification {s['arm_metrics']['ratification']} "
+                  f"doubling total {s['arm_metrics']['doubling']['total']} "
+                  f"{s['arm_metrics']['doubling']} leaks "
+                  f"shared_measured={s['arm_metrics']['leaks']['shared_measured']} "
+                  f"shared_total={s['arm_metrics']['leaks']['shared_total_attributed']} "
+                  f"unratified_model_calls={s['arm_metrics']['leaks']['unratified_model_calls']} "
+                  f"ratified_unmatched={s['arm_metrics']['leaks']['ratified_unmatched_count']} "
+                  f"protection {s['arm_metrics']['protection']}"]
     return "\n".join(lines) + "\n"
 
 
@@ -965,7 +1040,35 @@ def main() -> int:
                     help="pinned Fireworks model (auto/router refused)")
     ap.add_argument("--no-ingest", action="store_true",
                     help="diagnostic: skip ingest batches (cost attribution)")
+    ap.add_argument("--arm", default=None, choices=sorted(arms_mod.ARMS),
+                    help="EI smoke arm (shared/hostile/rubberstamp/"
+                         "cold_ignorer): sets actor/faults/ratification "
+                         "defaults; explicit flags win")
+    ap.add_argument("--ratification", default=None,
+                    choices=["harness", "user"],
+                    help="EI ratification provenance: harness=DQ "
+                         "harness POSTs bundle (labelled; contaminates "
+                         "ignorer), user=actor owns cold-start decision "
+                         "(ignorer never ratifies; measured)")
     args = ap.parse_args()
+    if args.arm:
+        # Arm defaults fill only flags the operator did not pass.
+        cell = arms_mod.resolve_cell(
+            args.arm, args.persona, seed=args.seed,
+            days=args.days or arms_mod.SMOKE_DAYS,
+            model_on=args.model_on)
+        argv = sys.argv
+        if "--actor" not in argv:
+            args.actor = cell["actor"]
+        if "--profile" not in argv:
+            args.profile = cell["profile"]
+        if "--faults" not in argv and cell["faults"]:
+            args.faults = ",".join(cell["faults"])
+        if "--ratification" not in argv:
+            args.ratification = cell["ratification"]
+        if "--days" not in argv and args.tier == "persona":
+            args.days = cell["days"]
+    args.ratification = args.ratification or "harness"
 
     if args.tier == "persona":
         args.days = args.days or 30
@@ -992,7 +1095,10 @@ def main() -> int:
                "--persona", persona, "--days", str(days), "--seed", str(args.seed),
                "--profile", args.profile, "--actor", args.actor,
                "--model-on", args.model_on,
+               "--ratification", args.ratification,
                "--server", args.server, "--out", str(out)]
+        if getattr(args, "arm", None):
+            cmd += ["--arm", args.arm]
         if getattr(args, "fireworks_helper", None):
             cmd += ["--fireworks-helper", args.fireworks_helper,
                     "--fireworks-model", args.fireworks_model]

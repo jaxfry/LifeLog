@@ -77,6 +77,28 @@ def cells() -> list[dict]:
     return head + interleaved
 
 
+def smoke_cells(arm: str, personas, *, seeds=(42,), model_on="fake"):
+    """EI smoke-arm cells (<=2 cells x 14d enforced in arms.py).
+
+    Multi-seed option: seeds=(7,) for the seed-7 turn, or
+    seeds=(42, 7) with one persona. Returns rigor cell dicts the
+    manager can pass to run_cell / --select-style scheduling."""
+    from harness2 import arms as arms_mod
+    out = []
+    for cell in arms_mod.smoke_cells(arm, personas, seeds=seeds,
+                                     model_on=model_on):
+        out.append(dict(
+            cell=f"smoke-{arm}-s{cell['seed']}",
+            persona=cell["persona"], days=cell["days"],
+            seed=cell["seed"], actor=cell["actor"],
+            profile=cell["profile"], arm=arm,
+            ratification=cell["ratification"],
+            model_on=cell["model_on"],
+            faults=",".join(cell["faults"]) if cell["faults"] else None,
+            out=f"smoke-{arm}-s{cell['seed']}"))
+    return out
+
+
 def run_cell(c: dict, server: str, python: str) -> tuple[dict, int]:
     out_dir = RUNS / c["out"]
     score = out_dir / f"{c['persona']}-score.json"
@@ -93,6 +115,12 @@ def run_cell(c: dict, server: str, python: str) -> tuple[dict, int]:
         cmd += ["--faults", c["faults"]]
     if c.get("churn"):
         cmd.append("--churn")
+    if c.get("arm"):
+        cmd += ["--arm", c["arm"]]
+    if c.get("ratification"):
+        cmd += ["--ratification", c["ratification"]]
+    if c.get("model_on"):
+        cmd += ["--model-on", c["model_on"]]
     log = RUNS / f"c6-{c['cell']}-{c['persona']}.log"
     print(f"START {c['cell']} {c['persona']} {time.strftime('%H:%M:%S')}", flush=True)
     t0 = time.time()
@@ -170,6 +198,18 @@ def headline(s: dict) -> dict:
         "lemons_measured": s["lemons"].get("measured"),
         "standin": s["standin_realized"], "wall_seconds": s.get("wall_seconds"),
         "errors": len(s["errors"]),
+        # EI arm metrics (None-safe for pre-EI score files)
+        "arm": (s.get("arm_metrics") or {}).get("arm"),
+        "ratification": (s.get("arm_metrics") or {}).get("ratification"),
+        "doubling_total": ((s.get("arm_metrics") or {})
+                           .get("doubling") or {}).get("total"),
+        "leaks_shared_total": ((s.get("arm_metrics") or {})
+                               .get("leaks") or {}).get(
+                                   "shared_total_attributed"),
+        "leaks_unratified_model_calls": ((s.get("arm_metrics") or {})
+                                        .get("leaks") or {}).get(
+                                            "unratified_model_calls"),
+        "protection": (s.get("arm_metrics") or {}).get("protection"),
     }
 
 
