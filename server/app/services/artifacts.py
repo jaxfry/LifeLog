@@ -24,6 +24,7 @@ from app.models.kernel import Entity, Relation
 from app.models.planning import PlanningProfile
 from app.services import capture_hooks
 from app.services.ai import DailyBudgetReached, ModelProvidersUnavailable, call_llm
+from app.services.obligation_breaker import classify_obligation
 from app.services.claims import (
     link_claim_projection,
     mark_mention_resolved,
@@ -1153,6 +1154,12 @@ async def _persist_and_promote_memory(
                 claim_bundle is None or (mention is not None and mention.attributes.get("ontology_type_known") is True)
             )
             and _quote_is_grounded(item.evidence_quote, chunk.content)
+            # GE: model-classified owner obligation is still a
+            # proposal when it is breaker-shaped / adversarial-
+            # sourced; auto-accept never commits or notifies it.
+            and not classify_obligation(
+                item.title, quote=item.evidence_quote,
+                source_text=chunk.content)
         ):
             entity_type = mention.entity_type if mention is not None else item.entity_type
             entity = await get_current_entity_by_name(session, entity_type, item.name, owner_user_id=owner_user_id)

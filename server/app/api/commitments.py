@@ -440,8 +440,11 @@ async def create_commitment(
     # this, an owner-entered owed invoice 12d overdue (unknown tier)
     # silently left the brief. Suggested rows stay unconfirmed.
     if commitment.status in {"planned", "in_progress"}:
+        # GE: owner-entered work is explicit by construction; the
+        # source stamp is what the obligation breaker reads.
         commitment.data = {**(commitment.data or {}),
-                           "user_confirmed": True}
+                           "user_confirmed": True,
+                           "source": "user_entry"}
     _validate_window(commitment)
     from app.services.amendments import stamp_commitment_s1_metadata
 

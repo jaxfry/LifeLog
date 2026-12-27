@@ -986,7 +986,9 @@ async def decide_claim_conflict(
         claim.reconciliation_status = "accepted"
         claim.invalidated_at = None
         session.add(claim)
-        await _project_accepted_claim(session, claim)
+        await _project_accepted_claim(
+            session, claim,
+            explicit_ratification=explicit_ratification)
     else:
         raise ValueError("Claim conflicts require accept_new, keep_existing, or keep_both")
     session.add(claim)
@@ -1003,6 +1005,7 @@ async def decide_claim_confirmation(
     owner_user_id: uuid.UUID,
     claim_id: uuid.UUID,
     decision: str,
+    explicit_ratification: bool = False,
 ) -> MemoryClaim:
     """Apply a confirm/dismiss decision to a single low-confidence claim."""
     claim = (
@@ -1056,6 +1059,8 @@ async def _mark_claim_search_superseded(
 async def _project_accepted_claim(
     session: AsyncSession,
     claim: MemoryClaim,
+    *,
+    explicit_ratification: bool = False,
 ) -> None:
     from app.models.files import Commitment
     from app.services.claims import link_claim_projection
@@ -1081,6 +1086,11 @@ async def _project_accepted_claim(
                 Commitment, claim.canonical_target_id)
             if existing is not None \
                     and existing.owner_user_id == claim.owner_user_id:
+                if explicit_ratification:
+                    existing.data = {**(existing.data or {}),
+                                     "breaker_ratified": True}
+                    session.add(existing)
+                    await session.flush()
                 await promote_accepted_commitment(
                     session, existing, via=f"claim:{claim.id}")
         return
@@ -1220,6 +1230,11 @@ async def _project_accepted_claim(
             None,
         )
         if match is not None:
+            if explicit_ratification and closure is None:
+                match.data = {**(match.data or {}),
+                              "breaker_ratified": True}
+                session.add(match)
+                await session.flush()
             if closure is None and not commitment_held(match):
                 # DA: acceptance promotes the suggested twin to
                 # planned + reminder; previously only a missing
@@ -1261,6 +1276,12 @@ async def _project_accepted_claim(
             data={
                 "memory_claim_id": str(claim.id),
                 "user_confirmed": True,
+                # GE: a claim-card mint is not owner-typed entry;
+                # without the explicit ratification stamp a breaker
+                # title stays held on every surface.
+                "source": "claim_confirmation",
+                **({"breaker_ratified": True}
+                   if explicit_ratification else {}),
                 "due_date": due_date,
                 "date_precision": precision,
                 **(resolution.as_data() if resolution else {}),

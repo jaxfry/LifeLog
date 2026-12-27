@@ -1072,6 +1072,18 @@ async def commitment_link_quarantined(
     """
     if commitment_quarantined(data):
         return True
+    # GE: an unratified consequential-transfer row is quarantined
+    # on every surface this wall guards (brief/push/reminder/list/
+    # recall), whatever lane minted it and however it was generic-
+    # accepted before the breaker existed. The breaker_ratified
+    # stamp or an owner-typed source is the only release.
+    if title:
+        from app.services.obligation_breaker import (
+            commitment_breaker_held,
+        )
+
+        if commitment_breaker_held(title, data):
+            return True
     # EM: a plain twin naming the pending-attribution person (the
     # c29 "Pay Robin Ashford..." corroboration row, minted from a
     # non-quarantined capture with no held flags) is quarantined
@@ -2715,6 +2727,15 @@ async def surface_held_commitment_ids(
 
     def base_held(row) -> bool:
         if commitment_quarantined(row.data):
+            return True
+        # GE breaker wall on list surfaces (see
+        # commitment_link_quarantined): unratified consequential
+        # rows are held-counted, never named/listed.
+        from app.services.obligation_breaker import (
+            commitment_breaker_held,
+        )
+
+        if commitment_breaker_held(row.title, row.data):
             return True
         if labels and any(text_names_label(row.title, label)
                           for label in labels):
