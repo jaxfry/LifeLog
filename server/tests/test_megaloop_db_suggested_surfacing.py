@@ -252,7 +252,7 @@ async def test_attribution_reask_surfaces_structure_unblocked(session, mock_user
     await session.commit()
     assert len(cards) == 1
     assert not (cards[0].payload or {}).get("ask_deferred")
-    await decide_review_item(session, cards[0], "reject")
+    await decide_review_item(session, cards[0], "attribution_not_mine")
     await session.commit()
 
     # Two commitment digest cards on later days.
@@ -313,7 +313,7 @@ async def test_attribution_reask_surfaces_structure_unblocked(session, mock_user
     # 2 commitment cards.
     assert ask_load_summary(ledger)["cards"] == 5
 
-    await decide_review_item(session, pending[0], "accept")
+    await decide_review_item(session, pending[0], "attribution_mine")
     await session.commit()
     await session.refresh(held2)
     assert held2.status == "planned"

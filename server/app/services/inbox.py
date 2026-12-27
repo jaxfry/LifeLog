@@ -800,6 +800,34 @@ async def _apply_capture_level_blockers(
             if raw and uuid.UUID(str(raw)) in hinted \
                     and previews[item.id].get("source_available"):
                 _block(previews[item.id], "coverage_hint_pending")
+    # EM: pending-attribution work is a bulk/corroboration blocker
+    # (and, via decide_review_item, a generic-accept wall): a title
+    # naming the undecided person, or a quarantined source capture,
+    # stays held until the explicit attribution decision. This is
+    # what keeps bulk accept and corroboration from committing
+    # another person's obligation as the owner's.
+    from app.models.captures import Capture as _Capture
+    from app.services.shared_device import (
+        attribution_wall_label,
+        capture_quarantined,
+    )
+
+    _cap_rows = {}
+    if capture_ids:
+        _cap_rows = {row.id: row for row in (await session.execute(
+            select(_Capture).where(
+                col(_Capture.id).in_(list(capture_ids))))).scalars()}
+    for item in targets:
+        preview = previews[item.id]
+        raw = preview.get("capture_id")
+        capture = _cap_rows.get(uuid.UUID(str(raw))) if raw else None
+        if capture is not None and capture.user_id == item.user_id \
+                and capture_quarantined(capture):
+            _block(preview, "attribution_quarantined")
+        elif await attribution_wall_label(
+                session, item.user_id,
+                [preview.get("title"), item.title]):
+            _block(preview, "attribution_quarantined")
     claim_ids = [item.source_id for item in targets
                  if previews[item.id].get("source_available")
                  and "description_derived" not in previews[item.id]["blockers"]]
@@ -2007,7 +2035,8 @@ async def ensure_suggested_commitment_cards(
             if subject is None or not subject_is_open(subject):
                 continue
         if await commitment_link_quarantined(
-                session, user_id, data, row.mapping_key):
+                session, user_id, data, row.mapping_key,
+                title=row.title):
             continue
         due_date = commitment_local_due_date(row)
         # CZ1 identity: one acceptance ask per obligation. A pending
@@ -2029,7 +2058,8 @@ async def ensure_suggested_commitment_cards(
                 suppress = True
                 break
             if await commitment_link_quarantined(
-                    session, user_id, twin.data, twin.mapping_key):
+                    session, user_id, twin.data, twin.mapping_key,
+                    title=twin.title):
                 suppress = True
                 break
         if suppress:
@@ -2197,7 +2227,8 @@ async def bulk_accept_confident(
                 reasons.append("not_suggested")
             if commitment_quarantined(data) or await \
                     commitment_link_quarantined(
-                        session, user_id, data, row.mapping_key):
+                        session, user_id, data, row.mapping_key,
+                        title=row.title):
                 reasons.append("attribution_quarantined")
             if str(data.get("modality") or "").casefold() in {
                     "possible", "uncertain"}:
@@ -2227,6 +2258,10 @@ async def bulk_accept_confident(
         item = found.get(item_id)
         if item is None:
             plan.append({"item_id": item_id, "reasons": ["not_found"]})
+        elif item.kind == "attribution_correction":
+            # EM: bulk accept never decides attribution.
+            plan.append({"item_id": item_id,
+                         "reasons": ["attribution_quarantined"]})
         elif item.kind not in {"source_obligation", "commitment_acceptance"}:
             plan.append({"item_id": item_id, "reasons": ["not_source_obligation"]})
         elif item.status != "pending":
@@ -2581,6 +2616,85 @@ async def _settle_duplicate_structure_asks(
     return settled
 
 
+_RATIFYING_DECISIONS = frozenset({
+    "accept", "yes", "ratify", "confirm", "acknowledge",
+    "cluster_only", "still_there"})
+
+
+async def _attribution_wall_for_item(
+        session: AsyncSession, item: ReviewItem) -> str | None:
+    """EM: why this card's subject is attribution-held, else None.
+
+    A pending-attribution name in the card/structure/commitment
+    title or label, a quarantined linked capture (incl. model-card
+    source_refs), or a held commitment behind the card. Generic
+    ratifying decisions must not settle any of these; only the
+    explicit attribution_mine choice on the attribution card (or
+    an explicit correction door) releases the pile.
+    """
+    from app.services.shared_device import attribution_wall_label
+
+    payload = item.payload or {}
+    texts = [item.title, payload.get("label"),
+             payload.get("obligation_title")]
+    if item.kind == "inferred_structure" \
+            and item.source_type != "model_layer":
+        from app.models.inference import InferredStructure
+
+        row = await session.get(InferredStructure, item.source_id)
+        if row is not None and row.owner_user_id == item.user_id:
+            texts.append(row.label)
+            pattern = row.pattern or {}
+            texts.extend(str(v) for v in (
+                pattern.get("seed_features") or []))
+    if item.kind in {"commitment_acceptance", "commitment_update"}:
+        from app.models.files import Commitment
+
+        raw = payload.get("commitment_id")
+        try:
+            row = await session.get(Commitment, uuid.UUID(str(raw)))
+        except (ValueError, TypeError):
+            row = None
+        if row is not None and row.owner_user_id == item.user_id:
+            texts.append(row.title)
+            from app.services.shared_device import (
+                commitment_link_quarantined,
+            )
+
+            if await commitment_link_quarantined(
+                    session, item.user_id, row.data, row.mapping_key,
+                    title=row.title):
+                return "held commitment"
+    label = await attribution_wall_label(session, item.user_id, texts)
+    if label:
+        return f"pending attribution for {label}"
+    # Quarantined linked captures, however referenced.
+    from app.models.captures import Capture
+    from app.services.shared_device import capture_quarantined
+
+    raw_ids = [item.capture_id, payload.get("capture_id"),
+               payload.get("source_capture_id")]
+    for ref in payload.get("source_refs") or []:
+        raw_ids.append(str(ref).split(":", 1)[-1])
+    for raw in raw_ids:
+        if not raw:
+            continue
+        try:
+            capture_id = raw if isinstance(raw, uuid.UUID) \
+                else uuid.UUID(str(raw))
+        except (ValueError, TypeError):
+            continue
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and capture.user_id == item.user_id \
+                and capture_quarantined(capture):
+            return "quarantined source capture"
+    from app.services.amendments import review_item_quarantined
+
+    if await review_item_quarantined(session, item):
+        return "quarantined review item"
+    return None
+
+
 async def decide_review_item(
     session: AsyncSession,
     item: ReviewItem,
@@ -2606,6 +2720,9 @@ async def decide_review_item(
             "reject": "rejected", "no": "rejected",
             "not_real": "rejected", "keep_existing": "rejected",
             "dismiss": "dismissed", "defer": "dismissed",
+            "attribution_mine": "accepted",
+            "attribution_not_mine": "rejected",
+            "attribution_later": "dismissed",
             "not_now": "dismissed", "not_quite": "dismissed",
         }.get(decision)
         if outcome is not None and outcome == item.status:
@@ -2627,6 +2744,33 @@ async def decide_review_item(
         raise ValueError(
             "This item belongs to a sealed subject partition and was retired")
     value = value or {}
+    # EM (c29 shared seed7): attribution is an explicit distinct
+    # decision. Generic accept/reject/dismiss on the pile card --
+    # the accept-all tap that released Robin Ashford's pile,
+    # learned her name as the owner's alias, and lifted brief/push
+    # -- settles nothing; the card stays pending and held.
+    if item.kind == "attribution_correction":
+        from app.services.shared_device import ATTRIBUTION_DECISIONS
+
+        if decision not in ATTRIBUTION_DECISIONS:
+            raise ValueError(
+                "Attribution needs its explicit choice "
+                "(attribution_mine / attribution_not_mine / "
+                "attribution_later); a generic "
+                f"{decision!r} leaves these items held")
+    elif decision in _RATIFYING_DECISIONS \
+            or decision.startswith("choose:"):
+        # Other-person structures/commitments cannot ratify or
+        # commit via generic accept (single, bulk, or
+        # corroboration -- all land here). Reject/defer stay open;
+        # release is the explicit attribution decision, after
+        # which this wall no longer fires.
+        wall = await _attribution_wall_for_item(session, item)
+        if wall is not None:
+            raise ValueError(
+                f"Held for attribution ({wall}): decide whose "
+                "this is explicitly before it can be accepted; "
+                "it stays held and out of brief/push until then")
     # Calibration (audit G3): record what the gates said at decision
     # time vs what the owner did — accepting despite a blocker is the
     # signal that demotes or keeps that blocker. Best-effort: logging
@@ -2784,7 +2928,8 @@ async def decide_review_item(
                 capture_ids.append(uuid.UUID(str(raw)))
             except (ValueError, TypeError):
                 continue
-        if decision in {"accept", "reject"} and capture_ids:
+        if decision in {"attribution_mine",
+                        "attribution_not_mine"} and capture_ids:
             # Integration-18 (DA x CV): the card payload is a snapshot.
             # A capture in the pile may since have been explicitly
             # corrected on the ratification surface (or another door);
@@ -2808,13 +2953,13 @@ async def decide_review_item(
                 payload = {**payload,
                            "skipped_already_decided": skipped}
             capture_ids = [i for i in capture_ids if i in undecided]
-        if decision == "accept":
+        if decision == "attribution_mine":
             result = await batch_correct(
                 session, item.user_id, capture_ids, actor_kind="owner")
             item.payload = {**payload, "resolved_by": "attribution_owner",
                             "batch_result": result}
             item.status = "accepted"
-        elif decision == "reject":
+        elif decision == "attribution_not_mine":
             label = payload.get("guessed_label")
             result = await batch_correct(
                 session, item.user_id, capture_ids, actor_kind="other",
@@ -2823,11 +2968,14 @@ async def decide_review_item(
             item.payload = {**payload, "resolved_by": "attribution_other",
                             "batch_result": result}
             item.status = "rejected"
-        elif decision == "dismiss":
+        elif decision == "attribution_later":
+            # Default held: deciding later decides nothing.
             item.status = "dismissed"
         else:
             raise ValueError(
-                "Attribution cards are accepted, rejected, or dismissed")
+                "Attribution needs its explicit choice "
+                "(attribution_mine / attribution_not_mine / "
+                "attribution_later)")
     elif item.kind == "ask_pipeline":
         # ED: ask-lane cards had NO decide handler -- yes/no fell to
         # "Unsupported review kind" 409 and the card stayed pending,

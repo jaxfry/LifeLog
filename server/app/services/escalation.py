@@ -723,7 +723,8 @@ async def _twin_suppresses_entry(
             # held, in which case it suppresses for quarantine too.
             return True
         if await commitment_link_quarantined(
-                session, owner_user_id, twin.data, twin.mapping_key):
+                session, owner_user_id, twin.data, twin.mapping_key,
+                title=twin.title):
             return True
     return False
 
@@ -816,7 +817,8 @@ async def _suggested_commitment_entries(
                 or data.get("extraction_uncertain")):
             continue
         if await commitment_link_quarantined(
-                session, owner_user_id, data, row.mapping_key):
+                session, owner_user_id, data, row.mapping_key,
+                title=row.title):
             continue
         due_date: date | None = None
         raw_due = data.get("due_local_date") or data.get("due_date")

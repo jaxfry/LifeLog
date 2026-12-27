@@ -881,7 +881,8 @@ async def compile_context_brief(
     _held_identities: list[dict[str, Any]] = []
     for _row in commitment_rows:
         if await commitment_link_quarantined(
-                session, owner, _row.data, _row.mapping_key):
+                session, owner, _row.data, _row.mapping_key,
+                title=_row.title):
             _quarantined_ids.add(_row.id)
             _held_identities.append(_identity_of(
                 _row.title, _row_due(_row), _row.subject_id,

@@ -5670,6 +5670,25 @@ async def decide_structure(
     structure = await get_structure(session, owner_user_id, structure_id)
     if structure is None:
         raise ValueError("Inferred structure not found")
+    # EM: a structure naming a pending-attribution person cannot
+    # ratify via generic accept/choose on any door (Inbox, API,
+    # ask lane). Reject/defer stay open; the explicit attribution
+    # decision releases the pile first, then ratification may ask.
+    if normalized in {"choose", "cluster_only", "ratify",
+                      "wrong_kind"}:
+        from app.services.shared_device import attribution_wall_label
+
+        pattern0 = structure.pattern or {}
+        label = await attribution_wall_label(
+            session, owner_user_id,
+            [structure.label,
+             *[str(v) for v in (pattern0.get("seed_features")
+                                or [])]])
+        if label:
+            raise ValueError(
+                f"Held for attribution (pending attribution for "
+                f"{label}): decide whose this is explicitly "
+                "before this structure can be ratified")
     pattern = dict(structure.pattern or {})
     seed_features = pattern.get("seed_features") or []
     fingerprint = hashlib.sha256(

@@ -230,7 +230,7 @@ async def test_cv_priority_intact_and_da_accept_clears_attribution(
     assert "Submit Physics lab report 1" not in await _brief_titles(
         session, mock_user)
 
-    await decide_review_item(session, cards[0], "accept")
+    await decide_review_item(session, cards[0], "attribution_mine")
     await session.commit()
     await session.refresh(held)
     assert held.status == "planned"
@@ -275,7 +275,7 @@ async def test_stale_da_card_never_overrides_explicit_correction(
     assert cap_other.actor_kind == "other"
     assert cap_other.attribution_source == "explicit"
 
-    await decide_review_item(session, cards[0], "accept")
+    await decide_review_item(session, cards[0], "attribution_mine")
     await session.commit()
 
     await session.refresh(cap_other)
@@ -327,7 +327,7 @@ async def test_release_with_plain_identity_twin_no_duplicate(
 
     cards = await ensure_attribution_review_cards(session, mock_user.id)
     await session.commit()
-    await decide_review_item(session, cards[0], "accept")
+    await decide_review_item(session, cards[0], "attribution_mine")
     await session.commit()
 
     rows = list((await session.execute(select(Commitment))).scalars())
@@ -372,7 +372,7 @@ async def test_owner_pile_accept_and_bulk_never_release_robin(
     assert robin_held.status == "suggested"
     assert (robin_held.data or {}).get("quarantined") is True
 
-    await decide_review_item(session, by_label["Maya Chen"], "accept")
+    await decide_review_item(session, by_label["Maya Chen"], "attribution_mine")
     await session.commit()
 
     await session.refresh(robin_cap)

@@ -1416,6 +1416,37 @@ async def decide_model_card(
         subject_id=item.id, verdict=verdict)
     if decision != "accept":
         return {"applied": decision}
+    # EM: model-card accept cannot ratify another person's
+    # structure (label naming the pending-attribution person, or
+    # source_refs into quarantined captures) -- attribution first.
+    from app.services.shared_device import (
+        attribution_wall_label,
+        capture_quarantined,
+    )
+
+    label0 = str(payload.get("label") or item.title)
+    wall = await attribution_wall_label(
+        session, item.user_id, [label0, item.title])
+    if wall is None:
+        from app.models.captures import Capture
+        import uuid as _uuid
+
+        for ref in payload.get("source_refs") or []:
+            try:
+                capture = await session.get(
+                    Capture,
+                    _uuid.UUID(str(ref).split(":", 1)[-1]))
+            except (ValueError, TypeError):
+                continue
+            if capture is not None \
+                    and capture.user_id == item.user_id \
+                    and capture_quarantined(capture):
+                wall = "quarantined source capture"
+                break
+    if wall:
+        raise ValueError(
+            f"Held for attribution ({wall}): decide whose this "
+            "is explicitly before this structure can be ratified")
     from app.models.inference import InferredStructure
 
     kind = _KIND_TO_STRUCTURE.get(

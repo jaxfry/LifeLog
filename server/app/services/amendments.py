@@ -1379,6 +1379,16 @@ async def review_item_quarantined(session: AsyncSession, item) -> bool:
             linked = True
             if commitment_quarantined(commitment.data):
                 return True
+    # EM: a card naming the pending-attribution person is
+    # quarantined for digest/brief/push however it was minted
+    # (plain twin of a held obligation), linkage or not.
+    from app.services.shared_device import attribution_wall_label
+
+    if await attribution_wall_label(
+            session, item.user_id,
+            [getattr(item, "title", None), payload.get("label"),
+             payload.get("obligation_title")]):
+        return True
     if linked:
         return False
     return bool(payload.get("attribution_pending")
