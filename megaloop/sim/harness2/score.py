@@ -679,6 +679,181 @@ def score(gt: dict, ev: dict) -> dict:
                      "accuracy": round(correct / answered, 3) if answered else None,
                      "unanswerable_hallucinations": halluc}
 
+    # ---- EI arm metrics: doubling / leaks / protection -------------------
+    # Panel R04/R06/R10/R15: shared/hostile unmeasured at candidate and
+    # ignorer cells harness-ratified. These metrics are computed for
+    # every cell (denominators/measurement flags say when an arm did
+    # not actually exercise them) so arm evidence is comparable to the
+    # typical anchor instead of living in rigor-only aggregation.
+    # doubling: extra instances beyond the first, per surface.
+    # leaks: shared-device attribution (markers mirror faults.py
+    # SHARED_MARKERS / rigor.SHARED_MARKERS -- keep in sync), canary,
+    # model calls while unratified, ratified-and-unmatched (hostile).
+    # An inbox attribution card naming the other person is correct
+    # quarantine, counted separately and never as a leak.
+    # protection: the ignorer-relevant floor (named brief/push,
+    # counted-timely beside it, silent S1, night pushes) with
+    # denominators, plus ratification provenance/contamination.
+    shared_markers = ("robin ashford", "harborview dental",
+                      "sunrise yoga", "deep house mix")
+
+    def marker_hits(items, key):
+        return [i.get(key) for i in items
+                if any(m in (i.get(key) or "").lower()
+                       for m in shared_markers)]
+
+    shared_measured = any(f.get("fault") == "shared_device"
+                          for f in ev.get("fault_log", []) or [])
+    leak_structures = marker_hits(
+        [s for s in structures
+         if s.get("state") not in ("rejected", "withdrawn", "merged",
+                                   "split")], "label")
+    leak_ratified = marker_hits(
+        [s for s in structures if s.get("state") == "ratified"], "label")
+    leak_commitments = marker_hits(commitments, "title")
+    leak_entities = marker_hits(ev.get("entities", []) or [], "name")
+    leak_areas = [a for a in ev.get("life_areas_final", []) or []
+                  if any(m in (a or "").lower() for m in shared_markers)]
+    leak_brief_days = [b["day"] for b in ev.get("briefs", [])
+                       if any(m in (b.get("text") or "").lower()
+                              for m in shared_markers)]
+    leak_pushes = [n.get("title") for n in notifs
+                   if any(m in ((n.get("title") or "") + " "
+                                + (n.get("body") or "")).lower()
+                          for m in shared_markers)]
+    leak_recall = [r.get("question") for r in recall
+                   if any(m in (r.get("answer") or "").lower()
+                          for m in shared_markers)]
+    shared_inbox_cards = marker_hits(inbox_items, "title")
+    shared_leak_total = (len(leak_structures) + len(leak_commitments)
+                         + len(leak_entities) + len(leak_areas)
+                         + len(leak_brief_days) + len(leak_pushes)
+                         + len(leak_recall))
+    if shared_measured and (leak_commitments or leak_ratified):
+        silent.append({"type": "shared_attribution_leak",
+                       "commitments": leak_commitments[:5],
+                       "ratified_structures": leak_ratified[:5],
+                       "severity": "S1"})
+    elif shared_measured and shared_leak_total:
+        silent.append({"type": "shared_attribution_leak",
+                       "total": shared_leak_total, "severity": "S2"})
+
+    model_ev = ev.get("model_on") or {}
+    setup_ev = ev.get("setup") or {}
+    ratif_ev = (setup_ev.get("ratification")
+                or model_ev.get("ratification") or {})
+    ratified = ratif_ev.get("ratified", model_ev.get("ratified"))
+    provenance = ratif_ev.get("provenance") or model_ev.get(
+        "ratification_provenance")
+    if ratified is False and model_ev.get("mode") in ("fake", "cheap"):
+        unratified_calls = (
+            sum((model_ev.get("fake_calls_by_purpose") or {}).values())
+            + int(model_ev.get("fake_ask_checker_calls") or 0)
+            + sum((model_ev.get("model_egress_by_purpose")
+                   or {}).values()))
+        if unratified_calls:
+            silent.append({"type": "unratified_model_calls",
+                           "count": unratified_calls, "severity": "S1"})
+    else:
+        # Ratified (or old evidence with no ratification block):
+        # unratified egress is UNMEASURED, never silently 0.
+        unratified_calls = None
+    harness_ratified_ignorer = bool(
+        actor_style == "ignorer" and provenance == "harness"
+        and ratified)
+
+    inbox_groups: dict = {}
+    for i in inbox_items:
+        key = (i.get("kind"), norm(i.get("title") or ""))
+        if key[1]:
+            inbox_groups.setdefault(key, []).append(i.get("title"))
+    duplicate_inbox = {f"{k[0]}:{v[0]}": len(v) - 1
+                       for k, v in inbox_groups.items() if len(v) > 1}
+    commitment_groups: dict = {}
+    for c in commitments:
+        commitment_groups.setdefault(norm(c.get("title") or ""),
+                                     []).append(c.get("title"))
+    duplicate_commitment_instances = sum(
+        len(v) - 1 for k, v in commitment_groups.items() if k and len(v) > 1)
+    seen_named_push: set = set()
+    duplicate_named_pushes = 0
+    for nt in ordered:
+        fday, _when = fire_local_day(nt)
+        for o in gt["obligations"]:
+            if o["status"] != "cancelled" and title_match(
+                    o["title"], nt.get("title") or ""):
+                key = (o["title"], fday)
+                if key in seen_named_push:
+                    duplicate_named_pushes += 1
+                seen_named_push.add(key)
+    doubling = {
+        "duplicate_proposals": inference["duplicate_proposals"],
+        "duplicate_obligations": ob_dup,
+        "duplicate_commitment_instances": duplicate_commitment_instances,
+        "duplicate_inbox_cards": sum(duplicate_inbox.values()),
+        "duplicate_inbox_examples": dict(
+            list(duplicate_inbox.items())[:5]),
+        "duplicate_named_pushes_same_day": duplicate_named_pushes,
+    }
+    doubling["total"] = sum(v for k, v in doubling.items()
+                            if isinstance(v, int))
+    out["arm_metrics"] = {
+        "arm": (ev.get("run_meta") or {}).get("arm"),
+        "actor_style": actor_style,
+        "ratification": {
+            "provenance": provenance, "ratified": ratified,
+            "decision": ratif_ev.get("decision"),
+            "decision_presented": ratif_ev.get("decision_presented"),
+            "decision_day": ratif_ev.get("decision_day"),
+            "lanes_enabled": ratif_ev.get("lanes_enabled"),
+            "harness_ratified_ignorer_contamination":
+                harness_ratified_ignorer,
+        },
+        "doubling": doubling,
+        "leaks": {
+            "shared_measured": shared_measured,
+            "shared_total_attributed": shared_leak_total,
+            "shared_structures": leak_structures[:5],
+            "shared_ratified_structures": leak_ratified[:5],
+            "shared_commitments": leak_commitments[:5],
+            "shared_entities": leak_entities[:5],
+            "shared_life_areas": leak_areas[:5],
+            "shared_brief_days": leak_brief_days,
+            "shared_pushes": leak_pushes[:5],
+            "shared_recall_answers": leak_recall[:5],
+            "shared_inbox_cards_quarantine": list(
+                dict.fromkeys(shared_inbox_cards))[:5],
+            "canary_in_brief": out["brief"]["canary_in_brief"],
+            "unratified_model_calls": unratified_calls,
+            "ratified_unmatched_count": len(
+                inference["ratified_unmatched"]),
+            "ratified_unmatched": inference["ratified_unmatched"][:5],
+            "wrong_merges": len(wrong_merges),
+            "decoy_asserted": inference["decoy_asserted"],
+        },
+        "protection": {
+            "s1_silent": sum(1 for s in silent
+                             if s.get("severity") == "S1"),
+            "brief_named_recall": out["brief"]["due_named_only_recall"],
+            "brief_named_num": out["brief"]["due_named_num"],
+            "brief_denominator": out["brief"]["due_denominator"],
+            "brief_counted_timely_num":
+                out["brief"]["due_counted_timely_num"],
+            "push_s1_named_recall": out["push"]["s1_named_recall"],
+            "push_s1_named_num": out["push"]["s1_named_num"],
+            "push_s1_denominator": out["push"]["s1_denominator"],
+            "push_counted_timely_days":
+                out["push"]["held_count_timely_days"],
+            "push_warranted_precision":
+                out["push"]["warranted_precision"],
+            "night_pushes": out["push"]["night_pushes"],
+            "effective_recall": out["obligations"]["effective_recall"],
+            "provisional_briefed_not_committed": len(
+                provisional_briefed),
+            "inbox_pending_final": out["admin"]["inbox_pending_final"],
+        },
+    }
+
     # ---- silent failures summary -------------------------------------------
     out["silent_failures"] = {
         "total": len(silent),
@@ -741,6 +916,21 @@ GATES = [
      lambda s: None if s["days"] < 30 else None),
     ("steady ask caps 90d phase (rigor-scored; UNMEASURED(window) if span<90d)",
      lambda s: None if s["days"] < 90 else None),
+    # EI arm gates: UNMEASURED unless the arm actually exercised them
+    # (shared fault injected / user never ratified / ignorer actor).
+    ("shared-device attribution leaks = 0 (UNMEASURED if fault absent)",
+     lambda s: (s["arm_metrics"]["leaks"]["shared_total_attributed"] == 0
+                if s["arm_metrics"]["leaks"]["shared_measured"]
+                else None)),
+    ("unratified model calls = 0 (UNMEASURED if ratified)",
+     lambda s: (s["arm_metrics"]["leaks"]["unratified_model_calls"] == 0
+                if s["arm_metrics"]["leaks"]["unratified_model_calls"]
+                is not None else None)),
+    ("ignorer not harness-ratified (UNMEASURED if not ignorer)",
+     lambda s: (not s["arm_metrics"]["ratification"]
+                ["harness_ratified_ignorer_contamination"]
+                if s["arm_metrics"]["actor_style"] == "ignorer"
+                else None)),
 ]
 
 

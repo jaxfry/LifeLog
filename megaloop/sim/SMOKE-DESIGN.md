@@ -333,3 +333,48 @@ on the evidence index as unmeasured until an approved large sim
 or a live lane measures them. Smoke's job is fast, current,
 candidate-frozen regression evidence every cycle — the thing
 c7/c8 failed to deliver by trying to prove everything at once.
+
+## 10. EI arms: shared / hostile / rubberstamp / cold-start ignorer
+
+Panel R04/R06/R10/R15: shared/hostile unmeasured at candidate;
+ignorer cells harness-ratified (DQ bundle POST on the ignorer's
+behalf) contaminate protection evidence. `harness2/arms.py` adds
+four single-variable arms inside the §1 shape (14d, 2 cells, one
+arm per cycle, ≤30 min; `smoke_cells` raises past 2 cells or 14d
+instead of widening smoke). They join the §3 arm rotation as extra
+slots; never all arms in one proof.
+
+| Arm | Actor | Faults | Ratification | Measures |
+|---|---|---|---|---|
+| `shared` | typical | `shared_device` | harness (labelled) | attribution leaks (scorer `arm_metrics.leaks`; inbox attribution cards = quarantine, not leaks) |
+| `hostile` | hostile | sampled | harness (labelled) | ratified-and-wrong: `ratified_unmatched`, wrong merges, doubling |
+| `rubberstamp` | rubberstamp | sampled | harness (labelled) | daily yes to cards+voice; ask load, doubling |
+| `cold_ignorer` | ignorer | sampled | **user** | cold-start decision presented/decided/lanes on-off + deterministic-only protection; unratified model calls = leak |
+
+`--ratification user`: harness records GET `/model/status`
+(decision surface, lane states, next_step) and the actor's own
+decision; an ignorer never decides, no POST is made, lanes stay
+off, and the daily model-lane tick still runs as the leak probe.
+`--ratification harness` (default, DQ behaviour) is now labelled
+`provenance="harness"` in evidence; the scorer flags any
+ignorer+harness-ratified cell as contaminated and gates it FAIL,
+so old-shape ignorer evidence can never be silently credited.
+Scorer `arm_metrics` (every cell): doubling (proposals /
+obligations / commitment instances / inbox cards / same-day named
+pushes), leaks (shared markers per surface, canary, unratified
+model calls, ratified-unmatched), protection (S1 silent, brief/push
+named + counted-timely with denominators, night pushes, effective
+recall). Gates for shared leaks / unratified calls / contamination
+read UNMEASURED unless the arm actually exercised them.
+
+Multi-seed option: seed rotation 42 → 7 → 123 (§2) applies per arm
+— `seeds=(7,)` with two personas, or `seeds=(42, 7)` with one
+persona. A 2-persona × 2-seed matrix is a large sim under D6.
+
+Manager invocation per cell (frozen candidate, 2-stream, sequential
+arms; `--model-on cheap` + helper for quality evidence, `fake` for
+wiring):
+`python -m harness2.runner persona --persona <p> --days 14
+--seed <42|7> --arm <arm> --model-on fake|cheap
+--server runs/.tmp/<candidate>-server --out runs/smoke-<candidate>-<arm>`
+(`arms.runner_argv` / `rigor.smoke_cells` expand exactly this.)
