@@ -621,9 +621,19 @@ def escalation_payload(entries: list[dict[str, Any]], *, now: datetime) -> dict[
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
             },
             "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+            "s1_metadata": entry.get("s1_metadata") or {},
         })
+    _tiers = [(e.get("s1_metadata") or {}).get("tier") for e in entries]
+    _best_tier = next(
+        (t for t in ("A", "B", "C", "none") if t in _tiers), None)
     return {
         "items": items,
+        "push_metadata": {
+            "tier": _best_tier, "push_kind": "digest",
+            "explicit": False,
+            "consequential": any(e.get("consequential") for e in entries),
+            "member_ids": [e["review_item_id"] for e in entries],
+        },
         "priority": "P1",
         "label": None,
         "why_now": {
@@ -676,25 +686,22 @@ def _lead_fire_time(
 async def _provisional_push_days(
     session: AsyncSession, owner_user_id: uuid.UUID, *, zone: ZoneInfo,
 ) -> dict[date, int]:
-    """Provisional pushes already allocated per owner-local firing day.
+    """Pushes already allocated per owner-local firing day (CA).
 
-    Leads count on the day they fire; digests on the day they were
-    created (they fire immediately). Cancelled/dismissed leads free
-    their slot -- a typical user who triages returns budget to the
-    pool instead of the ignorer's items starving behind ghosts.
+    One budget: ratified lead+main, provisional leads, digests and
+    proactive pushes all count on the day they fire, so the AT
+    ladder cannot double-spend a slot a commitment reminder already
+    holds (and vice versa in plan_owner_pushes). Cancelled/
+    dismissed pushes free their slot -- a typical user who triages
+    returns budget to the pool instead of the ignorer's items
+    starving behind ghosts.
     """
-    rows = list((await session.execute(select(Notification).where(
-        Notification.owner_user_id == owner_user_id,
-        col(Notification.kind).in_([LEAD_KIND, NOTIFICATION_KIND]),
-        col(Notification.status).in_(["pending", "delivered"]),
-    ))).scalars())
+    from app.services.stakes_gate import existing_push_allocations
+
     days: dict[date, int] = {}
-    for row in rows:
-        moment = row.scheduled_for or row.created_at
-        if moment is None:
-            continue
-        day = moment.replace(tzinfo=UTC).astimezone(zone).date()
-        days[day] = days.get(day, 0) + 1
+    for push in await existing_push_allocations(
+            session, owner_user_id, zone=zone):
+        days[push.day] = days.get(push.day, 0) + 1
     return days
 
 
@@ -735,6 +742,26 @@ async def schedule_provisional_leads(
         and (entry.get("confidence") or 0) >= LEAD_MIN_CONFIDENCE
         and entry.get("days_until_due", 0) >= -1
     ]
+    # CA anti-starvation: stamp each candidate's S1 metadata and
+    # allocate in stakes order, so a first-come low-tier lead cannot
+    # take the firing-day slot a later tier-A S1 needed (AT residual).
+    from app.services.amendments import stamp_review_item_s1_metadata
+
+    for entry in candidates:
+        try:
+            item = await session.get(
+                ReviewItem, uuid.UUID(entry["review_item_id"]))
+        except (ValueError, TypeError):
+            item = None
+        if item is not None and item.user_id == owner_user_id:
+            entry["s1_metadata"] = await stamp_review_item_s1_metadata(
+                session, item, now=moment)
+    _tier_rank = {"A": 0, None: 1, "B": 2, "C": 3, "none": 4}
+    candidates.sort(key=lambda e: (
+        _tier_rank.get((e.get("s1_metadata") or {}).get("tier"), 1),
+        e["due_date"], -(e.get("confidence") or 0),
+        e["title"].casefold(), e["review_item_id"],
+    ))
     candidate_keys = {
         f"provisional-lead:{e['review_item_id']}:{e['due_date']}"
         for e in candidates
@@ -768,36 +795,105 @@ async def schedule_provisional_leads(
     def _budget_ok(day: date) -> bool:
         if allocated.get(day, 0) >= daily_cap:
             return False
-        week = sum(
-            allocated.get(day - timedelta(days=back), 0)
-            for back in range(7))
-        return week < weekly_cap
+        for start_offset in range(7):
+            start = day - timedelta(days=start_offset)
+            week = sum(
+                allocated.get(start + timedelta(days=back), 0)
+                for back in range(7))
+            if week >= weekly_cap:
+                return False
+        return True
 
     for entry in candidates:
         key = f"provisional-lead:{entry['review_item_id']}:{entry['due_date']}"
         keeper = by_key.get(key)
-        if keeper is not None:
-            # Pending keeper already holds its slot; dismissed/delivered
-            # is a verdict on the alert itself -- never resurrect.
+        # A lead cancelled only by tier-A displacement may re-take a
+        # slot that later frees; pending keeper holds its slot and
+        # dismissed/delivered is a verdict -- never resurrect those.
+        displaced_keeper = keeper if (
+            keeper is not None and keeper.status == "cancelled"
+            and (keeper.payload or {}).get("push_displaced")) else None
+        if keeper is not None and displaced_keeper is None:
             continue
         due = date.fromisoformat(entry["due_date"])
-        fire = None
-        for offset in _LEAD_OFFSETS:
-            candidate_fire = _lead_fire_time(
-                due, offset, zone=zone, quiet_hours=quiet_hours, now=moment)
-            if candidate_fire is None:
-                continue
-            fire_day = candidate_fire.replace(tzinfo=UTC) \
-                .astimezone(zone).date()
-            if _budget_ok(fire_day):
-                fire = candidate_fire
-                break
+
+        def _find_fire(due=due):
+            for offset in _LEAD_OFFSETS:
+                candidate_fire = _lead_fire_time(
+                    due, offset, zone=zone, quiet_hours=quiet_hours,
+                    now=moment)
+                if candidate_fire is None:
+                    continue
+                fire_day = candidate_fire.replace(tzinfo=UTC) \
+                    .astimezone(zone).date()
+                if _budget_ok(fire_day):
+                    return candidate_fire
+            return None
+
+        fire = _find_fire()
+        _meta = entry.get("s1_metadata") or {}
+        if fire is None and _meta.get("tier") == "A" \
+                and _meta.get("consequential") \
+                and (_meta.get("confidence") or 0) >= 0.70:
+            # CA: a proven tier-A S1 displaces a pending lower-tier
+            # provisional lead instead of starving behind first-come
+            # allocation or busting the one budget. Delivered leads
+            # and ratified/digest pushes are never displaced here.
+            offset_days = {
+                (due - timedelta(days=offset)) for offset in _LEAD_OFFSETS}
+            victims = []
+            for row in list((await session.execute(select(Notification).where(
+                Notification.owner_user_id == owner_user_id,
+                Notification.kind == LEAD_KIND,
+                Notification.status == "pending",
+            ))).scalars()):
+                if row.idempotency_key == key:
+                    continue
+                meta = (row.payload or {}).get("push_metadata") or {}
+                if meta.get("tier") == "A" or meta.get("explicit"):
+                    continue
+                if row.scheduled_for is None:
+                    continue
+                row_day = row.scheduled_for.replace(tzinfo=UTC) \
+                    .astimezone(zone).date()
+                if row_day in offset_days or any(
+                        abs((row_day - day).days) < 7
+                        for day in offset_days):
+                    victims.append((row, row_day))
+            victims.sort(key=lambda pair: (
+                0 if pair[1] in offset_days else 1, pair[1]))
+            for victim, victim_day in victims[:3]:
+                victim.status = "cancelled"
+                victim.payload = {**(victim.payload or {}),
+                                  "push_displaced": {
+                                      "displaced_by":
+                                          entry["review_item_id"],
+                                      "reason": "tier_a_displacement"}}
+                session.add(victim)
+                await session.flush()
+                allocated[victim_day] = allocated.get(victim_day, 1) - 1
+                if allocated[victim_day] <= 0:
+                    allocated.pop(victim_day, None)
+                fire = _find_fire()
+                if fire is not None:
+                    break
+                # Displacement did not free a usable slot: restore
+                # status and payload (a restored lead must not keep
+                # a push_displaced marker a later cancel could
+                # mistake for a displacement verdict).
+                victim.status = "pending"
+                _restored = dict(victim.payload or {})
+                _restored.pop("push_displaced", None)
+                victim.payload = _restored
+                session.add(victim)
+                await session.flush()
+                allocated[victim_day] = allocated.get(victim_day, 0) + 1
         if fire is None:
             continue
         expires = datetime.combine(
             due + timedelta(days=1), time(23, 59), tzinfo=zone) \
             .astimezone(UTC).replace(tzinfo=None)
-        notice = Notification(
+        notice = displaced_keeper or Notification(
             owner_user_id=owner_user_id,
             kind=LEAD_KIND,
             idempotency_key=key,
@@ -842,13 +938,40 @@ async def schedule_provisional_leads(
                         "expires_at": expires.replace(tzinfo=UTC).isoformat(),
                     },
                     "expires_at": expires.replace(tzinfo=UTC).isoformat(),
+                    "s1_metadata": entry.get("s1_metadata") or {},
                 }],
                 "priority": "P1",
                 "label": None,
                 "provisional": True,
+                "push_metadata": {
+                    **(entry.get("s1_metadata") or {}),
+                    "candidate_id": entry["review_item_id"],
+                    "push_kind": "lead", "explicit": False,
+                },
                 "expires_at": expires.replace(tzinfo=UTC).isoformat(),
             },
         )
+        if displaced_keeper is not None:
+            notice.status = "pending"
+            notice.delivered_at = None
+            notice.scheduled_for = fire
+            notice.title = (
+                f"Unconfirmed deadline: {entry['title']} "
+                f"due {entry['due_date']}")
+            notice.body = (
+                "Not confirmed: this was spotted in your sources and "
+                "you have not accepted it, so it is not tracked yet. "
+                "Silence will not confirm it. Confirm it to track it, "
+                "or dismiss it and these alerts stop.")
+            notice.payload = {
+                **(notice.payload or {}),
+                "push_metadata": {
+                    **(entry.get("s1_metadata") or {}),
+                    "candidate_id": entry["review_item_id"],
+                    "push_kind": "lead", "explicit": False,
+                },
+            }
+            notice.payload.pop("push_displaced", None)
         session.add(notice)
         await session.flush()
         fire_day = fire.replace(tzinfo=UTC).astimezone(zone).date()
@@ -961,28 +1084,26 @@ async def sweep_inbox_escalations(
         weekly_created = await _proactive_created_since(
             session, owner_user_id, since=moment - timedelta(days=7),
         )
-        # AT: lead alerts firing today/this week spend the same push
-        # budget as the digest -- the ladder is one budget, not two.
-        from sqlalchemy import func as _func
-
-        leads_today = int(await session.scalar(
-            select(_func.count()).select_from(Notification).where(
-                Notification.owner_user_id == owner_user_id,
-                Notification.kind == LEAD_KIND,
-                col(Notification.status).in_(["pending", "delivered"]),
-                Notification.scheduled_for >= day_start_utc,
-                Notification.scheduled_for < day_end_utc,
-            )) or 0)
-        leads_week = int(await session.scalar(
-            select(_func.count()).select_from(Notification).where(
-                Notification.owner_user_id == owner_user_id,
-                Notification.kind == LEAD_KIND,
-                col(Notification.status).in_(["pending", "delivered"]),
-                Notification.scheduled_for >= moment - timedelta(days=7),
-                Notification.scheduled_for < day_end_utc,
-            )) or 0)
-        created_today += leads_today
-        weekly_created += leads_week
+        # CA one budget: every push firing today / this rolling
+        # week counts -- ratified lead+main, provisional leads,
+        # digests, proactive -- not only proactive creations plus
+        # AT leads. Audit creations are a floor (a dismissed push
+        # still spent attention); max() avoids counting the same
+        # digest as both an audit creation and a notification.
+        allocated_days = await _provisional_push_days(
+            session, owner_user_id, zone=anchor_tz)
+        created_today = max(
+            created_today, allocated_days.get(local_today, 0))
+        # Every rolling 7-day window containing today, including
+        # windows reaching into already-scheduled future pushes:
+        # a digest today must not bust a week a ratified main
+        # already fills three days from now.
+        weekly_created = max(weekly_created, max(
+            (sum(allocated_days.get(
+                local_today + timedelta(days=offset), 0)
+                for offset in range(start, start + 7))
+             for start in range(-6, 1)),
+            default=0))
         daily_full = created_today >= settings.proactive_daily_cap
         weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
         if daily_full or weekly_full:
@@ -1011,6 +1132,21 @@ async def sweep_inbox_escalations(
     )
     if len(entries) > 5:
         body += f"; +{len(entries) - 5} more possible deadlines"
+    # CA: stamp tier metadata so the digest push carries its
+    # whole-cap accounting identity (best member tier).
+    from app.services.amendments import stamp_review_item_s1_metadata
+
+    for entry in entries:
+        if "s1_metadata" in entry:
+            continue
+        try:
+            _item = await session.get(
+                ReviewItem, uuid.UUID(entry["review_item_id"]))
+        except (ValueError, TypeError):
+            _item = None
+        if _item is not None and _item.user_id == owner_user_id:
+            entry["s1_metadata"] = await stamp_review_item_s1_metadata(
+                session, _item, now=moment)
     payload = escalation_payload(entries, now=moment)
     # AR+AT: title names the top deadline, its due date, and the hedge
     # (AT's _digest_title supersets AR's inline title).

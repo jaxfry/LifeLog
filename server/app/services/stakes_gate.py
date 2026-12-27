@@ -411,15 +411,34 @@ async def run_nightly_stakes(
     call when a batch will actually leave; model-down queues in the
     audit ledger and writes no cache, so nothing is silently silenced.
     The caller commits.
+
+    CA: candidates are no longer only ratified commitments. A real
+    S1 usually sits as a pending review card (source_obligation) or
+    a suggested commitment behind a commitment_acceptance card --
+    exactly the shapes BW's exemption must serve -- so suggested
+    commitments and S1-shaped pending cards (consequential as
+    proposed, proven confidence >= 0.70, real title, dated, not
+    quarantined/cancelled) classify in the same gated batch, due
+    soonest first so the batch cap cannot starve a due-soon S1
+    behind far-future work. Verdicts stamp ``s1_metadata`` on the
+    commitment and/or card payload; classification ratifies
+    nothing and silence is not consent.
     """
+    from app.models.context import ReviewItem
     from app.models.files import Commitment
+    from app.services.amendments import (
+        REVIEW_ASK_CLASSES,
+        review_item_quarantined,
+        stamp_commitment_s1_metadata,
+        stamp_review_item_s1_metadata,
+    )
     from app.services.audit import record_audit
     from app.services.commitments import commitment_local_due_date
 
     moment = now or datetime.now(UTC).replace(tzinfo=None)
     rows = list((await session.execute(select(Commitment).where(
         Commitment.owner_user_id == owner_id,
-        Commitment.status.in_(["planned", "in_progress"]),
+        Commitment.status.in_(["planned", "in_progress", "suggested"]),
     ))).scalars())
     patterns = await load_suppression_patterns(session, owner_id)
     candidates = [
@@ -430,6 +449,52 @@ async def run_nightly_stakes(
         )
         for row in rows
     ]
+    # Pending S1-shaped review cards: stamp first (fail-closed
+    # metadata from linked rows), then classify only cards that
+    # could ever earn the exemption / provisional lead. Quarantined
+    # cards never egress, even to a local model.
+    review_items: dict[str, Any] = {}
+    pending_cards = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.status == "pending",
+    ))).scalars())
+    for item in pending_cards:
+        if REVIEW_ASK_CLASSES.get(item.kind) != "commitment":
+            continue
+        if (item.payload or {}).get("cancellation"):
+            continue
+        if await review_item_quarantined(session, item):
+            continue
+        metadata = await stamp_review_item_s1_metadata(
+            session, item, now=moment)
+        if not metadata.get("consequential") \
+                or (metadata.get("confidence") or 0) < 0.70 \
+                or not metadata.get("title") \
+                or not metadata.get("due_date") \
+                or metadata.get("tier") is not None:
+            continue
+        candidate_id = f"review:{item.id}"
+        review_items[candidate_id] = item
+        candidates.append(StakesCandidate(
+            id=candidate_id, title=metadata["title"],
+            due_date=metadata["due_date"], status="pending",
+            cached=(item.payload or {}).get("stakes"),
+        ))
+    # Due-soonest first across both shapes; the same obligation as
+    # commitment + card classifies once (commitment wins, the card
+    # is stamped from it on write-back).
+    candidates.sort(key=lambda c: (
+        c.due_date is None, c.due_date or "",
+        1 if c.id.startswith("review:") else 0, c.title.casefold()))
+    deduped: list[StakesCandidate] = []
+    seen_keys: set[tuple[str, str | None]] = set()
+    for candidate in candidates:
+        key = (candidate.title.casefold().strip(), candidate.due_date)
+        if key in seen_keys and cached_stakes(candidate) is None:
+            continue
+        seen_keys.add(key)
+        deduped.append(candidate)
+    candidates = deduped
     # Pre-egress ledger needs the batch shape before the call; classify
     # does the gating, so peek at who would be sent with the same rules.
     sendable = [
@@ -451,6 +516,8 @@ async def run_nightly_stakes(
                 "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
                 "payload_bytes": len(prompt.encode()),
                 "candidates": len(sendable),
+                "review_candidates": sum(
+                    1 for c in sendable if c.id.startswith("review:")),
             },
         )
     stats = await classify_stakes_candidates(
@@ -465,20 +532,54 @@ async def run_nightly_stakes(
         )
         return stats
     by_id = {str(row.id): row for row in rows}
+    written = review_written = 0
     for candidate_id, verdict in stats["classified"].items():
+        stamp = {
+            **verdict,
+            "model": stats.get("model"), "provider": stats.get("provider"),
+            "prompt_version": PROMPT_VERSION,
+            "classified_at": moment.isoformat(),
+        }
+        if candidate_id.startswith("review:"):
+            item = review_items.get(candidate_id)
+            if item is None:
+                continue
+            metadata = (item.payload or {}).get("s1_metadata") or {}
+            item.payload = {**(item.payload or {}), "stakes": {
+                **stamp,
+                "hash": stakes_hash(
+                    metadata.get("title") or item.title,
+                    metadata.get("due_date")),
+            }}
+            session.add(item)
+            await session.flush()
+            await stamp_review_item_s1_metadata(session, item, now=moment)
+            review_written += 1
+            written += 1
+            continue
         row = by_id.get(candidate_id)
         if row is None:
             continue
         row.data = {**(row.data or {}), "stakes": {
-            **verdict,
+            **stamp,
             "hash": stakes_hash(row.title, commitment_local_due_date(row)),
-            "model": stats.get("model"), "provider": stats.get("provider"),
-            "prompt_version": PROMPT_VERSION,
-            "classified_at": moment.isoformat(),
         }}
+        stamp_commitment_s1_metadata(row, source="nightly_stakes")
         session.add(row)
+        written += 1
     await session.flush()
-    stats["cached_written"] = len(stats["classified"])
+    # Propagate a fresh commitment tier to its pending cards so the
+    # next charge can exempt a real S1 without waiting for the card
+    # itself to classify (dedupe above relies on this).
+    if written:
+        for item in pending_cards:
+            if REVIEW_ASK_CLASSES.get(item.kind) != "commitment":
+                continue
+            if await review_item_quarantined(session, item):
+                continue
+            await stamp_review_item_s1_metadata(session, item, now=moment)
+    stats["cached_written"] = written
+    stats["review_cached_written"] = review_written
     return stats
 
 
@@ -492,6 +593,39 @@ def stakes_of(data: dict[str, Any] | None, title: str,
 
 
 # ------------------------------------------------------------ push planning
+#
+# CA whole-cap allocation. BQ's plan_pushes bounded one plan in
+# isolation and left whole-schedule allocation to a scheduler that
+# never arrived: ratified lead+main, the AT provisional lead, and
+# the escalation digest each counted a different budget, so the
+# same slot could be spent three times, and a first-come low-value
+# push could starve a later S1 (AT residual). Now one allocator
+# sees every shape -- lead, main, digest (one push, many members),
+# provisional lead -- plus the pushes already on the schedule
+# (``existing_pushes`` / anonymous ``already_allocated`` counts):
+#
+# - Allocation is atomic per candidate and simulated including the
+#   candidate's own fires, so lead+main cannot jointly bust the
+#   rolling weekly cap that each fire passed alone (double-spend).
+# - Daily cap and every rolling 7-day window containing a fire day
+#   are checked, not only the window ending on it.
+# - Candidates allocate in stakes order (explicit, tier, due,
+#   consequential, confidence), so low-value work cannot starve an
+#   S1 inside one plan; a tier-A candidate blocked only by pending
+#   lower-priority pushes already scheduled displaces them
+#   (returned in ``displaced`` for the caller to cancel) instead of
+#   exceeding the cap or going silent. Delivered and explicit
+#   pushes are never displaced.
+# - Re-planning is idempotent: a candidate whose lead/main/digest
+#   already exists on the schedule is ``already_planned`` and
+#   spends nothing again; a partial schedule plans only the
+#   missing fire.
+# - Quiet hours shift the fire (and therefore its allocation day)
+#   before caps are checked; provisional pushes keep AT's hard
+#   21:00-08:00 night guard on top. Cap 0 is attention off: no
+#   proactive push, tier A included -- only an explicit owner
+#   reminder still fires, and it counts. Silence is not consent:
+#   planning a provisional/digest push ratifies nothing.
 
 
 @dataclass
@@ -503,6 +637,35 @@ class PushCandidate:
     push: bool | None = None  # cached LLM push/no-push
     provisional: bool = False  # unratified: hard night guard, lead only
     explicit: bool = False  # owner asked for this reminder themselves
+    # CA shapes: ratified = lead+main, provisional = one hedged lead,
+    # digest = one push naming many members (counts once).
+    kind: str = "ratified"
+    consequential: bool = False
+    confidence: float | None = None
+    lead_days_before: int | None = None  # provisional AT rung: 3
+    fire_date: date | None = None  # digest: the day it fires (today)
+    fire_time: time | None = None  # AT provisional lead: 09:00 local
+    member_ids: tuple[str, ...] = ()
+
+    @property
+    def shape(self) -> str:
+        if self.kind in {"ratified", "provisional", "digest"}:
+            return "provisional" if self.provisional else self.kind
+        return "provisional" if self.provisional else "ratified"
+
+
+@dataclass
+class ExistingPush:
+    """A push already on the schedule, counted in the one budget."""
+
+    id: str  # notification id (displacement target)
+    kind: str  # lead | main | digest | provisional_lead | proactive
+    day: date  # owner-local firing day
+    candidate_id: str | None = None  # commitment / review item id
+    tier: str | None = None
+    explicit: bool = False
+    consequential: bool = False
+    status: str = "pending"  # pending | delivered (others don't count)
 
 
 @dataclass
@@ -510,6 +673,15 @@ class PushPlan:
     plans: list[dict[str, Any]] = field(default_factory=list)
     no_push: list[str] = field(default_factory=list)
     deferred: list[dict[str, Any]] = field(default_factory=list)
+    # CA: final whole-schedule allocation per firing day, pending
+    # lower-priority pushes a tier-A candidate displaced, and
+    # candidates already on the schedule (spent nothing again).
+    allocated: dict[date, int] = field(default_factory=dict)
+    displaced: list[dict[str, Any]] = field(default_factory=list)
+    already_planned: list[str] = field(default_factory=list)
+
+
+_TIER_RANK = {"A": 0, None: 1, "B": 2, "C": 3, "none": 4}
 
 
 def _push_wanted(candidate: PushCandidate) -> bool:
@@ -529,21 +701,156 @@ def _push_wanted(candidate: PushCandidate) -> bool:
     return True
 
 
-def _fire_time(day: date, wake: time, *, provisional: bool) -> datetime:
+def _quiet_window(
+    quiet_hours: dict[str, str] | tuple[time, time] | None,
+) -> tuple[time, time] | None:
+    if not quiet_hours:
+        return None
+    if isinstance(quiet_hours, dict):
+        start, end = quiet_hours.get("start"), quiet_hours.get("end")
+        if not start or not end:
+            return None
+        try:
+            return time.fromisoformat(str(start)), time.fromisoformat(str(end))
+        except ValueError:
+            return None
+    return quiet_hours
+
+
+def _apply_quiet_hours(
+    fire: datetime, quiet: tuple[time, time] | None, *,
+    latest: datetime | None = None,
+) -> datetime:
+    """Shift a fire out of quiet hours; allocation follows the shift.
+
+    Morning quiet defers to quiet end. Evening quiet that would
+    push a main/digest past its due day fires a minute before quiet
+    starts instead (mirrors ensure_due_reminder), so quiet hours
+    never silently move a deadline push after the deadline.
+    """
+    if quiet is None:
+        return fire
+    start, end = quiet
+    if start == end:
+        return fire
+    current = fire.time()
+    wraps = start > end
+    in_quiet = (current >= start or current < end) if wraps \
+        else (start <= current < end)
+    if not in_quiet:
+        return fire
+    end_day = fire.date()
+    if wraps and current >= start:
+        end_day += timedelta(days=1)
+    end_option = datetime.combine(end_day, end)
+    start_day = fire.date()
+    if wraps and current < end:
+        start_day -= timedelta(days=1)
+    start_option = datetime.combine(start_day, start) - timedelta(minutes=1)
+    if start_option < fire and (
+            (latest is not None and end_option > latest)
+            or (end_option.date() > fire.date()
+                and fire - start_option <= timedelta(hours=2))):
+        # Evening quiet: firing just before quiet starts keeps a
+        # lead on its lead day (and a main on its due day) instead
+        # of collapsing both onto the next morning.
+        return start_option
+    return end_option
+
+
+def _in_quiet(fire: datetime, quiet: tuple[time, time] | None) -> bool:
+    if quiet is None or quiet[0] == quiet[1]:
+        return False
+    start, end = quiet
+    current = fire.time()
+    return (current >= start or current < end) if start > end \
+        else (start <= current < end)
+
+
+def _fire_time(day: date, wake: time, *, provisional: bool,
+               fire_time: time | None = None,
+               quiet: tuple[time, time] | None = None,
+               latest: datetime | None = None) -> datetime | None:
     """Wake-anchored fire time; code owns timing, never the model.
 
     Ratified: wake + 30m on the day, whenever wake is (a nurse waking
     16:10 gets 16:40, not a 09:00 buzz inside sleep; a student waking
     06:50 gets 07:20, before departure). Provisional (unratified)
-    keeps AT's hard 21:00-08:00 night guard on top.
+    keeps AT's hard 21:00-08:00 night guard on top of quiet hours.
     """
-    fire = datetime.combine(day, wake) + timedelta(minutes=30)
+    if fire_time is not None:
+        fire = datetime.combine(day, fire_time)
+    else:
+        fire = datetime.combine(day, wake) + timedelta(minutes=30)
+    fire = _apply_quiet_hours(fire, quiet, latest=latest)
     if provisional:
+        # Hard night guard wins over any quiet window: an
+        # unconfirmed item never earns a 21:00-08:00 push.
         if fire.time() < time(8, 0):
-            fire = datetime.combine(day, time(8, 0))
+            fire = datetime.combine(fire.date(), time(8, 0))
         elif fire.time() >= time(21, 0):
-            fire = datetime.combine(day + timedelta(days=1), time(8, 0))
+            fire = datetime.combine(
+                fire.date() + timedelta(days=1), time(8, 0))
+        if _in_quiet(fire, quiet):
+            # Guard moved the fire back into quiet hours (e.g.
+            # quiet ends 09:00, guard said 08:00): re-apply quiet,
+            # then re-check the guard once.
+            fire = _apply_quiet_hours(fire, quiet, latest=latest)
+            if fire.time() < time(8, 0):
+                fire = datetime.combine(fire.date(), time(8, 0))
+            elif fire.time() >= time(21, 0):
+                fire = datetime.combine(
+                    fire.date() + timedelta(days=1), time(8, 0))
+        if latest is not None and fire > latest:
+            # Never fire a provisional/digest push after its due
+            # day: pull back to the last guard-legal minute of the
+            # due day, unless quiet hours cover that too -- then
+            # there is no lawful slot and the caller defers.
+            clamp = datetime.combine(latest.date(), time(20, 59))
+            if _in_quiet(clamp, quiet) or clamp < datetime.combine(
+                    day, time(8, 0)):
+                return None
+            fire = clamp
+        if _in_quiet(fire, quiet) or fire.time() < time(8, 0) \
+                or fire.time() >= time(21, 0):
+            return None
     return fire
+
+
+def _candidate_fires(
+    candidate: PushCandidate, wake: time,
+    quiet: tuple[time, time] | None,
+) -> list[tuple[str, datetime]]:
+    shape = candidate.shape
+    due_end = datetime.combine(candidate.due, time(23, 59))
+    if shape == "digest":
+        fire = _fire_time(
+            candidate.fire_date or candidate.due, wake,
+            provisional=True, fire_time=candidate.fire_time,
+            quiet=quiet, latest=due_end)
+        return [("digest", fire)] if fire is not None else []
+    if shape == "provisional":
+        lead_days = candidate.lead_days_before or 1
+        fire = _fire_time(
+            candidate.due - timedelta(days=lead_days), wake,
+            provisional=True, fire_time=candidate.fire_time,
+            quiet=quiet, latest=due_end)
+        return [("lead", fire)] if fire is not None else []
+    lead = _fire_time(
+        candidate.due - timedelta(days=1), wake, provisional=False,
+        quiet=quiet, latest=due_end)
+    main = _fire_time(
+        candidate.due, wake, provisional=False,
+        quiet=quiet, latest=due_end)
+    return [pair for pair in (("lead", lead), ("main", main))
+            if pair[1] is not None]
+
+
+def _existing_kind_matches(existing_kind: str, fire_kind: str) -> bool:
+    if existing_kind == fire_kind:
+        return True
+    # Legacy provisional leads were planned as plain "lead".
+    return {existing_kind, fire_kind} == {"lead", "provisional_lead"}
 
 
 def plan_pushes(
@@ -553,62 +860,190 @@ def plan_pushes(
     daily_cap: int,
     weekly_cap: int | None = None,
     already_allocated: dict[date, int] | None = None,
+    existing_pushes: list[ExistingPush] | None = None,
+    quiet_hours: dict[str, str] | tuple[time, time] | None = None,
 ) -> PushPlan:
-    """Lead+main for everything pushed; LLM decides only push/no-push.
+    """Whole-cap allocation across lead/main/digest/provisional.
 
-    BI HYBRID2: tier-B items that were secretly S1 lost their lead
-    when the model chose main-only (lead recall 0.84); code giving
-    every pushed ratified item lead (due-1) + main (due day), both
-    wake-anchored, restored lead recall 1.0 at 118 events vs DET 150.
-    Caps bound model-chosen pushes per fire day (rolling week too);
-    explicit/tier-A floors are exempt from the cap but still count
-    against it for everyone else. Cap-deferred items are returned,
-    counted, never silently dropped. Provisional items keep the AT
-    shape: one hedged lead, hard night guard.
+    Lead+main for every pushed ratified item (BI HYBRID2: code, not
+    the model, decides lead eligibility; tier B included), one
+    hedged lead for provisional, one push for a digest however many
+    members it names. Every fire counts once against the daily cap
+    and rolling weekly cap on its (quiet-shifted) firing day,
+    together with ``existing_pushes`` and anonymous
+    ``already_allocated`` counts. Allocation is atomic and in
+    stakes order; tier A displaces pending lower-priority existing
+    pushes rather than busting the cap; explicit owner reminders
+    bypass the cap but count. Deferred candidates are returned
+    counted, never silently dropped. ``daily_cap < 0`` means
+    uncapped (legacy); ``daily_cap == 0`` is attention off.
     """
+    quiet = _quiet_window(quiet_hours)
     allocated: dict[date, int] = dict(already_allocated or {})
-    tier_rank = {"A": 0, None: 1, "B": 2, "C": 3, "none": 4}
+    existing = [
+        push for push in (existing_pushes or [])
+        if push.status in {"pending", "delivered"}
+    ]
+    for push in existing:
+        allocated[push.day] = allocated.get(push.day, 0) + 1
+    result = PushPlan()
+    displaced_ids: set[str] = set()
+
+    def blocked_day(fires: list[tuple[str, datetime]],
+                    simulation: dict[date, int]) -> date | None:
+        if daily_cap < 0:
+            return None
+        for _kind, fire in fires:
+            day = fire.date()
+            if simulation.get(day, 0) >= daily_cap:
+                return day
+            if weekly_cap is not None:
+                for start_offset in range(7):
+                    start = day - timedelta(days=start_offset)
+                    week = sum(
+                        simulation.get(start + timedelta(days=back), 0)
+                        for back in range(7))
+                    if week >= weekly_cap:
+                        return day
+        return None
+
+    def try_allocate(
+        fires: list[tuple[str, datetime]],
+    ) -> tuple[bool, date | None]:
+        simulation = dict(allocated)
+        for _kind, fire in fires:
+            day = fire.date()
+            # Check before adding this fire, with earlier fires of
+            # the same candidate already in the simulation: lead and
+            # main jointly respect daily/weekly caps.
+            blocked = blocked_day([( _kind, fire)], simulation)
+            if blocked is not None:
+                return False, blocked
+            simulation[day] = simulation.get(day, 0) + 1
+        return True, None
+
+    shape_rank = {"ratified": 0, "digest": 1, "provisional": 2}
     ordered = sorted(
         candidates,
         key=lambda c: (
-            0 if c.explicit else 1, tier_rank.get(c.tier, 1),
-            c.due, c.title.casefold(), c.id,
+            0 if c.explicit else 1, _TIER_RANK.get(c.tier, 1), c.due,
+            shape_rank[c.shape], 0 if c.consequential else 1,
+            -(c.confidence or 0.0), c.title.casefold(), c.id,
         ),
     )
-    result = PushPlan()
+    seen_candidate_ids: set[str] = set()
     for candidate in ordered:
+        if candidate.id in seen_candidate_ids:
+            result.deferred.append({
+                "id": candidate.id, "reason": "duplicate_candidate",
+                "day": candidate.due.isoformat(),
+            })
+            continue
+        seen_candidate_ids.add(candidate.id)
         if not _push_wanted(candidate):
             result.no_push.append(candidate.id)
             continue
-        if candidate.provisional:
-            fires = [("lead", _fire_time(
-                candidate.due - timedelta(days=1), wake, provisional=True))]
+        fires = _candidate_fires(candidate, wake, quiet)
+        if not fires:
+            # Quiet hours + the provisional night guard leave no
+            # lawful slot on/before the due day: defer counted,
+            # never fire at night or after due.
+            result.deferred.append({
+                "id": candidate.id, "reason": "quiet_hours",
+                "day": candidate.due.isoformat(),
+            })
+            continue
+        # Idempotent re-plan: fires already on the schedule spend
+        # nothing again; plan only the missing fires.
+        missing: list[tuple[str, datetime]] = []
+        for kind, fire in fires:
+            already = any(
+                push.id not in displaced_ids
+                and push.candidate_id == candidate.id
+                and _existing_kind_matches(push.kind, kind)
+                for push in existing)
+            if not already:
+                missing.append((kind, fire))
+        if not missing:
+            result.already_planned.append(candidate.id)
+            continue
+        fires = missing
+        # Explicit bypass is for an owner's own ratified reminder
+        # only; an explicit flag on a provisional/digest candidate
+        # (silence is not consent) never busts the cap.
+        if candidate.explicit and candidate.shape == "ratified":
+            ok, blocked = True, None
         else:
-            fires = [
-                ("lead", _fire_time(
-                    candidate.due - timedelta(days=1), wake,
-                    provisional=False)),
-                ("main", _fire_time(candidate.due, wake, provisional=False)),
-            ]
-        exempt = candidate.explicit or candidate.tier == "A"
-        if not exempt and daily_cap >= 0:
-            blocked = None
-            for _kind, fire in fires:
-                day = fire.date()
-                if allocated.get(day, 0) >= daily_cap:
-                    blocked = day
+            ok, blocked = try_allocate(fires)
+            # Anti-starvation: a tier-A candidate blocked only by
+            # pending lower-priority pushes displaces the minimum
+            # such pushes (worst priority first) instead of busting
+            # the cap or going silent behind first-come work.
+            # Displacement is stronger than pushing: only a proven
+            # S1 may cancel another push. Provisional/digest need
+            # consequential-as-proposed + confidence >= 0.70 (AT
+            # gate); ratified work needs proven confidence. A bare
+            # tier-A assertion defers counted instead.
+            proven_s1 = candidate.tier == "A" \
+                and (candidate.confidence or 0) >= 0.70 \
+                and (candidate.consequential
+                     or candidate.shape == "ratified")
+            attempts = 0
+            while not ok and proven_s1 and attempts < 8:
+                attempts += 1
+                fire_days = {fire.date() for _k, fire in fires}
+                window_days = {
+                    day + timedelta(days=offset)
+                    for day in fire_days for offset in range(-6, 7)}
+                displaceable = [
+                    push for push in existing
+                    if push.id not in displaced_ids
+                    and push.status == "pending"
+                    and not push.explicit
+                    and push.candidate_id != candidate.id
+                    and push.day in window_days
+                    and (_TIER_RANK.get(push.tier, 1)
+                         > _TIER_RANK.get(candidate.tier, 1)
+                         or (push.tier == candidate.tier
+                             and not push.consequential
+                             and candidate.consequential))
+                ]
+                if not displaceable:
                     break
-                if weekly_cap is not None:
-                    week = sum(
-                        allocated.get(day - timedelta(days=back), 0)
-                        for back in range(7))
-                    if week >= weekly_cap:
-                        blocked = day
-                        break
-            if blocked is not None:
+                # Prefer displacing on a blocking fire day itself.
+                displaceable.sort(key=lambda push: (
+                    0 if push.day in fire_days else 1,
+                    -_TIER_RANK.get(push.tier, 1),
+                    0 if not push.consequential else 1,
+                    push.day, push.id,
+                ))
+                victim = displaceable[0]
+                displaced_ids.add(victim.id)
+                allocated[victim.day] -= 1
+                if allocated[victim.day] <= 0:
+                    allocated.pop(victim.day, None)
+                result.displaced.append({
+                    "id": victim.id, "kind": victim.kind,
+                    "day": victim.day.isoformat(),
+                    "candidate_id": victim.candidate_id,
+                    "tier": victim.tier,
+                    "displaced_by": candidate.id,
+                    "reason": "tier_a_displacement",
+                })
+                ok, blocked = try_allocate(fires)
+            if not ok:
+                # Displacement that still could not fit must not
+                # destroy scheduled pushes for nothing: roll back.
+                for entry in list(result.displaced):
+                    if entry["displaced_by"] == candidate.id:
+                        day = date.fromisoformat(entry["day"])
+                        allocated[day] = allocated.get(day, 0) + 1
+                        displaced_ids.discard(entry["id"])
+                        result.displaced.remove(entry)
                 result.deferred.append({
-                    "id": candidate.id, "reason": "cap",
-                    "day": blocked.isoformat(),
+                    "id": candidate.id,
+                    "reason": "cap_zero" if daily_cap == 0 else "cap",
+                    "day": (blocked or candidate.due).isoformat(),
                 })
                 continue
         for kind, fire in fires:
@@ -616,9 +1051,294 @@ def plan_pushes(
             result.plans.append({
                 "id": candidate.id, "kind": kind,
                 "fire_at": fire.isoformat(), "tier": candidate.tier,
-                "provisional": candidate.provisional,
+                "provisional": candidate.shape != "ratified",
+                "shape": candidate.shape,
+                "member_ids": list(candidate.member_ids),
             })
+    result.allocated = dict(sorted(allocated.items()))
     return result
+
+
+
+# Notification kinds that spend the one push budget, mapped to the
+# allocator shape. Ratified lead/main count even though delivery
+# treats the main as a floor: accounting must see the whole
+# schedule or provisional/digest planning double-spends the slot.
+PUSH_NOTIFICATION_KINDS: dict[str, str] = {
+    "commitment_lead": "lead",
+    "commitment_due": "main",
+    "reminder": "main",
+    "schoolwork_due": "main",
+    "provisional_lead": "lead",
+    "inbox_escalation": "digest",
+    "memory_digest": "digest",
+    "attention_consequence": "proactive",
+}
+
+
+async def existing_push_allocations(
+    session: AsyncSession, owner_id: uuid.UUID, *, zone: Any = None,
+) -> list[ExistingPush]:
+    """Every pending/delivered push already spending the budget.
+
+    Days are owner-local firing days. Tier/consequential/explicit
+    come from the CA ``push_metadata`` stamp on the notification,
+    falling back to the linked commitment's hash-valid stakes /
+    S1 metadata; unknown stays unknown (displaceable only by a
+    proven tier A, never assumed low or high).
+    """
+    from zoneinfo import ZoneInfo
+
+    from app.models.files import Commitment, Notification
+    from app.services.commitments import commitment_local_due_date
+
+    if zone is None:
+        from app.services.escalation import owner_timezone
+
+        zone = await owner_timezone(session, owner_id)
+    elif isinstance(zone, str):
+        zone = ZoneInfo(zone)
+    rows = list((await session.execute(select(Notification).where(
+        Notification.owner_user_id == owner_id,
+        Notification.kind.in_(list(PUSH_NOTIFICATION_KINDS)),
+        Notification.status.in_(["pending", "delivered"]),
+    ))).scalars())
+    commitment_ids = {
+        row.commitment_id for row in rows if row.commitment_id}
+    commitments = {}
+    if commitment_ids:
+        commitments = {
+            row.id: row for row in (await session.execute(
+                select(Commitment).where(
+                    Commitment.id.in_(commitment_ids)))).scalars()
+            if row.owner_user_id == owner_id
+        }
+    out: list[ExistingPush] = []
+    for row in rows:
+        moment = row.scheduled_for or row.created_at
+        if moment is None:
+            continue
+        day = moment.replace(tzinfo=UTC).astimezone(zone).date()
+        payload = row.payload or {}
+        metadata = payload.get("push_metadata") or {}
+        candidate_id = metadata.get("candidate_id")
+        if not candidate_id and row.commitment_id:
+            candidate_id = str(row.commitment_id)
+        if not candidate_id:
+            items = payload.get("items") or []
+            if items and isinstance(items[0], dict):
+                candidate_id = items[0].get("review_item_id")
+                if not metadata:
+                    metadata = items[0].get("s1_metadata") or {}
+        tier = metadata.get("tier")
+        consequential = bool(metadata.get("consequential"))
+        explicit = bool(metadata.get("explicit"))
+        commitment = commitments.get(row.commitment_id)
+        if commitment is not None:
+            data = commitment.data or {}
+            if tier is None:
+                stakes = stakes_of(
+                    data, commitment.title,
+                    commitment_local_due_date(commitment))
+                tier = (stakes or {}).get("tier")
+            meta = data.get("s1_metadata") or {}
+            consequential = consequential or bool(meta.get("consequential"))
+            explicit = explicit or bool(
+                data.get("explicit_reminder_requested")
+                or data.get("reminder_at"))
+        out.append(ExistingPush(
+            id=str(row.id), kind=PUSH_NOTIFICATION_KINDS[row.kind],
+            day=day, candidate_id=str(candidate_id) if candidate_id else None,
+            tier=tier if tier in TIERS else None, explicit=explicit,
+            consequential=consequential, status=row.status,
+        ))
+    return out
+
+
+async def apply_push_displacements(
+    session: AsyncSession, owner_id: uuid.UUID, plan: PushPlan,
+) -> int:
+    """Cancel pending pushes a tier-A candidate displaced.
+
+    Only pending rows owned by ``owner_id``; delivered/explicit
+    pushes are never in ``plan.displaced`` by construction, and
+    are re-checked here so a stale plan cannot cancel them.
+    """
+    from app.models.files import Notification
+
+    cancelled = 0
+    for entry in plan.displaced:
+        try:
+            row = await session.get(Notification, uuid.UUID(entry["id"]))
+        except (ValueError, TypeError):
+            continue
+        if row is None or row.owner_user_id != owner_id \
+                or row.status != "pending":
+            continue
+        if (row.payload or {}).get("push_metadata", {}).get("explicit"):
+            continue
+        row.status = "cancelled"
+        row.payload = {**(row.payload or {}), "push_displaced": {
+            "displaced_by": entry.get("displaced_by"),
+            "reason": entry.get("reason"),
+        }}
+        session.add(row)
+        cancelled += 1
+    await session.flush()
+    return cancelled
+
+
+async def plan_owner_pushes(
+    session: AsyncSession, owner_id: uuid.UUID, *,
+    now: datetime | None = None, wake: time = time(7, 0),
+    daily_cap: int | None = None, weekly_cap: int | None = None,
+    quiet_hours: dict[str, str] | None = None,
+) -> PushPlan:
+    """Whole-schedule plan: ratified + provisional + digest, one cap.
+
+    Gathers due-soon ratified commitments (lead+main), AT
+    provisional leads (due-3d, 09:00 local, hedged -- planning one
+    ratifies nothing), and one digest candidate naming the
+    <=48h provisional set, then allocates against every push
+    already on the schedule. Caps/quiet hours default to the
+    owner's attention settings and planning profile. Planning
+    only: delivery stays with ensure_due_reminder / escalation,
+    which now count the same whole schedule; the caller applies
+    ``apply_push_displacements`` for displaced pending pushes.
+    """
+    from app.models.files import Commitment
+    from app.models.planning import PlanningProfile
+    from app.services.amendments import stamp_commitment_s1_metadata
+    from app.services.attention import (
+        AttentionLevel,
+        get_attention_settings,
+        weekly_cap_for,
+    )
+    from app.services.commitments import commitment_local_due_date
+    from app.services.escalation import (
+        LEAD_DAYS_BEFORE,
+        owner_timezone,
+        pending_escalations,
+    )
+
+    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    zone = await owner_timezone(session, owner_id)
+    today = moment.replace(tzinfo=UTC).astimezone(zone).date()
+    settings = await get_attention_settings(session, owner_id)
+    if daily_cap is None:
+        daily_cap = 0 if settings.level == AttentionLevel.OFF.value \
+            else settings.proactive_daily_cap
+    if weekly_cap is None:
+        weekly_cap = weekly_cap_for(daily_cap)
+    profile = await session.scalar(select(PlanningProfile).where(
+        PlanningProfile.owner_user_id == owner_id))
+    if quiet_hours is None and profile is not None:
+        quiet_hours = profile.quiet_hours or {}
+
+    candidates: list[PushCandidate] = []
+    rows = list((await session.execute(select(Commitment).where(
+        Commitment.owner_user_id == owner_id,
+        Commitment.status.in_(["planned", "in_progress"]),
+    ))).scalars())
+    for row in rows:
+        due_text = commitment_local_due_date(row)
+        if not due_text:
+            continue
+        try:
+            due = date.fromisoformat(str(due_text)[:10])
+        except ValueError:
+            continue
+        if due < today - timedelta(days=1) \
+                or due > today + timedelta(days=14):
+            continue
+        metadata = stamp_commitment_s1_metadata(
+            row, source="push_planning")
+        session.add(row)
+        data = row.data or {}
+        candidates.append(PushCandidate(
+            id=str(row.id), title=row.title, due=due,
+            tier=metadata.get("tier"), push=metadata.get("push"),
+            explicit=bool(data.get("explicit_reminder_requested")
+                          or data.get("reminder_at")),
+            consequential=bool(metadata.get("consequential")),
+            confidence=metadata.get("confidence"),
+        ))
+
+    entries = await pending_escalations(
+        session, owner_id, now=moment, window_days=14)
+    # Tier for provisional entries comes from the stamped card.
+    from app.models.context import ReviewItem
+    from app.services.amendments import stamp_review_item_s1_metadata
+
+    entry_meta: dict[str, dict] = {}
+    for entry in entries:
+        try:
+            item = await session.get(
+                ReviewItem, uuid.UUID(entry["review_item_id"]))
+        except (ValueError, TypeError):
+            item = None
+        if item is not None and item.user_id == owner_id:
+            entry_meta[entry["review_item_id"]] = \
+                await stamp_review_item_s1_metadata(
+                    session, item, now=moment)
+    digest_entries = [
+        entry for entry in entries
+        if entry.get("days_until_due", 99) <= 2]
+    for entry in entries:
+        if not entry.get("consequential") \
+                or (entry.get("confidence") or 0) < 0.70 \
+                or entry.get("days_until_due", 0) < 3:
+            # Inside 48h the digest rung owns the item (AT); a lead
+            # firing then would spend the shared budget twice.
+            continue
+        metadata = entry_meta.get(entry["review_item_id"]) or {}
+        candidates.append(PushCandidate(
+            id=entry["review_item_id"], title=entry["title"],
+            due=date.fromisoformat(entry["due_date"]),
+            tier=metadata.get("tier"), push=metadata.get("push"),
+            provisional=True, kind="provisional",
+            consequential=True, confidence=entry.get("confidence"),
+            lead_days_before=LEAD_DAYS_BEFORE, fire_time=time(9, 0),
+        ))
+    digest_id = None
+    if digest_entries:
+        # The digest inherits tier/consequential/confidence from
+        # the single best-tier member, never a Frankenstein mix
+        # (tier A from one member + confidence from another must
+        # not manufacture displacement rights).
+        def _member_rank(entry: dict[str, Any]) -> int:
+            tier = (entry_meta.get(entry["review_item_id"]) or {}).get(
+                "tier")
+            return {"A": 0, "B": 1, "C": 2, "none": 3}.get(tier, 4)
+
+        best = min(digest_entries, key=_member_rank)
+        best_meta = entry_meta.get(best["review_item_id"]) or {}
+        digest_id = f"digest:{owner_id}:{today.isoformat()}"
+        candidates.append(PushCandidate(
+            id=digest_id,
+            title=digest_entries[0]["title"],
+            due=date.fromisoformat(digest_entries[0]["due_date"]),
+            tier=best_meta.get("tier"), push=best_meta.get("push"),
+            kind="digest", fire_date=today,
+            consequential=bool(best.get("consequential")),
+            confidence=best.get("confidence"),
+            member_ids=tuple(
+                e["review_item_id"] for e in digest_entries),
+        ))
+    existing = await existing_push_allocations(
+        session, owner_id, zone=zone)
+    if digest_id is not None:
+        # A digest already pushed today is this candidate already
+        # planned (one digest/day coalescing), not a second spend
+        # on top of the existing allocation.
+        for push in existing:
+            if push.kind == "digest" and push.day == today:
+                push.candidate_id = digest_id
+    await session.flush()
+    return plan_pushes(
+        candidates, wake=wake, daily_cap=daily_cap,
+        weekly_cap=weekly_cap, existing_pushes=existing,
+        quiet_hours=quiet_hours)
 
 
 # ------------------------------------------- brief phrasing, admitted only

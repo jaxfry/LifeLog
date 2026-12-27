@@ -360,6 +360,16 @@ async def _reconcile_work(
             current.data = {**current.data, "instructions": {"text": description, "source": reference}}
         if observed:
             current.data = {**current.data, "deadline_observed_at": observed.isoformat()}
+        # CA creation stamp: consequential as proposed, confidence
+        # only if proven on the row (verified source alone does not
+        # invent a number), tier only from hash-valid BQ cache.
+        from app.services.amendments import stamp_commitment_s1_metadata
+
+        stamp_commitment_s1_metadata(
+            current, consequential=True,
+            source="school_commitment_creation")
+        session.add(current)
+        await session.flush()
         if current.status == "suggested":
             await upsert_review_item(
                 session, user_id=connection.user_id, kind="commitment_acceptance", source_type="commitment",
