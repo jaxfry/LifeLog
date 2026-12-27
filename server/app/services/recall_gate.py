@@ -298,12 +298,12 @@ _ANTONYMS = {
 
 def _opposite_fact(term: str, corpus_text: str,
                    corpus_tokens: set[str]) -> bool:
+    # Owner-as-actor of the asked act settles it the right way.
     if any(_stem_match(antonym, token)
            for antonym in _ANTONYMS.get(term, ())
-           for token in corpus_tokens):
-        # Owner-as-actor of the asked act settles it the right way.
-        if not re.search(rf"\bi\s+(?:{re.escape(term)})\w*\b", corpus_text):
-            return True
+           for token in corpus_tokens) and not re.search(
+            rf"\bi\s+(?:{re.escape(term)})\w*\b", corpus_text):
+        return True
     converse = _CONVERSES.get(term)
     if converse and re.search(
             rf"\bi\s+(?:{converse}\w*)\b", corpus_text):

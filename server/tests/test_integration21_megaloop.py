@@ -256,11 +256,12 @@ async def test_dd_steady_attribution_no_displacement(session, mock_user):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_dd_held_exclusions_and_scoped_no_leak(session, mock_user):
-    """DD x CZ2/scoped: post-reject still-held row counts (weak
-    column confidence, strong interpretation); weak interpretation,
-    negated/conditional flags+blockers, cancellation, unresolved
-    date, and sensitive rows never count; a scoped grant gets
-    neither the count nor any held title."""
+    """DD x CZ2/scoped + DL: post-reject still-held row counts
+    (weak column confidence, strong interpretation) and a
+    sensitive held row counts count-only (counting is not
+    naming); weak interpretation, negated/conditional
+    flags+blockers, cancellation, and unresolved date never
+    count; a scoped grant gets neither the count nor any title."""
     await _profile(session, mock_user)
     due = date(2027, 1, 7)
     counted = _held_row(
@@ -288,8 +289,10 @@ async def test_dd_held_exclusions_and_scoped_no_leak(session, mock_user):
     signal = await held_due_signal(
         session, mock_user.id, today=date(2027, 1, 6))
     assert signal == {
-        "count": 1, "undecided_count": 0, "window": "tomorrow",
-        "message": "1 held item due tomorrow -- still held"}, signal
+        "count": 2, "undecided_count": 1, "window": "tomorrow",
+        "message": "2 held items due tomorrow -- decide attribution"}, signal
+    assert "Therapy" not in json.dumps(signal)
+    assert "health" not in json.dumps(signal)
 
     scoped = ClientAccessGrant(
         owner_user_id=mock_user.id, name="Scoped", token_prefix="llg_z",

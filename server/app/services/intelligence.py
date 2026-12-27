@@ -36,12 +36,12 @@ from app.services.query_planning import QueryIntent, plan_query
 from app.services.recall_gate import (
     ABSTENTION_PHRASE,
     assess_evidence,
-    expanded_query,
-    sentence_coverage,
     canonical_abstention,
+    expanded_query,
     is_recall_question,
     partition_visible,
     salient_terms,
+    sentence_coverage,
 )
 from app.services.textnorm import tokens as text_tokens
 from app.services.tools import execute_tool

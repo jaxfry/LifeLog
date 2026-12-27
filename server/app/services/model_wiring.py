@@ -229,6 +229,13 @@ async def run_capture_extraction(
                 "proposals": 0}
     prompt = build_extraction_prompt(
         packet.render(), captured_on=capture.captured_at.date().isoformat())
+    # DL x DI (integration-24): the default-on extraction lane's
+    # egress row carries the same screening promise as every other
+    # choke point -- detected categories (closed vocabulary, never
+    # content) that consent allowed to leave.
+    from app.services.egress_ledger import sensitive_egress_decision
+
+    _detected, _blocked = sensitive_egress_decision([text], consent)
     await record_audit(
         session, owner_user_id=owner_id, actor_type="system",
         action="model_egress", target_type="capture",
@@ -242,7 +249,9 @@ async def run_capture_extraction(
                 "packet_hash": packet.packet_hash,
                 "payload_bytes": len(prompt.encode()),
                 "evidence_items": len(packet.items),
-                "excluded": packet.excluded})
+                "excluded": packet.excluded,
+                "sensitive_screening": "consent_checked",
+                "sensitive_categories": list(_detected)})
     result = await extract_obligations(
         model_client, source_text=text, observed_at=capture.captured_at,
         timezone_name=capture.timezone or "UTC",

@@ -808,6 +808,17 @@ async def run_nightly(
     """One T1 run. Returns counts; cards are pending, never auto-applied."""
     moment = now or _now()
     payload = build_prompt(packet)
+    # DL x DI (integration-24): screening fields on the nightly
+    # egress row too -- detected categories in the packet that
+    # consent allowed to leave, closed vocabulary, never content.
+    from app.services.egress_ledger import sensitive_egress_decision
+
+    _detected, _blocked = sensitive_egress_decision(
+        [str(i.get("text") or "") for i in packet.items]
+        + [str(c.get("label_hint") or c.get("label") or "")
+           for c in packet.candidates]
+        + [str(c.get("label") or "") for c in packet.corrections],
+        sensitive_consent)
     # Egress ledger BEFORE the call: what left, hashed, content-free.
     await _audit(session, owner_id, "model_egress", {
         "purpose": "nightly_inference", "provider": client.provider,
@@ -820,6 +831,8 @@ async def run_nightly(
         "merge_pairs": len(packet.merge_pairs),
         "excluded": packet.excluded,
         "scope_subject_id": packet.scope_subject_id,
+        "sensitive_screening": "consent_checked",
+        "sensitive_categories": list(_detected),
     }, now=moment)
     try:
         response = await client.complete(packet)

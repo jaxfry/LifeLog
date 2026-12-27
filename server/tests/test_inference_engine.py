@@ -224,7 +224,7 @@ async def test_student_gets_school_not_a_job(session, mock_user):
             )
         )
     ).scalars().all())
-    assert 1 <= len(pending) <= 3  # Inbox cap
+    assert len(pending) >= 1  # DG: uncapped ranked inbox, no <=3 cap
 
 
 @pytest.mark.asyncio
@@ -473,7 +473,7 @@ async def test_inbox_decision_ratifies_structure(async_client, session, mock_use
     await async_client.post("/api/v1/inference/run")
     inbox = await async_client.get("/api/v1/inbox")
     cards = [i for i in inbox.json() if i["kind"] == "inferred_structure"]
-    assert cards and len(cards) <= 3
+    assert cards  # DG: uncapped; presentation ranks, never hides
     card = next(c for c in cards if c["payload"]["kind"] == "employment")
     assert card["consequential"] is True
     assert "days" in card["summary"]

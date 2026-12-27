@@ -90,10 +90,11 @@ def _local(notice):
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_df_lead_count_excludes_walls_scoped_and_brief(session, mock_user):
-    """DF x CZ2/scoped: only the countable undecided held row counts
-    in the lead window; sensitive/weak/conditional/twin rows never
-    inflate it, the brief horizon stays tomorrow (no lead count),
-    and a scoped grant sees neither count nor title."""
+    """DF x CZ2/scoped + DL: countable undecided held rows count
+    in the lead window, sensitive included count-only;
+    weak/conditional/twin rows never inflate it, the brief
+    horizon stays tomorrow (no lead count), and a scoped grant
+    sees neither count nor title."""
     await _profile(session, mock_user)
     due = date(2027, 1, 9)  # due-3 at BASE
     session.add_all([
@@ -115,14 +116,14 @@ async def test_df_lead_count_excludes_walls_scoped_and_brief(session, mock_user)
 
     result = await sweep_inbox_escalations(session, mock_user.id, now=BASE)
     await session.commit()
-    assert result["held_due"]["count"] == 1, result
-    assert result["held_due"]["undecided_count"] == 1, result
+    assert result["held_due"]["count"] == 2, result
+    assert result["held_due"]["undecided_count"] == 2, result
     assert result["held_due"]["window"] == "due_soon", result
     push = (await _notices(session, mock_user))[0]
-    assert "1 held item due soon" in (push.title or ""), push.title
+    assert "2 held items due soon" in (push.title or ""), push.title
     assert not push.payload.get("items")
     for secret in ("Physics lab", "Therapy", "Weak reading",
-                   "conditional form"):
+                   "conditional form", "health"):
         assert secret not in _blob(push), secret
 
     scoped = ClientAccessGrant(

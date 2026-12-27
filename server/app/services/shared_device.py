@@ -804,9 +804,11 @@ async def ensure_attribution_review_cards(
             f"{'s' if count != 1 else ''} from a shared source")
         # DH owner-tier hedged naming (inbox only): name up to
         # three held obligations so the owner can recognise the
-        # pile without opening it. Sensitive titles stay unnamed
-        # here -- the sensitive-lexicon scope is lane DL's call.
-        from app.services.amendments import sensitive_category_for
+        # pile without opening it. DL x DH (integration-24):
+        # sensitive titles name here too, labelled owner-only /
+        # not broadcast-safe; broadcast/grant/model never render
+        # this field.
+        from app.services.amendments import owner_sensitive_annotation
         from app.services.commitments import commitment_local_due_date
 
         owner_items: list[dict] = []
@@ -815,8 +817,6 @@ async def ensure_attribution_review_cards(
             for commitment in await linked_commitments(session, capture):
                 name = str(commitment.title or "").strip()
                 if not name or name.casefold() in seen_titles:
-                    continue
-                if sensitive_category_for(None, name) is not None:
                     continue
                 seen_titles.add(name.casefold())
                 due = commitment_local_due_date(commitment)
@@ -827,6 +827,7 @@ async def ensure_attribution_review_cards(
                         f"might be yours: {name[:160]}"
                         + (f", due {str(due)[:10]}" if due else "")
                         + " -- tap to decide"),
+                    **owner_sensitive_annotation(name),
                 })
         owner_items.sort(key=lambda item: (
             item["due"] is None, item["due"] or "", item["title"]))
@@ -911,8 +912,8 @@ async def held_due_signal(
     overdue decays to silence like every other provisional surface.
     Conditional/negated, cancellation-announced, and
     unresolved-date rows are excluded (CZ2 walls); sensitive rows
-    count (DL: counting is not naming -- the signal is count-only),
-    identity twins
+    count on every tier and name hedged+labelled on the owner tier
+    only (DL x DH), identity twins
     count once (CZ1), and suppressed topics are not even counted.
 
     DD (smoke c20): the window is deadline-local -- due-tomorrow
@@ -987,9 +988,13 @@ async def held_due_signal(
 
         if not hedged_nameable(
                 title=title,
+                modality=data.get("modality"),
+                polarity=data.get("polarity"),
                 interpretation_confidence=(
                     float(interpretation)
-                    if interpretation is not None else None)):
+                    if interpretation is not None else None),
+                flags=[*(data.get("flags") or []),
+                       *(data.get("blockers") or [])]):
             continue
         # DD: deadline-local due date, never the UTC date of due_at
         # (a Jan 7 23:59 Vancouver deadline is Jan 8 in UTC and read
@@ -1054,6 +1059,8 @@ async def held_due_signal(
         signal["audience"] = AUDIENCE_OWNER
         # Owner tier only. Sorted soonest-first, capped like other
         # named brief lines; the count above stays exact.
+        from app.services.amendments import owner_sensitive_annotation
+
         items = [{
             "title": title,
             "due": due.isoformat(),
@@ -1062,6 +1069,9 @@ async def held_due_signal(
                 f"might be yours: {title}, due {due.isoformat()}"
                 " -- tap to decide" if undecided else
                 f"still held: {title}, due {due.isoformat()}"),
+            # DL x DH: sensitive held titles name on the owner
+            # tier only, labelled; other tiers never reach here.
+            **owner_sensitive_annotation(title),
         } for title, due, undecided in sorted(
             kept, key=lambda row: (row[1], row[0].casefold()))[:5]]
         signal["items"] = items

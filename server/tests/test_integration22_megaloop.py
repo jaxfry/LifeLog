@@ -97,9 +97,10 @@ def _local(notice):
 @pytest.mark.integration
 async def test_de_standalone_count_excludes_sensitive_weak_scoped(
         session, mock_user):
-    """DE x CZ2/scoped: only the undecided countable held row counts;
-    sensitive and weak-reading held rows never inflate the push, and
-    an areas-scoped grant sees neither the count nor any title."""
+    """DE x CZ2/scoped + DL: undecided countable held rows count,
+    sensitive included count-only (no title/category in the push);
+    weak-reading held rows never inflate the push, and an
+    areas-scoped grant sees neither the count nor any title."""
     await _profile(session, mock_user)
     session.add_all([
         _held_row(mock_user, "Submit Physics lab report 1"),
@@ -113,13 +114,13 @@ async def test_de_standalone_count_excludes_sensitive_weak_scoped(
 
     result = await sweep_inbox_escalations(session, mock_user.id, now=BASE)
     await session.commit()
-    assert result["held_due"]["count"] == 1, result
-    assert result["held_due"]["undecided_count"] == 1, result
+    assert result["held_due"]["count"] == 2, result
+    assert result["held_due"]["undecided_count"] == 2, result
     assert result["notification_id"] is not None, result
     push = (await _notices(session, mock_user, NOTIFICATION_KIND))[0]
     assert push.payload.get("standalone_held_due") is True
     assert not push.payload.get("items")
-    for secret in ("Physics lab", "Therapy", "Weak reading"):
+    for secret in ("Physics lab", "Therapy", "Weak reading", "health"):
         assert secret not in _blob(push), secret
 
     scoped = ClientAccessGrant(

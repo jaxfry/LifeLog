@@ -252,8 +252,9 @@ async def test_held_hedge_due_tomorrow_local_and_post_reject(
 ):
     """Due-tomorrow (deadline-local) hedges; post-reject still counts.
 
-    Sensitive and conditional held rows are never counted; no held
-    title/label appears in the brief at any point.
+    Conditional held rows are never counted; a sensitive held row
+    counts count-only (DL); no held title/label appears in the
+    brief at any point.
     """
     await _profile(session, mock_user)
     # Due Jan 7 23:59 Vancouver = Jan 8 06:59 UTC: UTC date reads
@@ -275,7 +276,8 @@ async def test_held_hedge_due_tomorrow_local_and_post_reject(
     signal = await held_due_signal(
         session, mock_user.id, today=date(2027, 1, 6))
     assert signal is not None, signal
-    assert signal["count"] == 1, signal
+    assert signal["count"] == 2, signal  # Physics + sensitive count-only
+    assert "Therapy" not in json.dumps(signal)
     assert signal["window"] == "tomorrow", signal
 
     # Post-reject: pile decided "not mine", row still held -- the
@@ -296,10 +298,11 @@ async def test_held_hedge_due_tomorrow_local_and_post_reject(
     brief = await compile_context_brief(
         session, grant, max_chars=4000, now=BASE, moment="morning")
     held_due = brief.get("held_due") or {}
-    # Physics (undecided) + Calculus (post-reject still-held).
-    assert held_due.get("count") == 2, brief
+    # Physics (undecided) + Calculus (post-reject still-held) +
+    # Therapy (sensitive, count-only per DL).
+    assert held_due.get("count") == 3, brief
     assert held_due.get("window") == "tomorrow", held_due
-    assert (brief.get("overflow") or {}).get("unaccepted_due", 0) >= 2
+    assert (brief.get("overflow") or {}).get("unaccepted_due", 0) >= 3
     blob = json.dumps(brief)
     for secret in ("Physics lab", "Calculus", "Therapy", "grant draft",
                    "permit", "Maya"):

@@ -206,13 +206,14 @@ async def test_nightly_classifies_pending_card_and_suggested(
         status="suggested", confidence=0.9,
         due_at=datetime.combine(due, time(23, 59)),
         data={"due_date": due.isoformat()})
-    # Not S1-shaped: low confidence must not egress/classify.
+    # Not S1-shaped: a reading below DK's coin-flip floor must
+    # not egress/classify (0.5 itself now proves the reading).
     weak = ReviewItem(
         user_id=mock_user.id, kind="source_obligation",
         source_type="memory_claim", source_id=uuid.uuid4(),
         title="Track this obligation? Maybe water plants",
         payload={"due_date": due.isoformat()},
-        consequential=True, confidence=0.5)
+        consequential=True, confidence=0.4)
     session.add_all([card, suggested, weak])
     await session.commit()
     fake = FakeStakesClient(json.dumps({"stakes": {

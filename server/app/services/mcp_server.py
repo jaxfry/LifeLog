@@ -1360,7 +1360,8 @@ async def compile_context_brief(
     # Suppressed topics are muted from the count too ("stop mentioning X").
     pending_rows = list((await session.execute(
         select(
-            ReviewItem.id, ReviewItem.kind, ReviewItem.source_type,
+            ReviewItem.id, ReviewItem.user_id, ReviewItem.kind,
+            ReviewItem.source_type,
             ReviewItem.source_id, ReviewItem.capture_id,
             ReviewItem.life_area_id, ReviewItem.title,
             ReviewItem.priority, ReviewItem.consequential,
@@ -1474,17 +1475,32 @@ async def compile_context_brief(
         # sensitive, and unratified-structure titles are never named
         # here (privacy walls unchanged); attribution's own card
         # title names only the guessed addressee + count.
+        # Integration-24 (DG x DH x DL): the walls are checked on
+        # the title/linkage, not only on payload annotations -- a
+        # legacy unannotated sensitive card or an unflagged card
+        # over a held commitment must not become the grant brief's
+        # top item. Owner-tier held naming lives on the owner
+        # surface (anylife/inbox), never in this brief.
         _payload = row.payload or {}
         if not _payload.get("ask_deferred") \
                 and not _payload.get("attribution_quarantined") \
                 and not _payload.get("sensitive_category") \
+                and not _payload.get("owner_only") \
+                and _payload.get("broadcast_safe") is not False \
                 and row.kind != "inferred_structure":
             from app.services.amendments import (
                 ask_rank_key,
+                obligation_title,
                 review_ask_class,
+                review_item_quarantined,
+                sensitive_category_for,
             )
 
-            if review_ask_class(row) is not None:
+            if review_ask_class(row) is not None \
+                    and sensitive_category_for(
+                        None, obligation_title(str(row.title or ""))) \
+                    is None \
+                    and not await review_item_quarantined(session, row):
                 _key = ask_rank_key(row, now=now)
                 if _inbox_top_key is None or _key < _inbox_top_key:
                     _inbox_top_key = _key

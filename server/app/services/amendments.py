@@ -936,15 +936,20 @@ async def record_ask_verdict(
 # named in its payload, expandable on explicit request, visible
 # immediately on joining. The window never denies or delays
 # visibility (pre-DG it did, to defend <=4/30d). A named S1
-# escalation (tier A + consequential + confidence >= 0.70 + real
+# escalation (tier A + consequential + proven reading + real
 # title + due within DUE_ESCALATION_WINDOW, hash-valid stamp) gets
 # its own card and top rank instead of riding the digest -- ranking,
-# not exemption; there is no cap left to be exempt from. Unknown
-# tier is not proven S1 and rides the digest; the AT ladder (named
-# lead push due-3d -> digest push -> brief naming) reads pending
-# items regardless. Ledger accounting stays honest: one charge =
-# one card the user sees; ``ask_load_summary`` counts distinct
-# charges, never member rows.
+# not exemption; there is no cap left to be exempt from, and no
+# 0.70 conclusion gate left either (DG x DK, integration-24: the
+# stamp confidence is a conclusion, so it proves the reading only
+# as a lower bound at naming_gate's coin-flip floor; a clean S1 at
+# reading 0.78 / conclusion 0.647 ranks). Displacement -- cancelling
+# another push -- keeps its stronger >=0.70 stamp bar in
+# stakes_gate. Unknown tier is not proven S1 and rides the digest;
+# the AT ladder (named lead push due-3d -> digest push -> brief
+# naming) reads pending items regardless. Ledger accounting stays
+# honest: one charge = one card the user sees; ``ask_load_summary``
+# counts distinct charges, never member rows.
 REVIEW_ASK_CLASSES: dict[str, str] = {
     "source_obligation": "commitment",
     "note_actions": "commitment",
@@ -972,7 +977,6 @@ DUE_ESCALATION_WINDOW = timedelta(hours=72)
 # the window lengthens as the account matures so a steady account
 # sees fewer, fuller digest cards. Joining/opening never denies.
 DIGEST_WINDOW_DAYS: dict[str, int] = {"cold": 2, "forming": 3, "steady": 10}
-S1_MIN_CONFIDENCE = 0.70
 
 
 # CA: S1 metadata is stamped, never inferred from a bare tier flag.
@@ -1048,10 +1052,12 @@ def build_s1_metadata(
         and not isinstance(confidence, bool)
         and 0.0 <= float(confidence) <= 1.0 else None
     )
+    from app.services.naming_gate import proven_reading_confidence
+
     eligible = bool(
         tier == "A" and consequential
-        and proven_confidence is not None
-        and proven_confidence >= S1_MIN_CONFIDENCE
+        and proven_reading_confidence(
+            stamped_conclusion=proven_confidence) is not None
         and clean_title
         and clean_title.casefold().strip(" :.-") not in _GENERIC_S1_TITLES
         and (due_date or due_at)
@@ -1207,15 +1213,20 @@ def is_named_s1_escalation(item, due_at: datetime | None,
             {"tier": "A", "hash": metadata.get("stakes_hash")},
             title, str(due_date)[:10] if due_date else None) is None:
         return False
-    # Confidence >= 0.70 must be proven in the stamp, and a present
-    # card confidence below the gate vetoes a stale stamp.
-    confidence = metadata.get("confidence")
-    if not isinstance(confidence, (int, float)) \
-            or float(confidence) < S1_MIN_CONFIDENCE:
+    # The stamp must prove the reading (conclusion as lower bound
+    # at the coin-flip floor, DK), and a present card confidence
+    # below that floor vetoes a stale stamp.
+    from app.services.naming_gate import (
+        READING_FLOOR,
+        proven_reading_confidence,
+    )
+
+    if proven_reading_confidence(
+            stamped_conclusion=metadata.get("confidence")) is None:
         return False
     card_confidence = getattr(item, "confidence", None)
-    if card_confidence is not None \
-            and float(card_confidence) < S1_MIN_CONFIDENCE:
+    if isinstance(card_confidence, (int, float)) \
+            and float(card_confidence) < READING_FLOOR:
         return False
     return True
 

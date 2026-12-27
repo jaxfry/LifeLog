@@ -57,8 +57,8 @@ from app.services.amendments import (
 from app.services.amendments import (
     LABEL_GATE_MIN,
     TENTATIVE_THRESHOLD,
-    evidence_holds,
     check_and_record_ask,
+    evidence_holds,
     is_consequential_kind,
     label_gate_passes,
     propose_threshold_for,

@@ -308,9 +308,10 @@ async def test_nonheld_suggested_s1_lead_without_decision(
 async def test_nonheld_weak_stamp_digests_no_lead_weak_reading_holds(
     session, mock_user,
 ):
-    """Precision guards: a sub-0.70 conclusion stamp proves nothing
-    (digest hedged inside 48h, no lead); a known weak interpretation
-    still excludes the row entirely."""
+    """Precision guards (DK): a conclusion stamp at/above the
+    coin-flip floor proves the reading as a lower bound (0.6474
+    names hedged, no 0.70 cliff); a known below-floor
+    interpretation still excludes the row entirely."""
     await _profile(session, mock_user)
     due = date(2027, 1, 7)
     session.add_all([
@@ -335,14 +336,14 @@ async def test_nonheld_weak_stamp_digests_no_lead_weak_reading_holds(
                   "due_local_date": due.isoformat(),
                   "deadline_timezone": ZONE, "date_status": "resolved",
                   "consequential": True,
-                  "interpretation_confidence": 0.5}),
+                  "interpretation_confidence": 0.4}),
     ])
     await session.commit()
 
     entries = await pending_escalations(session, mock_user.id, now=BASE)
     assert [e["title"] for e in entries] == ["Send Acme logo pack 1"], (
         entries)
-    assert entries[0]["confidence"] is None, entries
+    assert entries[0]["confidence"] == 0.6474, entries
     scheduled = await schedule_provisional_leads(
         session, mock_user.id, now=BASE)
     await session.commit()

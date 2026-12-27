@@ -24,9 +24,11 @@ provisional lead). It does NOT decide audience: partition, quarantine,
 grant/broadcast, sensitive, suppression, caps, quiet hours, and
 ratification walls stay with their owners and must be checked by
 callers exactly as before. Stronger actions keep their own bars:
-ask-cap S1 exemption and push displacement (which cancels another
-push) still read the stamped conclusion confidence in amendments /
-stakes_gate -- deliberately not this predicate.
+push displacement (which cancels another push) still reads the
+stamped conclusion confidence >= 0.70 in stakes_gate --
+deliberately not this predicate. (The ask-cap S1 exemption this
+docstring once named is gone with the caps, DG; S1 own-card/top
+rank now reads the proven reading at this floor.)
 """
 
 from __future__ import annotations
