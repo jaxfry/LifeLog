@@ -1080,8 +1080,18 @@ async def compile_context_brief(
         if item.status == "suggested" and (
                 data.get("owner_only")
                 or data.get("broadcast_safe") is False):
+            # FS x FP (integration-35): the count FS preserves in
+            # every brief shape must not count a completed instance
+            # resurfacing as a sensitive suggested row -- FP's
+            # completed instance neither names nor counts, on the
+            # count-only surface either. The next recurrence (due
+            # after its closed sibling) still counts, count-only.
             if whole_life and bucket in {
-                    "overdue", "due_today", "due_tomorrow"}:
+                    "overdue", "due_today", "due_tomorrow"} and \
+                    series_verdict(
+                        item.title,
+                        due_date.isoformat() if due_date else None,
+                        closed_instances) != "suppress":
                 _sensitive_due_count += 1
             continue
         if shaped is not None:
