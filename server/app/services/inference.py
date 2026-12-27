@@ -3917,6 +3917,18 @@ async def _reconcile_duplicate_structures(
         a: InferredStructure, b: InferredStructure,
     ) -> str | None:
         if a.detector != b.detector:
+            # EB: cross-detector same-label life-area kinds (org_role
+            # employment "Sunshine Daycare" + project "Sunshine
+            # Daycare") never paired, so both ratified and each minted
+            # its own duplicate LifeArea. Same exact label across
+            # life-area kinds is a merge *proposal* signal only --
+            # marked here, adjudicated/card-decided by the owner,
+            # never silently merged (distinct same-name orgs exist).
+            if a.kind in LIFE_AREA_KINDS and b.kind in LIFE_AREA_KINDS \
+                    and _normalized_label(a.label) \
+                    and _normalized_label(a.label) \
+                    == _normalized_label(b.label):
+                return "same_label_cross_detector"
             return None
         pa, pb = a.pattern or {}, b.pattern or {}
         if a.detector == "project":
@@ -3975,6 +3987,30 @@ async def _reconcile_duplicate_structures(
     if merged:
         await session.flush()
     return index, merged
+
+
+def _below_floor_state(existence: float, pattern: dict) -> str:
+    """EB withdrawn-churn hysteresis; mutates pattern stamps.
+
+    Existence is a ranking score that wobbles run to run as units
+    roll; a single dip below the forming floor used to withdraw a
+    proposed/candidate structure outright (card killed, next run
+    re-proposed, ask-ledger churn -- c27 p2: 6 withdrawn, 4
+    ratified). A near-floor first dip demotes to tentative candidate
+    with a named hold; withdrawal needs a second consecutive
+    below-floor run or a deep drop, and always records why.
+    """
+    below_runs = int(pattern.get("below_threshold_runs") or 0) + 1
+    pattern["below_threshold_runs"] = below_runs
+    if existence >= TENTATIVE_THRESHOLD - 0.10 and below_runs < 2:
+        pattern["proposal_holds"] = sorted({
+            *(pattern.get("proposal_holds") or []),
+            "below_forming_floor"})
+        pattern.pop("withdrawn_reason", None)
+        return "candidate"
+    pattern["withdrawn_reason"] = "below_forming_floor"
+    pattern["withdrawn_at"] = _now().isoformat()
+    return "withdrawn"
 
 
 def _proposed_or_candidate(
@@ -4237,6 +4273,8 @@ async def run_inference(
                     **(structure.pattern or {}),
                     "sensitive_category": sensitive_category,
                     "sensitive_suppressed": True,
+                    "withdrawn_reason": "sensitive_without_consent",
+                    "withdrawn_at": _now().isoformat(),
                 }
                 structure.updated_at = _now()
                 session.add(structure)
@@ -4348,7 +4386,12 @@ async def run_inference(
         for key in ("defer_count", "snooze_until", "ignore_count",
                     "quiet_list_only", "was_ratified", "ratified_at",
                     "dormant_asked_at", "dormant_ask_count",
-                    "dormant_confirmed_at", "dormant_since", "auto_ratified"):
+                    "dormant_confirmed_at", "dormant_since", "auto_ratified",
+                    # EB: merge_candidate was stamped by reconcile then
+                    # wiped by this pattern rebuild every run, so the
+                    # adjudication pair lost its mark; below-threshold
+                    # dwell must likewise survive across runs.
+                    "merge_candidate", "below_threshold_runs"):
             if key in prior_pattern:
                 pattern[key] = prior_pattern[key]
         structure.pattern = pattern
@@ -4431,10 +4474,14 @@ async def run_inference(
         elif existence >= threshold:
             # Proposed unless a quality hold keeps it tentative;
             # ranking + ask budget decide asking order (DK).
+            pattern.pop("below_threshold_runs", None)
+            pattern.pop("withdrawn_reason", None)
+            structure.pattern = pattern
             structure.state = _proposed_or_candidate(
                 existence, pattern, structure)
         else:
-            structure.state = "withdrawn"
+            structure.state = _below_floor_state(existence, pattern)
+            structure.pattern = pattern
         structure.updated_at = _now()
         session.add(structure)
         await session.flush()
@@ -4621,6 +4668,15 @@ async def run_inference(
                 structure.pattern = {**pattern, "label_quality": quality}
                 structure.updated_at = _now()
                 session.add(structure)
+        # EB: touched structures already passed the candidate screen
+        # this run, with richer context (work anchors, ambient titles
+        # capped, person exemption). Re-screening them here from
+        # stored top_tokens used different inputs and could withdraw
+        # a structure proposed minutes earlier in the same run and
+        # destroy its label -- propose/withdraw churn. The sweep is
+        # for rows the detectors no longer touch.
+        if structure.id in touched_ids:
+            continue
         category = _structure_sensitive_category(
             structure, sweep_work_place_keys)
         if category and not consent.get(category):
@@ -4632,6 +4688,8 @@ async def run_inference(
             structure.pattern = {
                 **pattern, "sensitive_category": category,
                 "sensitive_suppressed": True,
+                "withdrawn_reason": "sensitive_without_consent",
+                "withdrawn_at": _now().isoformat(),
             }
             structure.updated_at = _now()
             session.add(structure)
@@ -5010,6 +5068,141 @@ async def _link_circle_members(
     await session.flush()
 
 
+async def _project_life_area(
+        session: AsyncSession, structure: InferredStructure) -> None:
+    """Mint/reuse the LifeArea for a ratified life-area-kind structure.
+
+    EB duplicate-area wall (c27 p2: two active "Sunshine Daycare"
+    areas): slug was ``<label>-<structure-id8>`` with no same-name
+    check, so every ratified same-label structure minted a lookalike
+    area. Now:
+    - exact identity (the existing area's structure shares an exact
+      identity key with this one) reuses that area -- same structure
+      identity, dedupe, not a merge of distinct things;
+    - same normalized name without exact identity still mints (never
+      silently merge distinct same-name orgs), stamps both areas
+      ``duplicate_name`` and raises ONE idempotent owner merge
+      proposal card (structure_merge, user decides; reject records
+      known-different and the pair is never re-asked).
+    """
+    slug_base = _slugify(structure.label)
+    slug = f"{slug_base or 'structure'}-{str(structure.id)[:8]}"
+    existing_areas = list((await session.execute(
+        select(LifeArea).where(
+            LifeArea.user_id == structure.owner_user_id,
+            col(LifeArea.is_active).is_(True),
+        ))).scalars())
+    same_name = [
+        area for area in existing_areas
+        if _normalized_label(area.name)
+        and _normalized_label(area.name) == _normalized_label(structure.label)
+        and str((area.definition or {}).get("structure_id") or "")
+        != str(structure.id)
+    ]
+    my_keys = _structure_identity_keys(structure)
+    for area in same_name:
+        other_id = (area.definition or {}).get("structure_id")
+        if not other_id:
+            continue
+        try:
+            other = await session.get(
+                InferredStructure, uuid.UUID(str(other_id)))
+        except (ValueError, TypeError):
+            other = None
+        if other is not None and other.owner_user_id \
+                == structure.owner_user_id \
+                and my_keys & _structure_identity_keys(other):
+            structure.life_area_id = area.id
+            return
+    area = LifeArea(
+        user_id=structure.owner_user_id,
+        slug=slug,
+        name=structure.label,
+        description=f"Inferred {structure.kind}, ratified by you.",
+        definition={"source": "inferred_ratified",
+                    "structure_id": str(structure.id),
+                    "kind": structure.kind},
+        is_active=True,
+    )
+    session.add(area)
+    await session.flush()
+    structure.life_area_id = area.id
+    if not same_name:
+        return
+    twin = same_name[0]
+    stamp = {
+        "with_area_id": str(twin.id),
+        "with_structure_id": (twin.definition or {}).get("structure_id"),
+        "reason": "same_name",
+        "status": "proposal_open",
+    }
+    area.definition = {**(area.definition or {}),
+                       "duplicate_name": stamp}
+    twin.definition = {
+        **(twin.definition or {}),
+        "duplicate_name": {
+            "with_area_id": str(area.id),
+            "with_structure_id": str(structure.id),
+            "reason": "same_name", "status": "proposal_open"}}
+    session.add(area)
+    session.add(twin)
+    other_id = (twin.definition or {}).get("structure_id")
+    if not other_id:
+        return  # user-created area: stamped owner-visible, no pair card
+    try:
+        other = await session.get(
+            InferredStructure, uuid.UUID(str(other_id)))
+    except (ValueError, TypeError):
+        return
+    if other is None or other.owner_user_id != structure.owner_user_id:
+        return
+    from app.services.merge_adjudication import (
+        known_different_keys,
+        pair_key,
+    )
+
+    key = pair_key("structure", structure.id, other.id)
+    if key in await known_different_keys(
+            session, structure.owner_user_id):
+        return  # owner/model already said different; never re-ask
+    source_id = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"life-area-duplicate:{key}")
+    existing_card = (await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == structure.owner_user_id,
+        ReviewItem.source_type == "life_area_duplicate",
+        ReviewItem.source_id == source_id))).scalars().first()
+    if existing_card is not None:
+        return
+    item = ReviewItem(
+        user_id=structure.owner_user_id, kind="structure_merge",
+        source_type="life_area_duplicate", source_id=source_id,
+        title=f'Are the two "{structure.label}" areas the same?',
+        summary=(
+            f'Two ratified structures are both named '
+            f'"{structure.label}" ({other.kind} and {structure.kind}), '
+            "so LifeLog made two areas with that name. Nothing was "
+            "merged. Merge them into one area, or keep both if they "
+            "are genuinely different places with the same name."),
+        consequential=True,
+        payload={
+            "pair_kind": "structure", "pair_key": key,
+            "left_id": str(other.id), "right_id": str(structure.id),
+            "left_label": other.label, "right_label": structure.label,
+            "reason": "same_name_life_area", "similarity": 0.8,
+            "auto_apply": False, "decision_authority": "user_only",
+        },
+        choices=[{"id": "accept", "label": "Merge into one"},
+                 {"id": "reject", "label": "Keep both separate"},
+                 {"id": "defer", "label": "Not now"}])
+    session.add(item)
+    await session.flush()
+    await check_and_record_ask(
+        session, structure.owner_user_id, ask_class="merge_split",
+        subject_type="review_item", subject_id=item.id, surface="inbox",
+        batch_id=source_id, now=_now(),
+        snapshot={"kind": "structure", "reason": "same_name_life_area"})
+
+
 async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
     """Project a ratified structure into Entity/Relation/LifeArea/ContextLink.
 
@@ -5080,20 +5273,7 @@ async def _ratify(session: AsyncSession, structure: InferredStructure) -> None:
             structure.life_area_id = (
                 await ensure_school_area(session, structure.owner_user_id)).id
     if structure.life_area_id is None and structure.kind in LIFE_AREA_KINDS:
-        slug_base = _slugify(structure.label)
-        slug = f"{slug_base or 'structure'}-{str(structure.id)[:8]}"
-        area = LifeArea(
-            user_id=structure.owner_user_id,
-            slug=slug,
-            name=structure.label,
-            description=f"Inferred {structure.kind}, ratified by you.",
-            definition={"source": "inferred_ratified",
-                        "structure_id": str(structure.id), "kind": structure.kind},
-            is_active=True,
-        )
-        session.add(area)
-        await session.flush()
-        structure.life_area_id = area.id
+        await _project_life_area(session, structure)
     session.add(structure)
     await session.flush()
 
@@ -5507,14 +5687,81 @@ async def decide_structure(
             session.add(membership)
         if structure.entity_id and survivor.entity_id \
                 and structure.entity_id != survivor.entity_id:
-            from app.services.kernel import merge_entities
+            survivor_entity = await session.get(
+                Entity, survivor.entity_id)
+            weaker_entity = await session.get(
+                Entity, structure.entity_id)
+            if survivor_entity is not None and weaker_entity is not None \
+                    and survivor_entity.entity_type \
+                    != weaker_entity.entity_type:
+                # EB: cross-kind duplicate (employment org + project,
+                # same name) -- kernel merge_entities refuses mixed
+                # types, so an accepted merge card crashed. The
+                # owner's merge decision still stands: weaker entity
+                # superseded into the survivor, history preserved.
+                weaker_entity.is_superseded = True
+                weaker_entity.superseded_by = survivor_entity.id
+                weaker_entity.data = {
+                    **(weaker_entity.data or {}),
+                    "merged_into_entity_id": str(survivor_entity.id),
+                    "merged_via_structure_merge": True}
+                session.add(weaker_entity)
+                await session.flush()
+            else:
+                from app.services.kernel import merge_entities
 
-            await merge_entities(
-                session, survivor_id=survivor.entity_id,
-                merged_id=structure.entity_id,
-                decided_by_user_id=owner_user_id,
-                review_item_id=review_item_id,
-            )
+                await merge_entities(
+                    session, survivor_id=survivor.entity_id,
+                    merged_id=structure.entity_id,
+                    decided_by_user_id=owner_user_id,
+                    review_item_id=review_item_id,
+                )
+        # EB: merging structures must consolidate their LifeAreas --
+        # previously the weaker structure's area stayed active, so an
+        # accepted merge still left duplicate same-name areas standing.
+        if structure.life_area_id and survivor.life_area_id \
+                and structure.life_area_id != survivor.life_area_id:
+            weaker_area = await session.get(
+                LifeArea, structure.life_area_id)
+            survivor_area = await session.get(
+                LifeArea, survivor.life_area_id)
+            if weaker_area is not None and survivor_area is not None:
+                survivor_links = {
+                    (link.target_type, link.target_id)
+                    for link in (await session.execute(
+                        select(ContextLink).where(
+                            ContextLink.life_area_id == survivor_area.id)
+                    )).scalars()}
+                for link in list((await session.execute(
+                        select(ContextLink).where(
+                            ContextLink.life_area_id == weaker_area.id)
+                )).scalars()):
+                    if (link.target_type, link.target_id) \
+                            in survivor_links:
+                        await session.delete(link)
+                    else:
+                        link.life_area_id = survivor_area.id
+                        session.add(link)
+                weaker_area.is_active = False
+                weaker_area.definition = {
+                    **(weaker_area.definition or {}),
+                    "merged_into_area_id": str(survivor_area.id),
+                    "duplicate_name": {
+                        **((weaker_area.definition or {})
+                           .get("duplicate_name") or {}),
+                        "status": "merged"}}
+                survivor_area.definition = {
+                    **(survivor_area.definition or {}),
+                    "duplicate_name": {
+                        **((survivor_area.definition or {})
+                           .get("duplicate_name") or {}),
+                        "status": "merged"}}
+                session.add(weaker_area)
+                session.add(survivor_area)
+            structure.life_area_id = survivor.life_area_id
+        elif structure.life_area_id and not survivor.life_area_id:
+            survivor.life_area_id = structure.life_area_id
+            session.add(survivor)
         structure.state = "merged"
         structure.superseded_by = survivor.id
     elif normalized == "split":
