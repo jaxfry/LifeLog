@@ -580,6 +580,27 @@ def trim_brief(
         brief["inbox_review"] = {
             k: v for k, v in brief["inbox_review"].items() if k != "plan"}
         brief["truncated"] = True
+    # FE: the epistemics legend is teaching text (also in server
+    # instructions); it yields before content. The provenance counts
+    # and held count never yield -- they are the honesty signal.
+    if _size(brief) > limit and isinstance(
+            brief.get("epistemics"), dict) \
+            and brief["epistemics"].get("legend") is not None:
+        brief["epistemics"] = {
+            k: v for k, v in brief["epistemics"].items() if k != "legend"}
+        brief["truncated"] = True
+    # FE: shown_by_provenance is derivable from the per-item labels
+    # that stay; it yields before recent captures (content) do. Held
+    # count/source never yield.
+    if _size(brief) > limit and isinstance(
+            brief.get("epistemics"), dict) \
+            and brief["epistemics"].get("shown_by_provenance") is not None:
+        brief["epistemics"] = {
+            k: v for k, v in brief["epistemics"].items()
+            if k != "shown_by_provenance"}
+        if not brief["epistemics"]:
+            brief.pop("epistemics", None)
+        brief["truncated"] = True
     for section in _TRIM_ORDER:
         if section == "highlights":
             # Count lines (overflow, "+N more …", needs-review) are honesty
@@ -832,6 +853,14 @@ def render_compact(
                 # strip the hedge the full brief carries (AT/BY).
                 **({"provisional": True}
                    if entry.get("status") == "suggested" else {}),
+                # FE: in the speakable shape only the hedge rides --
+                # inferred provenance + confidence. Ratified is the
+                # unmarked default here (full brief labels every line);
+                # marking it too evicted protected titles at tight
+                # budgets (400-char wake brief lost a due line).
+                **({"provenance": "inferred",
+                    "confidence": entry.get("confidence")}
+                   if entry.get("provenance") == "inferred" else {}),
                 # CC: validated cached model line only; template lines
                 # restate title+due and would burn speakable budget.
                 **({"line": entry["brief_line"]}
@@ -948,6 +977,9 @@ def render_compact(
                 "due": entry.get("due_date") or entry.get("due_at"),
                 "bucket": entry.get("bucket"),
                 "provisional": True,
+                # FE: unaccepted = inferred, in-band.
+                "provenance": "inferred",
+                "confidence": entry.get("confidence"),
                 "ref": entry.get("review_item_id"),
             }
             for entry in unaccepted
@@ -1255,4 +1287,26 @@ def render_compact(
         brief["truncated"] = True
         if _size(brief) + _budget_reserve(effective_max) > effective_max:
             brief.pop("truncated", None)
+    # FE: compact epistemics counts over the lines actually shown
+    # (per-line provenance already rides each entry; no legend in the
+    # speakable shape). Yields whole if it busts the budget.
+    shown = brief.get("open_commitments") or []
+    unaccepted_shown = brief.get("unaccepted_due") or []
+    by_provenance: dict[str, int] = {}
+    for entry in [*shown, *unaccepted_shown]:
+        prov = entry.get("provenance")
+        if prov:
+            by_provenance[prov] = by_provenance.get(prov, 0) + 1
+    # Only when there is something to hedge (inferred lines or held
+    # count); an all-ratified morning pays zero label tokens.
+    if by_provenance.get("inferred") or brief.get("held_due"):
+        epistemics: dict[str, Any] = {
+            "shown_by_provenance": by_provenance}
+        if brief.get("held_due"):
+            epistemics["held_count"] = int(
+                brief["held_due"].get("count") or 0)
+            epistemics["held_count_source"] = "held_due count surface"
+        brief["epistemics"] = epistemics
+        if _size(brief) + _budget_reserve(effective_max) > effective_max:
+            brief.pop("epistemics", None)
     return _with_budget(brief, effective_max)

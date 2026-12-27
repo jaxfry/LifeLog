@@ -302,11 +302,18 @@ async def brief_structure_payload(
                 matches_suppression(structure.label, suppression_patterns)
             ):
                 continue
+        from app.services.epistemics import structure_label
+
         payload.append({
             "structure_id": str(structure.id),
             "kind": structure.kind,
             "label": structure.label,
             "state": structure.state,
+            # FE: brief structures are ratified-only; say so in-band
+            # with the existence confidence the owner ratified over.
+            **structure_label(
+                state=structure.state,
+                existence_confidence=structure.existence_confidence),
             # Descriptive-before-semantic: the provable pattern first.
             "descriptive": line,
             "evidence_day_count": structure.evidence_day_count,
