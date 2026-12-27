@@ -34,8 +34,8 @@ async def test_encrypted_export_passphrase_is_not_step_up(
                  "X-LifeLog-Step-Up-Password": "wrong"})
     assert refused.status_code in (401, 403), refused.text
 
-    # Plain ZIP remains the default form (anti-lock-in decision).
-    plain = await async_client.get("/api/v1/account/export")
+    # CE: encrypted is the default; plain ZIP is explicit opt-in only.
+    plain = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert plain.status_code == 200, plain.text
     assert plain.headers["content-type"] == "application/zip"
     assert not is_encrypted_export(plain.content)

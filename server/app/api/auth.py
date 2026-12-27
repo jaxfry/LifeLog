@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
 from sqlalchemy import update
@@ -9,7 +9,11 @@ from sqlmodel import select
 
 from app.core.config import settings
 from app.core.database import get_session
-from app.core.dependencies import get_current_user
+from app.core.dependencies import (
+    STEP_UP_PASSWORD_HEADER,
+    get_current_user,
+    require_step_up,
+)
 from app.core.rate_limit import limiter
 from app.core.security import (
     create_access_token,
@@ -114,6 +118,67 @@ async def logout(
     if user is not None:
         await _revoke_all_sessions(session, user)
         await session.commit()
+
+
+@router.post("/revoke-all")
+@limiter.limit("3/minute")
+async def revoke_all_access(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+    step_up_password: str | None = Header(
+        default=None, alias=STEP_UP_PASSWORD_HEADER),
+) -> dict:
+    """Panic button (CE): one step-up-gated call kills every credential
+    class at once -- sessions (refresh + access epoch), every client
+    grant (with its staged proposals invalidated via revoke_grant),
+    and every device API key (deactivated). Previously each class had
+    its own revoke and a stolen-token incident meant hunting all
+    three; password change alone left grants/devices live. Source
+    connections/secrets are untouched (disconnect is per-source and
+    may erase data); audit-logged content-free. The presenting
+    session dies too: sign in again afterwards.
+    """
+    require_step_up(current_user, step_up_password,
+                    action="revoke all access")
+    from sqlmodel import col
+
+    from app.models.auth import Device
+    from app.models.client_grants import ClientAccessGrant
+    from app.services.audit import record_audit
+    from app.services.client_grants import revoke_grant
+
+    user = await session.get(User, current_user.id)
+    grants = list((await session.execute(
+        select(ClientAccessGrant).where(
+            ClientAccessGrant.owner_user_id == current_user.id,
+            ClientAccessGrant.is_active == True,
+        ))).scalars())
+    revoked_grants = 0
+    for grant in grants:
+        if await revoke_grant(session, current_user.id, grant.id):
+            revoked_grants += 1
+    devices = list((await session.execute(
+        select(Device).where(
+            Device.user_id == current_user.id,
+            col(Device.is_active) == True,
+        ))).scalars())
+    for device in devices:
+        device.is_active = False
+        device.is_primary_alert_device = False
+        session.add(device)
+    if user is not None:
+        await _revoke_all_sessions(session, user)
+    await record_audit(
+        session, owner_user_id=current_user.id, actor_type="owner",
+        action="all_access_revoked", target_type="account",
+        detail={"grants_revoked": revoked_grants,
+                "devices_deactivated": len(devices),
+                "sessions_revoked": True})
+    await session.commit()
+    return {"grants_revoked": revoked_grants,
+            "devices_deactivated": len(devices),
+            "sessions_revoked": True}
 
 
 @router.post("/token/revoke", status_code=status.HTTP_204_NO_CONTENT)

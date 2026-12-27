@@ -98,7 +98,7 @@ async def test_full_account_export_contains_verified_originals_and_zero_secrets(
     secret_token = grant_resp.json()["token"]
 
     # 4. Export entire account ZIP
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200
     assert exported.headers["content-type"] == "application/zip"
     assert exported.headers["cache-control"] == "private, no-store"

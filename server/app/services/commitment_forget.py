@@ -234,7 +234,21 @@ async def forget_commitment(
         # (keys look like "school:<contract>"), so it is not content-free.
         detail={"counts": counts},
     )
-    from app.services.conversation_scrub import RESIDUE_DISCLOSURE
+    from app.services.conversation_scrub import (
+        RESIDUE_DISCLOSURE,
+        verify_forget_residue,
+    )
 
+    # CE verification receipt. The source capture is kept by design
+    # (commitment forget != capture forget), so captures are excluded
+    # from the scan and that retention is disclosed, not hidden.
+    verification = await verify_forget_residue(
+        session, owner_user_id, needles=needles,
+        exclude_classes={"captures"})
     return {"forgotten": True, "commitment_id": str(commitment_id),
-            "counts": counts, "residue_disclosure": list(RESIDUE_DISCLOSURE)}
+            "counts": counts, "residue_verification": verification,
+            "residue_disclosure": [
+                *RESIDUE_DISCLOSURE,
+                "source_capture_retained: forgetting a commitment "
+                "keeps its source capture; forget the capture to "
+                "erase the underlying text"]}

@@ -25,5 +25,8 @@
   "real_poller": true,
   "sim": false,
   "version": "0.2.0",
-  "poll_cadence_hint": "*/15 * * * *"
+  "poll_cadence_hint": "*/15 * * * *",
+  "secret_keys": [
+    "access_token"
+  ]
 }

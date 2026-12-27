@@ -102,13 +102,18 @@ class ExtensionManifest(BaseModel):
         Literal["collector", "normalizer", "artifact_source", "notification_channel"]
     ] = Field(default_factory=lambda: ["normalizer"])
     permissions: list[Literal["network", "filesystem", "notifications"]] = Field(default_factory=list)
-    # Capability-scoped secret access (AY): when declared, the runtime
-    # hands the poller ONLY these keys from its connection's secrets.
-    # Empty = legacy (all of this connection's non-reserved secrets,
-    # still never another connection's). Declare it to shrink blast
-    # radius; a key the adapter needs but did not declare fails loudly
-    # as a missing-secret poll error, never silently widened.
-    secret_keys: list[str] = Field(default_factory=list, max_length=32)
+    # Capability-scoped secret access (AY/CE): when declared, the
+    # runtime hands the poller ONLY these keys from its connection's
+    # secrets. None (undeclared) = legacy (all of this connection's
+    # non-reserved, non-long-lived secrets, still never another
+    # connection's); [] = declared none, no secret crosses. Bundled
+    # manifests all declare (CE). A key the adapter needs but did not
+    # declare fails loudly as a missing-secret poll error, never
+    # silently widened. Long-lived credentials (refresh_token,
+    # client_secret) never cross even if declared -- the broker
+    # refreshes in the parent and only the short-lived access token
+    # enters the sandbox.
+    secret_keys: list[str] | None = Field(default=None, max_length=32)
     scheduler_cron: str | None = None
     # Adapters that poll on their own cadence (Gmail/Calendar/Spotify)
     # declare it here; a connection created without an explicit cron
@@ -125,7 +130,10 @@ class ExtensionManifest(BaseModel):
 
     @field_validator("secret_keys")
     @classmethod
-    def validate_secret_keys(cls, value: list[str]) -> list[str]:
+    def validate_secret_keys(
+            cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
         import re
 
         for key in value:

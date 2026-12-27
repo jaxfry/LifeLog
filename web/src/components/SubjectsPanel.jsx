@@ -91,11 +91,18 @@ export default function SubjectsPanel() {
         const password = window.prompt(
           `Confirm your password to export ${subject.display_name}’s records.`);
         if (!password) return null;
-        const blob = await subjectsAPI.exportZip(subject.id, password);
+        const passphrase = window.prompt(
+          'Choose an export passphrase (12+ characters). The archive is '
+          + 'encrypted with it and cannot be opened without it.');
+        if (!passphrase || passphrase.length < 12) {
+          setError('Export passphrase must be at least 12 characters.');
+          return null;
+        }
+        const blob = await subjectsAPI.exportZip(subject.id, password, passphrase);
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `lifelog-${subject.slug || 'subject'}-export.zip`;
+        link.download = `lifelog-${subject.slug || 'subject'}-export.zip.llenc`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         return { exported: true };

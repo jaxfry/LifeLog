@@ -384,7 +384,7 @@ async def test_restore_pending_obligation_area_remap_and_owner_search(
     ))
     await session.commit()
 
-    exported = await async_client.get("/api/v1/account/export")
+    exported = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200, exported.text
     fresh = User(username="restored-c1", hashed_password="x")
     session.add(fresh)

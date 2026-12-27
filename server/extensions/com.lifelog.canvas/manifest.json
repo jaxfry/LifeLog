@@ -3,8 +3,13 @@
   "name": "Canvas",
   "version": "1.0.0",
   "api_version": "2",
-  "capabilities": ["collector", "normalizer"],
-  "permissions": ["network"],
+  "capabilities": [
+    "collector",
+    "normalizer"
+  ],
+  "permissions": [
+    "network"
+  ],
   "scheduler_cron": "*/15 * * * *",
   "event_types": [
     "school.course_section.observed.v1",
@@ -18,7 +23,13 @@
       "description": "Classes, schoolwork, assessments, captures, and studying.",
       "icon": "graduation-cap",
       "color": "#6366f1",
-      "recognition_hints": ["course", "assignment", "quiz", "class", "homework"],
+      "recognition_hints": [
+        "course",
+        "assignment",
+        "quiz",
+        "class",
+        "homework"
+      ],
       "suggested_questions": [
         "What should I work on next?",
         "What changed in Canvas?",
@@ -29,5 +40,8 @@
         "submission_completion": "source_authoritative"
       }
     }
+  ],
+  "secret_keys": [
+    "access_token"
   ]
 }

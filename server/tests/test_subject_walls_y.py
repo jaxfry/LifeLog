@@ -332,7 +332,7 @@ async def test_subjects_api_round_trip_and_step_up(async_client, mock_user) -> N
     assert listed.json()[0]["counts"]["captures"] == 0
 
     # Export rides the conftest step-up header; without it, refused.
-    exported = await async_client.get(f"/api/v1/subjects/{subject_id}/export")
+    exported = await async_client.get(f"/api/v1/subjects/{subject_id}/export?encrypted=false&confirm_plaintext=true")
     assert exported.status_code == 200
     assert exported.headers["content-type"] == "application/zip"
     refused = await async_client.get(

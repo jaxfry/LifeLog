@@ -421,7 +421,7 @@ async def test_forget_capture_scrubs_conversation_copies_from_export(
     assert response.status_code == 200, response.text
     assert response.json()["conversation_turns_scrubbed"] == 2
 
-    export = await async_client.get("/api/v1/account/export")
+    export = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     assert export.status_code == 200, export.text
     with zipfile.ZipFile(io.BytesIO(export.content)) as archive:
         conversations = archive.read("conversations.json").decode()
@@ -480,7 +480,7 @@ async def test_forget_commitment_scrubs_conversation_copies(
     response = await async_client.delete(f"/api/v1/commitments/{commitment.id}")
     assert response.status_code == 200, response.text
     assert response.json()["counts"]["conversation_turns_scrubbed"] == 1
-    export = await async_client.get("/api/v1/account/export")
+    export = await async_client.get("/api/v1/account/export?encrypted=false&confirm_plaintext=true")
     with zipfile.ZipFile(io.BytesIO(export.content)) as archive:
         conversations = archive.read("conversations.json").decode()
     assert "CANARY-OTTER-9911" not in conversations

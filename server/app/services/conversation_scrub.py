@@ -247,3 +247,105 @@ async def scrub_derived_copies(
         counts["search_documents_scrubbed"] = len(doomed)
     await session.flush()
     return counts
+
+
+async def verify_forget_residue(
+    session: AsyncSession,
+    owner_user_id: uuid.UUID,
+    *,
+    needles: set[str],
+    exclude_classes: set[str] | None = None,
+) -> dict:
+    """Post-forget verification receipt (CE, R06-2/R10-3).
+
+    Re-scans every owner-scoped copy class the scrub covers -- plus
+    captures/commitments themselves -- for the forgotten needles and
+    reports residual row counts per class. Content-free: counts and
+    class names only, never the matched text. ``verified`` is True
+    only when zero residual rows match; a paraphrase with no lineage
+    and no distinctive token remains unprovable and is disclosed via
+    RESIDUE_DISCLOSURE, not claimed here. Needles that are too short/
+    ordinary to be distinctive yield ``verified: None`` (unmeasurable),
+    never a false pass.
+    """
+    import importlib
+
+    pattern = _pattern(needles)
+    if pattern is None:
+        return {
+            "verified": None,
+            "reason": "no distinctive needle to verify against",
+            "classes_checked": [],
+            "residual_rows": {},
+            "residual_total": 0,
+        }
+    residual: dict[str, int] = {}
+    checked: list[str] = []
+
+    def _hit(value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, str):
+            return bool(pattern.search(value))
+        return bool(pattern.search(
+            json.dumps(value, ensure_ascii=False, default=str)))
+
+    from app.models.assistant_context import Conversation, ConversationTurn
+    from app.models.captures import Capture
+    from app.models.claims import MemoryClaim
+    from app.models.files import Commitment
+    from app.models.retrieval import SearchDocument
+
+    simple = [
+        ("captures", Capture, "user_id",
+         ("text_content", "intent", "summary")),
+        ("commitments", Commitment, "owner_user_id",
+         ("title", "description")),
+        ("claims", MemoryClaim, "owner_user_id", ("data", "value")),
+        ("search_documents", SearchDocument, "owner_user_id",
+         ("title", "content", "metadata_")),
+    ]
+    excluded = exclude_classes or set()
+    for name, model, owner_attr, fields in simple:
+        if name in excluded:
+            continue
+        checked.append(name)
+        rows = list((await session.execute(
+            select(model).where(getattr(model, owner_attr) == owner_user_id)
+        )).scalars())
+        hits = sum(
+            1 for row in rows
+            if any(_hit(getattr(row, f, None)) for f in fields))
+        if hits:
+            residual[name] = hits
+
+    checked.append("conversation_turns")
+    turns = list((await session.execute(
+        select(ConversationTurn)
+        .join(Conversation, Conversation.id == ConversationTurn.conversation_id)
+        .where(Conversation.owner_user_id == owner_user_id)
+    )).scalars())
+    hits = sum(1 for t in turns if _hit(t.content) or _hit(t.result))
+    if hits:
+        residual["conversation_turns"] = hits
+
+    for module_path, model_name, owner_attr, fields, _key in _GENERIC_SCRUB:
+        name = model_name
+        checked.append(name)
+        model = getattr(importlib.import_module(module_path), model_name)
+        rows = list((await session.execute(
+            select(model).where(getattr(model, owner_attr) == owner_user_id)
+        )).scalars())
+        hits = sum(
+            1 for row in rows
+            if any(_hit(getattr(row, f, None)) for f in fields))
+        if hits:
+            residual[name] = hits
+
+    total = sum(residual.values())
+    return {
+        "verified": total == 0,
+        "classes_checked": checked,
+        "residual_rows": residual,
+        "residual_total": total,
+    }

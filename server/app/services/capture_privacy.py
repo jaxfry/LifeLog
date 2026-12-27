@@ -733,8 +733,19 @@ async def erase_capture(
     report["claims_deleted"] = len(set(claim_id_list) | pre_claim_ids)
     report["search_documents_deleted"] = max(
         pre_search_documents, len(search_ids))
-    from app.services.conversation_scrub import RESIDUE_DISCLOSURE
+    from app.services.conversation_scrub import (
+        RESIDUE_DISCLOSURE,
+        distinctive_needles,
+        verify_forget_residue,
+    )
 
+    # CE: prove it, don't assert it -- re-scan every copy class for
+    # the forgotten text and attach the receipt to the delete report.
+    report["residue_verification"] = await verify_forget_residue(
+        session, owner_user_id,
+        needles=distinctive_needles(
+            [capture.text_content, capture.intent, *deleted_titles]),
+    )
     report["residue_disclosure"] = list(RESIDUE_DISCLOSURE) + (
         ["shared_blobs_retained: a content-addressed original still "
          "referenced by a surviving record was kept for that record"]
