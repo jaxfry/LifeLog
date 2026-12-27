@@ -810,6 +810,11 @@ class PushCandidate:
     fire_date: date | None = None  # digest: the day it fires (today)
     fire_time: time | None = None  # AT provisional lead: 09:00 local
     member_ids: tuple[str, ...] = ()
+    # FS: sensitive count-only digest -- never named, no waiver or
+    # displacement rights; cap-blocked, it may coalesce onto an
+    # already-allocated pending push firing that day instead of
+    # adding an interruption.
+    count_only: bool = False
 
     @property
     def shape(self) -> str:
@@ -1047,26 +1052,39 @@ def plan_pushes(
     result = PushPlan()
     displaced_ids: set[str] = set()
 
+    def _weekly_full(day: date, simulation: dict[date, int]) -> bool:
+        if weekly_cap is None:
+            return False
+        for start_offset in range(7):
+            start = day - timedelta(days=start_offset)
+            week = sum(
+                simulation.get(start + timedelta(days=back), 0)
+                for back in range(7))
+            if week >= weekly_cap:
+                return True
+        return False
+
     def blocked_day(fires: list[tuple[str, datetime]],
-                    simulation: dict[date, int]) -> date | None:
+                    simulation: dict[date, int], *,
+                    waive_weekly: bool = False,
+                    displaced_day: date | None = None) -> date | None:
         if daily_cap < 0:
             return None
         for _kind, fire in fires:
             day = fire.date()
-            if simulation.get(day, 0) >= daily_cap:
+            # FS one-for-one displaced slot: victim already
+            # decremented, firing nets the day unchanged.
+            if simulation.get(day, 0) >= daily_cap \
+                    and day != displaced_day:
                 return day
-            if weekly_cap is not None:
-                for start_offset in range(7):
-                    start = day - timedelta(days=start_offset)
-                    week = sum(
-                        simulation.get(start + timedelta(days=back), 0)
-                        for back in range(7))
-                    if week >= weekly_cap:
-                        return day
+            if not waive_weekly and _weekly_full(day, simulation):
+                return day
         return None
 
     def try_allocate(
-        fires: list[tuple[str, datetime]],
+        fires: list[tuple[str, datetime]], *,
+        waive_weekly: bool = False,
+        displaced_day: date | None = None,
     ) -> tuple[bool, date | None]:
         simulation = dict(allocated)
         for _kind, fire in fires:
@@ -1074,7 +1092,10 @@ def plan_pushes(
             # Check before adding this fire, with earlier fires of
             # the same candidate already in the simulation: lead and
             # main jointly respect daily/weekly caps.
-            blocked = blocked_day([( _kind, fire)], simulation)
+            blocked = blocked_day(
+                [(_kind, fire)], simulation,
+                waive_weekly=waive_weekly,
+                displaced_day=displaced_day)
             if blocked is not None:
                 return False, blocked
             simulation[day] = simulation.get(day, 0) + 1
@@ -1126,13 +1147,81 @@ def plan_pushes(
             result.already_planned.append(candidate.id)
             continue
         fires = missing
+        # FS allocation class (mirrors escalation): a named
+        # consequential provisional/digest waives the weekly
+        # ceiling (daily strict) and may displace one pending
+        # lower-warranted lead one-for-one under density. Tier
+        # C/none and count-only sensitive candidates earn neither.
+        _fs_shape = candidate.shape in {"provisional", "digest"} \
+            and not candidate.count_only
+        _waive_weekly = _fs_shape and (
+            candidate.tier == "A"
+            or (candidate.consequential
+                and candidate.tier in {"B", None}))
+        _fs_displace = _fs_shape and candidate.consequential \
+            and candidate.tier in {"A", "B", None}
+        _allocation: dict[str, Any] = {}
+        if _waive_weekly and any(
+                _weekly_full(fire.date(), allocated)
+                for _k, fire in fires):
+            _allocation["budget_waiver"] = \
+                "weekly_consequential_provisional"
         # Explicit bypass is for an owner's own ratified reminder
         # only; an explicit flag on a provisional/digest candidate
         # (silence is not consent) never busts the cap.
         if candidate.explicit and candidate.shape == "ratified":
             ok, blocked = True, None
         else:
-            ok, blocked = try_allocate(fires)
+            ok, blocked = try_allocate(
+                fires, waive_weekly=_waive_weekly)
+            if not ok and _fs_displace and len(fires) == 1 \
+                    and daily_cap > 0:
+                fire_day = fires[0][1].date()
+                victims = [
+                    push for push in existing
+                    if push.id not in displaced_ids
+                    and push.status == "pending"
+                    and not push.explicit
+                    and push.candidate_id != candidate.id
+                    and push.day == fire_day
+                    and push.tier != "A"
+                    and (push.kind == "lead"
+                         or (push.kind == "digest"
+                             and push.tier in {"C", "none"}))
+                    and (push.tier in {"C", "none"}
+                         or not push.consequential)
+                ]
+                victims.sort(key=lambda push: (
+                    -_TIER_RANK.get(push.tier, 1),
+                    0 if not push.consequential else 1,
+                    push.day, push.id))
+                if victims:
+                    victim = victims[0]
+                    displaced_ids.add(victim.id)
+                    allocated[victim.day] -= 1
+                    if allocated[victim.day] <= 0:
+                        allocated.pop(victim.day, None)
+                    result.displaced.append({
+                        "id": victim.id, "kind": victim.kind,
+                        "day": victim.day.isoformat(),
+                        "candidate_id": victim.candidate_id,
+                        "tier": victim.tier,
+                        "displaced_by": candidate.id,
+                        "reason":
+                            "consequential_provisional_displacement",
+                    })
+                    ok, blocked = try_allocate(
+                        fires, waive_weekly=_waive_weekly,
+                        displaced_day=fire_day)
+                    if ok:
+                        _allocation["displaced_notification_id"] = \
+                            victim.id
+                    else:
+                        # Freed no usable slot: roll back.
+                        allocated[victim.day] = \
+                            allocated.get(victim.day, 0) + 1
+                        displaced_ids.discard(victim.id)
+                        result.displaced.pop()
             # Anti-starvation: a tier-A candidate blocked only by
             # pending lower-priority pushes displaces the minimum
             # such pushes (worst priority first) instead of busting
@@ -1188,7 +1277,8 @@ def plan_pushes(
                     "displaced_by": candidate.id,
                     "reason": "tier_a_displacement",
                 })
-                ok, blocked = try_allocate(fires)
+                ok, blocked = try_allocate(
+                    fires, waive_weekly=_waive_weekly)
             if not ok:
                 # Displacement that still could not fit must not
                 # destroy scheduled pushes for nothing: roll back.
@@ -1198,6 +1288,31 @@ def plan_pushes(
                         allocated[day] = allocated.get(day, 0) + 1
                         displaced_ids.discard(entry["id"])
                         result.displaced.remove(entry)
+                # FS union count allocation: a cap-blocked
+                # count-only digest coalesces onto an
+                # already-allocated pending push firing that day
+                # (no new interruption, allocated unchanged) so
+                # the scheduler sweeps and the count line appends.
+                if candidate.count_only and len(fires) == 1 \
+                        and daily_cap > 0 and any(
+                            push.id not in displaced_ids
+                            and push.status == "pending"
+                            and not push.explicit
+                            and push.day == fires[0][1].date()
+                            and push.kind in {
+                                "lead", "main", "digest", "proactive"}
+                            for push in existing):
+                    result.plans.append({
+                        "id": candidate.id, "kind": fires[0][0],
+                        "fire_at": fires[0][1].isoformat(),
+                        "tier": candidate.tier,
+                        "provisional": True,
+                        "shape": candidate.shape,
+                        "explicit": False,
+                        "member_ids": list(candidate.member_ids),
+                        "coalesced": True,
+                    })
+                    continue
                 result.deferred.append({
                     "id": candidate.id,
                     "reason": "cap_zero" if daily_cap == 0 else "cap",
@@ -1217,6 +1332,7 @@ def plan_pushes(
                 "explicit": bool(candidate.explicit
                                  and candidate.shape == "ratified"),
                 "member_ids": list(candidate.member_ids),
+                **_allocation,
             })
     result.allocated = dict(sorted(allocated.items()))
     return result
@@ -1499,10 +1615,18 @@ async def plan_owner_pushes(
         # the single best-tier member, never a Frankenstein mix
         # (tier A from one member + confidence from another must
         # not manufacture displacement rights).
-        def _member_rank(entry: dict[str, Any]) -> int:
+        def _member_rank(entry: dict[str, Any]) -> tuple[int, int]:
             tier = (entry_meta.get(entry["review_item_id"]) or {}).get(
                 "tier")
-            return {"A": 0, "B": 1, "C": 2, "none": 3}.get(tier, 4)
+            # FS: a consequential tier-B/unknown member carries
+            # the digest's weekly-waiver/displacement class; rank
+            # it ahead of a non-consequential tier-A label so the
+            # plan and the sweep decide the same allocation.
+            eligible = tier == "A" or (
+                bool(entry.get("consequential"))
+                and tier in {"B", None})
+            return (0 if eligible else 1,
+                    {"A": 0, "B": 1, "C": 2, "none": 3}.get(tier, 4))
 
         best = min(digest_entries, key=_member_rank)
         best_meta = entry_meta.get(best["review_item_id"]) or {}
@@ -1536,7 +1660,7 @@ async def plan_owner_pushes(
                 "(not confirmed) -- open LifeLog to see"),
             due=date.fromisoformat(
                 sensitive_digest_entries[0]["due_date"]),
-            kind="digest", fire_date=today,
+            kind="digest", fire_date=today, count_only=True,
             member_ids=tuple(
                 e["review_item_id"]
                 for e in sensitive_digest_entries),

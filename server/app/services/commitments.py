@@ -913,6 +913,15 @@ async def _ensure_lead_reminder(
         # it: never resurrect or reschedule it under them.
         await session.flush()
         return keeper
+    if keeper is not None and keeper.status == "cancelled" and \
+            (keeper.payload or {}).get("push_displaced"):
+        # FS: this lead was displaced one-for-one by a named
+        # consequential provisional under density. Re-ensuring
+        # must not resurrect it and double-spend the day; the
+        # main reminder + brief still protect the deadline. A
+        # moved deadline mints a new lead key and leads again.
+        await session.flush()
+        return keeper
     if keeper is None:
         keeper = Notification(
             owner_user_id=commitment.owner_user_id,
