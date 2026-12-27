@@ -1,14 +1,19 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/useAuth';
 import { LogIn } from 'lucide-react';
+import { describeDraft, waitingWelcomeDrafts } from '../services/welcomeDraft';
 
 const Login = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [waitingDrafts, setWaitingDrafts] = useState([]);
   const { login } = useAuth();
+  useEffect(() => {
+    waitingWelcomeDrafts().then(setWaitingDrafts).catch(() => setWaitingDrafts([]));
+  }, []);
   const navigate = useNavigate();
 
   const handleSubmit = async (e) => {
@@ -40,6 +45,25 @@ const Login = () => {
             they matter.
           </p>
         </div>
+
+        {waitingDrafts.length > 0 && (
+          <div className="mb-4 rounded-2xl border-2 border-teal-700 bg-teal-50 p-5 text-left">
+            <p className="text-2xl font-semibold text-stone-900">
+              Your saved thing is waiting on this device.
+            </p>
+            <p className="mt-2 text-xl leading-relaxed text-stone-700">
+              Signing in adds {waitingDrafts.map(describeDraft).join(' and ')} to
+              your LifeLog, once, and you will see a receipt. If you do not
+              sign in, it stays kept on this device — it is not sent and
+              not thrown away.
+            </p>
+            <p className="mt-3">
+              <Link to="/welcome" className="text-xl font-semibold text-teal-700 underline">
+                See it first, without signing in
+              </Link>
+            </p>
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 p-4 bg-red-50 border border-red-200 text-red-700 rounded-lg">

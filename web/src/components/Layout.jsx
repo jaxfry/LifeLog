@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../contexts/useAuth';
 import { developerEnabled, setDeveloperEnabled } from '../utils/developer';
+import WelcomeDraftBanner from './WelcomeDraftBanner';
 
 const Layout = ({ children }) => {
   const [desktop, setDesktop] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
@@ -205,6 +206,7 @@ const Layout = ({ children }) => {
 
         {/* Page content */}
         <main className="px-4 py-5 sm:px-7 lg:px-10 lg:py-8">
+          <WelcomeDraftBanner />
           {children}
         </main>
       </div>

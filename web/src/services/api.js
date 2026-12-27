@@ -374,13 +374,13 @@ export const capturesAPI = {
   setBriefVisibility: async (id, suppressFromBrief) => (
     await api.patch(`/captures/${id}/brief-visibility`, { suppress_from_brief: suppressFromBrief })
   ).data,
-  createFiles: async ({ files, kind, intent, caption, contextHints, lifeAreaIds = [], privacy = {}, idempotencyKey }) => {
+  createFiles: async ({ files, kind, intent, caption, contextHints, lifeAreaIds = [], privacy = {}, idempotencyKey, capturedAt }) => {
     const form = new FormData();
     form.append('kind', kind);
     form.append('timezone', Intl.DateTimeFormat().resolvedOptions().timeZone);
     if (caption?.trim()) form.append('caption', caption);
     if (idempotencyKey) form.append('idempotency_key', idempotencyKey);
-    form.append('captured_at', new Date().toISOString());
+    form.append('captured_at', capturedAt || new Date().toISOString());
     if (intent) form.append('intent', intent);
     if (contextHints) form.append('context_hints', JSON.stringify(contextHints));
     form.append('life_area_ids', JSON.stringify(lifeAreaIds));
