@@ -13,6 +13,7 @@ from aw_core.models import Event as AWEvent
 
 from . import config
 from . import cache
+from .privacy import PrivacyFilter, load_privacy_policy
 
 log = logging.getLogger(__name__)
 
@@ -33,8 +34,11 @@ EVENT_TYPE_WEB = "browser_activity.web" # Generic, actual might depend on browse
 class ActivityWatchCollector:
     """Collects data from ActivityWatch."""
 
-    def __init__(self):
+    def __init__(self, privacy_filter: Optional[PrivacyFilter] = None):
         self.client_name = config.AW_CLIENT_NAME
+        self.privacy_filter = privacy_filter or PrivacyFilter(
+            load_privacy_policy(config.PRIVACY_CONFIG_PATH)
+        )
         try:
             self.aw_client = ActivityWatchClient(client_name=self.client_name, testing=False)
             log.info(f"ActivityWatch client '{self.client_name}' initialized.")
@@ -99,7 +103,7 @@ class ActivityWatchCollector:
         duration_seconds = aw_event.duration.total_seconds()
 
         if duration_seconds < config.AW_MIN_DURATION_SECONDS and bucket_type != EVENT_TYPE_AFK: # AFK events are kept regardless of duration
-            log.debug(f"Skipping event due to short duration ({duration_seconds}s): {aw_event.data.get('title', aw_event.data.get('status'))}")
+            log.debug(f"Skipping {bucket_type} event due to short duration ({duration_seconds}s).")
             return None
 
         app = aw_event.data.get("app")
@@ -111,6 +115,20 @@ class ActivityWatchCollector:
             status = aw_event.data.get("status", "unknown_afk_status")
             app = "AFK" # Standardize app name for AFK events
             title = status # Use AFK status (e.g., "not-afk", "afk") as title
+        else:
+            allowed, app, title, url, reason = self.privacy_filter.evaluate_and_sanitize(
+                app=app,
+                title=title,
+                url=url,
+                raw_data=aw_event.data,
+            )
+            if not allowed:
+                log.debug(
+                    "Filtered %s event before caching (reason=%s).",
+                    bucket_type,
+                    reason,
+                )
+                return None
 
         event_hash = self._generate_event_hash(
             timestamp,

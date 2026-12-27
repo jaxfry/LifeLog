@@ -113,6 +113,7 @@ def start_daemon():
 
     # Initialize components
     try:
+        config.validate_auth_token()
         cache.initialize_cache() # Ensure cache is ready
         aw_collector = ActivityWatchCollector()
         if not aw_collector.aw_client: # Check if AW client failed to init

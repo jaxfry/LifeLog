@@ -42,20 +42,22 @@ def send_data_to_server(events: List[Dict[str, Any]]) -> bool:
     Sends a batch of events to the central server.
     Returns True on successful transmission (e.g., HTTP 2xx response), False otherwise.
     """
+    auth_token = config.validate_auth_token()
+
     if not events:
         log.info("No events to send.")
         return True # Considered success as there's nothing to do
 
     payload = format_payload(events)
-    
+    endpoint_url = config.CENTRAL_SERVER_ENDPOINT
+
     headers = {
         "Content-Type": "application/json",
-        # Potentially add an API key or auth token here in the future
-        "Authorization": f"Bearer {config.SERVER_AUTH_TOKEN}" 
+        "Authorization": f"Bearer {auth_token}"
     }
 
-    log.info(f"Attempting to send {len(events)} events to {CENTRAL_SERVER_URL}")
-    
+    log.info(f"Attempting to send {len(events)} events to {endpoint_url}")
+
     current_retry = 0
     while current_retry <= config.MAX_SEND_RETRIES:
         try:
@@ -65,19 +67,17 @@ def send_data_to_server(events: List[Dict[str, Any]]) -> bool:
                     if isinstance(o, datetime):
                         return o.isoformat()
                     return super().default(o)
-            response = requests.post(CENTRAL_SERVER_URL, data=json.dumps(payload, cls=DateTimeEncoder), headers=headers, timeout=30) # 30s timeout
+            response = requests.post(endpoint_url, data=json.dumps(payload, cls=DateTimeEncoder), headers=headers, timeout=30) # 30s timeout
             response.raise_for_status() # Raises HTTPError for bad responses (4xx or 5xx)
-            
+
             log.info(f"Successfully sent batch of {len(events)} events. Server response: {response.status_code}")
-            # Assuming server returns JSON, you could log response.json() if useful
             return True
         except requests.exceptions.HTTPError as e:
-            log.error(f"HTTP error sending data (attempt {current_retry+1}/{config.MAX_SEND_RETRIES+1}): {e.response.status_code} - {e.response.text}", exc_info=True)
+            status_code = e.response.status_code if e.response is not None else "unknown"
+            log.error(f"HTTP error sending data (attempt {current_retry+1}/{config.MAX_SEND_RETRIES+1}): status={status_code}")
             # For specific client errors (4xx), retrying might not help
-            if 400 <= e.response.status_code < 500:
+            if e.response is not None and 400 <= e.response.status_code < 500:
                 log.error("Client-side error (4xx). Not retrying this batch.")
-                # Depending on the error, these events might need to be quarantined or handled differently.
-                # For now, we'll treat it as a failure for this batch.
                 return False 
         except requests.exceptions.ConnectionError as e:
             log.error(f"Connection error sending data (attempt {current_retry+1}/{config.MAX_SEND_RETRIES+1}): {e}", exc_info=True)
