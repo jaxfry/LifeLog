@@ -221,6 +221,30 @@ def stakes_hash(title: str, due_date: str | None) -> str:
     ).hexdigest()[:16]
 
 
+def push_admitted(
+    tier: str | None, push: bool | None, *, explicit: bool = False,
+) -> bool:
+    """Deterministic push admission (EP, c30 collapse).
+
+    The model judges tier; code admits. Tier A (serious) and tier
+    B (real but recoverable) are floors the model cannot veto
+    with push=false -- HYBRID2 promised lead+main for tier B, and
+    c30 showed cheap-model B/push=false cancelling every S1 it
+    tiered B (transit, daycare 2, overtime 2, consent) once EL's
+    re-ensure sweep enforced the raw verdict. Only tier C is
+    model-decided push/no-push; tier none (not a real obligation)
+    never pushes; unknown tier keeps the legacy floor. An
+    explicit owner reminder always pushes.
+    """
+    if explicit or tier in {"A", "B"}:
+        return True
+    if tier == "none":
+        return False
+    if push is not None:
+        return push
+    return True
+
+
 def cached_stakes(candidate: StakesCandidate) -> dict[str, Any] | None:
     """The cached tier, only while title/due still match what was judged.
 
@@ -313,8 +337,8 @@ def _validate_stakes(
     Unknown ids and bad tiers are dropped (tier stays unknown, the
     safe floor -- never silently "none"). Extra fields (fire times,
     lead suppression, urgency) are ignored: timing is code's.
-    Contradictions normalize toward recall: tier A always pushes,
-    tier none never does.
+    Contradictions normalize toward recall: tiers A/B always push
+    (EP), tier none never does; only C keeps the model's push call.
     """
     try:
         data = json.loads(raw_text)
@@ -334,7 +358,7 @@ def _validate_stakes(
         push = verdict.get("push")
         if not isinstance(push, bool):
             push = tier in {"A", "B"}
-        if tier == "A":
+        if tier in {"A", "B"}:
             push = True
         elif tier == "none":
             push = False
@@ -695,10 +719,11 @@ async def run_nightly_stakes(
     # stakes verdict existed kept pushing after it said no-push
     # (cancelled webinar tier none/push false, lead+due both
     # fired). Re-ensure every freshly classified commitment:
-    # ensure_due_reminder cancels outstanding rows under
-    # stakes_no_push and creates lead+main under tier-A/push,
-    # with explicit-reminder floors intact. Classification still
-    # ratifies nothing; this only enforces the push gate.
+    # ensure_due_reminder cancels outstanding rows only when
+    # push_admitted says no (C/none no-push; EP tier-B floor) and
+    # creates lead+main when admitted, explicit floors intact.
+    # Classification still ratifies nothing; this only enforces
+    # the push gate.
     if written:
         from app.services.commitments import ensure_due_reminder
 
@@ -824,20 +849,14 @@ _TIER_RANK = {"A": 0, None: 1, "B": 2, "C": 3, "none": 4}
 
 
 def _push_wanted(candidate: PushCandidate) -> bool:
-    """LLM push/no-push, bounded by code floors.
+    """Push admission is code's (EP push_admitted), not the model's.
 
-    The owner asking explicitly and tier A (serious consequence) are
-    floors the model cannot veto -- S1 push is never model-decided
-    alone. Tier none never pushes. Unknown tier (model down / not yet
-    classified) keeps the legacy floor: push, inside caps.
+    Explicit owner request and tiers A/B are floors; only C keeps
+    the model push/no-push call, none never pushes, unknown tier
+    keeps the legacy floor inside caps.
     """
-    if candidate.explicit or candidate.tier == "A":
-        return True
-    if candidate.tier == "none":
-        return False
-    if candidate.push is not None:
-        return candidate.push
-    return True
+    return push_admitted(
+        candidate.tier, candidate.push, explicit=candidate.explicit)
 
 
 def _quiet_window(
