@@ -51,7 +51,8 @@ class AccountedModel(WrapperModel):
                  egress_session: AsyncSession | None = None,
                  egress_owner_user_id: uuid.UUID | None = None,
                  egress_purpose: str | None = None,
-                 egress_model: str | None = None) -> None:
+                 egress_model: str | None = None,
+                 egress_targets: list[tuple[str, uuid.UUID]] | None = None) -> None:
         super().__init__(model)
         self.accounting_provider = provider
         self.request_limit = request_limit
@@ -62,6 +63,10 @@ class AccountedModel(WrapperModel):
         self.egress_owner_user_id = egress_owner_user_id
         self.egress_purpose = egress_purpose
         self.egress_model = egress_model
+        # DY: one batched call carrying several captures ledgers one
+        # row per capture (shared packet hash, batch_size set), the
+        # DV extraction contract. Empty = the single packet row.
+        self.egress_targets = list(egress_targets or [])
         self.output_limit: int | None = None
         self.request_latencies: list[int] = []
         self.responses: list[ModelResponse] = []
@@ -170,19 +175,26 @@ class AccountedModel(WrapperModel):
                 {"messages": [_dump(m) for m in messages],
                  "parameters": _dump(model_request_parameters)},
                 sort_keys=True, default=str).encode()
-            await record_model_egress(
-                self.egress_session, self.egress_owner_user_id,
-                purpose=self.egress_purpose,
-                provider=self.accounting_provider,
-                model=self.egress_model,
-                # No base URL reaches this wrapper; known test/fake
-                # providers are local, everything else counts remote.
-                remote=remote,
-                payload=payload, evidence_items=len(messages),
-                message_count=len(messages),
-                operation=self.egress_purpose,
-                sensitive_screening="consent_checked",
-                sensitive_categories=detected)
+            targets: list[tuple[str, uuid.UUID] | None] = (
+                list(self.egress_targets) if self.egress_targets else [None])
+            for target in targets:
+                await record_model_egress(
+                    self.egress_session, self.egress_owner_user_id,
+                    purpose=self.egress_purpose,
+                    provider=self.accounting_provider,
+                    model=self.egress_model,
+                    # No base URL reaches this wrapper; known test/fake
+                    # providers are local, everything else counts remote.
+                    remote=remote,
+                    payload=payload,
+                    evidence_items=1 if target else len(messages),
+                    message_count=len(messages),
+                    operation=self.egress_purpose,
+                    sensitive_screening="consent_checked",
+                    sensitive_categories=detected,
+                    batch_size=len(targets) if target else None,
+                    target_type=target[0] if target else None,
+                    target_id=target[1] if target else None)
         try:
             response = await self.wrapped.request(messages, model_settings, model_request_parameters)
             cost, known, _pricing = response_price(response, self.accounting_provider)
