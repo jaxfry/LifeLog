@@ -338,9 +338,11 @@ async def test_inbox_card_names_hedged_silence_ratifies_nothing(
     await session.commit()
     assert len(cards) == 1
     card = cards[0]
-    # Title stays count-only; owner-inbox summary names hedged.
+    # ER: title leads held/addressed-to; summary is evidence,
+    # never a "might be yours" hedge about another person's pile.
     assert TITLE not in card.title
-    assert f"might be yours: {TITLE}" in card.summary
+    assert f"addressed to Robin Ashford: {TITLE}" in card.summary
+    assert "might be yours" not in card.summary
     assert card.payload["owner_held_items"][0]["title"] == TITLE
     assert card.payload["audience"] == "owner"
 

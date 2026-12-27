@@ -78,10 +78,15 @@ AUDIENCES = frozenset({
 ATTRIBUTION_MINE = "attribution_mine"
 ATTRIBUTION_NOT_MINE = "attribution_not_mine"
 ATTRIBUTION_LATER = "attribution_later"
+# ER (smoke c30 shared seed7, leak 12/15): the explicit door was
+# walked through because "These are mine" rendered first and the
+# summary hedged "might be yours" about items naming someone else.
+# Not-mine is the prominent/first choice, mine last; the card leads
+# with the named-person evidence and the held-by-default state.
 ATTRIBUTION_CHOICES = [
+    {"id": ATTRIBUTION_NOT_MINE, "label": "Not mine — keep held"},
+    {"id": ATTRIBUTION_LATER, "label": "Decide later — keep held"},
     {"id": ATTRIBUTION_MINE, "label": "These are mine"},
-    {"id": ATTRIBUTION_NOT_MINE, "label": "Not mine"},
-    {"id": ATTRIBUTION_LATER, "label": "Decide later"},
 ]
 ATTRIBUTION_DECISIONS = frozenset(
     {ATTRIBUTION_MINE, ATTRIBUTION_NOT_MINE, ATTRIBUTION_LATER})
@@ -875,10 +880,12 @@ async def ensure_attribution_review_cards(
     cue-less/shared pile can never release a separately-named
     person's pile. DH audience tier: this card is owner-inbox only
     (never voice/grant/model/push), so its summary names held items
-    hedged ("might be yours: X, due Y") -- naming asserts no
-    ownership and ignoring the card ratifies nothing. The card
-    title stays count-only, since titles travel further than
-    summaries. A dismissed or decided pile is not re-asked until
+    as evidence. ER (c30): a named pile leads with whose name the
+    items carry ("addressed to Robin Ashford: X, due Y"), never
+    "might be yours" -- that hedge invited claiming another
+    person's pile. The card states the held-by-default state and
+    puts "Not mine — keep held" first; ignoring it ratifies
+    nothing. A dismissed or decided pile is not re-asked until
     new captures join it. Caller commits.
     """
     from app.models.context import ReviewItem
@@ -939,12 +946,13 @@ async def ensure_attribution_review_cards(
                 for c in existing):
             continue  # decided/dismissed pile: do not re-ask
         count = len(pile)
+        # ER: held state + named person lead; the question trails.
         title = (
-            f"Are these yours? {count} held item"
-            f"{'s' if count != 1 else ''} addressed to {label}"
+            f"Held — addressed to {label}: are these yours? "
+            f"({count} item{'s' if count != 1 else ''})"
             if label else
-            f"Are these yours? {count} held item"
-            f"{'s' if count != 1 else ''} from a shared source")
+            f"Held from a shared source — are these yours? "
+            f"({count} item{'s' if count != 1 else ''})")
         # DH owner-tier hedged naming (inbox only): name up to
         # three held obligations so the owner can recognise the
         # pile without opening it. DL x DH (integration-24):
@@ -966,10 +974,15 @@ async def ensure_attribution_review_cards(
                 owner_items.append({
                     "title": name[:160],
                     "due": str(due)[:10] if due else None,
+                    # ER: named pile = evidence of whose, not a
+                    # "might be yours" suggestion. Cue-less pile
+                    # keeps the hedge (no name evidence either way).
                     "hedged_line": (
-                        f"might be yours: {name[:160]}"
+                        (f"addressed to {label}: {name[:160]}"
+                         if label else
+                         f"might be yours: {name[:160]}")
                         + (f", due {str(due)[:10]}" if due else "")
-                        + " -- tap to decide"),
+                        + " -- held, not tracked as yours"),
                     **owner_sensitive_annotation(name),
                 })
         owner_items.sort(key=lambda item: (
@@ -978,14 +991,31 @@ async def ensure_attribution_review_cards(
         named = "; ".join(item["hedged_line"] for item in shown)
         if len(owner_items) > len(shown):
             named += f"; +{len(owner_items) - len(shown)} more held"
-        summary = (
-            (f"{named}. " if named else "")
-            + "These are held out of your reminders until "
-            "you say whose they are. Only the explicit \"These are "
-            "mine\" attribution choice releases "
-            "them and tracks their deadlines; \"Not mine\" keeps "
-            "them held as someone else's; deciding later leaves "
-            "them held and decides nothing.")
+        # ER: evidence first, held-by-default explicit, not-mine
+        # the named action for a name that is not the owner's.
+        if label:
+            summary = (
+                f"Evidence: {'these items name' if count != 1 else 'this item names'} "
+                f"{label}. "
+                + (f"{named}. " if named else "")
+                + "They are held by default: ignoring this card "
+                "keeps them out of your reminders and briefs and "
+                "decides nothing. "
+                f"If {label} is not your name, choose \"Not mine — "
+                "keep held\". Only choose \"These are mine\" if "
+                f"{label} is you (your name or alias) — that "
+                "releases them and tracks their deadlines as yours.")
+        else:
+            summary = (
+                "Evidence: these came from a shared source with no "
+                "name attached. "
+                + (f"{named}. " if named else "")
+                + "They are held by default: ignoring this card "
+                "keeps them out of your reminders and briefs and "
+                "decides nothing. Choose \"Not mine — keep held\" "
+                "if you don't recognise them; only choose \"These "
+                "are mine\" if they are yours — that releases them "
+                "and tracks their deadlines as yours.")
         payload = {
             "group_key": key, "guessed_label": label,
             "capture_ids": pile_ids,
@@ -1005,6 +1035,18 @@ async def ensure_attribution_review_cards(
             # not an attribution verdict and default stays held.
             "requires_explicit_attribution": True,
             "default_held": True,
+            # ER: machine-readable card evidence so clients (and
+            # the sim actor) decide from what the card shows:
+            # who is named, that held is the default, and which
+            # choice is prominent. guessed_label kept for compat.
+            "named_person": label,
+            "attribution_evidence": {
+                "named_person": label,
+                "item_titles": [i["title"] for i in shown],
+                "default": "held",
+                "if_ignored": "stays held, not tracked as yours",
+                "prominent_choice": ATTRIBUTION_NOT_MINE,
+            },
             "reasons": sorted({
                 str(((c.context_hints or {}).get(
                     "attribution_proposal") or {}).get("reason") or "")

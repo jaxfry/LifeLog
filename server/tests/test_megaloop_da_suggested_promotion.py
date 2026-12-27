@@ -226,11 +226,12 @@ async def test_attribution_card_releases_held_pile_and_learns_alias(
     assert card.kind == "attribution_correction"
     assert card.status == "pending"
     assert not (card.payload or {}).get("ask_deferred")
-    # DH: card title stays count-only; the owner-inbox summary
-    # names the held item hedged, asserting no ownership.
+    # DH/ER: owner-inbox summary names the held item as
+    # addressed-to evidence, asserting no ownership.
     assert "Physics lab" not in (card.title or "")
-    assert "might be yours: Submit Physics lab report 1" in \
+    assert "addressed to Maya Chen: Submit Physics lab report 1" in \
         (card.summary or "")
+    assert "might be yours" not in (card.summary or "")
 
     again = await ensure_attribution_review_cards(session, mock_user.id)
     await session.commit()

@@ -162,6 +162,64 @@ def test_c6_actors_rubberstamp_tired():
     assert ty.triage_prob(200) == 0.7 and ty.accept_prob(200) == 0.85
 
 
+def test_er_actor_attribution_from_card_evidence():
+    """ER actor-model change: named-other pile -> not_mine for
+    typical/diligent (never the blanket accept coin), named-self
+    -> mine, cue-less -> coin in attribution ids, hostile/
+    rubberstamp still claim everything (leak detectors)."""
+    import random as _r
+    from harness2.actor import Actor
+    robin = {"kind": "attribution_correction",
+             "title": "Held — addressed to Robin Ashford: are "
+                      "these yours? (3 items)",
+             "summary": "Evidence: these items name Robin Ashford.",
+             "payload": {"named_person": "Robin Ashford",
+                         "default_held": True},
+             "choices": [{"id": "attribution_not_mine"},
+                         {"id": "attribution_later"},
+                         {"id": "attribution_mine"}]}
+    for style in ("typical", "diligent", "tired"):
+        for seed in range(20):
+            actor = Actor(style, _r.Random(seed),
+                          own_names=["sim-persona"])
+            assert actor.decide(dict(robin), 6) == \
+                "attribution_not_mine", (style, seed)
+            assert actor.decisions[-1]["basis"] == \
+                "attribution_named_other"
+    # Legacy card shape (pre-ER title/payload) still read as evidence.
+    legacy = dict(robin, title="Are these yours? 3 held items "
+                               "addressed to Robin Ashford",
+                  payload={"guessed_label": "Robin Ashford"})
+    assert Actor("typical", _r.Random(1)).decide(legacy, 6) == \
+        "attribution_not_mine"
+    # Own-name pile is claimed; greeting-name form too.
+    own = dict(robin, payload={"named_person": "Maya Chen"})
+    assert Actor("typical", _r.Random(1),
+                 own_names=["Maya Chen"]).decide(own, 6) == \
+        "attribution_mine"
+    greeting = dict(robin, payload={"named_person": "Maya"})
+    assert Actor("typical", _r.Random(1),
+                 own_names=["Maya Chen"]).decide(greeting, 6) == \
+        "attribution_mine"
+    # Cue-less pile: coin, but always a distinct attribution id.
+    cueless = {"kind": "attribution_correction",
+               "title": "Held from a shared source — are these "
+                        "yours? (1 item)",
+               "summary": "Evidence: no name attached.",
+               "payload": {"named_person": None}}
+    outcomes = {Actor("typical", _r.Random(s)).decide(
+        dict(cueless), 6) for s in range(30)}
+    assert outcomes == {"attribution_mine", "attribution_not_mine"}
+    # Adversarial actors unchanged: claim Robin on purpose.
+    for style in ("hostile", "rubberstamp"):
+        assert Actor(style, _r.Random(1)).decide(dict(robin), 6) == \
+            "attribution_mine"
+    # Non-attribution cards keep the generic coin.
+    assert Actor("typical", _r.Random(1)).decide(
+        {"kind": "inferred_structure", "title": "Track X?"}, 6) \
+        in ("accept", "reject")
+
+
 def test_c6_fluent_bad_profile():
     import random as _r
     from harness2.standins import Standin

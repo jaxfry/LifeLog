@@ -134,7 +134,8 @@ async def test_dh_dl_sensitive_held_owner_names_others_count_only(
     await session.commit()
     assert len(cards) == 1
     assert "Union meeting paperwork" not in cards[0].title
-    assert "might be yours: Union meeting paperwork" in cards[0].summary
+    assert "addressed to Robin Ashford: Union meeting paperwork" \
+        in cards[0].summary  # ER evidence wording, no hedge
     shown = cards[0].payload["owner_held_items"]
     assert shown and shown[0]["title"] == "Union meeting paperwork"
     assert shown[0]["sensitive_category"] == "politics_union"
@@ -365,7 +366,7 @@ async def test_dg_dh_quarantine_only_invisible_uncapped_ranked_inbox(
         assert response.status_code == 200, response.text
         rows = response.json()
         titles = [r["title"] for r in rows]
-        assert titles[0].startswith("Are these yours?"), titles
+        assert titles[0].startswith("Held — addressed to"), titles
         assert "Secret held deadline" not in json.dumps(rows)
         assert len(rows) <= 11, titles
         assert int(response.headers["x-inbox-waiting"]) > 0
@@ -375,7 +376,7 @@ async def test_dg_dh_quarantine_only_invisible_uncapped_ranked_inbox(
         assert response.status_code == 200, response.text
         rows = response.json()
         titles = [r["title"] for r in rows]
-        assert titles[0].startswith("Are these yours?"), titles
+        assert titles[0].startswith("Held — addressed to"), titles
         assert "Secret held deadline" not in json.dumps(rows)
         for index in range(6):
             assert f"Looks like Project {index} -- right?" in titles
