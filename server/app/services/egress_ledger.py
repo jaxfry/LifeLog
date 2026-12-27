@@ -177,10 +177,17 @@ async def _write_ledger_row(
         action=action, target_type=purpose[:80], detail=detail)
     bind = getattr(session, "bind", None)
     if isinstance(bind, AsyncEngine):
-        factory = async_sessionmaker(bind, class_=AsyncSession,
-                                     expire_on_commit=False)
         try:
-            async with factory() as ledger_session:
+            # Pin one pooled connection for the whole side write:
+            # a bare session commit releases its connection back to
+            # the pool, so the busy_timeout restore below could land
+            # on a different connection and leak the 100ms budget.
+            async with bind.connect() as conn:
+                factory = async_sessionmaker(
+                    bind=conn, class_=AsyncSession,
+                    expire_on_commit=False)
+                ledger_session = factory()
+                prior_timeout = None
                 if bind.dialect.name == "sqlite":
                     # DN: if the caller already holds an uncommitted
                     # write transaction this commit can never win; the
@@ -194,10 +201,28 @@ async def _write_ledger_row(
                     # (c2 rescope hook). Ported into this shared helper
                     # at integration-26 (DN predated the refactor), so
                     # withheld/queue rows fail fast the same way.
+                    prior_timeout = (await ledger_session.execute(
+                        text("PRAGMA busy_timeout"))).scalar()
                     await ledger_session.execute(
                         text("PRAGMA busy_timeout = 100"))
-                ledger_session.add(row)
-                await ledger_session.commit()
+                try:
+                    ledger_session.add(row)
+                    await ledger_session.commit()
+                finally:
+                    if prior_timeout is not None:
+                        # busy_timeout is per-connection and this
+                        # connection returns to the pool: leaking the
+                        # 100ms budget would make every later writer
+                        # on it flake locked under contention (DN
+                        # conftest sets 10000 on connect only, which
+                        # pooled checkouts never re-fire). Restore
+                        # whatever the connection arrived with.
+                        await ledger_session.rollback()
+                        await conn.rollback()
+                        await conn.execute(text(
+                            f"PRAGMA busy_timeout = {int(prior_timeout)}"))
+                        await conn.commit()
+                await ledger_session.close()
             return True
         except OperationalError as exc:
             # SQLite single-writer fallback (see record_model_egress).
