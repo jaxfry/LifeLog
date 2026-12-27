@@ -11,7 +11,7 @@ import { EvidenceDetails } from './MemoryCards';
 
 const waiting = new Set(['pending', 'running', 'queued', 'processing']);
 
-export default function CaptureUnderstanding({ id, areaId = null, compact = false }) {
+export default function CaptureUnderstanding({ id, areaId = null, compact = false, talkDraft = null, talkAnchor = null }) {
   const [verdict, setVerdict] = useState(null);
   const client = useQueryClient();
   const detail = useQuery({ queryKey: ['capture-status', id], queryFn: () => capturesAPI.get(id),
@@ -91,9 +91,13 @@ export default function CaptureUnderstanding({ id, areaId = null, compact = fals
       </article>)}
     </div>
     {understanding.data?.has_more && <p className="text-xs text-stone-500">Showing the first 100 available observations. Explore the subjects or archive for more.</p>}
-    {understanding.data?.available && state !== 'disabled' && (detail.data?.capture?.text_content || items.length > 0) &&
-      <Link className="block mt-3 text-sm text-teal-800 underline" to="/ai-insights?new=1"
-        state={{ areaId, draft: 'What should I remember about this? What else does it connect to?', anchor: { type: 'capture', id } }}>Ask about this original</Link>}
+    {/* Talk it through lives on the receipt, after saving — never as
+        a pre-save fork against Remember (CW). The draft is the exact
+        words just saved when there are any; nothing is sent until the
+        person sends it in chat. */}
+    {understanding.data?.available && state !== 'disabled' &&
+      <Link className="inline-flex items-center min-h-11 mt-2 text-sm font-medium text-teal-800 underline rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600" to="/ai-insights?new=1"
+        state={{ areaId, draft: talkDraft || 'What should I remember about this? What else does it connect to?', anchor: talkAnchor || { type: 'capture', id } }}>Talk it through</Link>}
     <Link to={`/captures/${id}${areaId ? `?area=${areaId}` : ''}`} className="text-sm text-teal-800 font-medium inline-block mt-3">{compact && items.length > 4 ? `See all ${items.length} observations and original` : 'Open original & processing'} →</Link>
   </section>;
 }

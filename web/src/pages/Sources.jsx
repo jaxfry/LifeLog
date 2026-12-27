@@ -369,7 +369,7 @@ export default function Sources() {
     <div className="max-w-6xl mx-auto space-y-7">
       <div>
         <p className="eyebrow">Connected memory</p>
-        <h1 className="page-title mt-1">Sources</h1>
+        <h1 className="page-title mt-1">Where this comes from</h1>
         <p className="page-description">
           Connect places where your life data already exists. One sign-in
           each — no tokens to paste, no schedules to write.

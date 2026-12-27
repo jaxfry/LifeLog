@@ -72,9 +72,13 @@ describe('collapsed nav', () => {
     expect(screen.queryByRole('link', { name: 'Analytics' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Data Explorer' })).toBeNull();
     expect(screen.queryByText(/focus session/i)).toBeNull();
-    const toggle = screen.getByLabelText(/Developer tools/);
-    expect(toggle.checked).toBe(false);
-    await userEvent.click(toggle);
+    // CW: no developer checkbox in the drawer for everyone; the one
+    // switch lives in Settings. Turning the flag on (there) is what
+    // reveals the developer group here.
+    expect(screen.queryByLabelText(/Developer tools/)).toBeNull();
+    const { setDeveloperEnabled } = await import('../utils/developer');
+    setDeveloperEnabled(true);
+    expect(await screen.findByText('Developer tools')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Analytics' })).toBeTruthy();
     expect(window.localStorage.getItem('lifelog:developer')).toBe('1');
   });

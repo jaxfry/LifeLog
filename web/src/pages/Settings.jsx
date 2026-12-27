@@ -6,14 +6,19 @@ import { Settings as SettingsIcon, Monitor, Plus, Trash2, RefreshCw, Check, X, A
 import ConnectedClientsTab from '../components/ConnectedClientsTab';
 import ModelStatusPanel from '../components/ModelStatusPanel';
 import EgressPanel from '../components/EgressPanel';
-import { developerEnabled } from '../utils/developer';
+import { DEVELOPER_EVENT, developerEnabled, setDeveloperEnabled } from '../utils/developer';
 import { formatDate } from '../utils/dateUtils';
 
 const SYSTEM_SUBTABS = new Set(['config', 'health', 'scheduler']);
 
 const Settings = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const developer = developerEnabled();
+  const [developer, setDeveloper] = useState(developerEnabled);
+  useEffect(() => {
+    const sync = () => setDeveloper(developerEnabled());
+    window.addEventListener(DEVELOPER_EVENT, sync);
+    return () => window.removeEventListener(DEVELOPER_EVENT, sync);
+  }, []);
   const rawTab = searchParams.get('tab') || 'clients';
   // System health/scheduler/configuration are developer tools, not
   // user interface (item 24): no tab, no fetch, unless the flag is on.
@@ -186,11 +191,11 @@ const Settings = () => {
   };
 
   const tabs = [
-    { id: 'clients', name: 'Connected Apps', icon: Plug },
-    { id: 'ownership', name: 'Your Data', icon: Download },
+    { id: 'clients', name: 'Apps that can see this', icon: Plug },
+    { id: 'ownership', name: 'Download your data', icon: Download },
     { id: 'attention', name: 'Attention', icon: Bell },
     { id: 'model', name: 'Model', icon: Activity },
-    { id: 'devices', name: 'Devices', icon: Monitor },
+    { id: 'devices', name: 'Phones & devices', icon: Monitor },
     ...(developer ? [{ id: 'system', name: 'System', icon: SettingsIcon }] : []),
   ];
 
@@ -703,6 +708,27 @@ const Settings = () => {
           )}
         </div>
       </div>
+
+      {/* The one developer-tools switch (CW): it used to sit in the
+          navigation drawer in front of everyone. Off by default;
+          turning it on adds the System tab here and the developer
+          group in the drawer, turning it off removes both. */}
+      <section className="bg-white rounded-2xl border border-stone-200 shadow-sm p-6 mt-6">
+        <label className="flex items-start gap-3 cursor-pointer min-h-11">
+          <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={developer}
+            onChange={event => {
+              setDeveloperEnabled(event.target.checked);
+              if (!event.target.checked && activeTab === 'system') selectTab('clients');
+            }} />
+          <span>
+            <span className="block font-medium text-stone-900">Developer tools</span>
+            <span className="block text-sm text-stone-500 mt-1">
+              System health, scheduler, and configuration for whoever runs this
+              LifeLog. You do not need these to use it.
+            </span>
+          </span>
+        </label>
+      </section>
     </div>
   );
 };
