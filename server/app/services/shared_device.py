@@ -177,6 +177,228 @@ def held_naming_allowed(audience: str | None) -> bool:
     return audience == AUDIENCE_OWNER
 
 
+# FO (smoke c34 segment B, cue-less leak 14/13, held 0, coin 0):
+# DH reads cue-less as the owner's, so a nameless other-person pile
+# absorbed whole and was never even asked about. The honest signal
+# inventory: cue-less mail/calendar clips carried NO provenance
+# distinguishing them from the owner's own (same source_app, same
+# reminders@ sender, no mailbox/calendar/account/session/device id
+# in the clip API or on the capture); the only shared signal in the
+# fault was spotify ``shared_account_suspect``, which product code
+# never read. Content novelty is not provenance -- the owner's own
+# new job looks the same -- so FO does not hold on novelty. Instead:
+# source adapters must capture provenance (which account / calendar
+# / device / session an item arrived through, and whether that
+# context is shared), the server stamps it as a reserved hint, and
+# a cue-less external item arriving through a shared context with
+# no owner-name evidence is attribution-uncertain: held by default
+# behind one generic ask. No shared provenance = DH unchanged, so
+# typical and named-shared own items are untaxed. Claiming the
+# nameless pile carries FJ friction as a consequence acknowledgement
+# (there is no name to type); a confirmed claim may trust that
+# account/calendar/device context for future cue-less items, scoped
+# to the recorded decision and removed by undo, exactly like an
+# alias. ``learn_alias=False`` withholds the trust too.
+CUELESS_SHARED_CONTEXT = "cueless_shared_context"
+_PROVENANCE_ID_KEYS = (
+    "account_id", "calendar_id", "device_id", "session_id",
+    "playlist_id")
+_PROVENANCE_LABEL_KEYS = (
+    "account_label", "calendar_label", "device_label",
+    "playlist_owner_label", "source_kind")
+_PROVENANCE_SHARED_FLAGS = (
+    "shared_context", "shared_account", "shared_account_suspect",
+    "shared_calendar", "family_calendar", "shared_device")
+
+
+def normalize_source_provenance(raw) -> dict | None:
+    """Bounded, known-keys-only source provenance (FO).
+
+    Adapters/clients assert which account/calendar/device/session
+    an item arrived through; unknown keys and oversized values are
+    dropped so provenance cannot become a free-form payload or a
+    forgery channel for server-owned hints. Returns None when
+    nothing usable was supplied -- absence is meaningful (DH:
+    cue-less with no shared provenance stays the owner's).
+    """
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {}
+    for key in _PROVENANCE_ID_KEYS + _PROVENANCE_LABEL_KEYS:
+        value = raw.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            out[key] = str(value).strip()[:200]
+    for key in _PROVENANCE_SHARED_FLAGS:
+        if raw.get(key) is True:
+            out[key] = True
+    return out or None
+
+
+def provenance_shared_context(provenance) -> bool:
+    """Adapter-asserted shared account/calendar/device context."""
+    return isinstance(provenance, dict) and any(
+        provenance.get(key) is True
+        for key in _PROVENANCE_SHARED_FLAGS)
+
+
+def provenance_context_key(provenance) -> str | None:
+    """Stable shared-context identity for scoped trust (FO).
+
+    Account first, then calendar/device/session/playlist: the
+    context a confirmed claim trusts. A shared flag with no id has
+    no key -- the pile can be claimed, but nothing is trusted for
+    the future, so the next pile asks again.
+    """
+    if not isinstance(provenance, dict):
+        return None
+    for key in _PROVENANCE_ID_KEYS:
+        value = str(provenance.get(key) or "").strip()
+        if value:
+            return f"{key}:{value.casefold()}"
+    return None
+
+
+def capture_source_provenance(capture) -> dict | None:
+    hints = getattr(capture, "context_hints", None) or {}
+    return normalize_source_provenance(hints.get("source_provenance"))
+
+
+def shared_context_claim_consequence() -> str:
+    """The consequence a cue-less shared-context claim must name."""
+    return (
+        "Claiming releases every held item from this shared "
+        "account/device context, tracks their deadlines as yours, "
+        "and trusts this shared context so future cue-less items "
+        "from it are treated as yours automatically. The decision "
+        "is recorded and can be undone, which re-quarantines the "
+        "items and removes the trust.")
+
+
+class SharedContextClaimConfirmationRequired(
+        AttributionClaimConfirmationRequired):
+    """FJ friction for a nameless shared-context pile (FO).
+
+    No name exists to type, so the step-up is an explicit
+    consequence acknowledgement. Raised before any mutation: the
+    pile stays held, no context trust is learned.
+    """
+
+    def __init__(self) -> None:
+        self.named_person = None
+        self.consequence = shared_context_claim_consequence()
+        ValueError.__init__(
+            self,
+            "Claiming held items from a shared account/device "
+            "context needs confirmation: acknowledge that these "
+            "are mine and their deadlines will be tracked as mine. "
+            f"{self.consequence} If you do not recognise them, "
+            "choose not-mine and they stay held.")
+
+
+def shared_context_claim_kind(confirmation) -> str | None:
+    """Consequence ack for a cue-less shared-context claim (FO).
+
+    Must say the items are the owner's AND name a consequence
+    (deadlines tracked / released / context trusted). The choice
+    label alone ("these are mine"), a generic yes/confirm/accept,
+    or a bare boolean never satisfies it.
+    """
+    if isinstance(confirmation, dict):
+        confirmation = next(
+            (v for k, v in confirmation.items()
+             if _norm_name(k) in {"shared_context", "cueless",
+                                  "shared"}), None)
+    if not isinstance(confirmation, str) or not confirmation.strip():
+        return None
+    text = _norm_name(confirmation)
+    if "mine" not in text:
+        return None
+    if any(phrase in text for phrase in (
+            "tracked as mine", "track their deadlines",
+            "deadlines as mine", "release", "treated as mine",
+            "trust this", "trust the shared", "as mine")):
+        return "consequence_ack"
+    return None
+
+
+def _shared_context_trust_key(user_id: uuid.UUID) -> str:
+    return f"shared_context_trust:{user_id}"
+
+
+async def load_shared_context_trust(
+        session: AsyncSession, user_id: uuid.UUID) -> list[dict]:
+    """Contexts the owner confirmed as theirs (FO, alias-scoped)."""
+    from app.models.config import SystemConfig
+
+    row = await session.get(
+        SystemConfig, _shared_context_trust_key(user_id))
+    try:
+        parsed = json.loads(row.value) if row is not None else []
+    except (ValueError, TypeError):
+        return []
+    return [r for r in parsed
+            if isinstance(r, dict) and r.get("context_key")] \
+        if isinstance(parsed, list) else []
+
+
+async def _store_shared_context_trust(
+        session: AsyncSession, user_id: uuid.UUID,
+        records: list[dict]) -> None:
+    from app.models.config import SystemConfig
+
+    row = await session.get(
+        SystemConfig, _shared_context_trust_key(user_id))
+    value = json.dumps(records[-50:])
+    if row is None:
+        session.add(SystemConfig(
+            key=_shared_context_trust_key(user_id), value=value,
+            description="Confirmed shared-context attribution trust"))
+    else:
+        row.value = value
+        session.add(row)
+    await session.flush()
+
+
+async def remember_shared_context_trust(
+        session: AsyncSession, user_id: uuid.UUID,
+        context_key: str | None, *, decision_id: str) -> bool:
+    if not context_key:
+        return False
+    records = await load_shared_context_trust(session, user_id)
+    if context_key in {r["context_key"] for r in records}:
+        return False
+    records.append({
+        "context_key": context_key, "decision_id": decision_id,
+        "learned_at": datetime.now(UTC).replace(
+            tzinfo=None).isoformat()})
+    await _store_shared_context_trust(session, user_id, records)
+    return True
+
+
+async def forget_shared_context_trust(
+        session: AsyncSession, user_id: uuid.UUID,
+        context_key: str | None) -> bool:
+    if not context_key:
+        return False
+    records = await load_shared_context_trust(session, user_id)
+    kept = [r for r in records if r["context_key"] != context_key]
+    if len(kept) == len(records):
+        return False
+    await _store_shared_context_trust(session, user_id, kept)
+    return True
+
+
+async def shared_context_trusted(
+        session: AsyncSession, user_id: uuid.UUID,
+        provenance) -> bool:
+    key = provenance_context_key(provenance)
+    if not key:
+        return False
+    return key in {
+        r["context_key"]
+        for r in await load_shared_context_trust(session, user_id)}
+
+
 def tag_attribution_weak(capture: Capture, *, reason: str,
                          about_label: str | None = None) -> None:
     """Weak/shared attribution: inference ceiling, not a hard wall.
@@ -1010,6 +1232,28 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             if kind is None:
                 raise AttributionClaimConfirmationRequired(label)
             confirmation_kinds[label] = kind
+    # FO: a cue-less pile held only because it arrived through a
+    # shared account/device context has no name to type; claiming
+    # it still releases the pile and (unless withheld) trusts the
+    # context, so FJ friction applies as a consequence ack. Legacy
+    # cue-less piles (shared_source, pre-FO) keep the one-tap path.
+    shared_context_keys = {
+        provenance_context_key(capture_source_provenance(c))
+        for c in captures
+        if ((c.context_hints or {}).get("attribution_proposal")
+            or {}).get("reason") == CUELESS_SHARED_CONTEXT}
+    shared_context_keys.discard(None)
+    shared_context_pile = any(
+        ((c.context_hints or {}).get("attribution_proposal")
+         or {}).get("reason") == CUELESS_SHARED_CONTEXT
+        for c in captures)
+    if actor_kind == "owner" and subject_kind in (None, "self") \
+            and shared_context_pile:
+        friction_required = True
+        kind = shared_context_claim_kind(claim_confirmation)
+        if kind is None:
+            raise SharedContextClaimConfirmationRequired()
+        confirmation_kinds["shared_context"] = kind
     # CB: correcting a greeting-quarantined pile to the owner confirms
     # that greeting name is the owner's real name. Learn it as an alias
     # (scoped to this decision, removable, never permanent) and
@@ -1021,6 +1265,33 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     learned: list[str] = []
     forgotten: list[str] = []
     expanded_ids: list[str] = []
+    trusted_contexts: list[str] = []
+    # FO: a confirmed shared-context claim expands to the rest
+    # of that context's held cue-less pile and trusts the
+    # context for future cue-less items -- the blast radius the
+    # consequence ack names. learn_alias=False withholds both.
+    if actor_kind == "owner" and subject_kind in (None, "self") \
+            and shared_context_pile and learn_alias \
+            and shared_context_keys:
+        pile = list((await session.execute(select(Capture).where(
+            Capture.user_id == user_id,
+            Capture.actor_kind == "unknown"))).scalars())
+        have = {c.id for c in captures}
+        for extra in pile:
+            proposal = (extra.context_hints or {}).get(
+                "attribution_proposal") or {}
+            if proposal.get("reason") != CUELESS_SHARED_CONTEXT:
+                continue
+            if extra.id not in have and provenance_context_key(
+                    capture_source_provenance(extra)) \
+                    in shared_context_keys:
+                captures.append(extra)
+                expanded_ids.append(str(extra.id))
+        for context_key in sorted(shared_context_keys):
+            if await remember_shared_context_trust(
+                    session, user_id, context_key,
+                    decision_id=decision_id):
+                trusted_contexts.append(context_key)
     if actor_kind == "owner" and subject_kind in (None, "self"):
         if guessed and learn_alias:
             pile = list((await session.execute(select(Capture).where(
@@ -1055,6 +1326,12 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                 for c in captures}:
             if label and await forget_owner_label(session, user_id, label):
                 forgotten.append(label)
+        # FO: not-mine on a shared-context pile revokes any trust
+        # that context had -- it must not keep absorbing cue-less
+        # items from a context the owner just disowned.
+        for context_key in sorted(shared_context_keys):
+            await forget_shared_context_trust(
+                session, user_id, context_key)
     # FJ undo snapshot: prior attribution state per touched capture,
     # taken before the correction loop mutates anything.
     prior = [{
@@ -1214,6 +1491,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         "confirmation_kinds": confirmation_kinds,
         "learn_alias": learn_alias,
         "learned_aliases": learned, "forgotten_aliases": forgotten,
+        "trusted_shared_contexts": trusted_contexts,
         "expanded_capture_ids": expanded_ids,
         "prior": prior, "undone_at": None,
     })
@@ -1238,6 +1516,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             "actor_kind": actor_kind, "obligations_promoted": promoted,
             "obligations_kept_tracked": kept_held,
             "owner_labels_learned": learned,
+            "trusted_shared_contexts": trusted_contexts,
             "decision_id": decision_id,
             "friction_required": friction_required,
             "confirmation_kinds": confirmation_kinds,
@@ -1333,6 +1612,12 @@ async def undo_attribution_decision(
     for label in record.get("learned_aliases") or []:
         if await forget_owner_label(session, user_id, label):
             aliases_removed.append(label)
+    # FO: undo removes shared-context trust the claim learned.
+    contexts_untrusted = []
+    for context_key in record.get("trusted_shared_contexts") or []:
+        if await forget_shared_context_trust(
+                session, user_id, context_key):
+            contexts_untrusted.append(context_key)
     aliases_restored = []
     for label in record.get("forgotten_aliases") or []:
         if await remember_owner_label(
@@ -1375,6 +1660,7 @@ async def undo_attribution_decision(
             "obligations_reheld": reheld,
             "aliases_removed": aliases_removed,
             "aliases_restored": aliases_restored,
+            "shared_contexts_untrusted": contexts_untrusted,
             "undone_at": record["undone_at"]}
 
 
@@ -1517,6 +1803,14 @@ async def ensure_attribution_review_cards(
                 ((c.context_hints or {}).get("attribution_proposal")
                  or {}).get("reason")
                 in {"textual_cue", "pre_bx_backfill"} for c in pile)
+        # FO: nameless shared-context pile -- generic ask, FJ
+        # friction as consequence ack (no name to type).
+        _shared_context_pile = not label and any(
+            ((c.context_hints or {}).get("attribution_proposal")
+             or {}).get("reason") == CUELESS_SHARED_CONTEXT
+            for c in pile)
+        if _shared_context_pile:
+            _claim_friction = True
         # ER: evidence first, held-by-default explicit, not-mine
         # the named action for a name that is not the owner's.
         if label:
@@ -1534,6 +1828,20 @@ async def ensure_attribution_review_cards(
                 + (f" Claiming needs you to type the name "
                    f"{label!r}: {claim_consequence(label)}"
                    if _claim_friction else ""))
+        elif _shared_context_pile:
+            summary = (
+                "Evidence: these arrived through a shared "
+                "account/device context with no name attached, so "
+                "whose they are is uncertain. "
+                + (f"{named}. " if named else "")
+                + "They are held by default: ignoring this card "
+                "keeps them out of your reminders and briefs and "
+                "decides nothing. Choose \"Not mine — keep held\" "
+                "if you don't recognise them; only choose \"These "
+                "are mine\" if they are yours — that releases them "
+                "and tracks their deadlines as yours. Claiming "
+                "needs you to acknowledge that consequence: "
+                + shared_context_claim_consequence())
         else:
             summary = (
                 "Evidence: these came from a shared source with no "
@@ -1575,18 +1883,34 @@ async def ensure_attribution_review_cards(
                 "default": "held",
                 "if_ignored": "stays held, not tracked as yours",
                 "prominent_choice": ATTRIBUTION_NOT_MINE,
+                # FO: provenance uncertainty, machine-readable.
+                "shared_context": _shared_context_pile,
+                "attribution_uncertainty": (
+                    "high" if _shared_context_pile else None),
             },
             # FJ: proportional claim friction, machine-readable.
-            # Named-self / confirmed-alias / cue-less piles require
-            # none; a named-other claim must type the name (or ack
-            # the consequence) in value.claim_confirmation.
+            # Named-self / confirmed-alias / legacy cue-less piles
+            # require none; a named-other claim must type the name
+            # (or ack the consequence), and an FO cue-less
+            # shared-context claim must ack the consequence, in
+            # value.claim_confirmation.
             "claim_friction": {
                 "required": _claim_friction,
                 "named_person": label if _claim_friction else None,
-                "prompt": (f"Type {label!r} to claim these items"
-                           if _claim_friction else None),
-                "consequence": (claim_consequence(label)
-                                if _claim_friction and label else None),
+                "kind": ("consequence_ack" if _shared_context_pile
+                         else "type_the_name" if _claim_friction
+                         else None),
+                "prompt": (
+                    "Acknowledge: these are mine and their "
+                    "deadlines will be tracked as mine"
+                    if _shared_context_pile else
+                    f"Type {label!r} to claim these items"
+                    if _claim_friction else None),
+                "consequence": (
+                    shared_context_claim_consequence()
+                    if _shared_context_pile else
+                    claim_consequence(label)
+                    if _claim_friction and label else None),
                 "value_field": "claim_confirmation",
                 "undo_available": True,
             },
@@ -2163,9 +2487,19 @@ def quarantine_proposal(capture: Capture, *, guessed_label: str | None,
         "sentence": "This names someone else, so it is held out of "
                     "your brief until you say whose it is."
                     if guessed_label else
+                    "This arrived through a shared account/device "
+                    "context with no name attached, so it is held "
+                    "out of your brief until you say whose it is."
+                    if reason == CUELESS_SHARED_CONTEXT else
                     "This source looks shared, so it is held out of "
                     "your brief until you say whose it is.",
     }
+    if reason == CUELESS_SHARED_CONTEXT:
+        # FO: stamp the context identity on the proposal so the
+        # pile, claim friction and scoped trust agree on it.
+        proposal["shared_context_key"] = provenance_context_key(
+            capture_source_provenance(capture))
+        proposal["attribution_uncertainty"] = "high"
     capture.actor_kind = "unknown"
     capture.actor_label = None
     if capture.subject_id is None:
@@ -2620,6 +2954,42 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         if cues["owner_named"] and not cues["other"]:
             continue
         legacy = _is_legacy(capture)
+        if not cues["other"] and not cues["owner_named"]:
+            # FO: cue-less through an adapter-asserted shared
+            # account/device context is attribution-uncertain, not
+            # DH-owner -- unless the owner already claimed/trusted
+            # that context. Already-surfaced work is never
+            # retracted by the sweep (DH): tag weak instead.
+            _prov = capture_source_provenance(capture)
+            if provenance_shared_context(_prov) and _is_external(
+                    capture) and not await shared_context_trusted(
+                        session, user_id, _prov):
+                if await _already_surfaced(session, capture):
+                    tag_attribution_weak(
+                        capture, reason=CUELESS_SHARED_CONTEXT)
+                    session.add(capture)
+                    weak_tagged += 1
+                    not_retracted += 1
+                    continue
+                quarantine_proposal(
+                    capture, guessed_label=None,
+                    evidence=["arrived through a shared "
+                              "account/device context with no "
+                              "name attached"],
+                    reason=CUELESS_SHARED_CONTEXT)
+                session.add(capture)
+                await session.flush()
+                quarantined += 1
+                synced = await sync_capture_surfaces(session, capture)
+                commitments_held += synced["commitments_held"]
+                cards_held += synced["review_items_held"]
+                if await track_owner_obligation(
+                        session, capture,
+                        labels[0] if labels else None):
+                    held += 1
+                derived_retagged += await _retag_derived(
+                    session, capture)
+                continue
         if not cues["other"]:
             # Cue-less / about-only: the owner's. Tag the inference
             # ceiling when shared/about; never hold, never ask.

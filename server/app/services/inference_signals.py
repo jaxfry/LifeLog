@@ -302,6 +302,12 @@ def _provenance_for_event(event: Event, data: dict) -> tuple[bool, bool, bool, b
     shared = bool(
         data.get("shared_account") or data.get("family_calendar")
         or data.get("shared_calendar")
+        # FO: media/playlist adapters flag a suspect shared
+        # account (c34 cue-less pile's only signal, previously
+        # unread); suspect shared context caps inference like
+        # confirmed shared, it never seeds personal structure.
+        or data.get("shared_account_suspect")
+        or data.get("shared_context") or data.get("shared_device")
         or str(data.get("attribution") or "").casefold() == "shared"
         or data.get("is_attendee") is False
         or data.get("user_is_attendee") is False
