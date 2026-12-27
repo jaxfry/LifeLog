@@ -138,9 +138,35 @@ async def compile_subject_brief(
 
     # FM brief cleanliness: walled brief inherits the closed gate
     # (cancelled/completed/ended/title-announced never named/counted).
-    from app.services.brief_quality import scrub_closed_entries
+    # FP: completed-recurrence identity inside this partition too --
+    # closed siblings here suppress the completed instance and
+    # disambiguate an evidenced next instance; other partitions'
+    # closures are never consulted across the wall.
+    from app.services.brief_quality import (
+        apply_series_identity,
+        scrub_closed_entries,
+    )
 
     open_commitments = scrub_closed_entries(open_commitments)
+    _closed_rows = list((await session.execute(
+        select(Commitment).where(
+            Commitment.owner_user_id == owner,
+            partition_condition(Commitment, scope),
+            col(Commitment.status).in_(
+                ["completed", "cancelled", "dismissed", "superseded"]),
+        ))).scalars())
+
+    def _closed_due(row: Commitment) -> str | None:
+        data = row.data or {}
+        raw = data.get("due_local_date") or data.get("due_date")
+        if raw:
+            return str(raw)[:10]
+        return row.due_at.date().isoformat() if row.due_at else None
+
+    closed_instances = [
+        (str(row.title), _closed_due(row)) for row in _closed_rows]
+    open_commitments = apply_series_identity(
+        open_commitments, closed_instances)
     overdue = sum(1 for c in open_commitments
                   if c["due_at"] and datetime.fromisoformat(c["due_at"]).replace(tzinfo=None) < moment_now)
     # Slow cadences approaching their next occurrence surface by name
@@ -212,6 +238,7 @@ async def compile_subject_brief(
         if not scope.allows_row(entry_subject, entry.get("subject_kind")):
             continue
         provisional.append(entry)
+    provisional = apply_series_identity(provisional, closed_instances)
     provisional_shown = [
         e for e in provisional if e.get("days_until_due", 0) >= -7
     ][:5]
