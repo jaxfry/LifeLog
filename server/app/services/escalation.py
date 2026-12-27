@@ -1550,6 +1550,16 @@ def _held_standalone_fire(
         fire, zone=zone, quiet_hours=quiet_hours)
 
 
+def digest_has_named_s1(entries: list[dict[str, Any]]) -> bool:
+    """True when a digest names a proven tier-A S1 member (DP).
+
+    Tier, not volume: such a digest is exempt from the weekly
+    ceiling but the daily ~1/day cap still binds it.
+    """
+    return any(
+        (e.get("s1_metadata") or {}).get("tier") == "A" for e in entries)
+
+
 async def sweep_inbox_escalations(
     session: AsyncSession,
     owner_user_id: uuid.UUID,
@@ -1874,7 +1884,14 @@ async def sweep_inbox_escalations(
             # above already reach into scheduled future pushes).
             daily_full = allocated_days.get(
                 standalone_fire_day, 0) >= settings.proactive_daily_cap
-        weekly_full = weekly_created >= weekly_cap_for(settings.proactive_daily_cap)
+        # DP push discipline: ~1/day strict for every tier (daily
+        # cap above, preemption within the slot). A named tier-A S1
+        # is exempt from the *weekly* ceiling by tier -- it may
+        # take a day's slot in a full week, never a second slot in
+        # a day. Non-S1 digests keep the weekly ceiling.
+        _named_s1 = digest_has_named_s1(entries)
+        weekly_full = not _named_s1 and weekly_created >= weekly_cap_for(
+            settings.proactive_daily_cap)
         if daily_full or weekly_full:
             # Escalation is P1 (§4.3): a still-pending non-P1 digest yields
             # its slot rather than blocking an unaccepted deadline. Cap

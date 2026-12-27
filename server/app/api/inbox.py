@@ -134,6 +134,12 @@ async def list_inbox(
     # Explicit expansion of one commitment digest card: returns its
     # members individually. User-initiated, already recorded as one card.
     digest_batch_id: uuid.UUID | None = None,
+    # DP pull-expansion: decayed stale low-value cards (waiting
+    # bucket) and one grouped card's members. Counts are always in
+    # headers; expansion is the owner's pull, never a cap bypass
+    # because there is no cap.
+    include_waiting: bool = False,
+    expand_group: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[InboxItemOut]:
@@ -201,43 +207,39 @@ async def list_inbox(
         response.headers["X-Inbox-Total"] = str(len(visible))
         response.headers["X-Inbox-Waiting"] = "0"
         return await _serialize(session, visible)
-    # Honest ask load: a digest batch is ONE card the user sees,
-    # members named in its payload -- not N cards sharing one ledger
-    # record. The representative is the best-ranked member, and the
-    # batch ranks by that member. Explicit capture/digest views
-    # above expand members on request.
-    collapsed: list[ReviewItem] = []
-    overrides: dict[uuid.UUID, dict] = {}
-    representatives: dict[str, ReviewItem] = {}
-    members_by_batch: dict[str, list[ReviewItem]] = {}
-    for item in visible:
-        batch = _digest_batch_id(item)
-        if batch is None:
-            collapsed.append(item)
-            continue
-        members_by_batch.setdefault(batch, []).append(item)
-        if batch not in representatives:
-            representatives[batch] = item
-            collapsed.append(item)
-    for batch, representative in representatives.items():
-        group = members_by_batch[batch]
-        if len(group) > 1:
-            overrides[representative.id] = {
-                **(representative.payload or {}),
-                "digest_card": {
-                    "batch_id": batch,
-                    "member_count": len(group),
-                    "member_ids": [str(i.id) for i in group],
-                    "member_titles": [i.title for i in group],
-                },
-            }
-    # Top-N presentation + honest waiting count (DG): limit slices
-    # the ranked list; nothing is hidden by a budget, and the
-    # headers say exactly how many more are waiting.
-    shown = collapsed[:limit]
-    response.headers["X-Inbox-Total"] = str(len(collapsed))
-    response.headers["X-Inbox-Waiting"] = str(len(collapsed) - len(shown))
-    return await _serialize(session, shown, overrides)
+    # DP ask quality: near-duplicates dedupe and same-structure
+    # decisions batch to one card (members named + expandable),
+    # answered-by-data asks are suppressed counted, stale low-value
+    # cards decay to waiting (count visible, pull-expandable).
+    # Ranking is value x unlock. Nothing is capped: limit slices
+    # the ranked front list and headers say what waits.
+    from app.services.ask_quality import plan_asks
+
+    plan = plan_asks(visible)
+    response.headers["X-Inbox-Suppressed"] = str(len(plan.suppressed))
+    response.headers["X-Inbox-Decayed"] = str(len(plan.waiting))
+    if expand_group is not None:
+        for card in plan.cards + plan.waiting:
+            if card.representative.id == expand_group:
+                response.headers["X-Inbox-Total"] = str(card.member_count)
+                response.headers["X-Inbox-Waiting"] = "0"
+                return await _serialize(session, card.members)
+        response.headers["X-Inbox-Total"] = "0"
+        response.headers["X-Inbox-Waiting"] = "0"
+        return []
+    shown_cards = plan.cards[:limit]
+    if include_waiting:
+        shown_cards = shown_cards + plan.waiting
+    overrides = {
+        card.representative.id: override
+        for card in shown_cards
+        if (override := card.payload_override()) is not None
+    }
+    response.headers["X-Inbox-Total"] = str(plan.total_cards)
+    response.headers["X-Inbox-Waiting"] = str(
+        plan.total_cards - len(shown_cards))
+    return await _serialize(
+        session, [c.representative for c in shown_cards], overrides)
 
 
 class BulkAcceptRequest(BaseModel):

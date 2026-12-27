@@ -100,6 +100,7 @@ class AskPipelineResult:
             "answered_by_data": answered,
             "answered_rate": answered / total if total else 0.0,
             "suppressed": sum(1 for d in self.dropped if d["stage"] == "suppression"),
+            "deduped": sum(1 for d in self.dropped if d["stage"] == "dedupe"),
             "lint_failed": sum(1 for d in self.dropped if d["stage"] == "lint"),
         }
 
@@ -187,6 +188,36 @@ async def run_ask_pipeline(
     value order (DG: uncapped ranked Inbox)."""
 
     result = AskPipelineResult()
+
+    # Stage 0 (DP): near-identical candidates dedupe before any
+    # model sees them -- one ask per decision, highest value kept,
+    # the rest dropped named (never silently merged into a claim
+    # the owner did not see).
+    from app.services.ask_quality import title_tokens
+
+    kept: list[AskCandidate] = []
+    for candidate in sorted(candidates, key=lambda c: (-c.value, c.id)):
+        tokens = title_tokens(candidate.claim)
+        twin = None
+        for other in kept:
+            other_tokens = title_tokens(other.claim)
+            if len(tokens) < 3 or len(other_tokens) < 3:
+                if tokens and tokens == other_tokens:
+                    twin = other
+                    break
+                continue
+            shared = len(tokens & other_tokens)
+            if shared / len(tokens | other_tokens) >= 0.8 or \
+                    shared / min(len(tokens), len(other_tokens)) >= 0.9:
+                twin = other
+                break
+        if twin is not None:
+            result.dropped.append(
+                {"id": candidate.id, "stage": "dedupe",
+                 "reason": f"near_duplicate_of:{twin.id}"})
+        else:
+            kept.append(candidate)
+    candidates = kept
 
     # Stage 1: deterministic suppression + kind gate, before any model
     # sees the candidate. Suppressed text never enters a prompt.

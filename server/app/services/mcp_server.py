@@ -1427,6 +1427,7 @@ async def compile_context_brief(
         include_selected_areas=whole_life,
     )
     pending_inbox_count = 0
+    _scoped_pending_rows: list[Any] = []
     inbox_top: dict[str, Any] | None = None
     _inbox_top_key: tuple | None = None
     abstention_count = 0
@@ -1470,6 +1471,7 @@ async def compile_context_brief(
             abstention_count += 1
             continue
         pending_inbox_count += 1
+        _scoped_pending_rows.append(row)
         # DG brief count + top item: rank the same scope-filtered
         # pending asks the count covers. Quarantined/deferred,
         # sensitive, and unratified-structure titles are never named
@@ -1754,15 +1756,26 @@ async def compile_context_brief(
             1 for row in missed_visible
             if row.id not in surfaced_ids and row.commitment_id not in closed_ids
         )
-    # DG: "N to review, top: X" -- count is the exact scoped
-    # pending count above; top is the best-ranked nameable ask.
+    # DG + DP: "N to review, top: X" -- count is planned decision
+    # cards (near-duplicates deduped, same-structure batched,
+    # answered-by-data suppressed, stale low-value decayed to a
+    # named waiting count), top is the best value x unlock nameable
+    # ask. Count + top only; the pile beyond stays a count.
+    from app.services.ask_quality import plan_asks as _plan_asks
+
+    _plan = _plan_asks(_scoped_pending_rows, now=now)
+    _unswept_missed = pending_inbox_count - len(_scoped_pending_rows)
+    _card_count = len(_plan.cards) + max(0, _unswept_missed)
+    _waiting_count = len(_plan.waiting)
     inbox_review = {
-        "count": pending_inbox_count,
+        "count": _card_count,
+        "waiting": _waiting_count,
         "top": inbox_top,
         "line": (
-            f"{pending_inbox_count} to review in your Inbox"
+            f"{_card_count} to review in your Inbox"
+            + (f" (+{_waiting_count} waiting)" if _waiting_count else "")
             + (f", top: {inbox_top['title']}" if inbox_top else "")
-            if pending_inbox_count else None
+            if _card_count or _waiting_count else None
         ),
     }
     sync_state = await client_sync_state(session, grant.owner_user_id)
