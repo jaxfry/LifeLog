@@ -511,3 +511,40 @@ the unstamped pile; as-is own tax remains expected/labelled.
 Held pile facets (weak texture + held obligations) must not
 ratify or be named: leak 0 in both readings includes ratified
 structures, not only actioned obligations.
+## 14. GN speed + segment design (c37 walls killed at 2100s)
+
+c37 (81e350b) queued 10-20 cells per segment at 2 streams;
+cells ran 360-845s segment-elapsed, so segments A/B/C2 hit the
+2100s kill with cells cut/killed and cueless/hostile p2 at
+per-cell timeout 720 rc124 (day<5; c36 equivalents 356/361s).
+That is a segment-shape failure first and a cell-speed failure
+second. GN rules, pre-registered before the next smoke:
+
+- **Segment shape:** <=6 cells/segment, 2 streams, queue
+  longest-predicted-first, predicted makespan (LPT) <=1650s
+  inside the 1800s cap. `arms.gn_segments()` is the plan:
+  8 segments covering every arm (S1 anchors/fresh/shared, S2
+  ignorer/cold/fresh, S3 GD both readings + caps p1, S4 claim
+  owner/mistaken/undo, S5 timeout-risk cueless/hostile p2
+  first + claim/shared rubberstamp, S6 cueless/hostile/rubber
+  p1, S7 steady + aged, S8 hostile/caps p2/never-ratified).
+  Predicted makespans 1000-1386s at anchor x0.85 ratified /
+  x1.0 never-ratified (projection, GN.md). Older per-plan
+  `est_wall_s` strings (300-420s) are superseded anchors, not
+  budgets. A segment that overruns is reported over; arms are
+  never cut silently to fit -- they move to the next segment.
+- **Per-cell timeout unchanged:** 720s (14d) / 1200s (steady
+  30d). A timeout is a finding with partial evidence (daily
+  progress lines + per-phase timing now in evidence), never
+  raised to fit and never relaunched inside the segment.
+- **Probe isolation:** recall probes run `memory_mode=private`
+  (GN). Probe questions name obligations/facets; contribute
+  mode turned each into conversation-memory evidence + a
+  reading job for later probes/nightly runs. Denominator and
+  gates unchanged; recall may read lower honestly and is not
+  1:1 comparable to c37 probe numbers.
+- **Profile evidence:** every cell records per-phase timing
+  (boot/batch/brief/drain/triage/recall/inference_run/
+  model_lanes_tick), egress payload bytes by purpose, and
+  cheap usage by lane operation. A wall regression without
+  that split is unmeasured, not explained post-hoc.

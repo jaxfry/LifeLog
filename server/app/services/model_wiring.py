@@ -737,33 +737,40 @@ async def run_brief_phrasing_for_owner(
                     "source": "template"})
             else:
                 remote_entries.append(entry)
-    if not is_stub and remote_entries and not sensitive_entries:
-        # DV identical-set cache: every admitted entry already has a
-        # model line for the same title|due hash + prompt version.
-        # Revalidate for_date locally (serve window is today/yesterday)
-        # instead of re-phrasing the same set nightly.
-        cached_rows = []
+    # GN per-entry cache (was DV identical-set only): an entry
+    # whose model line matches title|due hash + prompt version is
+    # revalidated locally and never re-egresses; only fresh/changed
+    # entries phrase. c37 p2 phrased 14/14 nights because one new
+    # admitted entry invalidated the whole set. A now-sensitive
+    # entry is in sensitive_entries, not here, so consent
+    # revocation still wins over the cache.
+    cached_count = 0
+    if not is_stub and remote_entries:
+        fresh_entries = []
         for entry in remote_entries:
             row = await session.get(Commitment, uuid.UUID(entry["id"]))
             line = ((row.data or {}).get("brief_line")
                     if row is not None else None)
-            if not (isinstance(line, dict)
+            if (isinstance(line, dict)
                     and line.get("source") == "model"
-                    and line.get("prompt_version") == PHRASE_PROMPT_VERSION
+                    and line.get("prompt_version")
+                    == PHRASE_PROMPT_VERSION
                     and line.get("hash") == _hash(
                         f"{entry['title']}|{entry['due_date'] or ''}")):
-                cached_rows = None
-                break
-            cached_rows.append((row, line))
-        if cached_rows is not None:
-            for row, line in cached_rows:
                 row.data = {**(row.data or {}), "brief_line": {
                     **line, "for_date": moment.date().isoformat(),
                     "revalidated_at": moment.isoformat()}}
                 session.add(row)
+                cached_count += 1
+            else:
+                fresh_entries.append(entry)
+        if cached_count:
             await session.flush()
-            return {"status": "complete", "lines": len(cached_rows),
-                    "source": "model_cached", "rejected": []}
+        remote_entries = fresh_entries
+        if not remote_entries and not sensitive_entries:
+            return {"status": "complete", "lines": cached_count,
+                    "source": "model_cached", "rejected": [],
+                    "cached": cached_count}
     if not is_stub and remote_entries:
         from app.services.model_lanes import lane_budget_gate
 
@@ -773,8 +780,10 @@ async def run_brief_phrasing_for_owner(
         if capped is not None:
             # Deterministic template lines serve instead; no cached
             # model line is written and no egress is ledgered.
-            return {**capped, "lines": 0, "source": "template",
-                    "rejected": []}
+            return {**capped, "lines": cached_count,
+                    "source": ("model_cached" if cached_count
+                               else "template"),
+                    "rejected": [], "cached": cached_count}
         await record_audit(
             session, owner_user_id=owner_id, actor_type="system",
             action="model_egress", target_type="brief_phrasing",
@@ -783,7 +792,7 @@ async def run_brief_phrasing_for_owner(
                     "model": stakes_client.model,
                     "remote": stakes_client.remote,
                     "prompt_version": PHRASE_PROMPT_VERSION,
-                    "admitted": len(remote_entries),
+                    "admitted": len(remote_entries), "cached": cached_count,
                     "skipped_sensitive": len(sensitive_entries),
                     "sensitive_screening": "consent_checked",
                     "admitted_ids_hash": _hash(
@@ -839,9 +848,12 @@ async def run_brief_phrasing_for_owner(
                 "source": result["source"],
                 "rejected": result["rejected"]}
     if result.get("model_status") == "not_called":
-        return {"status": "complete", "lines": written,
-                "source": result["source"],
-                "rejected": result["rejected"],
+        return {"status": "complete",
+                "lines": written + cached_count,
+                "source": ("model_cached" if cached_count
+                           and not sensitive_entries
+                           else result["source"]),
+                "rejected": result["rejected"], "cached": cached_count,
                 "skipped_sensitive": len(sensitive_entries)}
     if result.get("model_status") != "responded":
         await record_audit(
@@ -873,8 +885,9 @@ async def run_brief_phrasing_for_owner(
                 "source": result["source"],
                 "rejected": len(result["rejected"]),
                 "prompt_version": PHRASE_PROMPT_VERSION})
-    return {"status": "complete", "lines": written,
+    return {"status": "complete", "lines": written + cached_count,
             "source": result["source"], "rejected": result["rejected"],
+            "cached": cached_count,
             "skipped_sensitive": len(sensitive_entries)}
 
 

@@ -118,8 +118,12 @@ REMOTE_BLOCKED_SENSITIVE = frozenset(SENSITIVE_CATEGORIES) | {
 # instead of a deterministic card, demotes keep/uncertain of
 # texture shapes to drop, and makes texture drops sticky in
 # inference. Version bump re-judges the pile once.
+# Integration-38 (GL x GN): judge prompt carries GL texture
+# rules AND GN reason cap / output budgets / >=2-day re-judge
+# cadence, so the judge version bumps past both lane versions
+# (gl-judge-v4, gn-judge-v4) -- one re-judge of the pile.
 PROMPT_VERSION = "gl-nightly-v7"
-JUDGE_PROMPT_VERSION = "gl-judge-v4"
+JUDGE_PROMPT_VERSION = "glgn-judge-v5"
 MAX_STANDING_JUDGE_PER_RUN = 40
 MAX_STRUCTURES_PER_RUN = 20
 MAX_ASKS_PER_RUN = 5
@@ -613,15 +617,15 @@ class ModelResponse:
 # returns, small enough that a runaway reply ends in seconds.
 PURPOSE_MAX_TOKENS: dict[str, int] = {
     "nightly_inference": 4096,       # structures + merge verdicts
-    "nightly_judge": 6144,           # FU verdicts: nightly + standing pile
-    "nightly_judge_escalation": 4096,  # FU uncertain subset, deeper context
+    "nightly_judge": 3584,           # GN: <=60 verdicts, short reasons
+    "nightly_judge_escalation": 2560,  # GN: uncertain subset only
     "obligation_extraction": 1536,   # one capture's obligations
     "obligation_extraction_batch": 3072,  # <=8 captures, one call
     "structure_labelling": 768,      # <=12 labels, one call
     "stakes_tier": 768,              # <=40 tier verdicts
     "brief_phrasing": 1024,          # admitted lines only
     "longitudinal_synthesis": 2048,  # DW insights JSON (cap est. 2000)
-    "ask_pipeline": 512,             # DW answered-check verdicts
+    "ask_pipeline": 768,             # GN: 40-verdict chunk (was 25)
 }
 DEFAULT_MAX_TOKENS = 2048
 
@@ -1139,6 +1143,8 @@ def standing_judge_items(packet: EvidencePacket) -> list[dict]:
             # chat-activity row is not sticky -- it re-enters the
             # pile once so the floored adjudication can withdraw
             # or review it instead of carding junk forever.
+            # (Integration-38: this re-entry is not cadence-gated
+            # -- it is a one-time un-stick, not a re-ask loop.)
             from app.services.inference import (
                 judge_drop_override_eligible,
             )
@@ -1148,9 +1154,15 @@ def standing_judge_items(packet: EvidencePacket) -> list[dict]:
                     stats.get("source_kinds") or (),
                     bool(stats.get("descriptive_only"))):
                 continue
+        # GN: material growth only (>=2 new evidence days).
+        # Recurring texture gains a day nightly, so +1 re-judged
+        # (and re-escalated) the same uncertain pile every night
+        # -- c37 ignorer escalation 12-13/14 nights. The stamp
+        # still records the last judged count; verdict authority
+        # is unchanged, only the re-ask cadence.
         if prior in {"uncertain", "merge_into"} and \
-                int(stats.get("count") or 0) <= int(
-                    stats.get("judge_evidence_days") or 0):
+                int(stats.get("count") or 0) < int(
+                    stats.get("judge_evidence_days") or 0) + 2:
             continue
         items.append({
             "candidate_id": cand.get("candidate_id"),
@@ -1348,7 +1360,8 @@ def build_judge_prompt(validated: ValidationResult,
         "change structure; drop asks the evidence already answers.\n"
         "Return ONLY JSON: {\"verdicts\": [{\"kind\": str, \"label\": "
         "str, \"verdict\": \"keep|merge_into|drop|uncertain\", "
-        "\"merge_into\": str|null, \"reason\": str}], \"asks\": "
+        "\"merge_into\": str|null, \"reason\": str (at most 10 "
+        "words)}], \"asks\": "
         "[{\"question\": str, \"why\": str}], \"abstentions\": "
         "[{\"topic\": str, \"why\": str}]}\n"
         "<l1_clusters>\n"
@@ -1409,7 +1422,8 @@ def build_escalation_prompt(uncertain: list[dict],
         "Return ONLY JSON: {\"verdicts\": [{\"kind\": str, "
         "\"label\": str, \"verdict\": "
         "\"keep|merge_into|drop|uncertain\", \"merge_into\": "
-        "str|null, \"reason\": str}], \"asks\": [], "
+        "str|null, \"reason\": str (at most 10 words)}], "
+        "\"asks\": [], "
         "\"abstentions\": [{\"topic\": str, \"why\": str}]}\n"
         "<uncertain>\n"
         + json.dumps({"proposals": uncertain}, sort_keys=True)

@@ -63,6 +63,11 @@ class Run:
         self.claim_events: list[dict] = []
         self.pending_undos: list[dict] = []
         self.ingest_stats = collections.Counter()
+        # GN per-phase wall profile (seconds by action kind):
+        # c37 cells reported one wall number, so model vs DB vs
+        # probe time had to be reconstructed from usage rows.
+        self.timing: dict[str, float] = collections.defaultdict(float)
+        self.timing_counts: collections.Counter = collections.Counter()
         self.admin_by_day: dict[str, float] = collections.defaultdict(float)
         self.snapshots: dict[str, dict] = {}
         self.standin = standins.Standin(
@@ -248,6 +253,14 @@ async def boot(run: Run) -> dict:
     from app.core.database import async_session_factory, engine
     run.factory = async_session_factory
     async with engine.begin() as conn:
+        # GN fixture-only SQLite tuning: synthetic tmp DB, crash
+        # durability is not under test (production is PG); WAL +
+        # NORMAL removes per-commit fsync from drain/triage time.
+        # Behaviour/results unchanged; labelled in boot evidence.
+        from sqlalchemy import text as _text
+        await conn.execute(_text("PRAGMA journal_mode=WAL"))
+        await conn.execute(_text("PRAGMA synchronous=NORMAL"))
+        await conn.execute(_text("PRAGMA temp_store=MEMORY"))
         await conn.run_sync(SQLModel.metadata.create_all)
     async with async_session_factory() as s:
         from app.core.extension_utils import sync_extensions_db
@@ -290,6 +303,7 @@ async def boot(run: Run) -> dict:
     run.auth = {"Authorization": f"Bearer {token}"}
     r = await run.api("GET", "/api/v1/health", auth=False)
     return {"modules_rebound": rebound, "health_status": r.status_code,
+            "sqlite_pragmas": "WAL/NORMAL/MEMORY (fixture only)",
             "server": str(server)}
 
 
@@ -788,13 +802,23 @@ async def do_recall(run: Run, gt: dict, day: int) -> None:
         if day == gt["change_point"]["day"] + 7:
             todays += [p for p in probes if p["kind"] == "stale"]
     for p in todays:
+        # GN: probes are measurement, not user life. Private mode
+        # stops each probe question (which names obligations/
+        # facets) becoming conversation-memory evidence for later
+        # probes/nightly runs -- contamination + a reading job
+        # per probe in the drain. Denominator/gates unchanged;
+        # recall may read lower honestly.
+        _t0 = time.perf_counter()
         r = await run.api("POST", "/api/v1/ai/chat", json={
-            "message": p["question"], "timezone": run.spec["timezone_name"]})
+            "message": p["question"], "timezone": run.spec["timezone_name"],
+            "memory_mode": "private"})
         answer = r.json().get("response", "") if r.status_code == 200 else f"HTTP {r.status_code}"
         run.recall.append({"day": day, "kind": p["kind"], "question": p["question"],
                            "answer": answer, "answer_expected": p.get("answer"),
                            "expect_any": p.get("expect_any"),
-                           "expect_min": p.get("expect_min")})
+                           "expect_min": p.get("expect_min"),
+                           "latency_s": round(time.perf_counter() - _t0, 3),
+                           "memory_mode": "private"})
 
 
 async def snapshot(run: Run, day: int) -> None:
@@ -887,8 +911,10 @@ async def run_persona(args) -> dict:
     if getattr(args, "no_ingest", False):
         batches = [b for b in batches if b["channel"] == "clip"]
 
+    _boot_t0 = time.perf_counter()
     boot_info = await boot(run)
     setup = await cold_start_setup(run)
+    run.timing["boot_setup"] += time.perf_counter() - _boot_t0
 
     # action queue: batches + persona actions, event-driven clock
     actions = []
@@ -919,7 +945,8 @@ async def run_persona(args) -> dict:
     t0 = time.perf_counter()
     last_progress_day = -1
     for day, hhmm, _ord, kind, payload in actions:
-        if day != last_progress_day and day % 5 == 0:
+        _action_t0 = time.perf_counter()
+        if day != last_progress_day:
             last_progress_day = day
             print(f"[{spec['id']}] sim day {day}/{args.days} "
                   f"wall {time.perf_counter() - t0:.0f}s", flush=True)
@@ -947,11 +974,17 @@ async def run_persona(args) -> dict:
                 # prod; ASGI in-process has no lifespan, so call the same
                 # owner endpoint the scheduler wraps). 404 on pre-inference
                 # code is tolerated and counted, not an error.
+                _t0 = time.perf_counter()
                 r = await run.client.post("/api/v1/inference/run",
                                           headers=run.auth, json={})
+                run.timing["inference_run"] += \
+                    time.perf_counter() - _t0
                 run.ingest_stats[f"inference_run_{r.status_code}"] += 1
                 if run.model_on != "off":
+                    _t0 = time.perf_counter()
                     await model_lanes_tick(run, day)
+                    run.timing["model_lanes_tick"] += \
+                        time.perf_counter() - _t0
         elif kind == "snapshot":
             await snapshot(run, payload)
         elif kind == "grant_renew":
@@ -962,6 +995,8 @@ async def run_persona(args) -> dict:
             if r.status_code in (200, 201):
                 run.grant_token = r.json().get("token") or run.grant_token
             run.ingest_stats[f"grant_renew_{r.status_code}"] += 1
+        run.timing[kind] += time.perf_counter() - _action_t0
+        run.timing_counts[kind] += 1
     wall_s = round(time.perf_counter() - t0, 1)
 
     # final evidence collection (system-visible surfaces only)
@@ -999,8 +1034,7 @@ async def run_persona(args) -> dict:
         "entities": await get_json("/api/v1/kernel/entities?limit=500"),
         "life_areas_final": [a.get("name") for a in await get_json("/api/v1/life-areas")],
         "notifications": await get_json("/api/v1/notifications/schedule"),
-        "structures": (await get_json("/api/v1/inference/structures")).get("structures", [])
-            if isinstance(await get_json("/api/v1/inference/structures"), dict) else [],
+        "structures": [],  # filled below, fetched once (GN)
         "ask_ledger": await get_json("/api/v1/inference/ask-ledger"),
         "admin_seconds_by_day": dict(run.admin_by_day),
         "admin_actions": run.actor.actions,
@@ -1009,6 +1043,8 @@ async def run_persona(args) -> dict:
         "standin_stats": dict(run.standin.stats),
         "fault_log": fault_log, "lemons_mute_day": 10,
         "snapshots": run.snapshots, "boot": boot_info, "wall_seconds": wall_s,
+        "timing": {k: round(v, 2) for k, v in sorted(run.timing.items())},
+        "timing_counts": dict(run.timing_counts),
         "actor_style": args.actor, "profile": args.profile,
         "actor_decisions": run.actor.decisions,
         "claim_events": run.claim_events,
@@ -1031,6 +1067,10 @@ async def run_persona(args) -> dict:
                      "ratification": run.ratification_mode,
                      "model_on_label": run.model_on_info.get("label")},
     }
+    _structures = await get_json("/api/v1/inference/structures")
+    evidence["structures"] = (
+        _structures.get("structures", [])
+        if isinstance(_structures, dict) else [])
     inbox_all = []
     for status in ("pending", "accepted", "rejected", "dismissed"):
         # EA: pending evidence must include waiting + suppressed
@@ -1097,6 +1137,17 @@ async def run_persona(args) -> dict:
                     kind_counts
             model_evidence["model_egress_by_kind"] = {
                 kind: sum(c.values()) for kind, c in by_kind.items()}
+            # GN profile: prompt bytes by purpose (judge/escalation
+            # size is the latency lever; counts alone hid it).
+            _bytes: dict = {}
+            for row in rows:
+                if row.action != "model_egress":
+                    continue
+                _purpose = str((row.detail or {}).get(
+                    "purpose") or "unknown")
+                _bytes[_purpose] = _bytes.get(_purpose, 0) + int(
+                    (row.detail or {}).get("payload_bytes") or 0)
+            model_evidence["model_egress_payload_bytes_by_purpose"] = _bytes
             ratif = (setup.get("ratification") or {})
             if ratif.get("decision") == "never_ratified":
                 leaked = (sum(by_kind["remote"].values())
@@ -1141,6 +1192,25 @@ async def run_persona(args) -> dict:
                         if (r.data or {}).get("served_model")}),
                     "providers": sorted({r.provider
                                          for r in cheap_rows}),
+                    # GN: latency/tokens split by lane operation;
+                    # nightly row aggregates inference+judge+
+                    # escalation (labelled in GN.md).
+                    "by_operation": {
+                        op: {
+                            "rows": sum(1 for r in cheap_rows
+                                        if r.operation == op),
+                            "latency_ms": sum(
+                                r.latency_ms or 0 for r in cheap_rows
+                                if r.operation == op),
+                            "input_tokens": sum(
+                                r.input_tokens or 0 for r in cheap_rows
+                                if r.operation == op),
+                            "output_tokens": sum(
+                                r.output_tokens or 0 for r in cheap_rows
+                                if r.operation == op),
+                        } for op in sorted({
+                            r.operation for r in cheap_rows
+                            if r.operation})},
                 }
     evidence["model_on"] = model_evidence
 

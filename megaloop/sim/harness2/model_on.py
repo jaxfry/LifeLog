@@ -141,9 +141,13 @@ class FakeCheapClient:
         else:
             raw, purpose = self._nightly(packet), "nightly_inference"
         self.calls.append(purpose)
+        # GN: full ModelResponse shape -- run_nightly aggregates
+        # cost/latency/served_model and crashed on the bare
+        # namespace, so fake cells never completed a judge night.
         return SimpleNamespace(
             raw_text=raw, provider=self.provider, model=self.model,
-            input_tokens=len(text) // 4, output_tokens=len(raw) // 4)
+            input_tokens=len(text) // 4, output_tokens=len(raw) // 4,
+            cost_usd=0.0, latency_ms=0, served_model=self.model)
 
     @staticmethod
     def _judge_keep_all(prompt: str) -> str:

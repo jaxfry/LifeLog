@@ -135,7 +135,10 @@ class Settings(BaseSettings):
     FIREWORKS_MODEL: str = (
         "accounts/fireworks/models/deepseek-v4p1-flash-1214")
     FIREWORKS_MAX_TOKENS: int = 8192
-    FIREWORKS_TIMEOUT_SECONDS: float = 180.0
+    # GN: 75s bounds a hung helper call (c37 max observed lane
+    # latency 16.9s); timeout queues/abstains as before, never
+    # invents output. Was 180s -- four hangs ate a whole cell.
+    FIREWORKS_TIMEOUT_SECONDS: float = 75.0
     FIREWORKS_REASONING_EFFORT: str = "none"
     # Model lanes (DI defaults-on): tri-state, env is an override,
     # not the only switch. None (unset, default) = auto: the lane is
