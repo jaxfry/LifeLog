@@ -240,13 +240,18 @@ class AttributionClaimRestingRequired(
 
     def __init__(self, named_person: str | None, *,
                  undo_count: int, cooldown_until: str | None,
-                 in_cooldown: bool) -> None:
+                 in_cooldown: bool,
+                 pile_key: str | None = None) -> None:
         self.named_person = named_person
         self.undo_count = undo_count
         self.cooldown_until = cooldown_until
         self.in_cooldown = in_cooldown
+        self.pile_key = pile_key
         self.resting = True
-        who = named_person or "this shared context"
+        who = named_person or (
+            "held items that arrived with no source information"
+            if pile_key == "__unprovenanced__"
+            else "this shared context")
         if named_person:
             self.consequence = (
                 f"You claimed items addressed to {named_person} "
@@ -266,10 +271,15 @@ class AttributionClaimRestingRequired(
                 "deciding later keeps it held resting.")
         else:
             self.consequence = (
-                "You claimed held items from this shared "
-                "account/device context and then undid that "
-                "claim, so this pile is resting held and the "
-                "context trust stays removed. "
+                ("You claimed held items that arrived with no "
+                 "source information and then undid that claim, "
+                 "so this pile is resting held and no channel "
+                 "trust was learned. "
+                 if pile_key == "__unprovenanced__" else
+                 "You claimed held items from this shared "
+                 "account/device context and then undid that "
+                 "claim, so this pile is resting held and the "
+                 "context trust stays removed. ")
                 + (f"Re-claiming is paused until "
                    f"{cooldown_until}. "
                    if in_cooldown else
@@ -322,12 +332,21 @@ def reclaim_confirmation_kind(
 
 
 def shared_context_reclaim_kind(confirmation) -> str | None:
-    """Undo-aware re-claim friction, cue-less shared pile (GF)."""
+    """Undo-aware re-claim friction, nameless pile (GF/GM).
+
+    Shared-context, legacy shared and unprovenanced piles all
+    use this shape: the generic pre-undo ack ("these are mine
+    and their deadlines will be tracked as mine") is a replay
+    and never completes a re-claim; only an acknowledgement
+    the actor actually supplies, naming the undo and the
+    re-claim, does -- and only after the cooldown.
+    """
     if isinstance(confirmation, dict):
         confirmation = next(
             (v for k, v in confirmation.items()
              if _norm_name(k) in {"shared_context", "cueless",
-                                  "shared"}), None)
+                                  "shared", "unprovenanced"}),
+            None)
     if not isinstance(confirmation, str) or not confirmation.strip():
         return None
     text = _norm_name(confirmation)
@@ -552,7 +571,10 @@ def unprovenanced_claim_consequence() -> str:
         "unprovenanced items ask again. The decision is recorded "
         "and can be undone, which re-quarantines the items; a "
         "push already sent or an obligation already completed "
-        "while claimed cannot be un-sent or un-actioned.")
+        "while claimed cannot be un-sent or un-actioned. After "
+        "an undo the pile rests held: re-claiming is paused "
+        "for a cooling-off period, then needs fresh "
+        "undo-aware acknowledgement.")
 
 
 class UnprovenancedClaimConfirmationRequired(
@@ -1029,10 +1051,175 @@ async def _store_attribution_decisions(
 # GF: undo resting tombstones, stored apart from the decision
 # ledger so the ledger's undone-history bound (last 50) can
 # never evict the resting state and silently re-arm a churned
-# pile. One small record per named pile / shared context:
-# undo count (the ratchet), last undo, cooldown end. Derived
-# from pre-GF undone ledger records as a fallback merge, so an
-# undo recorded before this lane still rests.
+# pile. One small record per pile identity: undo count (the
+# ratchet), last undo, cooldown end. Derived from pre-GF
+# undone ledger records as a fallback merge, so an undo
+# recorded before this lane still rests.
+#
+# GM (smoke c37B claim_undo FAIL, reclaim completions 8/11):
+# the named Robin pile resting-refused 8/8, and every
+# completion was the GD unprovenanced pile ("no source info")
+# re-claimed with the generic consequence ack -- undoing it
+# recorded resting=[] because GF only rested named labels and
+# shared contexts, and integration-37 pinned that as a
+# distinct door. A pile identity is therefore every identity
+# ensure_attribution_review_cards groups by, whatever the
+# proposal reason: a named label (any reason, not only
+# textual_cue), a shared context key, the unprovenanced pile,
+# or the legacy nameless shared pile. Undo rests all of
+# them; re-claim of any of them is hard-blocked in cooldown
+# on every door and afterwards needs an undo-aware ack the
+# actor actually supplies.
+UNPROVENANCED_PILE_KEY = "__unprovenanced__"
+SHARED_PILE_KEY = "__shared__"
+
+
+def _pile_identity(*, label: str | None = None,
+                   context_key: str | None = None,
+                   pile_key: str | None = None) -> dict:
+    key = (f"label:{_norm_name(label)}" if label
+           else f"context:{context_key}" if context_key
+           else f"pile:{pile_key}")
+    display = (label if label
+               else "shared_context" if context_key
+               else "unprovenanced"
+               if pile_key == UNPROVENANCED_PILE_KEY
+               else "shared")
+    return {"key": key, "label": label,
+            "context_key": context_key, "pile_key": pile_key,
+            "display": display}
+
+
+def _proposal_of(capture) -> dict:
+    return ((getattr(capture, "context_hints", None) or {})
+            .get("attribution_proposal") or {})
+
+
+def _capture_pile_identities(capture) -> list[dict]:
+    """Resting identities one held capture belongs to (GM).
+
+    Mirrors the card grouping: named label wins a label
+    identity whatever the hold reason; nameless piles keep
+    their reason identity (unprovenanced distinct from
+    shared, never merged). A capture with no proposal is not
+    a held pile and carries no identity -- claiming the
+    owner's own unheld capture stays untaxed.
+    """
+    proposal = _proposal_of(capture)
+    if not proposal:
+        # A not-mine settlement pops the proposal but keeps
+        # the name on the capture; claiming it back is still
+        # claiming that named pile (and resting still binds
+        # after claim -> undo -> not-mine -> claim).
+        actor_label = str(
+            getattr(capture, "actor_label", None) or "").strip()
+        return [_pile_identity(label=actor_label)] \
+            if actor_label else []
+    identities = []
+    label = str(proposal.get("guessed_label") or "").strip()
+    if label:
+        identities.append(_pile_identity(label=label))
+    reason = proposal.get("reason")
+    if reason == UNPROVENANCED_EXTERNAL:
+        identities.append(_pile_identity(
+            pile_key=UNPROVENANCED_PILE_KEY))
+    elif reason == CUELESS_SHARED_CONTEXT:
+        context_key = provenance_context_key(
+            capture_source_provenance(capture))
+        identities.append(_pile_identity(
+            context_key=context_key) if context_key
+            else _pile_identity(pile_key=SHARED_PILE_KEY))
+    elif not label:
+        # Legacy nameless held pile (shared_source /
+        # unestablished / weak): same __shared__ grouping the
+        # card uses, so it rests and friction-gates too.
+        context_key = provenance_context_key(
+            capture_source_provenance(capture))
+        identities.append(_pile_identity(pile_key=SHARED_PILE_KEY))
+        if context_key:
+            identities.append(
+                _pile_identity(context_key=context_key))
+    return identities
+
+
+def _identities_of(captures) -> list[dict]:
+    seen: dict[str, dict] = {}
+    for capture in captures:
+        for identity in _capture_pile_identities(capture):
+            seen.setdefault(identity["key"], identity)
+    return [seen[key] for key in sorted(seen)]
+
+
+def _record_pile_identities(record: dict) -> list[dict]:
+    """Pile identities a ledger decision claimed (GM).
+
+    Stored pile_keys on post-GM records; pre-GM records
+    derive from named persons, shared/trusted contexts and
+    the prior proposals in the undo snapshot -- so an
+    unprovenanced claim recorded before GM still rests when
+    it is undone after GM.
+    """
+    seen: dict[str, dict] = {}
+
+    def add(identity: dict) -> None:
+        seen.setdefault(identity["key"], identity)
+
+    for label in record.get("named_persons") or []:
+        if str(label).strip():
+            add(_pile_identity(label=str(label).strip()))
+    for context_key in sorted(
+            set(record.get("shared_context_keys") or [])
+            | set(record.get("trusted_shared_contexts") or [])):
+        add(_pile_identity(context_key=context_key))
+    for row in record.get("prior") or []:
+        proposal = row.get("attribution_proposal") or {}
+        label = str(proposal.get("guessed_label") or "").strip()
+        if label:
+            add(_pile_identity(label=label))
+        reason = proposal.get("reason")
+        if reason == UNPROVENANCED_EXTERNAL:
+            add(_pile_identity(pile_key=UNPROVENANCED_PILE_KEY))
+        elif reason == CUELESS_SHARED_CONTEXT:
+            if not (record.get("shared_context_keys")
+                    or record.get("trusted_shared_contexts")):
+                add(_pile_identity(pile_key=SHARED_PILE_KEY))
+        elif proposal and not label:
+            add(_pile_identity(pile_key=SHARED_PILE_KEY))
+    for key in record.get("pile_keys") or []:
+        if str(key).startswith("label:"):
+            add(_pile_identity(label=str(key)[6:]))
+        elif str(key).startswith("context:"):
+            add(_pile_identity(context_key=str(key)[8:]))
+        elif str(key).startswith("pile:"):
+            add(_pile_identity(pile_key=str(key)[5:]))
+    return [seen[key] for key in sorted(seen)]
+
+
+def _ledger_identities_for_captures(
+        decisions: list[dict], capture_ids) -> list[dict]:
+    """Resting identities of captures whose proposal is gone.
+
+    Claim -> undo -> not-mine pops the proposal, but the
+    undone ledger record still names the pile those captures
+    belonged to; re-claiming them by id must meet the same
+    resting gate as claiming the pile card.
+    """
+    wanted = {str(i) for i in capture_ids}
+    seen: dict[str, dict] = {}
+    for record in decisions:
+        if not record.get("undone_at") \
+                or record.get("actor_kind") != "owner":
+            continue
+        touched = {str(row.get("capture_id"))
+                   for row in record.get("prior") or []}
+        touched |= {str(i) for i in
+                    record.get("absorbed_capture_ids") or []}
+        if wanted & touched:
+            for identity in _record_pile_identities(record):
+                seen.setdefault(identity["key"], identity)
+    return [seen[key] for key in sorted(seen)]
+
+
 def _undo_resting_key(user_id: uuid.UUID) -> str:
     return f"attribution_undo_resting:{user_id}"
 
@@ -1071,6 +1258,8 @@ async def _store_undo_resting(
 def _resting_entry(resting: dict, decisions: list[dict], *,
                    label: str | None = None,
                    context_key: str | None = None,
+                   pile_key: str | None = None,
+                   identity: dict | None = None,
                    now: datetime) -> dict | None:
     """Resting state for one pile, or None if never undone.
 
@@ -1079,24 +1268,17 @@ def _resting_entry(resting: dict, decisions: list[dict], *,
     the max either source proves, cooldown runs from the
     latest proven undo at the ratcheted length.
     """
-    key = (f"label:{_norm_name(label)}" if label
-           else f"context:{context_key}")
+    identity = identity or _pile_identity(
+        label=label, context_key=context_key, pile_key=pile_key)
+    key = identity["key"]
     tomb = resting.get(key) if isinstance(
         resting.get(key), dict) else {}
-    ledger_undos = []
-    for record in decisions:
-        if not record.get("undone_at"):
-            continue
-        if record.get("actor_kind") != "owner":
-            continue
-        if label and _norm_name(label) in {
-                _norm_name(n)
-                for n in record.get("named_persons") or []}:
-            ledger_undos.append(str(record["undone_at"]))
-        elif context_key and context_key in (
-                set(record.get("shared_context_keys") or [])
-                | set(record.get("trusted_shared_contexts") or [])):
-            ledger_undos.append(str(record["undone_at"]))
+    ledger_undos = [
+        str(record["undone_at"]) for record in decisions
+        if record.get("undone_at")
+        and record.get("actor_kind") == "owner"
+        and key in {i["key"]
+                    for i in _record_pile_identities(record)}]
     undo_count = max(int(tomb.get("undo_count") or 0),
                      len(ledger_undos))
     if undo_count <= 0:
@@ -1120,7 +1302,10 @@ def _resting_entry(resting: dict, decisions: list[dict], *,
     in_cooldown = bool(cooldown_until) and now.isoformat() < str(
         cooldown_until)
     return {
-        "key": key, "label": label, "context_key": context_key,
+        "key": key, "label": identity["label"],
+        "context_key": identity["context_key"],
+        "pile_key": identity["pile_key"],
+        "display": identity["display"],
         "undo_count": undo_count,
         "cooldown_days": undo_resting_cooldown_days(undo_count),
         "last_undone_at": last_undone,
@@ -1130,34 +1315,98 @@ def _resting_entry(resting: dict, decisions: list[dict], *,
     }
 
 
+def _resting_refusal(entry: dict, confirmation) -> bool:
+    """True when a re-claim of this resting pile must refuse.
+
+    In cooldown every acknowledgement refuses, including a
+    perfect undo-aware one. After it, only an undo-aware ack
+    the actor actually supplied completes: type-the-name and
+    the generic pre-undo consequence ack are replays.
+    """
+    if entry["in_cooldown"]:
+        return True
+    if entry["label"]:
+        return reclaim_confirmation_kind(
+            entry["label"], confirmation) is None
+    return shared_context_reclaim_kind(confirmation) is None
+
+
+def _raise_resting(entry: dict) -> None:
+    raise AttributionClaimRestingRequired(
+        entry["label"], undo_count=entry["undo_count"],
+        cooldown_until=entry["cooldown_until"],
+        in_cooldown=entry["in_cooldown"],
+        pile_key=entry["pile_key"])
+
+
+async def capture_resting_entry(
+        session: AsyncSession, user_id: uuid.UUID, capture, *,
+        now: datetime | None = None) -> dict | None:
+    """Resting entry for a capture's pile, if any (GM doors)."""
+    resting = await load_undo_resting(session, user_id)
+    decisions = await load_attribution_decisions(session, user_id)
+    identities = _capture_pile_identities(capture) + [
+        i for i in _ledger_identities_for_captures(
+            decisions, [capture.id])
+        if i["key"] not in {
+            j["key"] for j in _capture_pile_identities(capture)}]
+    if not identities:
+        return None
+    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    for identity in identities:
+        entry = _resting_entry(
+            resting, decisions, identity=identity, now=moment)
+        if entry is not None:
+            return entry
+    return None
+
+
+async def assert_label_claim_not_resting(
+        session: AsyncSession, user_id: uuid.UUID, label: str,
+        confirmation, *, now: datetime | None = None) -> None:
+    """Owner-label door gate (GM): learning an alias for a
+    resting label is a re-claim; typing the label alone never
+    completes it, and in cooldown nothing does."""
+    resting = await load_undo_resting(session, user_id)
+    decisions = await load_attribution_decisions(session, user_id)
+    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    entry = _resting_entry(
+        resting, decisions, label=label, now=moment)
+    if entry is not None and _resting_refusal(entry, confirmation):
+        _raise_resting(entry)
+
+
 async def _record_undo_resting(
         session: AsyncSession, user_id: uuid.UUID, *,
-        labels: list[str], context_keys: list[str],
+        identities: list[dict],
         now: datetime) -> list[dict]:
     """Ratchet resting tombstones for an undo being recorded."""
     resting = await load_undo_resting(session, user_id)
     decisions = await load_attribution_decisions(session, user_id)
     out = []
-    targets = [(label, None) for label in labels] + [
-        (None, key) for key in context_keys]
-    for label, context_key in targets:
+    seen: set[str] = set()
+    for identity in identities:
+        if identity["key"] in seen:
+            continue
+        seen.add(identity["key"])
         prior = _resting_entry(
-            resting, decisions, label=label,
-            context_key=context_key, now=now)
+            resting, decisions, identity=identity, now=now)
         undo_count = (prior["undo_count"] if prior else 0) + 1
         days = undo_resting_cooldown_days(undo_count)
-        key = (f"label:{_norm_name(label)}" if label
-               else f"context:{context_key}")
         entry = {
-            "label": label, "context_key": context_key,
+            "label": identity["label"],
+            "context_key": identity["context_key"],
+            "pile_key": identity["pile_key"],
             "undo_count": undo_count,
             "last_undone_at": now.isoformat(),
             "cooldown_days": days,
             "cooldown_until": (
                 now + timedelta(days=days)).isoformat(),
         }
-        resting[key] = entry
-        out.append({**entry, "key": key, "in_cooldown": True,
+        resting[identity["key"]] = entry
+        out.append({**entry, "key": identity["key"],
+                    "display": identity["display"],
+                    "in_cooldown": True,
                     "reclaim_requires":
                         "undo_aware_consequence_ack"})
     if out:
@@ -1637,9 +1886,12 @@ async def sync_capture_surfaces(session: AsyncSession, capture: Capture,
     flags cleared and suggested rows restored to planned.
     """
     commitments_held = cards_held = restored = 0
-    quarantined = capture.subject_id is None and (
-        capture.actor_kind != "owner"
-        or (capture.subject_kind or "self") == "unknown")
+    # GM: same quarantine predicate as everywhere else. The
+    # old shape (owner + subject other/unknown-with-id aside)
+    # restored held commitments for an owner/about-other
+    # capture with no subject partition -- a PATCH door that
+    # promoted a resting pile's obligations with no ack.
+    quarantined = capture_quarantined(capture)
     await session.flush()
     for commitment in await linked_commitments(session, capture):
         if quarantined:
@@ -1772,6 +2024,7 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                         subject_label: str | None = None,
                         claim_confirmation=None,
                         learn_alias: bool = True,
+                        releases_quarantine: bool = False,
                         now: datetime | None = None) -> dict:
     """One explicit owner decision for a pile of quarantined captures.
 
@@ -1807,17 +2060,51 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
     known: set[str] = set()
     reclaim_after_undo: dict[str, int] = {}
     moment = now or datetime.now(UTC).replace(tzinfo=None)
-    # GF resting state is checked before any mutation and on
-    # every claim door (all of them land here): an undone pile
-    # cannot be re-claimed during its cooldown by any
-    # acknowledgement, and afterwards only by fresh undo-aware
-    # friction. The account username itself never rests --
-    # blocking the owner's own name would tax their own S1.
+    # GM: pile identities for every held capture in the batch,
+    # whatever the hold reason (named any-reason, shared
+    # context, unprovenanced, legacy nameless shared). GF
+    # rested only textual-cue labels + shared contexts, so the
+    # unprovenanced pile re-claimed daily with the generic ack
+    # inside the named pile's cooldown (c37B completions 8/11,
+    # all "no source info", resting=[] on its undo).
+    identities = _identities_of(captures)
+    pile_keys = [i["key"] for i in identities]
+    labels = sorted({i["label"] for i in identities
+                     if i["label"]})
+    shared_context_keys = {
+        i["context_key"] for i in identities if i["context_key"]}
+    shared_context_pile = any(
+        _proposal_of(c).get("reason") == CUELESS_SHARED_CONTEXT
+        for c in captures)
+    unprovenanced_pile = any(
+        i["pile_key"] == UNPROVENANCED_PILE_KEY
+        for i in identities)
+    # Resting is checked before any mutation, on every owner
+    # claim door (all of them land here), whatever subject
+    # label the claim wears: an undone pile cannot be
+    # re-claimed during its cooldown by any acknowledgement,
+    # and afterwards only by fresh undo-aware friction the
+    # actor actually supplies. The account username itself
+    # never rests -- blocking the owner's own name would tax
+    # their own S1; other identities of the same capture
+    # still rest. Not-mine (actor other/unknown) is never
+    # gated: settling a resting pile as someone else's or
+    # leaving it held stays open throughout.
     _resting = await load_undo_resting(session, user_id) \
         if actor_kind == "owner" else {}
     _decisions_prior = await load_attribution_decisions(
         session, user_id) if actor_kind == "owner" else []
-    if actor_kind == "owner" and subject_kind in (None, "self") and guessed:
+    if actor_kind == "owner":
+        _known_keys = {i["key"] for i in identities}
+        identities = identities + [
+            i for i in _ledger_identities_for_captures(
+                _decisions_prior, [c.id for c in captures])
+            if i["key"] not in _known_keys]
+        pile_keys = [i["key"] for i in identities]
+        labels = sorted({i["label"] for i in identities
+                         if i["label"]})
+    username_norm = ""
+    if actor_kind == "owner" and labels:
         from app.models.auth import User
 
         user = await session.get(User, user_id)
@@ -1826,91 +2113,68 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
             _norm_name(r["label"])
             for r in await load_owner_alias_records(session, user_id)}
         known.discard("")
-        for label in sorted(guessed):
-            resting = None if _norm_name(label) == username_norm \
-                else _resting_entry(
-                    _resting, _decisions_prior, label=label,
-                    now=moment)
-            if resting is not None:
-                friction_required = True
-                if resting["in_cooldown"] or \
-                        reclaim_confirmation_kind(
-                            label, claim_confirmation) is None:
-                    raise AttributionClaimRestingRequired(
-                        label,
-                        undo_count=resting["undo_count"],
-                        cooldown_until=resting["cooldown_until"],
-                        in_cooldown=resting["in_cooldown"])
-                confirmation_kinds[label] = \
-                    "undo_aware_consequence_ack"
-                reclaim_after_undo[label] = resting["undo_count"]
+    resting_displays: set[str] = set()
+    if actor_kind == "owner":
+        for identity in identities:
+            if identity["label"] and _norm_name(
+                    identity["label"]) == username_norm:
+                continue
+            entry = _resting_entry(
+                _resting, _decisions_prior, identity=identity,
+                now=moment)
+            if entry is None:
+                continue
+            friction_required = True
+            if _resting_refusal(entry, claim_confirmation):
+                _raise_resting(entry)
+            confirmation_kinds[entry["display"]] = \
+                "undo_aware_consequence_ack"
+            reclaim_after_undo[entry["display"]] = \
+                entry["undo_count"]
+            resting_displays.add(entry["display"])
+    # First-claim friction, release-scoped (subject self, or a
+    # subject partition already attached so the capture leaves
+    # quarantine): named-other piles type the name / ack the
+    # consequence whatever the hold reason -- a shared_source
+    # named pile was a one-tap claim door -- and nameless
+    # piles ack the consequence. Named self / confirmed alias
+    # stays one tap.
+    _releases = actor_kind == "owner" and (
+        subject_kind in (None, "self") or releases_quarantine
+        or any(getattr(c, "subject_id", None) is not None
+               for c in captures))
+    if _releases:
+        for label in labels:
+            if label in resting_displays:
                 continue
             if _norm_name(label) in known:
-                continue  # named self / confirmed alias: one tap
+                continue
             friction_required = True
             kind = claim_confirmation_kind(label, claim_confirmation)
             if kind is None:
                 raise AttributionClaimConfirmationRequired(label)
             confirmation_kinds[label] = kind
-    # FO: a cue-less pile held only because it arrived through a
-    # shared account/device context has no name to type; claiming
-    # it still releases the pile and (unless withheld) trusts the
-    # context, so FJ friction applies as a consequence ack. Legacy
-    # cue-less piles (shared_source, pre-FO) keep the one-tap path.
-    shared_context_keys = {
-        provenance_context_key(capture_source_provenance(c))
-        for c in captures
-        if ((c.context_hints or {}).get("attribution_proposal")
-            or {}).get("reason") == CUELESS_SHARED_CONTEXT}
-    shared_context_keys.discard(None)
-    shared_context_pile = any(
-        ((c.context_hints or {}).get("attribution_proposal")
-         or {}).get("reason") == CUELESS_SHARED_CONTEXT
-        for c in captures)
-    if actor_kind == "owner" and subject_kind in (None, "self") \
-            and shared_context_pile:
-        friction_required = True
-        # GF: a shared context whose claim was undone rests the
-        # same way a named pile does.
-        resting_contexts = [
-            entry for key in sorted(shared_context_keys)
-            if (entry := _resting_entry(
-                _resting, _decisions_prior, context_key=key,
-                now=moment)) is not None]
-        if resting_contexts:
-            entry = resting_contexts[0]
-            if entry["in_cooldown"] or \
-                    shared_context_reclaim_kind(
-                        claim_confirmation) is None:
-                raise AttributionClaimRestingRequired(
-                    None, undo_count=entry["undo_count"],
-                    cooldown_until=entry["cooldown_until"],
-                    in_cooldown=entry["in_cooldown"])
-            confirmation_kinds["shared_context"] = \
-                "undo_aware_consequence_ack"
-            reclaim_after_undo["shared_context"] = \
-                entry["undo_count"]
-        else:
+        if shared_context_pile \
+                and "shared_context" not in resting_displays:
+            friction_required = True
             kind = shared_context_claim_kind(claim_confirmation)
             if kind is None:
                 raise SharedContextClaimConfirmationRequired()
             confirmation_kinds["shared_context"] = kind
-    # GD: an unprovenanced pile has no name to type and no
-    # context to trust; claiming still releases consequential
-    # deadlines as the owner's, so the same consequence ack
-    # applies. No expansion, no channel trust is learned below --
-    # the next unprovenanced pile asks again.
-    unprovenanced_pile = any(
-        ((c.context_hints or {}).get("attribution_proposal")
-         or {}).get("reason") == UNPROVENANCED_EXTERNAL
-        for c in captures)
-    if actor_kind == "owner" and subject_kind in (None, "self") \
-            and unprovenanced_pile:
-        friction_required = True
-        kind = shared_context_claim_kind(claim_confirmation)
-        if kind is None:
-            raise UnprovenancedClaimConfirmationRequired()
-        confirmation_kinds["unprovenanced"] = kind
+        if unprovenanced_pile \
+                and "unprovenanced" not in resting_displays:
+            # GD: no name to type, no context to trust; the
+            # consequence ack applies and no trust is learned
+            # below -- the next unprovenanced pile asks again.
+            # GM: undoing this claim rests the pile (above).
+            friction_required = True
+            kind = shared_context_claim_kind(claim_confirmation)
+            if kind is None:
+                raise UnprovenancedClaimConfirmationRequired()
+            confirmation_kinds["unprovenanced"] = kind
+        # Legacy nameless shared pile keeps its FJ one-tap
+        # first claim (own-tax protection); GM resting above
+        # is what closes its claim/undo churn.
     # CB: correcting a greeting-quarantined pile to the owner confirms
     # that greeting name is the owner's real name. Learn it as an alias
     # (scoped to this decision, removable, never permanent) and
@@ -2203,7 +2467,11 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
         "id": decision_id, "at": now.isoformat(),
         "actor_kind": actor_kind, "actor_label": actor_label,
         "subject_kind": subject_kind, "subject_label": subject_label,
-        "named_persons": sorted(guessed),
+        "named_persons": labels,
+        # GM: every pile identity claimed, so undo rests the
+        # unprovenanced / legacy-shared / any-reason named
+        # piles too, not only textual-cue labels + contexts.
+        "pile_keys": pile_keys,
         "friction_required": friction_required,
         "confirmation_kinds": confirmation_kinds,
         "learn_alias": learn_alias,
@@ -2445,27 +2713,40 @@ async def undo_attribution_decision(
         payload = dict(card.payload or {})
         result = payload.get("batch_result") or {}
         if result.get("decision_id") == decision_id \
-                and card.status != "pending":
-            card.status = "dismissed"
-            payload["resolved_by"] = "attribution_undone"
-            payload["capture_ids"] = []
+                or payload.get("undoable_decision_id") \
+                == decision_id:
+            # GM: the undone decision is no longer undoable on
+            # any card shape (accepted, or resurrected pending
+            # when new captures joined the pile).
+            payload.pop("undoable_decision_id", None)
+            if card.status != "pending":
+                card.status = "dismissed"
+                payload["resolved_by"] = "attribution_undone"
+                payload["capture_ids"] = []
             card.payload = payload
             card.updated_at = now
             session.add(card)
     record["undone_at"] = now.isoformat()
-    # GF resting tombstone, recorded before the ledger store so
-    # the ratchet counts this undo exactly once (the helper
-    # merges tombstone + prior ledger undos, then +1). Only an
-    # undone owner claim rests; undoing not-mine re-opens.
+    # GF/GM resting tombstone, recorded before the ledger
+    # store so the ratchet counts this undo exactly once (the
+    # helper merges tombstone + prior ledger undos, then +1).
+    # Only an undone owner claim rests; undoing not-mine
+    # re-opens. Every pile identity the claim touched rests
+    # (named any-reason, shared context, unprovenanced,
+    # legacy shared); the account username never rests.
     resting = []
     if record.get("actor_kind") == "owner":
+        from app.models.auth import User as _UndoUser
+
+        _undo_user = await session.get(_UndoUser, user_id)
+        _username_norm = _norm_name(
+            getattr(_undo_user, "username", None))
         resting = await _record_undo_resting(
             session, user_id,
-            labels=list(record.get("named_persons") or []),
-            context_keys=sorted(
-                set(record.get("shared_context_keys") or [])
-                | set(record.get("trusted_shared_contexts")
-                      or [])),
+            identities=[
+                i for i in _record_pile_identities(record)
+                if not (i["label"] and _norm_name(i["label"])
+                        == _username_norm)],
             now=now)
     record["resting"] = resting
     await _store_attribution_decisions(session, user_id, decisions)
@@ -2682,35 +2963,36 @@ async def ensure_attribution_review_cards(
         named = "; ".join(item["hedged_line"] for item in shown)
         if len(owner_items) > len(shown):
             named += f"; +{len(owner_items) - len(shown)} more held"
+        # GM: friction follows the pile identity, whatever the
+        # hold reason -- a named-other pile held as
+        # shared_source was a one-tap claim, and a legacy
+        # nameless shared pile had no ack at all. Named self /
+        # confirmed alias stays one tap.
         _claim_friction = bool(label) and _norm_name(label) not in \
-            _known_names and any(
-                ((c.context_hints or {}).get("attribution_proposal")
-                 or {}).get("reason")
-                in {"textual_cue", "pre_bx_backfill"} for c in pile)
-        # FO: nameless shared-context pile -- generic ask, FJ
-        # friction as consequence ack (no name to type).
+            _known_names
         _shared_context_pile = not label and any(
             ((c.context_hints or {}).get("attribution_proposal")
              or {}).get("reason") == CUELESS_SHARED_CONTEXT
             for c in pile)
         if _shared_context_pile or _unprovenanced_pile:
             _claim_friction = True
-        # GF resting entry for this pile (named label, else any
-        # shared-context key in the pile). Username never rests.
-        _resting_entry_card = None
-        if label and _norm_name(label) != _username_norm:
-            _resting_entry_card = _resting_entry(
-                _resting, _decisions, label=label, now=_moment)
-        elif _shared_context_pile:
-            for _ctx in sorted({
-                    provenance_context_key(
-                        capture_source_provenance(c))
-                    for c in pile} - {None}):
-                _resting_entry_card = _resting_entry(
-                    _resting, _decisions, context_key=_ctx,
-                    now=_moment)
-                if _resting_entry_card is not None:
-                    break
+        # GF/GM resting entry for this pile: any identity the
+        # pile carries (label, context, unprovenanced, legacy
+        # shared). Username never rests. Latest cooldown wins
+        # when several identities rest.
+        _resting_entries = [
+            entry for identity in _identities_of(pile)
+            if not (identity["label"] and _norm_name(
+                identity["label"]) == _username_norm)
+            and (entry := _resting_entry(
+                _resting, _decisions, identity=identity,
+                now=_moment)) is not None]
+        _resting_entry_card = max(
+            _resting_entries,
+            key=lambda e: str(e["cooldown_until"] or ""),
+            default=None)
+        if _resting_entry_card is not None:
+            _claim_friction = True
         if _resting_entry_card is not None:
             _claim_friction = True
         _resting_note = ""
@@ -2721,13 +3003,16 @@ async def ensure_attribution_review_cards(
                 "): the alias/trust stays removed. "
                 + (f"Re-claiming is paused until "
                    f"{_resting_entry_card['cooldown_until']}; "
-                   "typing the name again does not release it. "
+                   "typing the name again or repeating the "
+                   "generic acknowledgement does not release "
+                   "it. "
                    if _resting_entry_card["in_cooldown"] else
                    "Re-claiming needs fresh friction: an "
                    "acknowledgement that you undid the earlier "
                    "claim and are claiming again, naming the "
-                   "consequence; typing the name alone no "
-                   "longer suffices. ")
+                   "consequence; typing the name alone or the "
+                   "generic acknowledgement no longer "
+                   "suffices. ")
                 + "Not-mine keeps it held for good.")
         # ER: evidence first, held-by-default explicit, not-mine
         # the named action for a name that is not the owner's.
@@ -2762,7 +3047,8 @@ async def ensure_attribution_review_cards(
                 "are mine\" if they are yours — that releases them "
                 "and tracks their deadlines as yours. Claiming "
                 "needs you to acknowledge that consequence: "
-                + unprovenanced_claim_consequence())
+                + unprovenanced_claim_consequence()
+                + _resting_note)
         elif _shared_context_pile:
             summary = (
                 "Evidence: these arrived through a shared "
@@ -2774,9 +3060,7 @@ async def ensure_attribution_review_cards(
                 "decides nothing. Choose \"Not mine — keep held\" "
                 "if you don't recognise them; only choose \"These "
                 "are mine\" if they are yours — that releases them "
-                "and tracks their deadlines as yours. Claiming "
-                "needs you to acknowledge that consequence: "
-                + shared_context_claim_consequence()
+                "and tracks their deadlines as yours."
                 + _resting_note)
         else:
             summary = (
@@ -2788,10 +3072,32 @@ async def ensure_attribution_review_cards(
                 "decides nothing. Choose \"Not mine — keep held\" "
                 "if you don't recognise them; only choose \"These "
                 "are mine\" if they are yours — that releases them "
-                "and tracks their deadlines as yours.")
+                "and tracks their deadlines as yours. Claiming "
+                "needs you to acknowledge that consequence: "
+                + shared_context_claim_consequence()
+                + _resting_note)
+        # GM: a decided pile that re-asks because new captures
+        # joined resurrects this same card pending -- and used
+        # to strip batch_result, so the card-door undo of the
+        # live claim 409'd and the actor simply claimed the
+        # enlarged pile again (c37B undo attempts 14, only 5
+        # completions). Preserve the undoable decision id
+        # across resurrection/refresh until it is undone.
+        _prior_payload = ((pending or _prior).payload or {}) \
+            if (pending or _prior) is not None else {}
+        _undoable_decision_id = (
+            _prior_payload.get("undoable_decision_id")
+            or (_prior_payload.get("batch_result") or {}).get(
+                "decision_id"))
+        if (_prior_payload.get("undo_result") or {}).get(
+                "decision_id") == _undoable_decision_id \
+                or _prior_payload.get("resolved_by") \
+                == "attribution_undone":
+            _undoable_decision_id = None
         payload = {
             "group_key": key, "guessed_label": label,
             "capture_ids": pile_ids,
+            "undoable_decision_id": _undoable_decision_id,
             # Owner-inbox tier only; broadcast/grant/model surfaces
             # must never render this field (see held_naming_allowed).
             "owner_held_items": shown,
@@ -3932,6 +4238,22 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
     quarantined = backfilled = released = held = 0
     commitments_held = cards_held = derived_retagged = 0
     weak_tagged = not_retracted = 0
+    # GM: a resting pile is never auto-released by the sweep --
+    # no actor supplied an undo-aware ack here, in cooldown or
+    # after it. Resting held is the default until the owner
+    # re-claims through a gated door or settles not-mine.
+    _sweep_resting = await load_undo_resting(session, user_id)
+    _sweep_decisions = await load_attribution_decisions(
+        session, user_id)
+    _sweep_moment = datetime.now(UTC).replace(tzinfo=None)
+
+    def _capture_resting(capture) -> bool:
+        return any(
+            _resting_entry(
+                _sweep_resting, _sweep_decisions,
+                identity=identity, now=_sweep_moment) is not None
+            for identity in _capture_pile_identities(capture))
+
     for capture in captures:
         if capture.attribution_source == "explicit" \
                 or capture.subject_id is not None:
@@ -3950,7 +4272,8 @@ async def sweep_shared_sources(session: AsyncSession, user_id: uuid.UUID,
         if capture_quarantined(capture) and (
                 manufactured
                 or (_provisional(capture) and key not in shared
-                    and _evidence_established(source_evidence, key))):
+                    and _evidence_established(source_evidence, key))) \
+                and not _capture_resting(capture):
             hints = dict(capture.context_hints or {})
             hints.pop("attribution_proposal", None)
             capture.context_hints = hints

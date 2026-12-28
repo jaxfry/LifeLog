@@ -3994,15 +3994,25 @@ async def decide_review_item(
     # FJ: undo is the one decision allowed on a decided
     # attribution card -- it reverses the recorded decision
     # (re-quarantine + alias removal) instead of re-deciding it.
+    # GM: also allowed on the resurrected pending card (new
+    # captures joined a claimed pile and re-asked it): the
+    # live claim's undoable_decision_id rides the card, and
+    # refusing undo there (c37B: 14 attempts, 5 completions)
+    # left re-claiming the enlarged pile as the only move.
     if item.kind == "attribution_correction" \
             and decision == "attribution_undo" \
-            and item.status in {"accepted", "rejected"}:
+            and item.status in {"accepted", "rejected", "pending"}:
         from app.services.shared_device import undo_attribution_decision
 
         payload = item.payload or {}
         decision_id = str(
-            (payload.get("batch_result") or {}).get("decision_id")
-            or (value or {}).get("decision_id") or "")
+            (value or {}).get("decision_id")
+            or payload.get("undoable_decision_id")
+            or (payload.get("batch_result") or {}).get("decision_id")
+            or "")
+        if item.status == "pending" and not decision_id:
+            raise ValueError(
+                "No recorded attribution decision to undo on this card")
         if not decision_id:
             raise ValueError(
                 "No recorded attribution decision to undo on this card")
@@ -4016,13 +4026,17 @@ async def decide_review_item(
         # settles dismissed here.
         await session.refresh(item)
         if item.status == "pending":
-            item.payload = {**(item.payload or {}),
-                            "undo_result": result}
+            item.payload = {
+                **{k: v for k, v in (item.payload or {}).items()
+                   if k != "undoable_decision_id"},
+                "undo_result": result}
         else:
-            item.payload = {**payload,
-                            "resolved_by": "attribution_undone",
-                            "undo_result": result,
-                            "capture_ids": []}
+            item.payload = {
+                **{k: v for k, v in payload.items()
+                   if k != "undoable_decision_id"},
+                "resolved_by": "attribution_undone",
+                "undo_result": result,
+                "capture_ids": []}
             item.status = "dismissed"
             item.decided_at = _now()
         item.updated_at = _now()

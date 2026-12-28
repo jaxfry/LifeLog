@@ -1235,30 +1235,55 @@ async def update_capture_attribution(
     updates = body.model_dump(exclude_unset=True)
     claim_confirmation = updates.pop("claim_confirmation", None)
     learn_alias = updates.pop("learn_alias", True)
-    # FJ: claiming a greeting-quarantined capture addressed to a
-    # named other goes through the one gated door (batch_correct:
-    # proportional confirmation, scoped alias, same-name expansion,
-    # decision ledger, undo) instead of learning the alias here.
-    # FO: a cue-less shared-context capture claims through the
-    # same door (consequence ack + scoped context trust).
+    # GM: every update that would take a held capture out of
+    # quarantine goes through the one gated door
+    # (batch_correct: claim friction, resting hard-block,
+    # scoped alias/trust, decision ledger, undo). Pre-GM only
+    # textual-cue named and cue-less shared captures routed
+    # there; an unprovenanced / shared_source / legacy pile,
+    # or any pile with a subject_id partition move attached,
+    # flipped actor_kind=owner by direct setattr with no ack
+    # at all -- a completion door around resting. Safe exits
+    # (other/unknown, still-quarantined states) stay direct.
+    from app.services.shared_device import capture_quarantined
+
     _effective_actor = updates.get("actor_kind") or capture.actor_kind
-    _effective_subject = updates.get("subject_kind") or capture.subject_kind
-    if (guessed_label
-            or _proposal.get("reason") == "cueless_shared_context") \
-            and "subject_id" not in updates \
-            and _effective_actor == "owner" \
-            and (_effective_subject or "self") == "self":
+    _effective_subject = updates.get("subject_kind") \
+        or capture.subject_kind
+    _effective_subject_id = updates.get(
+        "subject_id", capture.subject_id)
+    _held = bool(_proposal) or capture_quarantined(capture)
+    _would_release = _effective_actor == "owner" and (
+        (_effective_subject or "self") == "self"
+        or _effective_subject_id is not None)
+    if _held and _would_release:
         from app.services.shared_device import batch_correct
 
         try:
             await batch_correct(
                 session, actor.user.id, [capture.id],
-                actor_kind="owner", subject_kind="self",
+                actor_kind="owner",
+                subject_kind=_effective_subject
+                if _effective_subject in {"self", "other",
+                                          "unknown"} else "self",
+                subject_label=updates.get("subject_label"),
                 claim_confirmation=claim_confirmation,
-                learn_alias=learn_alias)
+                learn_alias=learn_alias,
+                releases_quarantine=True)
         except ValueError as exc:
             raise HTTPException(
                 status_code=422, detail=str(exc)) from None
+        if "subject_id" in updates:
+            from app.services.subjects import assign_row
+
+            try:
+                await assign_row(
+                    session, owner_user_id=actor.user.id,
+                    target_type="capture", target_id=capture.id,
+                    subject_id=updates["subject_id"])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail=str(exc)) from exc
         await session.refresh(capture)
         return await _detail(session, capture)
     if "subject_id" in updates:
