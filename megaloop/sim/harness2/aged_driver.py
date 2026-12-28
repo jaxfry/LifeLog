@@ -52,10 +52,25 @@ LIVE_REFRESH = [21, 35, 49, 63, 77, 88]
 EVIDENCE_DAYS = [0, 2, 4, 7, 10]
 
 
+# GO (aged c37): aged is an own-life scenario -- the persona's
+# mailbox adapter asserts its account, exactly the GD
+# adapter-contract reading integration-37 pre-registered for the
+# smoke zero-provenance arm (faults adapter stamp). Unstamped,
+# GD weak-tags every clip as shared_unknown texture: detectors
+# seed nothing, FI maintenance skips weak evidence, cadence and
+# the GH override guard never see an evidence day (A7/A1 c37
+# regression). The unstamped measured-cost reading stays in the
+# smoke zero-provenance arm; aged carries no shared pile.
+OWN_MAILBOX_PROVENANCE = {"account_id": "own-mailbox",
+                          "account_label": "Own mailbox",
+                          "source_kind": "email"}
+
+
 def clip(day, title, text):
     return {"day": day, "time": "08:00", "source": "email",
             "channel": "clip", "title": title[:200], "text": text,
-            "source_app": "Mail"}
+            "source_app": "Mail",
+            "provenance": dict(OWN_MAILBOX_PROVENANCE)}
 
 
 def email(person, subject, body):
@@ -270,7 +285,10 @@ async def run_persona(args):
     run = Run(ns)
     t0 = time.time()
     out = {"persona": args.persona, "checkpoints": [], "triage": [],
-           "script": SCRIPTS[args.persona]}
+           "script": SCRIPTS[args.persona],
+           # GO: adapter-contract reading, labelled in evidence so
+           # aged numbers never compare silently across the stamp.
+           "adapter_provenance": "own_mailbox_stamped"}
     out["boot"] = await boot(run)
     out["setup"] = await cold_start_setup(run)
     script = SCRIPTS[args.persona]
