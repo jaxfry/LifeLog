@@ -126,6 +126,7 @@ async def collect_evidence_items(
     """
     from app.services.context import capture_processable
     from app.services.inference_signals import source_kind_for
+    from app.services.shared_device import attribution_weak_tag
 
     moment = now or _now()
     since = moment - timedelta(days=window_days)
@@ -155,6 +156,12 @@ async def collect_evidence_items(
             else "open",
             # EF: weekday/time are routine evidence (arm-B L3 had both).
             occurred_at=event.start_time.isoformat(timespec="minutes"),
+            # GK: weak/shared-suspect event texture is pile
+            # evidence, not self structure evidence.
+            attribution_weak=bool(
+                attribution_weak_tag(event.data or {})
+                or (event.data or {}).get(
+                    "shared_account_suspect")),
         ))
 
     captures = list((await session.execute(
@@ -179,6 +186,11 @@ async def collect_evidence_items(
                 str(capture.subject_id), "open") if capture.subject_id
             else "open",
             occurred_at=capture.captured_at.isoformat(timespec="minutes"),
+            # GK: weak pile texture (c37 weekly update) drops
+            # count-only in the packet builder; held captures
+            # already drop as unknown lineage.
+            attribution_weak=attribution_weak_tag(capture)
+            is not None,
         ))
     items.sort(key=lambda i: (i.occurred_at or "", i.source_ref))
     return items[-MAX_EVIDENCE_ITEMS:]

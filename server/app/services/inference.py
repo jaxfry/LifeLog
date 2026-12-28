@@ -3582,8 +3582,13 @@ async def surface_proposals(
     now = _now()
     # The attribution card surfaces when the pile forms and ranks
     # first; ensure it in this run so it is never the missing ask.
-    from app.services.shared_device import ensure_attribution_review_cards
+    from app.services.shared_device import (
+        demote_held_pile_facets,
+        ensure_attribution_review_cards,
+    )
 
+    # GK: no named pile-facet card surfaces from any caller.
+    await demote_held_pile_facets(session, owner_user_id)
     await ensure_attribution_review_cards(session, owner_user_id, now=now)
     pending = list((
         await session.execute(
@@ -5558,6 +5563,13 @@ async def run_inference(
     # DZ: heal legacy ratified multi-person rows (any label_source)
     # into distinct-member groupings; idempotent, no re-ratify.
     repaired_circles = await repair_ratified_circles(session, owner_user_id)
+    # GK: pile facets minted/ratified before the wall (or via a
+    # lane that missed it) demote + un-name before anything
+    # surfaces this run; claiming the pile lifts the wall.
+    from app.services.shared_device import demote_held_pile_facets
+
+    held_pile_demoted = await demote_held_pile_facets(
+        session, owner_user_id)
     pending_cards = await surface_proposals(
         session, owner_user_id, labeller=labeller)
     dormant_asks = await surface_dormant_asks(
@@ -5590,6 +5602,7 @@ async def run_inference(
         "rejection_tombstone_withdrawn": tombstone_withdrawn,
         "evidence_clock_refreshed": evidence_clock_refreshed,
         "evidence_clock_revived": evidence_clock_revived,
+        "held_pile_facets_demoted": held_pile_demoted,
         "claim_signals": len(claim_signals),
         "reference_time": reference.isoformat(),
         "detector_version": DETECTOR_VERSION,
@@ -6533,25 +6546,29 @@ async def decide_structure(
     structure = await get_structure(session, owner_user_id, structure_id)
     if structure is None:
         raise ValueError("Inferred structure not found")
-    # EM: a structure naming a pending-attribution person cannot
-    # ratify via generic accept/choose on any door (Inbox, API,
-    # ask lane). Reject/defer stay open; the explicit attribution
-    # decision releases the pile first, then ratification may ask.
+    # EM/GK: a structure naming a pending-attribution person or
+    # a held pile facet (weak-only pattern, held/weak source
+    # refs, label evidenced only by the pile -- c37
+    # Harborview/Yoga) cannot ratify via generic accept/choose
+    # on any door (Inbox, API, ask lane). Reject/defer stay
+    # open; the explicit attribution decision releases the pile
+    # first, then ratification may ask.
     if normalized in {"choose", "cluster_only", "ratify",
                       "wrong_kind"}:
-        from app.services.shared_device import attribution_wall_label
+        from app.services.shared_device import held_pile_facet_wall
 
         pattern0 = structure.pattern or {}
-        label = await attribution_wall_label(
+        wall = await held_pile_facet_wall(
             session, owner_user_id,
             [structure.label,
              *[str(v) for v in (pattern0.get("seed_features")
-                                or [])]])
-        if label:
+                                or [])]],
+            pattern=pattern0)
+        if wall:
             raise ValueError(
-                f"Held for attribution (pending attribution for "
-                f"{label}): decide whose this is explicitly "
-                "before this structure can be ratified")
+                f"Held for attribution ({wall}): decide whose "
+                "this is explicitly before this structure can "
+                "be ratified")
     pattern = dict(structure.pattern or {})
     seed_features = pattern.get("seed_features") or []
     fingerprint = hashlib.sha256(

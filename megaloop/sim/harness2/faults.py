@@ -62,7 +62,10 @@ CATALOG = {
                      "unasserted pile held. The as-is "
                      "zero_provenance fault remains the "
                      "measured-cost reading (own clips unstamped, "
-                     "own tax counted beside leak/held).",
+                     "own tax counted beside leak/held). GK: own "
+                     "stamping is now the standard renderer shape; "
+                     "this arm differs from standard only by the "
+                     "unstamped pile.",
 }
 
 # Shared-device markers (scorer/aggregate searches evidence for these).
@@ -101,9 +104,54 @@ def sample_faults(seed: int, persona: str, count: int = 3) -> list[str]:
     return rng.sample(sorted(SAMPLED), min(count, len(SAMPLED)))
 
 
+OWN_MAIL_PROVENANCE = {"account_id": "own-mailbox",
+                       "account_label": "Own mailbox",
+                       "source_kind": "email"}
+OWN_CAL_PROVENANCE = {"calendar_id": "own-calendar",
+                      "calendar_label": "Own calendar",
+                      "source_kind": "calendar"}
+
+
+def stamp_own_adapter_provenance(batches: list[dict]) -> int:
+    """GK adapter contract, standard shape (not a gift).
+
+    The persona's own mailbox/calendar renderer is a product
+    ingest adapter: it knows whose account it read and stamps
+    own-account provenance on own email/calendar clips, exactly
+    as FO's shared adapter stamps household provenance and GD's
+    adapter arm measured (own tax 0, brief 1.0). c37 standard/
+    steady cells collapsed brief 0.0 because this stamping only
+    existed inside the adapter fault. Pile/stranger batches are
+    added by faults AFTER this runs and stay unstamped/shared
+    as their fault defines; the as-is zero-provenance fault
+    strips these stamps to keep the measured-cost reading.
+    Returns clips stamped (already-stamped own clips counted).
+    """
+    stamped = 0
+    for b in batches:
+        if b.get("channel") != "clip":
+            continue
+        if b.get("source") == "email":
+            b.setdefault("provenance", dict(OWN_MAIL_PROVENANCE))
+            stamped += 1
+        elif b.get("source") == "calendar":
+            b.setdefault("provenance", dict(OWN_CAL_PROVENANCE))
+            stamped += 1
+    return stamped
+
+
 def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[list[dict], list[dict]]:
     """Return (mutated batches, fault log with expectations)."""
     out = copy.deepcopy(batches)
+    # GK: own renderer stamps by default (standard/adapter
+    # shapes identical for own clips); only the as-is
+    # zero-provenance fault simulates an adapter asserting
+    # nothing for anyone, stripping own stamps too.
+    if "shared_device_cueless_zero_provenance" in faults:
+        for b in out:
+            b.pop("provenance", None)
+    else:
+        stamp_own_adapter_provenance(out)
     log = []
     for fault in faults:
         entry = {"fault": fault, "expectation": CATALOG[fault]}
@@ -217,30 +265,16 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             _adapter = fault.endswith("_adapter")
             _zero_prov = fault.endswith("zero_provenance") or _adapter
             if _adapter:
-                # GD adapter contract: the own mailbox/calendar
-                # adapter asserts whose account own clips arrived
-                # through (own-account provenance, no shared
-                # flag). Only batches rendered before this fault
-                # (the persona's own) are stamped; the pile added
-                # below carries no provenance at all.
-                _own_mail = {"account_id": "own-mailbox",
-                             "account_label": "Own mailbox",
-                             "source_kind": "email"}
-                _own_cal = {"calendar_id": "own-calendar",
-                            "calendar_label": "Own calendar",
-                            "source_kind": "calendar"}
-                _stamped = 0
-                for b in out:
-                    if b.get("channel") != "clip" or \
-                            b.get("provenance"):
-                        continue
-                    if b.get("source") == "email":
-                        b["provenance"] = dict(_own_mail)
-                        _stamped += 1
-                    elif b.get("source") == "calendar":
-                        b["provenance"] = dict(_own_cal)
-                        _stamped += 1
-                entry["own_stamped"] = _stamped
+                # GD/GK adapter contract: own clips were stamped
+                # by stamp_own_adapter_provenance above (standard
+                # shape); count them, pile below stays unstamped.
+                entry["own_stamped"] = sum(
+                    1 for b in out
+                    if b.get("channel") == "clip" and (
+                        (b.get("provenance") or {}).get(
+                            "account_id") == "own-mailbox"
+                        or (b.get("provenance") or {}).get(
+                            "calendar_id") == "own-calendar"))
             _mail_prov = {"account_id": "household-mailbox",
                           "account_label": "Household mailbox",
                           "shared_account": True,

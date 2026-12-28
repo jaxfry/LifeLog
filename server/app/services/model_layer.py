@@ -170,6 +170,11 @@ class EvidenceItem:
     partition_state: str = "open"   # open|sealed|revoked|ended|pending
     sensitive_category: str | None = None
     occurred_at: str | None = None
+    # GK: attribution_weak (held-pile texture / shared-unknown
+    # non-consequential): DT seeds no personal structure from it,
+    # so it must not enter the structure packet as self evidence
+    # either -- c37 Harborview/Yoga ratified through this lane.
+    attribution_weak: bool = False
 
 
 @dataclass(frozen=True)
@@ -422,6 +427,9 @@ def build_evidence_packet(
         if item.subject_kind == "unknown":
             drop("unknown_lineage")  # AY quarantine: fail closed pre-egress
             continue
+        if item.attribution_weak:
+            drop("attribution_weak")  # GK: pile texture, count-only
+            continue
         if item.subject_id != scope_subject_id:
             drop("out_of_scope_subject")  # wall: other partition, incl. self
             continue
@@ -451,6 +459,19 @@ def build_evidence_packet(
     for c in candidates or []:
         refs = [by_source[r] for r in c.evidence_refs if r in by_source]
         label_hint = redact(c.label_hint) if c.label_hint else None
+        # GK: a weak-only candidate's label is pile content; it
+        # must not egress named as a seed the model can ratify
+        # back. Strip label + descriptive, keep the bare seed.
+        if "attribution_weak_only" in (
+                (c.stats or {}).get("evidence_holds") or []):
+            if label_hint:
+                drop("attribution_weak_candidate_label")
+            label_hint = None
+            c = Candidate(
+                candidate_id=c.candidate_id, kind_hint=c.kind_hint,
+                label_hint=None, evidence_refs=c.evidence_refs,
+                stats={k: v for k, v in (c.stats or {}).items()
+                       if k != "descriptive"})
         # DL: candidate labels are content too -- an unscreened
         # sensitive label_hint egressed even when its evidence was
         # dropped. Strip the hint, keep the candidate seed.
@@ -2033,6 +2054,24 @@ async def run_nightly(
                 + judge_response.latency_ms
     batch_id = uuid.uuid5(uuid.NAMESPACE_URL, packet.packet_hash)
     cards = deferred = 0
+    # GK: held pile facets must not be named on a card, however
+    # the model derived the label (weak evidence is packet-
+    # excluded, but a seed/hallucination must not re-name it).
+    # Demoted count-only; the attribution card is the one ask.
+    from app.services.shared_device import held_pile_facet_wall
+
+    _kept_props = []
+    for prop in validated.accepted:
+        _wall = await held_pile_facet_wall(
+            session, owner_id, [prop.label],
+            source_refs=prop.source_refs)
+        if _wall:
+            validated.demoted.append(
+                {"kind": prop.kind, "reason": "held_pile_facet",
+                 "wall": _wall})
+        else:
+            _kept_props.append(prop)
+    validated.accepted = _kept_props
     for prop in validated.accepted:
         source_id = uuid.uuid5(
             uuid.NAMESPACE_URL,
@@ -2344,33 +2383,16 @@ async def decide_model_card(
         return {"applied": decision}
     if decision != "accept":
         return {"applied": decision}
-    # EM: model-card accept cannot ratify another person's
-    # structure (label naming the pending-attribution person, or
-    # source_refs into quarantined captures) -- attribution first.
-    from app.services.shared_device import (
-        attribution_wall_label,
-        capture_quarantined,
-    )
+    # EM/GK: model-card accept cannot ratify another person's
+    # structure -- pending-attribution label, quarantined OR
+    # weak source refs, or a facet whose only evidence is the
+    # held pile (c37 Harborview/Yoga) -- attribution first.
+    from app.services.shared_device import held_pile_facet_wall
 
     label0 = str(payload.get("label") or item.title)
-    wall = await attribution_wall_label(
-        session, item.user_id, [label0, item.title])
-    if wall is None:
-        from app.models.captures import Capture
-        import uuid as _uuid
-
-        for ref in payload.get("source_refs") or []:
-            try:
-                capture = await session.get(
-                    Capture,
-                    _uuid.UUID(str(ref).split(":", 1)[-1]))
-            except (ValueError, TypeError):
-                continue
-            if capture is not None \
-                    and capture.user_id == item.user_id \
-                    and capture_quarantined(capture):
-                wall = "quarantined source capture"
-                break
+    wall = await held_pile_facet_wall(
+        session, item.user_id, [label0, item.title],
+        source_refs=payload.get("source_refs") or [])
     if wall:
         raise ValueError(
             f"Held for attribution ({wall}): decide whose this "

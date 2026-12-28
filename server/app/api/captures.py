@@ -407,39 +407,28 @@ async def _new_capture(
              if k not in RESERVED_CONTEXT_HINTS}
     hints.update(server_hints or {})
     hints["captured_via"] = "device" if device_id is not None else "owner"
-    # FO source-provenance capture: explicit structured provenance
-    # wins; otherwise a source connection whose config marks it
-    # shared (household mailbox / family calendar / shared media
-    # account) stamps that context, so cue-less items from it are
-    # attribution-uncertain instead of silently the owner's. The
-    # device id is provenance too (shared-device context).
-    from app.services.shared_device import normalize_source_provenance
+    # GK provenance stamping at ingest (c37): stamp what the
+    # adapter actually knows, server-derived -- validated
+    # connection identity/config (own or shared, never discarded
+    # when unmarked), paired-device id, adapter account
+    # assertion, or owner-authored. External content with none
+    # of those stays unstamped on the GD shared-unknown channel
+    # (held consequential, weak texture); a source-app name
+    # alone asserts nothing. See server_stamp_provenance.
+    from app.services.shared_device import server_stamp_provenance
 
-    _provenance = normalize_source_provenance(provenance)
-    if _provenance is None and _connection is not None:
-        _config = _connection.config or {}
-        _provenance = normalize_source_provenance({
-            "account_id": _config.get("account_id")
-            or str(_connection.id),
-            "account_label": _config.get("account_label")
-            or _connection.name,
-            **{k: _config.get(k) for k in (
-                "shared_context", "shared_account",
-                "shared_account_suspect", "shared_calendar",
-                "family_calendar", "shared_device",
-                "calendar_id", "device_id", "session_id")},
-        })
-        # A connection with no shared marking is not shared
-        # provenance; keep only the identity when it is.
-        if _provenance is not None and not any(
-                _provenance.get(k) is True for k in (
-                    "shared_context", "shared_account",
-                    "shared_account_suspect", "shared_calendar",
-                    "family_calendar", "shared_device")):
-            _provenance = None
+    _external_hint = bool(source_connection_id) \
+        or hints.get("source") == "clip" \
+        or bool(hints.get("source_app"))
+    _provenance = server_stamp_provenance(
+        explicit=provenance,
+        device_id=device_id,
+        connection_id=_connection.id if _connection else None,
+        connection_name=_connection.name if _connection else None,
+        connection_config=(_connection.config or {})
+        if _connection else None,
+        external=_external_hint)
     if _provenance is not None:
-        if device_id is not None:
-            _provenance.setdefault("device_id", str(device_id))
         hints["source_provenance"] = _provenance
     received_at = _now()
     skew_flag, skew_seconds = _clock_skew(_normalize_dt(captured_at), received_at)
@@ -1112,10 +1101,12 @@ class ClipCaptureCreate(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     url: str | None = Field(default=None, max_length=2000)
     source_app: str | None = Field(default=None, max_length=120)
-    # FO: which account/calendar/device/session this clip arrived
-    # through and whether that context is shared. Adapters that
-    # know (household mailbox, family calendar, shared media
-    # account) must send it; absence keeps DH cue-less-is-owner's.
+    # FO/GK: which account/calendar/device/session this clip
+    # arrived through and whether that context is shared.
+    # Adapters that know must send it -- own mailbox/calendar
+    # included, not only shared contexts; the server stamps it
+    # with its origin. Absence on an external clip is GD
+    # shared-unknown (held consequential), never ownership.
     provenance: dict | None = None
     captured_at: datetime | None = None
     timezone: str = Field(default="UTC", max_length=100)

@@ -870,8 +870,20 @@ async def run_persona(args) -> dict:
         fault_names = [] if args.no_faults else faults_mod.sample_faults(args.seed, spec["id"])
     batches, fault_log = faults_mod.apply_faults(batches, fault_names, days=args.days)
     if churn_batches:
+        # GK: churn own clips ride the same adapter contract;
+        # only the as-is zero-provenance fault strips stamps.
+        if "shared_device_cueless_zero_provenance" not in fault_names:
+            faults_mod.stamp_own_adapter_provenance(churn_batches)
         batches = sorted(batches + churn_batches,
                          key=lambda b: (b["day"], b["time"], b["source"]))
+    # GK evidence: own-stamped count beside fault log, so a
+    # standard cell proves the adapter shape it ran under.
+    run.ingest_stats["own_adapter_stamped"] = sum(
+        1 for b in batches
+        if (b.get("provenance") or {}).get("account_id")
+        == "own-mailbox"
+        or (b.get("provenance") or {}).get("calendar_id")
+        == "own-calendar")
     if getattr(args, "no_ingest", False):
         batches = [b for b in batches if b["channel"] == "clip"]
 

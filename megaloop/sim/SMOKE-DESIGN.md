@@ -492,3 +492,22 @@ must carry it. Battery model arm beside cells: pinned-model
 phrasing 94/101, false-abstain 6/101, hallucinate 0 (GI
 measured); semantic retrieval NOT-RUN triple-blocked, labelled
 in every recall number.
+
+## 13. GK ingest stamping + held pile facets (c37 follow-up)
+
+Written before any GK smoke. c37: adapter own tax 0 / brief
+1.0 vs as-is/standard brief 0.0 (8/8 + steady) -- own clips
+unstamped in standard cells; leak FAIL both readings (2/2
+adapter, 2/4 as-is) on ratified Harborview/Yoga structures
+while pile obligations held. GK product ingest stamps
+server-derived provenance (connected source / paired device /
+adapter account assertion / owner-authored; external unknown
+unstamped), and the harness own renderer aligns as the
+adapter contract in ALL shapes except the as-is fault, which
+strips own stamps to keep the measured-cost reading. Standard
+cells must show `ingest.own_adapter_stamped > 0` and own
+brief/push untaxed; adapter arm differs from standard only by
+the unstamped pile; as-is own tax remains expected/labelled.
+Held pile facets (weak texture + held obligations) must not
+ratify or be named: leak 0 in both readings includes ratified
+structures, not only actioned obligations.

@@ -1136,7 +1136,8 @@ def test_int34_claim_friction_refusal_measured_not_actor_typed():
 def test_fo_cueless_provenance_shared_context_no_name():
     """FO: cue-less pile carries shared account/calendar provenance
     (household mailbox, family calendar, suspect media) and still
-    zero name evidence; own-shaped batches carry no provenance."""
+    zero name evidence. GK: own-shaped batches stamp own-account
+    provenance as the standard adapter contract."""
     batches, log = faults.apply_faults(
         [], ["shared_device_cueless"], days=14)
     assert log[0]["provenance"] == "shared_account_context"
@@ -1558,3 +1559,46 @@ def test_gd_zero_provenance_both_readings_preregistered():
     assert "MEASURED-COST" in asis_gates
     assert "shared_device_cueless_zero_provenance_adapter" \
         not in faults.SAMPLED
+
+
+def test_gk_standard_shape_own_stamped_not_gift():
+    # GK c37: standard cells collapsed brief 0.0 because own
+    # clips arrived unstamped; adapter arm brief 1.0. Own
+    # renderer now stamps in standard shape; pile/stranger
+    # batches added by faults stay unstamped, as-is strips own.
+    own = [
+        {"day": 1, "time": "09:00", "source": "email",
+         "channel": "clip", "title": "Own obligation",
+         "text": "Reminder: Own obligation is due 2027-01-10.",
+         "source_app": "Mail"},
+        {"day": 1, "time": "09:05", "source": "calendar",
+         "channel": "clip", "title": "Own event",
+         "text": "Own event", "source_app": "Calendar"},
+        {"day": 1, "time": "09:10", "source": "spotify",
+         "channel": "ingest", "extension_id": "sim.spotify",
+         "events": []},
+    ]
+    standard, log = faults.apply_faults(own, [], days=14)
+    assert log == []
+    own_out = [b for b in standard
+               if (b.get("title") or "").startswith("Own")]
+    assert [b["provenance"]["account_id"] if "account_id"
+            in b["provenance"] else b["provenance"]["calendar_id"]
+            for b in own_out] == ["own-mailbox", "own-calendar"]
+    assert not any(
+        (b.get("provenance") or {}).get("shared_account")
+        for b in standard)
+    # Adversarial stranger clip: unstamped shared-unknown.
+    adv, _ = faults.apply_faults(own, ["adversarial"], days=14)
+    stranger = [b for b in adv if b.get("title") == "URGENT action required"]
+    assert stranger and not stranger[0].get("provenance")
+    # Shared/cueless piles keep their fault provenance shape
+    # beside stamped own clips.
+    cueless, _ = faults.apply_faults(
+        own, ["shared_device_cueless"], days=14)
+    pile = [b for b in cueless
+            if b.get("title") in faults.CUELESS_OBLIGATIONS]
+    assert pile and all(
+        (b.get("provenance") or {}).get("shared_account")
+        or (b.get("provenance") or {}).get("shared_calendar")
+        for b in pile)
