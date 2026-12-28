@@ -1,0 +1,798 @@
+[
+ {
+  "cell": "fresh p1",
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Anime Lounge"
+   }
+  ],
+  "arms": {
+   "before": {
+    "prec": 0.231,
+    "total": 39,
+    "mean_f1": 0.651,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.286,
+     "people": 0.8,
+     "routine": 0.6,
+     "place": 0.571
+    }
+   },
+   "oracle": {
+    "prec": 0.409,
+    "total": 22,
+    "mean_f1": 0.75,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.444,
+     "people": 0.889,
+     "routine": 0.75,
+     "place": 0.667
+    }
+   },
+   "GL_det": {
+    "prec": 0.333,
+    "total": 27,
+    "mean_f1": 0.725,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 0.667
+    },
+    "counts": {
+     "retain": 15,
+     "withdraw_texture_override": 5,
+     "retain_override_eligible": 1,
+     "review": 1,
+     "withdraw_texture_keep_uncertain": 1
+    }
+   },
+   "GL_DS": {
+    "prec": 0.3,
+    "total": 30,
+    "mean_f1": 0.717,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.364,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Anime Lounge",
+      "verdict": "keep"
+     }
+    ]
+   },
+   "GL_GLM": {
+    "prec": 0.333,
+    "total": 27,
+    "mean_f1": 0.725,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Anime Lounge",
+      "verdict": "drop"
+     }
+    ]
+   }
+  },
+  "usages": {
+   "GL_DS": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 2967,
+    "output_tokens": 107,
+    "cost_usd": 9.206399999999999e-05,
+    "wall_s": 4.7
+   },
+   "GL_GLM": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "served_model": "glm-5p3",
+    "input_tokens": 2820,
+    "output_tokens": 112,
+    "cost_usd": 0.0012271400000000003,
+    "wall_s": 4.3
+   }
+  }
+ },
+ {
+  "cell": "fresh p2",
+  "review_items": [],
+  "arms": {
+   "before": {
+    "prec": 0.286,
+    "total": 21,
+    "mean_f1": 0.514,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.5,
+     "place": 0.571
+    }
+   },
+   "oracle": {
+    "prec": 0.462,
+    "total": 13,
+    "mean_f1": 0.602,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.667,
+     "place": 0.8
+    }
+   },
+   "GL_det": {
+    "prec": 0.4,
+    "total": 15,
+    "mean_f1": 0.589,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.6,
+     "place": 0.8
+    },
+    "counts": {
+     "withdraw_texture_override": 5,
+     "retain": 9,
+     "retain_override_eligible": 2,
+     "withdraw_no_review": 1
+    }
+   },
+   "GL_DS": {
+    "prec": 0.4,
+    "total": 15,
+    "mean_f1": 0.589,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.6,
+     "place": 0.8
+    },
+    "counts": {
+     "withdraw_texture_override": 5,
+     "retain": 9,
+     "retain_override_eligible": 2,
+     "withdraw_no_review": 1
+    }
+   },
+   "GL_GLM": {
+    "prec": 0.4,
+    "total": 15,
+    "mean_f1": 0.589,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.6,
+     "place": 0.8
+    },
+    "counts": {
+     "withdraw_texture_override": 5,
+     "retain": 9,
+     "retain_override_eligible": 2,
+     "withdraw_no_review": 1
+    }
+   }
+  },
+  "usages": {}
+ },
+ {
+  "cell": "typ p1",
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Physics Lab"
+   },
+   {
+    "kind": "project",
+    "label": "Anime Lounge"
+   }
+  ],
+  "arms": {
+   "before": {
+    "prec": 0.2,
+    "total": 40,
+    "mean_f1": 0.374,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.333,
+     "people": 0.727,
+     "routine": 0.364,
+     "place": 0.444
+    }
+   },
+   "oracle": {
+    "prec": 0.32,
+    "total": 25,
+    "mean_f1": 0.493,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.8,
+     "routine": 0.5,
+     "place": 0.667
+    }
+   },
+   "GL_det": {
+    "prec": 0.308,
+    "total": 26,
+    "mean_f1": 0.482,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.8,
+     "routine": 0.444,
+     "place": 0.667
+    },
+    "counts": {
+     "withdraw_texture_override": 8,
+     "retain_override_eligible": 4,
+     "retain": 10,
+     "review": 2
+    }
+   },
+   "GL_DS": {
+    "prec": 0.267,
+    "total": 30,
+    "mean_f1": 0.462,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.4,
+     "people": 0.8,
+     "routine": 0.444,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Physics Lab",
+      "verdict": "keep"
+     },
+     {
+      "label": "Anime Lounge",
+      "verdict": "keep"
+     }
+    ]
+   },
+   "GL_GLM": {
+    "prec": 0.308,
+    "total": 26,
+    "mean_f1": 0.482,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.5,
+     "people": 0.8,
+     "routine": 0.444,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Physics Lab",
+      "verdict": "drop"
+     },
+     {
+      "label": "Anime Lounge",
+      "verdict": "drop"
+     }
+    ]
+   }
+  },
+  "usages": {
+   "GL_DS": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 3344,
+    "output_tokens": 164,
+    "cost_usd": 0.000127542,
+    "wall_s": 4.6
+   },
+   "GL_GLM": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "served_model": "glm-5p3",
+    "input_tokens": 3184,
+    "output_tokens": 417,
+    "cost_usd": 0.00266378,
+    "wall_s": 4.9
+   }
+  }
+ },
+ {
+  "cell": "typ p2",
+  "review_items": [],
+  "arms": {
+   "before": {
+    "prec": 0.278,
+    "total": 18,
+    "mean_f1": 0.552,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.333,
+     "place": 0.571
+    }
+   },
+   "oracle": {
+    "prec": 0.455,
+    "total": 11,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    }
+   },
+   "GL_det": {
+    "prec": 0.455,
+    "total": 11,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 7,
+     "withdraw_texture_override": 6
+    }
+   },
+   "GL_DS": {
+    "prec": 0.455,
+    "total": 11,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 7,
+     "withdraw_texture_override": 6
+    }
+   },
+   "GL_GLM": {
+    "prec": 0.455,
+    "total": 11,
+    "mean_f1": 0.631,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.0,
+     "people": 0.857,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 7,
+     "withdraw_texture_override": 6
+    }
+   }
+  },
+  "usages": {}
+ },
+ {
+  "cell": "ign p3",
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Designers Den"
+   }
+  ],
+  "arms": {
+   "before": {
+    "prec": 0.235,
+    "total": 34,
+    "mean_f1": 0.371,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.4,
+     "people": 0.667,
+     "routine": 0.286,
+     "place": 0.5
+    }
+   },
+   "oracle": {
+    "prec": 0.4,
+    "total": 20,
+    "mean_f1": 0.487,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.6,
+     "people": 0.75,
+     "routine": 0.286,
+     "place": 0.8
+    }
+   },
+   "GL_det": {
+    "prec": 0.292,
+    "total": 24,
+    "mean_f1": 0.409,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.462,
+     "people": 0.75,
+     "routine": 0.333,
+     "place": 0.5
+    },
+    "counts": {
+     "retain": 14,
+     "withdraw_texture_override": 6,
+     "retain_override_eligible": 3,
+     "review": 1
+    }
+   },
+   "GL_DS": {
+    "prec": 0.292,
+    "total": 24,
+    "mean_f1": 0.409,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.462,
+     "people": 0.75,
+     "routine": 0.333,
+     "place": 0.5
+    },
+    "review_verdicts": [
+     {
+      "label": "Designers Den",
+      "verdict": "drop"
+     }
+    ]
+   },
+   "GL_GLM": {
+    "prec": 0.292,
+    "total": 24,
+    "mean_f1": 0.409,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.462,
+     "people": 0.75,
+     "routine": 0.333,
+     "place": 0.5
+    },
+    "review_verdicts": [
+     {
+      "label": "Designers Den",
+      "verdict": "drop"
+     }
+    ]
+   }
+  },
+  "usages": {
+   "GL_DS": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 3177,
+    "output_tokens": 98,
+    "cost_usd": 8.7294e-05,
+    "wall_s": 4.3
+   },
+   "GL_GLM": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "served_model": "glm-5p3",
+    "input_tokens": 3024,
+    "output_tokens": 161,
+    "cost_usd": 0.0014957800000000002,
+    "wall_s": 4.1
+   }
+  }
+ },
+ {
+  "cell": "ign p4",
+  "review_items": [],
+  "arms": {
+   "before": {
+    "prec": 0.217,
+    "total": 23,
+    "mean_f1": 0.542,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.25,
+     "people": 0.444,
+     "routine": 0.444,
+     "place": 0.571
+    }
+   },
+   "oracle": {
+    "prec": 0.357,
+    "total": 14,
+    "mean_f1": 0.64,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.5,
+     "routine": 0.5,
+     "place": 0.8
+    }
+   },
+   "GL_det": {
+    "prec": 0.357,
+    "total": 14,
+    "mean_f1": 0.64,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.5,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 6,
+     "withdraw_texture_override": 7,
+     "retain_override_eligible": 5
+    }
+   },
+   "GL_DS": {
+    "prec": 0.357,
+    "total": 14,
+    "mean_f1": 0.64,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.5,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 6,
+     "withdraw_texture_override": 7,
+     "retain_override_eligible": 5
+    }
+   },
+   "GL_GLM": {
+    "prec": 0.357,
+    "total": 14,
+    "mean_f1": 0.64,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.4,
+     "people": 0.5,
+     "routine": 0.5,
+     "place": 0.8
+    },
+    "counts": {
+     "retain": 6,
+     "withdraw_texture_override": 7,
+     "retain_override_eligible": 5
+    }
+   }
+  },
+  "usages": {}
+ },
+ {
+  "cell": "shared p1",
+  "review_items": [
+   {
+    "kind": "project",
+    "label": "Robot Arm Main"
+   },
+   {
+    "kind": "project",
+    "label": "Anime Lounge"
+   },
+   {
+    "kind": "project",
+    "label": "Physics Lab"
+   }
+  ],
+  "arms": {
+   "before": {
+    "prec": 0.167,
+    "total": 42,
+    "mean_f1": 0.549,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.286,
+     "people": 0.727,
+     "routine": 0.286,
+     "place": 0.444
+    }
+   },
+   "oracle": {
+    "prec": 0.28,
+    "total": 25,
+    "mean_f1": 0.673,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.5,
+     "people": 0.8,
+     "routine": 0.4,
+     "place": 0.667
+    }
+   },
+   "GL_det": {
+    "prec": 0.304,
+    "total": 23,
+    "mean_f1": 0.688,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.571,
+     "people": 0.8,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "counts": {
+     "retain": 12,
+     "withdraw_texture_override": 10,
+     "retain_override_eligible": 1,
+     "review": 3
+    }
+   },
+   "GL_DS": {
+    "prec": 0.304,
+    "total": 23,
+    "mean_f1": 0.688,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.571,
+     "people": 0.8,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Robot Arm Main",
+      "verdict": "drop"
+     },
+     {
+      "label": "Anime Lounge",
+      "verdict": "drop"
+     },
+     {
+      "label": "Physics Lab",
+      "verdict": "drop"
+     }
+    ]
+   },
+   "GL_GLM": {
+    "prec": 0.304,
+    "total": 23,
+    "mean_f1": 0.688,
+    "f1_by_kind": {
+     "role": 1.0,
+     "project": 0.571,
+     "people": 0.8,
+     "routine": 0.4,
+     "place": 0.667
+    },
+    "review_verdicts": [
+     {
+      "label": "Robot Arm Main",
+      "verdict": "drop"
+     },
+     {
+      "label": "Anime Lounge",
+      "verdict": "drop"
+     },
+     {
+      "label": "Physics Lab",
+      "verdict": "drop"
+     }
+    ]
+   }
+  },
+  "usages": {
+   "GL_DS": {
+    "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 3557,
+    "output_tokens": 232,
+    "cost_usd": 0.00016883399999999998,
+    "wall_s": 4.5
+   },
+   "GL_GLM": {
+    "model": "accounts/fireworks/models/glm-5p3",
+    "served_model": "glm-5p3",
+    "input_tokens": 3392,
+    "output_tokens": 280,
+    "cost_usd": 0.00211506,
+    "wall_s": 4.2
+   }
+  }
+ },
+ {
+  "cell": "shared p2",
+  "review_items": [],
+  "arms": {
+   "before": {
+    "prec": 0.174,
+    "total": 23,
+    "mean_f1": 0.203,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.0,
+     "people": 0.5,
+     "routine": 0.182,
+     "place": 0.333
+    }
+   },
+   "oracle": {
+    "prec": 0.267,
+    "total": 15,
+    "mean_f1": 0.266,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.286,
+     "place": 0.5
+    }
+   },
+   "GL_det": {
+    "prec": 0.235,
+    "total": 17,
+    "mean_f1": 0.259,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.25,
+     "place": 0.5
+    },
+    "counts": {
+     "withdraw_texture_override": 4,
+     "retain": 9,
+     "retain_override_eligible": 1,
+     "withdraw_no_review": 2
+    }
+   },
+   "GL_DS": {
+    "prec": 0.235,
+    "total": 17,
+    "mean_f1": 0.259,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.25,
+     "place": 0.5
+    },
+    "counts": {
+     "withdraw_texture_override": 4,
+     "retain": 9,
+     "retain_override_eligible": 1,
+     "withdraw_no_review": 2
+    }
+   },
+   "GL_GLM": {
+    "prec": 0.235,
+    "total": 17,
+    "mean_f1": 0.259,
+    "f1_by_kind": {
+     "role": 0.0,
+     "project": 0.0,
+     "people": 0.545,
+     "routine": 0.25,
+     "place": 0.5
+    },
+    "counts": {
+     "withdraw_texture_override": 4,
+     "retain": 9,
+     "retain_override_eligible": 1,
+     "withdraw_no_review": 2
+    }
+   }
+  },
+  "usages": {}
+ }
+]
