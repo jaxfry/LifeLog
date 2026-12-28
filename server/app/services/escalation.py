@@ -1701,16 +1701,20 @@ async def schedule_provisional_leads(
 
 
 def _digest_title(entries: list[dict[str, Any]]) -> str:
-    """Name the most urgent item: a lock screen that names nobody
-    protects nobody (AT). Hedge stays in the title itself."""
+    """Name every due-soon member: a lock screen that names nobody
+    protects nobody (AT), and naming only the top grouped member
+    left the rest counted-not-named on the push surface (GG --
+    grouped-member promotion). Hedge stays in the title itself;
+    beyond three named members the remainder counts, never silent.
+    Broadcast entries only -- sensitive members never enter here."""
     if not entries:
         return "Possible deadlines coming up (not confirmed)"
-    top = entries[0]
-    extra = f" (+{len(entries) - 1} more possible)" if len(entries) > 1 else ""
-    return (
-        f"Possible deadline (not confirmed): {top['title']} "
-        f"due {top['due_date']}{extra}"
-    )
+    named = entries[:3]
+    extra = (f" (+{len(entries) - len(named)} more possible)"
+             if len(entries) > len(named) else "")
+    lines = "; ".join(
+        f"{entry['title']} due {entry['due_date']}" for entry in named)
+    return f"Possible deadline (not confirmed): {lines}{extra}"
 
 
 # DF (smoke c22): held count push lead timing. The signal opens at
@@ -2065,6 +2069,7 @@ async def _reconcile_digest_coalesce(
     line: str | None,
     review_item_ids: list[str] | None = None,
     allow_new: bool = False,
+    earliest_due: date | None = None,
 ) -> str | None:
     """FX: named digest rides an allocated push under density.
 
@@ -2098,15 +2103,31 @@ async def _reconcile_digest_coalesce(
               if (r.payload or {}).get("digest_coalesce")]
     host: Notification | None = None
     if line and allow_new:
-        host = next((r for r in marked if _day(r) == today), None)
+        # GG cold timely displacement: sweeps often run after
+        # today's allocated pushes have fired, so no pending host
+        # firing today exists and the coalesce landed days late
+        # (c38 overtime-2: Jan 14 window, named Jan 17, timely
+        # 5/6). When the earliest member is due after today, a
+        # pending host firing tomorrow is still a timely rung
+        # (due-1/due-2) and already allocated -- no new
+        # interruption, budget unchanged. Due today/overdue never
+        # rides tomorrow: that would name it late by design.
+        host_days = [today]
+        if earliest_due is not None and earliest_due > today:
+            host_days.append(today + timedelta(days=1))
+        host = next(
+            (r for r in marked if _day(r) in host_days), None)
         if host is None:
-            for row in rows:
-                if _day(row) != today:
-                    continue
-                if await _push_is_explicit(session, row):
-                    continue
-                host = row
-                break
+            for host_day in host_days:
+                for row in rows:
+                    if _day(row) != host_day:
+                        continue
+                    if await _push_is_explicit(session, row):
+                        continue
+                    host = row
+                    break
+                if host is not None:
+                    break
     changed = False
     for row in marked:
         if row is host:
@@ -2595,7 +2616,10 @@ async def sweep_inbox_escalations(
                         review_item_ids=[
                             e["review_item_id"]
                             for e in broadcast_entries],
-                        allow_new=True)
+                        allow_new=True,
+                        earliest_due=min(
+                            date.fromisoformat(e["due_date"])
+                            for e in broadcast_entries))
                     if _coalesced:
                         result["digest_coalesced_onto"] = _coalesced
                 # FS union count allocation: the digest slot is
@@ -2747,6 +2771,36 @@ async def sweep_inbox_escalations(
                     allow_new=True)
                 if _appended:
                     result["sensitive_count_appended_to"] = _appended
+            # GG: same for the named line -- a broadcast member
+            # that entered the window after today's digest
+            # delivered coalesces onto an allocated pending push
+            # (today, or tomorrow when still timely) instead of
+            # waiting for tomorrow's digest slot, which may itself
+            # be cap-blocked (cold timely displacement). Members
+            # already named in the delivered digest are excluded;
+            # cap 0 / sensitive walls unchanged.
+            _named_ids = {
+                str(i.get("review_item_id"))
+                for i in (existing.payload or {}).get("items") or []
+                if isinstance(i, dict)}
+            _fresh = [
+                e for e in broadcast_entries
+                if e["review_item_id"] not in _named_ids
+                and _displacement_entry(e)]
+            if _fresh and settings.proactive_daily_cap > 0:
+                _coalesced = await _reconcile_digest_coalesce(
+                    session, owner_user_id,
+                    zone=await owner_timezone(session, owner_user_id),
+                    today=local_today,
+                    line=_digest_title(_fresh),
+                    review_item_ids=[
+                        e["review_item_id"] for e in _fresh],
+                    allow_new=True,
+                    earliest_due=min(
+                        date.fromisoformat(e["due_date"])
+                        for e in _fresh))
+                if _coalesced:
+                    result["digest_coalesced_onto"] = _coalesced
             result["suppressed_reason"] = "already_surfaced_today"
             return result
         existing.title = title

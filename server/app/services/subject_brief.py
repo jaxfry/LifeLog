@@ -239,9 +239,11 @@ async def compile_subject_brief(
             continue
         provisional.append(entry)
     provisional = apply_series_identity(provisional, closed_instances)
-    provisional_shown = [
-        e for e in provisional if e.get("days_until_due", 0) >= -7
-    ][:5]
+    # GG: same admission as the whole-life brief -- due
+    # today/tomorrow provisionals always name, cap bounds rest.
+    from app.services.brief_quality import select_unaccepted_shown
+
+    provisional_shown = select_unaccepted_shown(provisional)
     for entry in provisional_shown[:2]:
         highlights.append(msg(
             language, "not_accepted", title=entry["title"],
