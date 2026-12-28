@@ -109,7 +109,7 @@ REMOTE_BLOCKED_SENSITIVE = frozenset(SENSITIVE_CATEGORIES) | {
 # rows, and still-uncertain asks the user instead of abstaining
 # forever (inference gate). Version bump re-judges the pile once.
 PROMPT_VERSION = "gc-nightly-v6"
-JUDGE_PROMPT_VERSION = "gc-judge-v3"
+JUDGE_PROMPT_VERSION = "gn-judge-v4"
 MAX_STANDING_JUDGE_PER_RUN = 40
 MAX_STRUCTURES_PER_RUN = 20
 MAX_ASKS_PER_RUN = 5
@@ -581,15 +581,15 @@ class ModelResponse:
 # returns, small enough that a runaway reply ends in seconds.
 PURPOSE_MAX_TOKENS: dict[str, int] = {
     "nightly_inference": 4096,       # structures + merge verdicts
-    "nightly_judge": 6144,           # FU verdicts: nightly + standing pile
-    "nightly_judge_escalation": 4096,  # FU uncertain subset, deeper context
+    "nightly_judge": 3584,           # GN: <=60 verdicts, short reasons
+    "nightly_judge_escalation": 2560,  # GN: uncertain subset only
     "obligation_extraction": 1536,   # one capture's obligations
     "obligation_extraction_batch": 3072,  # <=8 captures, one call
     "structure_labelling": 768,      # <=12 labels, one call
     "stakes_tier": 768,              # <=40 tier verdicts
     "brief_phrasing": 1024,          # admitted lines only
     "longitudinal_synthesis": 2048,  # DW insights JSON (cap est. 2000)
-    "ask_pipeline": 512,             # DW answered-check verdicts
+    "ask_pipeline": 768,             # GN: 40-verdict chunk (was 25)
 }
 DEFAULT_MAX_TOKENS = 2048
 
@@ -1104,9 +1104,15 @@ def standing_judge_items(packet: EvidencePacket) -> list[dict]:
         # stale evidence still ends it via inference/dormancy.
         if prior == "drop" and stats.get("judge_drop_overridden"):
             continue
+        # GN: material growth only (>=2 new evidence days).
+        # Recurring texture gains a day nightly, so +1 re-judged
+        # (and re-escalated) the same uncertain pile every night
+        # -- c37 ignorer escalation 12-13/14 nights. The stamp
+        # still records the last judged count; verdict authority
+        # is unchanged, only the re-ask cadence.
         if prior in {"uncertain", "merge_into"} and \
-                int(stats.get("count") or 0) <= int(
-                    stats.get("judge_evidence_days") or 0):
+                int(stats.get("count") or 0) < int(
+                    stats.get("judge_evidence_days") or 0) + 2:
             continue
         items.append({
             "candidate_id": cand.get("candidate_id"),
@@ -1271,7 +1277,8 @@ def build_judge_prompt(validated: ValidationResult,
         "change structure; drop asks the evidence already answers.\n"
         "Return ONLY JSON: {\"verdicts\": [{\"kind\": str, \"label\": "
         "str, \"verdict\": \"keep|merge_into|drop|uncertain\", "
-        "\"merge_into\": str|null, \"reason\": str}], \"asks\": "
+        "\"merge_into\": str|null, \"reason\": str (at most 10 "
+        "words)}], \"asks\": "
         "[{\"question\": str, \"why\": str}], \"abstentions\": "
         "[{\"topic\": str, \"why\": str}]}\n"
         "<l1_clusters>\n"
@@ -1329,7 +1336,8 @@ def build_escalation_prompt(uncertain: list[dict],
         "Return ONLY JSON: {\"verdicts\": [{\"kind\": str, "
         "\"label\": str, \"verdict\": "
         "\"keep|merge_into|drop|uncertain\", \"merge_into\": "
-        "str|null, \"reason\": str}], \"asks\": [], "
+        "str|null, \"reason\": str (at most 10 words)}], "
+        "\"asks\": [], "
         "\"abstentions\": [{\"topic\": str, \"why\": str}]}\n"
         "<uncertain>\n"
         + json.dumps({"proposals": uncertain}, sort_keys=True)

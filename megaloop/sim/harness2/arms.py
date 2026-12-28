@@ -777,3 +777,136 @@ def steady_cells() -> list[dict]:
             cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
             out.append(cell)
     return out
+
+
+# ---- GN segment design (c37 walls: A/B/C2 killed at 2100s) ----
+# c37 queued 10-20 cells per segment at 2 streams; cells ran
+# 360-845s segment-elapsed, so 10 cells cannot fit a 30min cap
+# however they are ordered. GN keeps every arm, caps each
+# segment at 6 cells, queues longest-first (LPT list scheduling
+# on 2 streams), pairs heavy p2/ignorer cells with light ones,
+# and budgets predicted makespan <=1650s (150s margin for
+# provider variance + scoring/report inside the 1800s cap).
+# Anchors are c37 segment-elapsed seconds at 81e350b (boot +
+# evidence included); estimates for cells c37 cut are labelled
+# est. Predicted = anchor x0.85 for ratified cells (GN phrasing
+# cache / ask chunk / judge cadence; conservative, fixture-
+# priced in GN.md, NOT a measured smoke wall), x1.0 for
+# never-ratified/aged. Per-cell timeout stays 720s (14d) /
+# 1200s (steady 30d): a timeout is a finding, never raised to
+# fit. Cueless/hostile p2 timed out at c37 (>720, day<5) vs
+# 356/361s at c36 -- they run first in their segment beside a
+# light cell so a repeat timeout salvages the rest.
+GN_SEGMENT_CAP_S = 1800
+GN_SEGMENT_BUDGET_S = 1650
+GN_STREAMS = 2
+
+# (label, arm-or-actor-variant, persona, seed, days, anchor_s, ratified)
+_GN_CELLS = [
+    # S1 anchors + fresh typical + shared
+    ("S1", "typical_fresh", "p1-student", 999, 14, 440, True),
+    ("S1", "typical_fresh", "p2-nurse", 999, 14, 360, True),
+    ("S1", "typical-42", "p1-student", 42, 14, 445, True),
+    ("S1", "typical-42", "p2-nurse", 42, 14, 375, True),
+    ("S1", "shared", "p1-student", 7, 14, 385, True),
+    ("S1", "shared", "p2-nurse", 7, 14, 405, True),
+    # S2 ignorer + cold + fresh ignorer (never-ratified light)
+    ("S2", "ignorer-42", "p3-freelancer", 42, 14, 690, True),
+    ("S2", "ignorer-42", "p4-parent", 42, 14, 610, True),
+    ("S2", "cold_ignorer", "p1-student", 7, 14, 300, False),
+    ("S2", "cold_ignorer", "p2-nurse", 7, 14, 300, False),
+    ("S2", "ignorer_fresh", "p3-freelancer", 999, 14, 300, False),
+    ("S2", "ignorer_fresh", "p4-parent", 999, 14, 300, False),
+    # S3 GD both readings + caps_x1 p1
+    ("S3", "shared_cueless_zero_provenance_adapter",
+     "p2-nurse", 2027, 14, 605, True),
+    ("S3", "shared_cueless_zero_provenance_adapter",
+     "p1-student", 2027, 14, 540, True),
+    ("S3", "shared_cueless_zero_provenance",
+     "p1-student", 2027, 14, 560, True),
+    ("S3", "shared_cueless_zero_provenance",
+     "p2-nurse", 2027, 14, 535, True),
+    ("S3", "caps_x1", "p1-student", 2027, 14, 440, True),
+    # S4 claim owner/mistaken/undo
+    ("S4", "claim_owner", "p1-student", 7, 14, 490, True),
+    ("S4", "claim_owner", "p2-nurse", 7, 14, 435, True),
+    ("S4", "claim_mistaken", "p1-student", 7, 14, 490, True),
+    ("S4", "claim_mistaken", "p2-nurse", 7, 14, 465, True),
+    ("S4", "claim_undo", "p1-student", 7, 14, 460, True),
+    ("S4", "claim_undo", "p2-nurse", 7, 14, 485, True),
+    # S5 timeout-risk p2s first + claim/shared rubberstamp
+    ("S5", "shared_cueless", "p2-nurse", 7, 14, 720, True),
+    ("S5", "shared-hostile", "p2-nurse", 7, 14, 720, True),
+    ("S5", "claim_rubberstamp", "p1-student", 7, 14, 500, True),
+    ("S5", "claim_rubberstamp", "p2-nurse", 7, 14, 465, True),
+    ("S5", "shared_rubberstamp", "p1-student", 7, 14, 415, True),
+    ("S5", "shared_rubberstamp", "p2-nurse", 7, 14, 385, True),
+    # S6 cueless/hostile/rubberstamp p1 + shared-rubber p2
+    ("S6", "shared_cueless", "p1-student", 7, 14, 650, True),
+    ("S6", "shared-hostile", "p1-student", 7, 14, 650, True),
+    ("S6", "shared-rubberstamp", "p2-nurse", 7, 14, 550, True),
+    ("S6", "shared-rubberstamp", "p1-student", 7, 14, 450, True),
+    ("S6", "rubberstamp", "p1-student", 7, 14, 450, True),
+    ("S6", "rubberstamp", "p2-nurse", 7, 14, 430, True),
+    # S7 steady pair + aged filler
+    ("S7", "steady_ratified_ignorer_30d",
+     "p3-freelancer", 2027, 30, 845, True),
+    ("S7", "steady_ratified_ignorer_30d",
+     "p4-parent", 2027, 30, 700, True),
+    ("S7", "steady_ignorer_30d", "p3-freelancer", 2027, 30,
+     290, False),
+    ("S7", "steady_ignorer_30d", "p4-parent", 2027, 30, 275, False),
+    ("S7", "aged-90d", "p1-student", 7, 90, 75, True),
+    ("S7", "aged-90d", "p2-nurse", 7, 90, 60, True),
+    # S8 never-ratified + caps p2 + hostile plain
+    ("S8", "hostile", "p1-student", 7, 14, 500, True),
+    ("S8", "hostile", "p2-nurse", 7, 14, 500, True),
+    ("S8", "caps_x1", "p2-nurse", 2027, 14, 440, True),
+    ("S8", "ignorer_never_ratified", "p3-freelancer", 123, 14,
+     300, False),
+    ("S8", "ignorer_never_ratified", "p4-parent", 123, 14,
+     300, False),
+]
+
+
+def gn_makespan_s(cells, *, streams: int = GN_STREAMS) -> float:
+    """LPT list-scheduling makespan: longest predicted first."""
+    loads = [0.0] * streams
+    for cell in sorted(cells, key=lambda c: -c["predicted_s"]):
+        i = loads.index(min(loads))
+        loads[i] += cell["predicted_s"]
+    return max(loads) if loads else 0.0
+
+
+def gn_segments() -> list[dict]:
+    """All-arm smoke segments, each predicted <= budget.
+
+    Queue order inside a segment is longest-predicted-first so
+    the 2-stream pool starts heavy cells immediately; the
+    driver must not re-queue short cells ahead of them.
+    """
+    segments: dict[str, list[dict]] = {}
+    for seg, arm, persona, seed, days, anchor, ratified in _GN_CELLS:
+        predicted = round(anchor * (0.85 if ratified else 1.0))
+        segments.setdefault(seg, []).append({
+            "segment": seg, "arm": arm, "persona": persona,
+            "seed": seed, "days": days, "anchor_s": anchor,
+            "predicted_s": predicted,
+            "timeout_s": 1200 if days == 30 else 720,
+            "label": f"{arm}-{seed}-{persona}",
+        })
+    out = []
+    for seg in sorted(segments):
+        cells = sorted(segments[seg],
+                       key=lambda c: -c["predicted_s"])
+        makespan = gn_makespan_s(cells)
+        if makespan > GN_SEGMENT_BUDGET_S:
+            raise ValueError(
+                f"GN segment {seg} predicted {makespan:.0f}s > "
+                f"budget {GN_SEGMENT_BUDGET_S}s: split it, do "
+                "not raise the cap")
+        out.append({"segment": seg, "cells": cells,
+                    "predicted_makespan_s": makespan,
+                    "cap_s": GN_SEGMENT_CAP_S,
+                    "streams": GN_STREAMS})
+    return out

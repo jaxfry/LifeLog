@@ -71,7 +71,7 @@ logger = get_logger(__name__)
 SWEEP_LIMIT = 80
 # Verdict JSON for a whole 59-pile would overflow the checker's
 # output budget; chunk the batch, one call per chunk.
-SWEEP_CHUNK = 25
+SWEEP_CHUNK = 40  # GN: was 25; summary amortized, budget 768
 # A False verdict ages: data that answers the ask may land later.
 RECHECK_AFTER_DAYS = 7
 
