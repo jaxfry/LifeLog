@@ -327,9 +327,12 @@ ARMS = {
     # zero-provenance cells are pre-registered, neither hidden.
     # Reading 1 (adapter contract, this arm): own renderer stamps
     # own-account provenance, fault strips all pile provenance.
+    # GK (c37): that stamping is now the STANDARD renderer shape
+    # (standard cells collapsed brief 0.0 unstamped); this arm
+    # differs from standard only by the unstamped pile.
     # Reading 2 (as-is, shared_cueless_zero_provenance above):
-    # own clips unstamped too; own tax is the labelled measured
-    # cost of an adapter that asserts nothing for anyone.
+    # fault strips own stamps too; own tax is the labelled
+    # measured cost of an adapter asserting nothing for anyone.
     "shared_cueless_zero_provenance_adapter": {
         "actor": "typical", "profile": "typical",
         "faults": ["shared_device_cueless_zero_provenance_adapter"],

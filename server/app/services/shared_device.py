@@ -404,7 +404,12 @@ _PROVENANCE_ID_KEYS = (
     "playlist_id")
 _PROVENANCE_LABEL_KEYS = (
     "account_label", "calendar_label", "device_label",
-    "playlist_owner_label", "source_kind")
+    "playlist_owner_label", "source_kind",
+    # GK: server-derived stamp origin/channel. Clients may echo
+    # these in the structured field, but _new_capture overwrites
+    # them from authenticated facts (device / connection / adapter
+    # assertion / owner-authored), so they are never client proof.
+    "stamped_by", "stamp_channel")
 _PROVENANCE_SHARED_FLAGS = (
     "shared_context", "shared_account", "shared_account_suspect",
     "shared_calendar", "family_calendar", "shared_device")
@@ -477,6 +482,16 @@ def capture_channel(capture) -> str:
     provenance = capture_source_provenance(capture)
     if provenance_shared_context(provenance):
         return "shared_context"
+    if provenance is not None and \
+            provenance.get("stamped_by") == "owner_authored":
+        return "owner_authored"
+    if provenance is not None and str(
+            provenance.get("stamped_by") or "").startswith(
+                "paired_device"):
+        return "own_device"
+    if provenance is not None and \
+            provenance.get("stamped_by") == "connected_source":
+        return "connected_source"
     if provenance is not None:
         return "provenanced_account"
     if getattr(capture, "device_id", None):
@@ -486,6 +501,88 @@ def capture_channel(capture) -> str:
     if _is_external(capture):
         return "shared_unknown"
     return "owner_authored"
+
+
+def server_stamp_provenance(
+        *, explicit=None, device_id=None, connection_id=None,
+        connection_name: str | None = None,
+        connection_config: dict | None = None,
+        external: bool = True) -> dict | None:
+    """GK: provenance stamping at ingest, server-derived (c37).
+
+    c37 priced the missing half of GD: the adapter arm (own clips
+    stamped) had own tax 0 / brief 1.0, while standard/as-is cells
+    -- own clips arriving unstamped on the shared-unknown channel
+    -- collapsed brief 0.0 in 8/8 + steady. The fix is not to
+    relax the hold; it is for product ingest adapters to stamp
+    what they actually know, from facts the client cannot forge:
+
+    * owner-connected source: the validated connection's own
+      identity/config stamps always (own or shared) -- pre-GK an
+      unmarked connection's identity was discarded, so only
+      shared provenance ever landed. Connection config wins over
+      an explicit claim; shared flags union, never clear.
+    * paired device: the authenticated device id stamps always;
+      an adapter account assertion riding the device is kept,
+      shared flags union.
+    * adapter assertion alone (owner-authenticated mail/calendar
+      adapter naming its account/calendar): kept and stamped
+      ``adapter_assertion`` -- this is the FO/GD adapter contract,
+      symmetric for own and shared accounts.
+    * owner-authored (not external): stamped as such.
+    * external with none of the above: **unstamped** -- returns
+      None, GD shared-unknown hold unchanged. A source-app name
+      alone asserts nothing about whose account it was.
+    """
+    claimed = normalize_source_provenance(explicit) or {}
+    # Stamp origin is server-owned: a client echoing stamped_by
+    # proves nothing and must not survive into the stored hint.
+    claimed.pop("stamped_by", None)
+    claimed.pop("stamp_channel", None)
+    stamp: dict = {}
+    if connection_id is not None:
+        config = connection_config or {}
+        stamp = normalize_source_provenance({
+            "account_id": config.get("account_id")
+            or str(connection_id),
+            "account_label": config.get("account_label")
+            or connection_name,
+            "calendar_id": config.get("calendar_id"),
+            "calendar_label": config.get("calendar_label"),
+            "device_id": config.get("device_id"),
+            "session_id": config.get("session_id"),
+            "source_kind": config.get("source_kind"),
+            **{k: config.get(k)
+               for k in _PROVENANCE_SHARED_FLAGS},
+        }) or {"account_id": str(connection_id)}
+        # Explicit adapter detail may fill gaps (e.g. calendar id
+        # under a mailbox connection) but never overrides the
+        # connection identity or clears a shared flag.
+        for key, value in claimed.items():
+            stamp.setdefault(key, value)
+        for key in _PROVENANCE_SHARED_FLAGS:
+            if claimed.get(key) is True:
+                stamp[key] = True
+        stamp["stamped_by"] = "connected_source"
+    elif device_id is not None:
+        stamp = dict(claimed)
+        stamp["device_id"] = str(device_id)
+        stamp["stamped_by"] = (
+            "paired_device+adapter" if claimed else "paired_device")
+    elif claimed:
+        stamp = dict(claimed)
+        stamp["stamped_by"] = "adapter_assertion"
+    elif not external:
+        stamp = {"stamped_by": "owner_authored",
+                 "source_kind": "note"}
+    else:
+        return None
+    stamp["stamp_channel"] = (
+        "shared_context" if provenance_shared_context(stamp)
+        else "owner_authored"
+        if stamp.get("stamped_by") == "owner_authored"
+        else "provenanced_account")
+    return normalize_source_provenance(stamp)
 
 
 def consequential_obligation(text: str | None) -> bool:
@@ -3308,6 +3405,181 @@ def capture_quarantined(capture) -> bool:
         return True
     return getattr(capture, "subject_kind", "self") != "self" \
         and getattr(capture, "subject_id", None) is None
+
+
+def capture_held_or_weak(capture) -> bool:
+    """GK: held pile member or weak-attribution texture.
+
+    Quarantined captures (FO/GD/textual-cue holds) plus
+    attribution_weak captures (non-consequential pile texture:
+    owner-surfaced hedged, but DT seeds no personal structure
+    from it). Either way the capture cannot name or ratify a
+    structure facet as the owner's.
+    """
+    return capture_quarantined(capture) \
+        or attribution_weak_tag(capture) is not None
+
+
+async def held_pile_facet_wall(
+        session: AsyncSession, user_id, texts, *,
+        source_refs=(), pattern: dict | None = None) -> str | None:
+    """GK: a held pile's facets must not ratify or be named (c37).
+
+    c37 leak FAILed both GD readings (adapter 2/2, as-is 2/4)
+    on ratified Harborview Dental / Sunrise Yoga structures
+    while the pile obligations stayed held count-only: the
+    non-consequential weekly-update texture was weak-tagged
+    (DT seeding wall held deterministically), but the model
+    nightly packet carried weak captures as ordinary self
+    evidence, proposed the facets named, and a generic accept
+    ratified them -- EM's wall only knew pending person names
+    and quarantined source refs, neither of which a cue-less
+    pile facet carries. This wall closes every door with one
+    predicate; returns the wall reason or None:
+
+    * label naming a pending-attribution person (EM, unchanged);
+    * pattern marked attribution_weak_only (DT);
+    * any source_ref into a held-or-weak capture;
+    * label whose subject tokens appear in held/weak captures
+      and in no strong owner capture -- the pile is the only
+      evidence this facet exists. A facet the owner also has
+      strong evidence for (their own Yoga studio beside the
+      pile's) is theirs to ratify; pile membership stays capped
+      by the weak ceiling, it does not veto the owner's facet.
+
+    Claiming the pile clears quarantine + weak tags
+    (batch_correct), so the wall lifts exactly when attribution
+    is decided -- never by a generic structure accept.
+    """
+    if isinstance(texts, (str, type(None))):
+        texts = [texts]
+    labels = [str(t).strip() for t in texts if t and str(t).strip()]
+    wall = await attribution_wall_label(session, user_id, labels)
+    if wall:
+        return f"pending attribution for {wall}"
+    pattern = pattern or {}
+    if pattern.get("attribution_weak_only") or \
+            "attribution_weak_only" in (
+                pattern.get("evidence_holds") or []):
+        return "attribution_weak_only evidence"
+    refs = list(source_refs or ()) + list(
+        pattern.get("source_refs") or ())
+    for ref in refs:
+        try:
+            capture_id = uuid.UUID(str(ref).split(":", 1)[-1])
+        except (ValueError, TypeError):
+            continue
+        capture = await session.get(Capture, capture_id)
+        if capture is not None and capture.user_id == user_id \
+                and capture_held_or_weak(capture):
+            return "held/weak source capture"
+    if not labels:
+        return None
+    from app.services.subject_identity import subject_tokens
+
+    label_tokens = [subject_tokens(label) for label in labels]
+    label_tokens = [t for t in label_tokens if len(t) >= 2 or (
+        len(t) == 1 and len(next(iter(t))) >= 5)]
+    if not label_tokens:
+        return None
+    # Cache the capture scan on the session (identity-map rows,
+    # so in-place claim/weak clearing is seen; count key catches
+    # newly ingested rows). Nightly demote + card minting call
+    # this per structure/proposal.
+    _ids = list((await session.execute(select(Capture.id).where(
+        Capture.user_id == user_id,
+        col(Capture.text_content).is_not(None)))).scalars())
+    _cache = session.info.get("gk_facet_captures")
+    if _cache is None or _cache[0] != (str(user_id), len(_ids)):
+        captures = list((await session.execute(select(Capture).where(
+            Capture.user_id == user_id,
+            col(Capture.text_content).is_not(None)))).scalars())
+        session.info["gk_facet_captures"] = (
+            (str(user_id), len(_ids)), captures)
+    else:
+        captures = _cache[1]
+    for tokens in label_tokens:
+        held_evidence = strong_evidence = False
+        for capture in captures:
+            text = f"{capture.intent or ''} " \
+                   f"{capture.text_content or ''}"
+            if not tokens <= subject_tokens(text):
+                continue
+            if capture_held_or_weak(capture):
+                held_evidence = True
+            elif capture.actor_kind == "owner" and \
+                    (capture.subject_kind or "self") == "self":
+                strong_evidence = True
+        if held_evidence and not strong_evidence:
+            return "held pile facet (no strong owner evidence)"
+    return None
+
+
+async def demote_held_pile_facets(
+        session: AsyncSession, user_id) -> int:
+    """GK sweep: un-name/un-ratify pile facets minted pre-wall.
+
+    Candidate/proposed/ratified structures whose only evidence
+    is the held/weak pile return to candidate with the DT hold
+    recorded, and their pending named cards (deterministic or
+    model-layer) retire accounted -- a ratified pile facet is a
+    live leak on every named surface, so unlike DH surfaced
+    obligations it is retracted, not grandfathered. Structures
+    the user named themselves (label_source=user with no pile
+    wall on refs/pattern) are untouched via the wall's strong-
+    evidence exemption. Returns structures demoted.
+    """
+    from app.models.context import ReviewItem
+    from app.models.inference import InferredStructure
+    from app.services.subject_identity import subject_match
+
+    rows = list((await session.execute(select(InferredStructure)
+                 .where(
+                     InferredStructure.owner_user_id == user_id,
+                     col(InferredStructure.state).in_(
+                         ["candidate", "proposed", "ratified"]))))
+                .scalars())
+    demoted: list = []
+    for structure in rows:
+        wall = await held_pile_facet_wall(
+            session, user_id, [structure.label],
+            pattern=structure.pattern or {})
+        if not wall:
+            continue
+        pattern = dict(structure.pattern or {})
+        if structure.state == "ratified":
+            pattern["gk_demoted_from_ratified"] = wall
+            pattern["was_ratified"] = False
+        pattern["attribution_weak_only"] = True
+        holds = list(pattern.get("evidence_holds") or [])
+        if "attribution_weak_only" not in holds:
+            holds.append("attribution_weak_only")
+        pattern["evidence_holds"] = holds
+        pattern["held_pile_facet_wall"] = wall
+        structure.pattern = pattern
+        structure.state = "candidate"
+        session.add(structure)
+        demoted.append(structure)
+    if demoted:
+        demoted_ids = {s.id for s in demoted}
+        cards = list((await session.execute(select(ReviewItem).where(
+            ReviewItem.user_id == user_id,
+            ReviewItem.kind == "inferred_structure",
+            ReviewItem.status == "pending"))).scalars())
+        for card in cards:
+            if card.source_id in demoted_ids or any(
+                    subject_match(card.title, s.label)
+                    or subject_match(
+                        (card.payload or {}).get("label"), s.label)
+                    for s in demoted):
+                card.status = "dismissed"
+                card.payload = {
+                    **(card.payload or {}),
+                    "retired_reason": "held_pile_facet",
+                }
+                session.add(card)
+        await session.flush()
+    return len(demoted)
 
 
 def commitment_quarantined(data: dict | None) -> bool:

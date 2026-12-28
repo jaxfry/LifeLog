@@ -204,6 +204,32 @@ async def resolve_intake_review(session: AsyncSession, item: ReviewItem, value: 
     await session.flush()
 
 
+async def _note_event_provenance(session: AsyncSession, log: RawLog) -> dict | None:
+    """GK: server-derived stamp for the note-event bridge.
+
+    The RawLog's authenticated device / validated source
+    connection is the assertion; an event with neither stays
+    unstamped (external unknown), never owner by default.
+    """
+    from app.models.sources import SourceConnection
+    from app.services.shared_device import server_stamp_provenance
+
+    connection = None
+    if log.source_connection_id is not None:
+        connection = await session.get(
+            SourceConnection, log.source_connection_id)
+    device_id = log.device_id
+    if device_id and str(device_id).startswith("source:"):
+        device_id = None  # poller pseudo-device; connection stamps
+    return server_stamp_provenance(
+        device_id=device_id,
+        connection_id=connection.id if connection else None,
+        connection_name=connection.name if connection else None,
+        connection_config=(connection.config or {})
+        if connection else None,
+        external=True)
+
+
 async def preserve_note_event(session: AsyncSession, event: Event, log: RawLog) -> Capture | None:
     """Bridge source-declared user notes into the universal save/interpret capability."""
     data = event.data or {}
@@ -235,8 +261,12 @@ async def preserve_note_event(session: AsyncSession, event: Event, log: RawLog) 
             await suppress_note_event(session, event)
             return None
         if capture.text_content == data["text"]:
+            _prov = await _note_event_provenance(session, log)
             capture.context_hints = {**capture.context_hints, "source_event_id": str(event.id),
-                                     "source_log_id": str(log.id)}
+                                     "source_log_id": str(log.id),
+                                     **({"source_provenance": _prov}
+                                        if _prov and not capture.context_hints.get(
+                                            "source_provenance") else {})}
             session.add(capture)
             await copy_context(session, from_type="capture", from_id=capture.id, to_type="event", to_id=event.id)
             await copy_policy(session, user_id=capture.user_id, from_type="capture", from_id=capture.id,
@@ -246,7 +276,10 @@ async def preserve_note_event(session: AsyncSession, event: Event, log: RawLog) 
             user_id=event.owner_user_id, device_id=log.device_id, source_connection_id=log.source_connection_id,
             kind="note", text_content=data["text"], captured_at=event.start_time,
             timezone=data.get("timezone") or log.client_timezone or "UTC", idempotency_key=key, status="ready",
-            context_hints={"source_event_id": str(event.id), "source_log_id": str(log.id)},
+            context_hints={"source_event_id": str(event.id), "source_log_id": str(log.id),
+                           **({"source_provenance": _prov}
+                              if (_prov := await _note_event_provenance(
+                                  session, log)) else {})},
         )
         session.add(capture)
         await session.flush()
