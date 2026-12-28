@@ -3442,6 +3442,24 @@ def texture_shape(kind: str | None, label: str | None,
     return False
 
 
+def canonical_fold_sticky(structure: InferredStructure) -> bool:
+    """PR2: a deterministic twin folded into a canonical model
+    proposal stays merged across inference runs.
+
+    Without this, the next deterministic run revives the twin
+    (merged-with-no-keeper / existence-over-threshold) and the
+    duplicate surface stands beside the canonical card again
+    until the next nightly fold. The canonical card is the one
+    decidable surface: accept ratifies the facet, reject bars
+    it (the twin must not return either), dismissal is silence
+    and the model re-derives on merits. A user-labelled row is
+    never held by a system fold.
+    """
+    return bool((structure.pattern or {}).get("canonical_fold")) \
+        and structure.label_source != "user" \
+        and structure.state not in {"ratified", "rejected", "ended"}
+
+
 def judge_drop_override_eligible(
         kind: str | None, label: str | None, holds=(),
         source_kinds=(), descriptive_only: bool = False) -> bool:
@@ -4863,6 +4881,11 @@ async def run_inference(
             )
             if keeper is not None and keeper is not structure:
                 structure = keeper
+            elif canonical_fold_sticky(structure):
+                # PR2: keeper is the canonical model proposal
+                # (a card, not a structure row). Stay merged;
+                # reviving here resurrects the duplicate surface.
+                pass
             else:
                 # Merged with no keeper on record: revive as tentative
                 # rather than minting a colliding derivation key.
@@ -5102,6 +5125,13 @@ async def run_inference(
                 structure.pattern = pattern
         elif structure.state == "rejected":
             pass  # permanent; suppression above already handled re-runs
+        elif canonical_fold_sticky(structure):
+            # PR2: folded twin stays merged (never dormant/
+            # proposed again) while the canonical proposal is
+            # the facet's one surface. Evidence clock still
+            # refreshes above; history is kept, not deleted.
+            structure.state = "merged"
+            structure.pattern = pattern
         elif structure.state == "dormant" and stale_days <= stale_threshold:
             # Evidence returned: a ratified structure revives as ratified,
             # never demoted to a fresh proposal the user must re-answer.

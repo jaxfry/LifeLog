@@ -1139,6 +1139,230 @@ def validate_proposals(
     return result
 
 
+def canonicalize_validated(
+        validated: ValidationResult,
+        packet: EvidencePacket) -> dict[tuple, dict]:
+    """PR2: canonicalize nightly proposals in-product.
+
+    Runs ``canonicalize_structures`` over the validated model
+    proposals against the packet's correction ledger (accepted
+    label/kind frozen, rejected never returns, pending/dismissed
+    silence binds nothing). One canonical proposal per identity
+    survives; thin abstentions (guessing / possible-without-
+    support) become asks instead of cards; texture/rejected/
+    duplicate demotions are silent system-side resolution.
+    User-only (merge/S1) proposals are never folded or demoted
+    here -- consequential items are the user's to decide.
+
+    Returns identity -> {"kind", "label"} for the canonical set,
+    captured before the already-known backstop so a facet whose
+    card is already pending/accepted still folds its
+    deterministic twins into the one canonical surface.
+    """
+    from app.services.canonical_proposals import (
+        ABSTAIN_REASONS,
+        canonicalize_structures,
+        identity_key,
+        ledger_corrections,
+    )
+
+    regular = [p for p in validated.accepted if not p.user_only]
+    user_only = [p for p in validated.accepted if p.user_only]
+    if not regular:
+        return {}
+    kept, demoted = canonicalize_structures(
+        [{"kind": p.kind, "label": p.label, "status": p.status,
+          "confidence": p.confidence, "evidence": list(p.evidence_refs),
+          "note": p.note} for p in regular],
+        corrections=ledger_corrections(packet.corrections))
+    by_identity = {identity_key(p.kind, p.label): p for p in regular}
+    canonical: dict[tuple, dict] = {}
+    survivors: list[ValidatedProposal] = []
+    for entry in kept:
+        identity = identity_key(entry["kind"], entry["label"])
+        canonical[identity] = {"kind": entry["kind"],
+                               "label": entry["label"]}
+        prop = by_identity.get(identity)
+        if prop is None:  # pragma: no cover - kept derives from regular
+            continue
+        # Accepted label/kind is frozen by the ledger; evidence
+        # folded from duplicate surfaces rides the winner.
+        refs = [r for r in entry.get("evidence") or []
+                if r in packet.refs] or prop.evidence_refs
+        survivors.append(ValidatedProposal(
+            kind=entry["kind"], label=entry["label"],
+            status=prop.status, confidence=entry["confidence"],
+            evidence_refs=refs,
+            source_refs=[packet.refs[r]["source_ref"] for r in refs],
+            note=prop.note, user_only=False))
+    for entry in demoted:
+        validated.demoted.append(
+            {"kind": entry["kind"], "label": entry["label"],
+             "reason": f"canonical_{entry['reason']}"})
+        if entry["reason"] in ABSTAIN_REASONS and \
+                len(validated.asks) < MAX_ASKS_PER_RUN:
+            # Calibrated abstention: thin signal asks once,
+            # bounded by the same ask cap as model asks.
+            question = (f"Is {entry['label']} a real "
+                        f"{entry['kind']} in your life?")
+            if question.casefold() not in {
+                    a["question"].casefold() for a in validated.asks}:
+                validated.asks.append(
+                    {"question": question,
+                     "why": "thin evidence; abstained instead of "
+                            "carding a guess"})
+    validated.accepted = survivors + user_only
+    return canonical
+
+
+def canonical_twin_candidate_ids(
+        packet: EvidencePacket,
+        canonical: dict[tuple, dict]) -> dict[str, tuple]:
+    """Packet-seed deterministic twins of canonical proposals.
+
+    Identification only (no state change): candidate_id -> the
+    canonical identity it folds into. Screened/held labels and
+    ratified/user rows never identify as twins.
+    """
+    from app.services.canonical_proposals import identity_key
+
+    twins: dict[str, tuple] = {}
+    for cand in packet.candidates:
+        stats = cand.get("stats") or {}
+        if stats.get("state") not in {"candidate", "proposed"}:
+            continue
+        if stats.get("label_source") == "user":
+            continue
+        label = cand.get("label_hint")
+        if not label:
+            continue
+        if "attribution_weak_only" in (stats.get("evidence_holds")
+                                       or []):
+            continue
+        identity = identity_key(cand.get("kind_hint"), label)
+        if identity in canonical:
+            twins[str(cand.get("candidate_id"))] = identity
+    return twins
+
+
+async def withdraw_canonical_twins(
+    session: AsyncSession, owner_id: uuid.UUID,
+    packet: EvidencePacket, canonical: dict[tuple, dict], *,
+    now: datetime | None = None,
+) -> dict:
+    """PR2: withdraw deterministic twins folded into a canonical
+    model proposal, instead of judge-verdicting them nightly.
+
+    A candidate/proposed deterministic row whose exact canonical
+    identity (core label, cross-kind; people by full name) matches
+    a canonical model proposal is the same facet asserted on a
+    second surface. It merges into the canonical proposal (state
+    ``merged``, sticky via the ``canonical_fold`` stamp inference
+    honours) and its pending duplicate cards -- structure card,
+    ask_pipeline twin, and merge cards asking whether the twin
+    and its canonical facet are the same -- retire accounted as
+    system, never user, decisions. The canonical card is the one
+    surface the user decides.
+
+    Walls: only packet-seed rows are touched, and only when their
+    label survived the packet screen (a stripped label is held/
+    sensitive pile content -- never named, never folded here).
+    Ratified/dormant/user-labelled rows and life areas are never
+    touched; the life-area echo fold is a pending product call.
+    """
+    counts = {"twins_withdrawn": 0, "cards_retired": 0,
+              "ask_cards_retired": 0, "merge_cards_retired": 0}
+    if not canonical:
+        return counts
+    from app.models.inference import InferredStructure
+    from app.services.canonical_proposals import identity_key
+
+    moment = now or _now()
+    twin_ids: set[uuid.UUID] = set()
+    for candidate_id, identity in canonical_twin_candidate_ids(
+            packet, canonical).items():
+        target = canonical[identity]
+        try:
+            structure_id = uuid.UUID(candidate_id)
+        except (ValueError, TypeError):
+            continue
+        row = await session.get(InferredStructure, structure_id)
+        if row is None or row.owner_user_id != owner_id or \
+                row.state not in {"candidate", "proposed"} or \
+                row.label_source == "user" or \
+                row.kind == "life_area":
+            continue
+        if (row.pattern or {}).get("attribution_weak_only"):
+            continue
+        row.state = "merged"
+        row.pattern = {
+            **(row.pattern or {}),
+            "merged_into_label": target["label"],
+            "merged_reason": "canonical_twin_folded",
+            "canonical_fold": {
+                "kind": target["kind"], "label": target["label"],
+                "at": moment.isoformat(),
+                "prompt_version": PROMPT_VERSION},
+        }
+        row.pattern.pop("judge_drop_overridden", None)
+        row.updated_at = moment
+        session.add(row)
+        twin_ids.add(row.id)
+        counts["twins_withdrawn"] += 1
+    if not twin_ids:
+        return counts
+    await session.flush()
+    # Retire the duplicate card surfaces for folded twins. The
+    # canonical card (minted below / already pending) is the one
+    # decidable surface; these retire as system resolution.
+    pending = list((await session.execute(select(ReviewItem).where(
+        ReviewItem.user_id == owner_id,
+        ReviewItem.status == "pending",
+        col(ReviewItem.kind).in_(
+            ["inferred_structure", "ask_pipeline",
+             "structure_merge", "entity_merge"]),
+    ))).scalars())
+    for card in pending:
+        payload = card.payload or {}
+        retire = False
+        if card.kind == "inferred_structure" and \
+                card.source_id in twin_ids:
+            retire = True
+            counts["cards_retired"] += 1
+        elif card.kind == "ask_pipeline" and \
+                str(payload.get("subject_id") or "") in {
+                    str(t) for t in twin_ids}:
+            retire = True
+            counts["ask_cards_retired"] += 1
+        elif card.kind in {"structure_merge", "entity_merge"}:
+            # Only the twin-vs-its-canonical-facet question is
+            # moot; a merge pair against a different facet is a
+            # real user question and stays.
+            sides = []
+            for side in ("left", "right"):
+                side_id = str(payload.get(f"{side}_id") or "")
+                side_label = payload.get(f"{side}_label") or ""
+                sides.append((side_id, identity_key(
+                    payload.get("pair_kind"), side_label)
+                    if side_label else None))
+            twin_sides = [s for s in sides
+                          if s[0] in {str(t) for t in twin_ids}]
+            if twin_sides and all(
+                    s[1] in canonical for s in sides if s[1]):
+                retire = True
+                counts["merge_cards_retired"] += 1
+        if retire:
+            card.status = "dismissed"
+            card.decided_at = moment
+            card.updated_at = moment
+            card.payload = {**payload,
+                            "retired_reason": "canonical_twin_folded",
+                            "retired_by": "system_not_user"}
+            session.add(card)
+    await session.flush()
+    return counts
+
+
 def standing_judge_items(packet: EvidencePacket) -> list[dict]:
     """FU: live unratified deterministic structures in the packet seed.
 
@@ -1981,6 +2205,13 @@ async def run_nightly(
         return {"status": "queued", "reason": str(exc), "cards": 0}
     validated = validate_proposals(
         parsed, packet, sensitive_consent=sensitive_consent)
+    # PR2: canonicalize in-product -- one proposal per facet from
+    # the raw-slice packet, correction ledger applied, thin
+    # abstentions become asks. The canonical identity set is
+    # captured before the already-known backstop: a facet already
+    # pending/accepted still folds its deterministic twins into
+    # the one canonical surface below.
+    canonical = canonicalize_validated(validated, packet)
     # Deterministic correction backstop: a kind+label the user already
     # rejected never re-cards, whatever the model re-proposes (the
     # packet correction note is advice to the model; this is law).
@@ -2102,7 +2333,21 @@ async def run_nightly(
     # escalate once to a deeper-context adjudication (full screened
     # packet); still uncertain abstains unasked.
     judge_counts: dict | None = None
-    standing = standing_judge_items(packet)
+    # PR2: deterministic twins of a canonical proposal are not
+    # judge-verdicted nightly -- identity already resolved them
+    # into the canonical surface. They withdraw after the judge
+    # (below) only if their canonical proposal survives it (or
+    # already stands as a pending/accepted card), so a judge
+    # drop of the canonical proposal cannot take the facet's
+    # deterministic surface with it.
+    from app.services.canonical_proposals import identity_key as _ikey
+
+    _judge_bound = {_ikey(p.kind, p.label)
+                    for p in validated.accepted if not p.user_only}
+    _twin_ids = canonical_twin_candidate_ids(packet, canonical)
+    standing = [item for item in standing_judge_items(packet)
+                if str(item.get("candidate_id")) not in _twin_ids]
+    canonical_counts: dict | None = None
     if any(not prop.user_only for prop in validated.accepted) or standing:
         judge_payload = build_judge_prompt(validated, packet, standing)
         await _audit(session, owner_id, "model_egress", {
@@ -2208,6 +2453,23 @@ async def run_nightly(
         if judge_response.latency_ms is not None:
             response.latency_ms = (response.latency_ms or 0) \
                 + judge_response.latency_ms
+    # PR2 twin withdrawal: fold deterministic twins into every
+    # canonical proposal that stands (judge-kept, or already
+    # pending/accepted so the backstop demoted the re-proposal).
+    # A judge-dropped canonical identity keeps its twin standing
+    # for a later night -- recall guardrail, no silent facet loss.
+    _surviving = {_ikey(p.kind, p.label)
+                  for p in validated.accepted if not p.user_only}
+    _judge_dropped = (_judge_bound - _surviving
+                      if judge_counts is not None else set())
+    _foldable = {identity: target for identity, target
+                 in canonical.items()
+                 if identity not in _judge_dropped}
+    canonical_counts = await withdraw_canonical_twins(
+        session, owner_id, packet, _foldable, now=moment)
+    canonical_counts["canonical_proposals"] = len(canonical)
+    canonical_counts["judge_dropped_kept_twin"] = len(
+        _judge_dropped & set(canonical))
     batch_id = uuid.uuid5(uuid.NAMESPACE_URL, packet.packet_hash)
     cards = deferred = 0
     # GK: held pile facets must not be named on a card, however
@@ -2296,6 +2558,7 @@ async def run_nightly(
         "abstentions": len(validated.abstentions),
         "asks": len(validated.asks),
         "judge": judge_counts,
+        "canonical": canonical_counts,
         "judge_prompt_version": JUDGE_PROMPT_VERSION
         if judge_counts is not None else None,
         "merge_verdicts": len(merge_validated.verdicts),
@@ -2312,6 +2575,7 @@ async def run_nightly(
             "demoted": validated.demoted, "rejected": validated.rejected,
             "abstentions": validated.abstentions,
             "asks": validated.asks, "judge": judge_counts,
+            "canonical": canonical_counts,
             "input_tokens": response.input_tokens,
             "output_tokens": response.output_tokens,
             "cost_usd": response.cost_usd,

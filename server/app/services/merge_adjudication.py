@@ -698,6 +698,16 @@ async def apply_merge_verdicts(
         if not verdict.actionable:
             counts["abstained"] += 1
             continue
+        # PR2: a side already folded into a canonical proposal
+        # (or otherwise merged/withdrawn/rejected) is settled --
+        # minting a merge card for it resurrects the duplicate
+        # surface the fold retired.
+        if any(isinstance(record, InferredStructure)
+               and record.state in {"merged", "withdrawn",
+                                    "rejected", "split"}
+               for record in (left, right)):
+            counts["skipped"] += 1
+            continue
         left_label = str(pair.left.get("label")
                          or pair.left.get("title") or "one record")
         right_label = str(pair.right.get("label")

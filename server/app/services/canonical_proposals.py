@@ -31,6 +31,15 @@ live in the packet builder / card minting paths this feeds. Held
 or unprovenanced evidence never enters the packet, so it cannot
 egress via re-derivation either. This module only decides which
 model proposals become the single canonical card per identity.
+
+PR2 wires this into the nightly product path (``run_nightly``):
+the model re-derives from the raw-slice packet (held/sensitive
+evidence already excluded by the packet builder), this module
+canonicalizes the result against the correction ledger, thin
+abstentions become asks, and deterministic twins of a canonical
+proposal are withdrawn into it instead of standing beside the
+model card as duplicate surfaces judged nightly. Life-area echo
+is deliberately not folded (product call pending).
 """
 from __future__ import annotations
 
@@ -38,6 +47,32 @@ import re
 
 CONFIDENCE_RANK = {"certain": 0, "likely": 1, "possible": 2,
                    "guessing": 3}
+# Demotion reasons that are calibrated abstention: thin signal
+# becomes an ask, never a card and never silent junk removal.
+ABSTAIN_REASONS = frozenset({"abstain_guessing",
+                             "abstain_possible_thin"})
+# Product correction statuses that bind re-derivation. Pending /
+# dismissed are silence (the user decided nothing) and bind
+# nothing in either direction.
+_BINDING_VERDICTS = {"accepted": "accepted", "rejected": "rejected",
+                     "corrected": "corrected"}
+
+
+def ledger_corrections(corrections: list[dict] | None) -> list[dict]:
+    """Map product card statuses to the correction ledger.
+
+    Only an explicit user verdict binds: accepted freezes the
+    label/kind, rejected never returns. Pending/dismissed rows
+    are dropped here so silence can never masquerade as either.
+    """
+    out = []
+    for c in corrections or []:
+        verdict = _BINDING_VERDICTS.get(
+            str(c.get("verdict") or "").casefold())
+        if verdict and c.get("label"):
+            out.append({"kind": c.get("kind"), "label": c.get("label"),
+                        "verdict": verdict})
+    return out
 # Kind preference when one identity is proposed under several kinds:
 # the durable facet kind wins over its schedule/place restatement.
 KIND_PREFERENCE = {"role": 0, "project": 1, "people": 2, "place": 3,
