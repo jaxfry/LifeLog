@@ -1067,6 +1067,13 @@ def plan_asks(items, *, now: datetime | None = None,
     # sensitive member stands alone on the owner Inbox; brief/push
     # still count-only it). Near-duplicate/same-proposal groups are
     # one decision and do not split.
+    # Integration-39 (PR1 x GG): digest batching runs before the
+    # dedupe lanes above, so a same-identity twin can sit inside a
+    # digest group; promoting it would resurrect the duplicate
+    # surface PR1 folds at proposal time. A member near-duplicate
+    # of the representative or of an already-promoted member stays
+    # grouped (one front card per identity); distinct due-soon
+    # members still promote.
     promoted: list[AskCard] = []
     for card in cards:
         if card.reason != "digest" or card.member_count <= 1:
@@ -1074,7 +1081,12 @@ def plan_asks(items, *, now: datetime | None = None,
         keep = []
         for member in card.members:
             due = review_item_due_at(member)
-            if member is not card.representative and due is not None \
+            twin = member is not card.representative and (
+                _near_duplicate(card.representative, member)
+                or any(_near_duplicate(p.representative, member)
+                       for p in promoted))
+            if member is not card.representative and not twin \
+                    and due is not None \
                     and moment.date() - timedelta(days=7) <= due.date() \
                     <= moment.date() + DUE_ESCALATION_WINDOW:
                 promoted.append(AskCard(member, [member], "promoted_due"))
