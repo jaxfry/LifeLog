@@ -1546,9 +1546,22 @@ async def _visible_structures(session, *, user_id, area_id, whole_life=False):
     from app.services.amendments import sensitive_category_for, sensitive_consent
 
     consent = await sensitive_consent(session, user_id)
+    # Integration-38 (GP x GK): GP widened this read path into
+    # chat recall evidence + inspect_life_structures, so the GK
+    # held-pile facet wall applies here too -- a pre-wall ratified
+    # pile facet (or one ratified while claimed, then undone) must
+    # not egress named to the model before GK's demote sweep runs.
+    # Same predicate as mint/accept/decide; strong own evidence
+    # exempts the owner's facet, claiming the pile lifts it.
+    from app.services.shared_device import held_pile_facet_wall
+
     visible = []
     for structure in structures:
         pattern = structure.pattern or {}
+        if await held_pile_facet_wall(
+                session, user_id, [structure.label],
+                pattern=pattern):
+            continue
         # Label fallback (RT-05/06): renamed-into-sensitive structures
         # carry no pattern flag but are still sensitive-tier.
         category = pattern.get("sensitive_category") or sensitive_category_for(
