@@ -590,6 +590,23 @@ async def structure_hours(
 
 
 @assistant_agent.tool
+async def inspect_life_structures(
+    ctx: RunContext[IntelligenceDeps],
+    state: str | None = None, kind: str | None = None, limit: int = 20,
+) -> dict[str, Any]:
+    """List inferred life structures (roles, projects, people, routines).
+
+    Ratified means the owner confirmed it; proposed/candidate is
+    inferred, not confirmed -- hedge it, never state it as fact.
+    Use for "what is my current role/project", "who is X to me",
+    and other structure questions search cannot answer from captures.
+    """
+    return await _run_read_tool(ctx, "list_structures", {
+        "state": state, "kind": kind, "limit": max(1, min(limit, 50)),
+    })
+
+
+@assistant_agent.tool
 async def inspect_current_work(
     ctx: RunContext[IntelligenceDeps], available_minutes: int = 15, now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1447,6 +1464,18 @@ async def run_interactive_assistant(
                 arguments={"query": expanded_query(message), "limit": 8},
             )
             hits = list(searched.get("hits") or [])
+            # GP: ratified structure is recall evidence too. Search
+            # never indexes inferred_structure, so without this the
+            # gate judged structure questions on captures alone and
+            # abstained before the model could inspect structure
+            # (c37 facet/person 0 in every cell). Ratified-only and
+            # visibility-walled inside the helper; proposed stays
+            # inspectable via inspect_life_structures, hedged.
+            from app.services.tools import ratified_structure_evidence
+
+            records = [*records, *await ratified_structure_evidence(
+                session, user_id=user_id, area_id=area_id,
+                whole_life=area_id is None, question=message)]
             decision = assess_evidence(
                 message, [_evidence_text(item) for item in (*hits, *records)])
             if not decision.passed and await _model_available(session, user_id):

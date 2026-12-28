@@ -16,7 +16,11 @@ _COMMON = set("""
 the and but are for was its has his her him can you your from with this that those what when where why which
 how who did does have had there about some here would could should will just tell said say made more most
 into out our they their get still need needs back help find any all again last me please remember
+current role project involving specifically name exactly precisely
 """.split())  # noqa: SIM905
+# GP: answer-kind/framing words are not ranking terms -- starting
+# evidence for "current project involving coding? Name it
+# specifically" must rank on "coding", not on project/name records.
 
 
 def _words(text: str) -> list[str]:
