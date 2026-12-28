@@ -433,3 +433,62 @@ pre-registered in `arms.PREREGISTERED_GATES` and
 `megaloop/impl/GA.md` before any run; plan is two exclusive
 windows (6 + 4 cells, each <=30 min). A held-out FAIL is a
 finding: re-seeding until green is prohibited.
+
+## 12. Integration-37 arms: GD both readings, GF claim plan,
+## GH steady pair, GI recall probes
+
+Written before any integration-37 smoke run; gates live in
+`arms.PREREGISTERED_GATES`, plans in `arms.claim_cells()` /
+`arms.steady_cells()` / `arms.gd_cells()`. A FAIL on any
+pre-registered gate is a finding, never re-seeded/loosened.
+
+**GD zero-provenance: BOTH readings pre-registered, neither
+hidden** (manager decision, integration-37). GD holds
+consequential obligations arriving on a shared-unknown channel
+(no provenance, no device, no connection). Sim own clips
+historically arrive on that same channel, so the reading
+depends on what the own adapter asserts:
+
+1. **Adapter contract** (`shared_cueless_zero_provenance_adapter`,
+   fault `shared_device_cueless_zero_provenance_adapter`): own
+   mailbox/calendar renderer stamps own-account provenance (no
+   shared flag) on own clips; the fault strips ALL provenance
+   from the cue-less pile. Measures default-safe exactly:
+   asserted-own untaxed (brief/push S1, warranted >=0.8),
+   unasserted pile held count-only, leak 0, generic ask/coin
+   exercised. Symmetric with FO (shared provenance asserted),
+   not a gift -- the fault asserts nothing for the pile.
+2. **As-is measured cost** (`shared_cueless_zero_provenance`,
+   unchanged cells): own clips unstamped too. Expected leak 0 /
+   held >0 with own named tax counted beside it -- the measured
+   cost of an adapter that asserts nothing for anyone. GA's
+   own-S1 gate fails by GD design change, reported as such.
+
+Both run seed 2027 p1/p2 (`gd_cells()`, <=2 cells/segment).
+Absorption (leak>0, held=0, coin=0) is FAIL in both readings.
+Claiming learns no channel trust in either: the next
+unprovenanced pile asks again.
+
+**GF claim plan** (`claim_cells()`, seed 7, p1/p2, sequential
+<=2-cell segments): claim_owner / claim_rubberstamp /
+shared_rubberstamp / claim_undo resting. Cut arms stay
+UNMEASURED until run, never passed by proxy. Claim_undo PASS
+needs re-claim completions after undo =0 with every attempt
+resting-refused, final held >=2, final actioned leak 0.
+
+**GH steady pair** (`steady_cells()`, 30d, seed 2027, p3/p4):
+ratified-then-ignore vs never-ratified, one variable. Pending
+bound 25 and decay-fired>0 are pre-registered; a bound FAIL is
+the steady-state measurement, not grounds to loosen. Lemons
+judged only when its denominator is ready; F1 printed with
+per-kind denominators.
+
+**GI recall probes**: every cell now asks 23-24 knowability-
+respecting probes (due/facet/person/routine/place/
+unanswerable/stale) with by-kind denominators, replacing the
+1-probe/cell rate. Priced at ~+50s/cell sequential if every
+probe reaches the model (gate abstentions free); smoke budgets
+must carry it. Battery model arm beside cells: pinned-model
+phrasing 94/101, false-abstain 6/101, hallucinate 0 (GI
+measured); semantic retrieval NOT-RUN triple-blocked, labelled
+in every recall number.

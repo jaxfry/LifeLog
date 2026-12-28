@@ -225,6 +225,10 @@ async def l2_seed_candidates(
             "verdict"),
         "judge_evidence_days": ((r.pattern or {}).get("judge")
                                 or {}).get("evidence_days"),
+        # Integration-37: GH override presence only (bool), so the
+        # standing pile treats an overridden drop as sticky.
+        "judge_drop_overridden": bool(
+            (r.pattern or {}).get("judge_drop_overridden")),
     } for r in rows])
 
 

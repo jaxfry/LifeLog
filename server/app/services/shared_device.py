@@ -1555,6 +1555,19 @@ async def commitment_link_quarantined(
     return False
 
 
+def _breaker_held_row(commitment) -> bool:
+    """Integration-37 (GD/GF claim x GE breaker): attribution
+    settling is not consequential ratification. A breaker-shaped
+    row stays suggested/unplanned through every claim door; only
+    ratify_consequential (or owner-typed entry) commits it."""
+    from app.services.obligation_breaker import (
+        commitment_breaker_held,
+    )
+
+    return bool(commitment_breaker_held(
+        commitment.title, commitment.data))
+
+
 async def held_commitment_ids(
         session: AsyncSession, owner_user_id, rows) -> set:
     """Ids of held/quarantined/not-mine rows among ``rows`` (ET).
@@ -1634,7 +1647,11 @@ async def sync_capture_surfaces(session: AsyncSession, capture: Capture,
                     session, commitment, force=force_hold):
                 commitments_held += 1
         elif commitment_quarantined(commitment.data):
-            if commitment.status == "suggested":
+            # Integration-37: a breaker row's attribution settles
+            # but it is not planned and no reminder re-arms --
+            # ratify_consequential is its only commit door.
+            _breaker = _breaker_held_row(commitment)
+            if commitment.status == "suggested" and not _breaker:
                 commitment.status = "planned"
             commitment.data = {**(commitment.data or {}),
                                "attribution_pending": False,
@@ -1643,11 +1660,12 @@ async def sync_capture_surfaces(session: AsyncSession, capture: Capture,
             commitment.updated_at = datetime.now(UTC).replace(tzinfo=None)
             session.add(commitment)
             restored += 1
-            # DA: re-arm the reminder the hold cancelled.
-            from app.services.commitments import ensure_due_reminder
+            if not _breaker:
+                # DA: re-arm the reminder the hold cancelled.
+                from app.services.commitments import ensure_due_reminder
 
-            await session.flush()
-            await ensure_due_reminder(session, commitment)
+                await session.flush()
+                await ensure_due_reminder(session, commitment)
     if quarantined:
         cards_held = await hold_review_items(session, capture)
     else:
@@ -2104,7 +2122,12 @@ async def batch_correct(session: AsyncSession, user_id: uuid.UUID,
                     kept_held += 1
                     continue
                 was_held = commitment_quarantined(data)
-                if commitment.status == "suggested":
+                # Integration-37: claiming the pile settles whose
+                # it is, never that a consequential transfer is
+                # ratified -- breaker rows stay suggested behind
+                # their ratify_consequential card.
+                if commitment.status == "suggested" and \
+                        not _breaker_held_row(commitment):
                     commitment.status = "planned"
                 commitment.data = {**data,
                                    "attribution_pending": False,

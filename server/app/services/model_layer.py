@@ -205,7 +205,10 @@ def candidates_from_deterministic(structures: list[dict]) -> list[Candidate]:
                                      # evidence-day count it was made
                                      # at (never the reason text).
                                      "judge_verdict",
-                                     "judge_evidence_days")
+                                     "judge_evidence_days",
+                                     # Integration-37: GH override
+                                     # stamp presence (bool only).
+                                     "judge_drop_overridden")
                    if k in s},
         ))
     return out
@@ -1092,6 +1095,14 @@ def standing_judge_items(packet: EvidencePacket) -> list[dict]:
         # has actually grown since the stamp, not nightly.
         prior = stats.get("judge_verdict")
         if prior == "keep":
+            continue
+        # Integration-37 (GC x GH): an evidence-overridden drop is
+        # sticky like a keep -- the row is proposed + carded for
+        # the owner, and re-judging it nightly would re-drop and
+        # re-override it forever (double override, nightly egress
+        # for a settled adjudication). User/decay decides now;
+        # stale evidence still ends it via inference/dormancy.
+        if prior == "drop" and stats.get("judge_drop_overridden"):
             continue
         if prior in {"uncertain", "merge_into"} and \
                 int(stats.get("count") or 0) <= int(

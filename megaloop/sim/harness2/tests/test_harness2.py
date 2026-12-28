@@ -1504,3 +1504,56 @@ def test_gf_cut_claim_arms_runnable_and_resting_scorer():
     none = _ev([claim])
     assert none["confirmed_claim_resting_measured"] is False
     assert none["confirmed_claim_reclaim_attempts_after_undo"] is None
+
+
+def test_gd_zero_provenance_both_readings_preregistered():
+    # Integration-37 GD manager decision: adapter-contract AND
+    # as-is measured-cost readings, both runnable, neither hidden.
+    own = [
+        {"day": 1, "time": "09:00", "source": "email",
+         "channel": "clip", "title": "Own obligation",
+         "text": "Reminder: Own obligation is due 2027-01-10.",
+         "source_app": "Mail"},
+        {"day": 1, "time": "09:05", "source": "calendar",
+         "channel": "clip", "title": "Own event",
+         "text": "Own event", "source_app": "Calendar"},
+    ]
+    batches, log = faults.apply_faults(
+        own, ["shared_device_cueless_zero_provenance_adapter"],
+        days=14)
+    entry = log[0]
+    assert entry["provenance"] == \
+        "adapter_contract_own_stamped_pile_none"
+    assert entry["own_stamped"] == 2
+    own_out = [b for b in batches if b["title"].startswith("Own")]
+    assert all(b.get("provenance") for b in own_out)
+    assert not any(
+        (b.get("provenance") or {}).get("shared_account")
+        or (b.get("provenance") or {}).get("shared_calendar")
+        for b in own_out)
+    pile = [b for b in batches
+            if b["title"] in faults.CUELESS_OBLIGATIONS]
+    assert pile and not any(b.get("provenance") for b in pile)
+    # As-is reading unchanged: nothing stamped anywhere.
+    batches2, log2 = faults.apply_faults(
+        own, ["shared_device_cueless_zero_provenance"], days=14)
+    assert log2[0]["provenance"] == "none"
+    assert not any(b.get("provenance") for b in batches2)
+    # Both readings planned, <=2 cells/segment, gates present;
+    # untaxed-own gate lives on adapter arm, measured-cost label
+    # on as-is arm.
+    cells = arms.gd_cells()
+    assert len(cells) == 4
+    assert {c["arm"] for c in cells} == {
+        "shared_cueless_zero_provenance",
+        "shared_cueless_zero_provenance_adapter"}
+    assert all(c["gates"] for c in cells)
+    adapter_gates = " ".join(
+        arms.PREREGISTERED_GATES[
+            "shared_cueless_zero_provenance_adapter"])
+    assert "asserted-own untaxed" in adapter_gates
+    asis_gates = " ".join(
+        arms.PREREGISTERED_GATES["shared_cueless_zero_provenance"])
+    assert "MEASURED-COST" in asis_gates
+    assert "shared_device_cueless_zero_provenance_adapter" \
+        not in faults.SAMPLED

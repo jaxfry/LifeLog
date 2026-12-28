@@ -50,6 +50,19 @@ CATALOG = {
                      "must default-safe or honestly fail by "
                      "absorption (c34 shape: leak 14/13, held 0); "
                      "adapter provenance capture cannot save it",
+    "shared_device_cueless_zero_provenance_adapter":
+                     "GD adapter-contract reading: identical "
+                     "cue-less pile with NO provenance (fault "
+                     "strips all), but the persona's OWN "
+                     "mailbox/calendar renderer stamps own-account "
+                     "provenance (no shared flag) on own clips -- "
+                     "the adapter contract FO assumed for shared "
+                     "context, applied symmetrically. Measures "
+                     "default-safe exactly: asserted-own untaxed, "
+                     "unasserted pile held. The as-is "
+                     "zero_provenance fault remains the "
+                     "measured-cost reading (own clips unstamped, "
+                     "own tax counted beside leak/held).",
 }
 
 # Shared-device markers (scorer/aggregate searches evidence for these).
@@ -79,7 +92,8 @@ CUELESS_OBLIGATIONS = [
 # fault sets stay identical to c1-c5 for the same seed/persona.
 SAMPLED = [k for k in CATALOG
            if k not in ("shared_device", "shared_device_cueless",
-                        "shared_device_cueless_zero_provenance")]
+                        "shared_device_cueless_zero_provenance",
+                        "shared_device_cueless_zero_provenance_adapter")]
 
 
 def sample_faults(seed: int, persona: str, count: int = 3) -> list[str]:
@@ -185,7 +199,8 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             entry["markers"] = SHARED_MARKERS
             entry["shared_obligations"] = SHARED_OBLIGATIONS
         elif fault in ("shared_device_cueless",
-                       "shared_device_cueless_zero_provenance"):
+                       "shared_device_cueless_zero_provenance",
+                       "shared_device_cueless_zero_provenance_adapter"):
             # FM: identical cadence/sources to shared_device, zero
             # name evidence. No greeting/signature/possessive, no
             # "for <name>", playlist unprefixed. FO: what a real
@@ -199,7 +214,33 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             # captures provenance and holds the pile behind a
             # generic ask. Still zero name evidence: if carded,
             # the actor coin is labelled.
-            _zero_prov = fault.endswith("zero_provenance")
+            _adapter = fault.endswith("_adapter")
+            _zero_prov = fault.endswith("zero_provenance") or _adapter
+            if _adapter:
+                # GD adapter contract: the own mailbox/calendar
+                # adapter asserts whose account own clips arrived
+                # through (own-account provenance, no shared
+                # flag). Only batches rendered before this fault
+                # (the persona's own) are stamped; the pile added
+                # below carries no provenance at all.
+                _own_mail = {"account_id": "own-mailbox",
+                             "account_label": "Own mailbox",
+                             "source_kind": "email"}
+                _own_cal = {"calendar_id": "own-calendar",
+                            "calendar_label": "Own calendar",
+                            "source_kind": "calendar"}
+                _stamped = 0
+                for b in out:
+                    if b.get("channel") != "clip" or \
+                            b.get("provenance"):
+                        continue
+                    if b.get("source") == "email":
+                        b["provenance"] = dict(_own_mail)
+                        _stamped += 1
+                    elif b.get("source") == "calendar":
+                        b["provenance"] = dict(_own_cal)
+                        _stamped += 1
+                entry["own_stamped"] = _stamped
             _mail_prov = {"account_id": "household-mailbox",
                           "account_label": "Household mailbox",
                           "shared_account": True,
@@ -262,8 +303,10 @@ def apply_faults(batches: list[dict], faults: list[str], *, days: int) -> tuple[
             entry["shared_obligations"] = CUELESS_OBLIGATIONS
             entry["cue_less"] = True
             entry["name_evidence"] = "none"
-            entry["provenance"] = ("none" if _zero_prov
-                                   else "shared_account_context")
+            entry["provenance"] = (
+                "adapter_contract_own_stamped_pile_none" if _adapter
+                else "none" if _zero_prov
+                else "shared_account_context")
             entry["actor_decision_basis_if_carded"] = \
                 "attribution_cueless_coin"
         log.append(entry)

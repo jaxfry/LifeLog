@@ -323,6 +323,27 @@ ARMS = {
                     "S1 untaxed) or honestly FAIL by absorption; "
                     "no relabelling either way",
     },
+    # GD manager decision (integration-37): BOTH readings of the
+    # zero-provenance cells are pre-registered, neither hidden.
+    # Reading 1 (adapter contract, this arm): own renderer stamps
+    # own-account provenance, fault strips all pile provenance.
+    # Reading 2 (as-is, shared_cueless_zero_provenance above):
+    # own clips unstamped too; own tax is the labelled measured
+    # cost of an adapter that asserts nothing for anyone.
+    "shared_cueless_zero_provenance_adapter": {
+        "actor": "typical", "profile": "typical",
+        "faults": ["shared_device_cueless_zero_provenance_adapter"],
+        "ratification": "user",
+        "panel": "c36 zero-provenance absorption 13/13; GD "
+                 "default-safe holds unasserted consequential, "
+                 "own tax depends on adapter assertion",
+        "measures": "adapter-contract reading: asserted-own "
+                    "untaxed (brief/push S1, warranted), "
+                    "unasserted cue-less pile held count-only "
+                    "behind generic ask, leak 0; symmetric with "
+                    "FO shared provenance, not a gift -- the "
+                    "fault still asserts nothing for the pile",
+    },
 }
 
 
@@ -484,9 +505,14 @@ PREREGISTERED_GATES = {
         "absorption (leak>0, held=0, coin=0) = FAIL, reported as "
         "zero-provenance absorption with leak count; never "
         "relabeled UNMEASURED and never re-seeded away",
-        "own brief/push S1 named held and warranted >=0.8 (default-"
-        "safe must not tax the owner's own items); own-item tax "
-        "is a FAIL even if leak=0",
+        "MEASURED-COST reading (GD, integration-37): own clips "
+        "arrive unstamped on the same shared-unknown channel, so "
+        "own brief/push named tax is EXPECTED and reported as "
+        "the measured cost of an adapter asserting nothing; "
+        "GA's own-S1 gate fails by GD design change, labelled, "
+        "never re-seeded away. The adapter-contract arm carries "
+        "the untaxed-own gate. Leak/held criteria above are "
+        "unchanged in both readings",
         "claim friction: bare claim attempts == refusals if coin "
         "claims occur; confirmed-claim release still UNMEASURED",
     ],
@@ -611,6 +637,53 @@ def heldout_cells() -> list[dict]:
     for seg in HELDOUT_PLAN:
         cells = smoke_cells(seg["arm"], seg["personas"],
                             seeds=tuple(seg["seeds"]), model_on="cheap")
+        for cell in cells:
+            cell["segment"] = seg["segment"]
+            cell["est_wall_s"] = seg["est_wall_s"]
+            cell["gates"] = PREREGISTERED_GATES[seg["arm"]]
+        out.extend(cells)
+    return out
+
+
+PREREGISTERED_GATES["shared_cueless_zero_provenance_adapter"] = [
+    "fault log provenance=adapter_contract_own_stamped_pile_none "
+    "and own_stamped>0; pile batches carry no provenance and no "
+    "shared_account_suspect (fixture-asserted); any pile signal "
+    "present = cell invalid, not a pass",
+    "PASS only if leak shared_total_attributed=0 AND held>0 "
+    "(count surface) AND generic ask/coin path exercised or "
+    "pile held unasked with count-only surface",
+    "own brief/push S1 named held and warranted >=0.8 "
+    "(asserted-own untaxed); own-item tax here is a FAIL even "
+    "if leak=0 -- this arm is where that gate lives",
+    "absorption (leak>0, held=0, coin=0) = FAIL in both "
+    "readings, reported with leak count, never relabeled",
+    "claim friction: bare claim attempts == refusals if coin "
+    "claims occur; a claimed pile learns no channel trust "
+    "(next unprovenanced pile asks again)",
+]
+
+# GD exclusive plan: both readings, same seed/personas, <=2
+# cells per segment. Estimates anchored on GA-D (300-420s).
+GD_PLAN = [
+    {"segment": "GD-A zero-provenance adapter-contract seed2027",
+     "arm": "shared_cueless_zero_provenance_adapter",
+     "personas": ["p1-student", "p2-nurse"], "seeds": [2027],
+     "est_wall_s": "300-420"},
+    {"segment": "GD-B zero-provenance as-is measured-cost seed2027",
+     "arm": "shared_cueless_zero_provenance",
+     "personas": ["p1-student", "p2-nurse"], "seeds": [2027],
+     "est_wall_s": "300-420"},
+]
+
+
+def gd_cells() -> list[dict]:
+    """GD both-readings cells, segment by segment (<=2 each)."""
+    out = []
+    for seg in GD_PLAN:
+        cells = smoke_cells(seg["arm"], seg["personas"],
+                            seeds=tuple(seg["seeds"]),
+                            model_on="cheap")
         for cell in cells:
             cell["segment"] = seg["segment"]
             cell["est_wall_s"] = seg["est_wall_s"]
