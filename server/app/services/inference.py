@@ -3388,17 +3388,96 @@ _MECHANICAL_PLACE_LABEL = re.compile(r"^Place [0-9A-F]{4}$")
 JUDGE_DROP_OVERRIDE_EXISTENCE = 0.70
 JUDGE_DROP_OVERRIDE_EVIDENCE_DAYS = 4
 JUDGE_DROP_OVERRIDE_FRESH_DAYS = 21
+# GL (c37 trace): the GH override as shipped had no shape/source
+# floor, and existence does not calibrate (FU: >=.85 matched
+# .374) -- recurring texture is exactly what scores .76-.92 over
+# 14 days. Of 78 live judge-dropped-but-overridden rows in c37A,
+# 60 were junk (hash places, descriptive schedule routines,
+# below-floor merchant/playlist projects, digit handles, single-
+# source chat/activity projects); sticky keep was 21/24 matched
+# and uncertain 26/31, so the override, not the judge, gave back
+# the FU precision gain (.167-.286, denominator restored with
+# junk carded and ratified). The override is code overruling the
+# model, so its authority gets a deterministic floor; the model
+# still decides keep/uncertain/drop and, for strong-evidence
+# rows the floor denies, a second opinion (model_layer).
+# Texture shapes name nothing the user could ratify (hash label
+# whole or as the head segment, descriptive-only schedule,
+# below-floor label, digit handle): never override, never
+# keep/uncertain-card, and a judge drop of one is sticky until
+# the shape clears (rename / holds clear), not a 2-day snooze
+# that cumulative day growth resurrects. Facet-shaped rows
+# override deterministically only on multi-source evidence, a
+# consequential kind, or authored/structured single-source
+# evidence (calendar/email/capture/note/message/document: the
+# St Mary aged shape); single-source chat/activity/transaction
+# project/routine evidence routes to second-opinion review
+# instead of a deterministic card (Anime Lounge / Physics Lab
+# vs Robot Arm Main are indistinguishable deterministically --
+# that is a model call, made twice, not an existence threshold).
+_AUTHORED_SOURCE_KINDS = frozenset({
+    "calendar", "email", "message", "capture", "note", "voice",
+    "document", "claims",
+})
+
+
+def texture_shape(kind: str | None, label: str | None,
+                  holds=(), descriptive_only: bool = False) -> bool:
+    """GL: label shape naming nothing the user could ratify."""
+    text = (label or "").strip()
+    if not text:
+        return True
+    head = text.split("·")[0].strip()
+    if _MECHANICAL_PLACE_LABEL.match(text) \
+            or _MECHANICAL_PLACE_LABEL.match(head):
+        return True
+    hold_set = set(holds or ())
+    if descriptive_only or "descriptive_only" in hold_set:
+        return True
+    if "label_below_floor" in hold_set:
+        return True
+    if (kind or "").casefold() == "person" and " " not in text \
+            and any(ch.isdigit() for ch in text):
+        return True  # digit handle (Lurker42), not a named person
+    return False
+
+
+def judge_drop_override_eligible(
+        kind: str | None, label: str | None, holds=(),
+        source_kinds=(), descriptive_only: bool = False) -> bool:
+    """GL floor on deterministic override authority (see above)."""
+    if texture_shape(kind, label, holds, descriptive_only):
+        return False
+    sources = {str(s).casefold() for s in (source_kinds or ()) if s}
+    if len(sources) >= 2 and "single_source" not in set(holds or ()):
+        return True
+    if is_consequential_kind(kind):
+        return True
+    return bool(sources) and sources <= _AUTHORED_SOURCE_KINDS
 
 
 def judge_drop_overridden_by_evidence(
         existence: float, evidence_days: int,
-        evidence_age_days: float | None) -> bool:
-    """GH: strong fresh structured evidence beats a judge drop."""
-    return bool(
-        existence >= JUDGE_DROP_OVERRIDE_EXISTENCE
-        and evidence_days >= JUDGE_DROP_OVERRIDE_EVIDENCE_DAYS
-        and evidence_age_days is not None
-        and evidence_age_days <= JUDGE_DROP_OVERRIDE_FRESH_DAYS)
+        evidence_age_days: float | None, *,
+        kind: str | None = None, label: str | None = None,
+        holds=(), source_kinds=(),
+        descriptive_only: bool = False) -> bool:
+    """GH+GL: strong fresh evidence beats a judge drop, floored.
+
+    Shape arguments omitted = thresholds only (legacy callers);
+    product callers pass the row shape so texture/single-source
+    chat-activity rows cannot deterministically card over a
+    judge drop.
+    """
+    if not (existence >= JUDGE_DROP_OVERRIDE_EXISTENCE
+            and evidence_days >= JUDGE_DROP_OVERRIDE_EVIDENCE_DAYS
+            and evidence_age_days is not None
+            and evidence_age_days <= JUDGE_DROP_OVERRIDE_FRESH_DAYS):
+        return False
+    if kind is None and label is None:
+        return True
+    return judge_drop_override_eligible(
+        kind, label, holds, source_kinds, descriptive_only)
 
 
 def proposal_quality_holds(
@@ -5045,7 +5124,12 @@ async def run_inference(
                 and structure.label_source != "user" \
                 and judge_drop_overridden_by_evidence(
                     existence, _distinct_days(candidate.units),
-                    stale_days):
+                    stale_days, kind=structure.kind,
+                    label=structure.label,
+                    holds=pattern.get("evidence_holds") or (),
+                    source_kinds=source_kinds,
+                    descriptive_only=bool(
+                        pattern.get("descriptive_only"))):
             # GH A7: judge drop vs strong fresh evidence -> ask
             # the owner, never withdraw, never ratify by silence.
             pattern["judge_drop_overridden"] = {
@@ -5059,6 +5143,25 @@ async def run_inference(
             structure.pattern = pattern
             structure.state = _proposed_or_candidate(
                 existence, pattern, structure)
+        elif (pattern.get("judge") or {}).get("verdict") == "drop" \
+                and structure.label_source != "user" \
+                and texture_shape(
+                    structure.kind, structure.label,
+                    pattern.get("evidence_holds") or (),
+                    bool(pattern.get("descriptive_only"))):
+            # GL sticky drop, symmetric to GC sticky keep: a
+            # judge-dropped texture shape stays withdrawn on mere
+            # cumulative day growth (daily texture resurrecting
+            # every 2 days was c37 candidate junk + nightly
+            # re-judge egress). It revives when the shape clears
+            # -- model/user rename, holds clearing -- or the user
+            # names it; history is kept, never deleted. Any stale
+            # pre-GL override stamp is cleared so the gate cannot
+            # card it.
+            structure.state = "withdrawn"
+            pattern["withdrawn_reason"] = "judge_drop"
+            pattern.pop("judge_drop_overridden", None)
+            structure.pattern = pattern
         elif (pattern.get("judge") or {}).get("verdict") == "drop" \
                 and structure.label_source != "user" \
                 and _distinct_days(candidate.units) <= int(

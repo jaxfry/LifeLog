@@ -216,6 +216,8 @@ async def l2_seed_candidates(
         "label_source": r.label_source,
         "detector": r.detector,
         "descriptive": (r.pattern or {}).get("descriptive"),
+        "descriptive_only": bool(
+            (r.pattern or {}).get("descriptive_only")),
         "evidence_holds": list(
             (r.pattern or {}).get("evidence_holds") or []),
         "existence_confidence": r.existence_confidence,
