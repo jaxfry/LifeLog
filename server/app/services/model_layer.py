@@ -122,10 +122,22 @@ REMOTE_BLOCKED_SENSITIVE = frozenset(SENSITIVE_CATEGORIES) | {
 # rules AND GN reason cap / output budgets / >=2-day re-judge
 # cadence, so the judge version bumps past both lane versions
 # (gl-judge-v4, gn-judge-v4) -- one re-judge of the pile.
-PROMPT_VERSION = "gl-nightly-v7"
+# v8 (PR1 pivot): canonical re-derivation. c38 precision .281 with
+# oracle ceiling .369 -- one facet asserted on duplicate entity/
+# life/ask/merge/structure surfaces capped precision regardless of
+# judge quality. Prompt now demands ONE canonical proposal per
+# facet across kinds (schedule in the note, not a routine twin),
+# correction-ledger semantics (accepted label/kind sticks, rejected
+# never re-proposes, pending/dismissed is silence and binds
+# nothing), cap 18. Validator folds cross-kind identity duplicates
+# deterministically (canonical_proposals.identity_key). Measured
+# on frozen packs-c24 with pinned cheap model: raw-slice .694
+# precision / .868 F1, seed+canonical .724/.897 vs frontier
+# .615/.852 and pipeline .281/.524 (PR1.md).
+PROMPT_VERSION = "pr1-nightly-v8"
 JUDGE_PROMPT_VERSION = "glgn-judge-v5"
 MAX_STANDING_JUDGE_PER_RUN = 40
-MAX_STRUCTURES_PER_RUN = 20
+MAX_STRUCTURES_PER_RUN = 18
 MAX_ASKS_PER_RUN = 5
 MAX_JUDGE_ASKS = 3
 MAX_CLUSTERS = 32
@@ -706,9 +718,14 @@ def build_prompt(packet: EvidencePacket) -> str:
         "inbox, listening, paying bills, belonging to a chat "
         "server, and passing through a transit stop are texture, "
         "not a routine/project/place, unless the evidence shows a "
-        "named recurring commitment there. One entry per facet: "
-        "do not restate the same activity as a routine plus a "
-        "project plus a place. Aim for completeness over "
+        "named recurring commitment there. ONE canonical entry "
+        "per facet, across kinds: a project worked on at set "
+        "times is one project entry with the schedule in the "
+        "note, never a project plus a routine; a school/job is "
+        "one role, never role plus place plus project. Merge "
+        "your own duplicates and label variants (schedule/app/"
+        "place suffixes) into the single clearest label before "
+        "answering. Aim for completeness over "
         "volume: cover every durable facet the evidence supports, "
         f"at most {MAX_STRUCTURES_PER_RUN} structures (most lives "
         "show 10-18 in a window like this), ranked most "
@@ -721,10 +738,13 @@ def build_prompt(packet: EvidencePacket) -> str:
         "many are wrong. It is a seed to prune, merge, rename, "
         "re-kind or reject, not ground truth; rejecting most of it "
         "is normal, and a seed with no supporting evidence in "
-        "<evidence> is not a structure. Past corrections list "
-        "structures already asked about (pending), accepted or "
-        "rejected: do not re-propose any of them; propose only "
-        "what is new or has changed status.\n"
+        "<evidence> is not a structure. Past corrections are "
+        "the correction ledger: accepted structures keep their "
+        "exact label and kind (re-derive evidence, never rename "
+        "or re-kind them); rejected ones never re-propose under "
+        "any label variant; pending or dismissed is silence -- "
+        "it ratifies nothing and rejects nothing, so propose "
+        "the facet on its evidence merits.\n"
         "Mark ended anything the evidence shows has finished or "
         "been replaced; uncertain if it may have. Do not present "
         "dead structure as current. Confidence words mean: "
@@ -1074,9 +1094,25 @@ def validate_proposals(
                           -_support(prop)[0], -_support(prop)[1]))
     kept: list[ValidatedProposal] = []
     kept_tokens: list[tuple[str, set[str]]] = []
+    # PR1 canonical identity: one proposal per facet across kinds.
+    # The same core label as project + schedule-suffixed routine
+    # (or role + place) is one assertion restated, not two facets;
+    # fold it here at proposal time instead of minting ask/merge
+    # cards for duplicates the system created. People never fold
+    # into a facet or a namesake (identity_key keeps them apart),
+    # and user-only items are never folded away.
+    from app.services.canonical_proposals import identity_key
+
+    kept_identities: set[tuple] = set()
     for prop in ordered:
         tokens = _label_tokens(prop.label)
         duplicate = False
+        identity = identity_key(prop.kind, prop.label)
+        if not prop.user_only and identity in kept_identities:
+            result.demoted.append(
+                {"kind": prop.kind, "label": prop.label,
+                 "reason": "duplicate_identity_folded"})
+            continue
         if not prop.user_only and prop.kind != "people" and tokens:
             for kept_kind, kept_set in kept_tokens:
                 if kept_kind != prop.kind or not kept_set:
@@ -1098,6 +1134,7 @@ def validate_proposals(
             continue
         kept.append(prop)
         kept_tokens.append((prop.kind, tokens))
+        kept_identities.add(identity)
     result.accepted = kept
     return result
 
