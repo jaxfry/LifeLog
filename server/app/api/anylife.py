@@ -241,6 +241,24 @@ async def propose_attribution_endpoint(
         raise HTTPException(
             status_code=409,
             detail="You already corrected this one; that correction sticks.")
+    # GM: a resting pile cannot be re-proposed -- strong
+    # signals would flip it to owner, weak signals would
+    # rewrite its proposal identity and launder it out of
+    # resting. Re-claim goes through a gated claim door with
+    # post-cooldown undo-aware friction; not-mine/later stay
+    # open on the card.
+    from app.services.shared_device import capture_resting_entry
+
+    resting = await capture_resting_entry(session, user.id, capture)
+    if resting is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This pile is resting after an undone claim "
+                f"(undo #{resting['undo_count']}); re-claiming "
+                "is paused until "
+                f"{resting['cooldown_until']} and then needs "
+                "fresh undo-aware acknowledgement."))
     from app.services.shared_device import load_owner_labels
 
     signals = {**body.signals, "owner_label": user.username,
@@ -342,6 +360,11 @@ class OwnerLabelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     label: str = Field(min_length=1, max_length=200)
     remove: bool = False
+    # GM: post-cooldown undo-aware ack for re-learning a label
+    # whose claim was undone; typing the label alone is a
+    # replay and never completes that re-claim.
+    claim_confirmation: str | None = Field(
+        default=None, max_length=500)
 
 
 @router.get("/anylife/attribution/owner-labels")
@@ -377,6 +400,7 @@ async def update_owner_label_endpoint(
 
     from app.models.captures import Capture
     from app.services.shared_device import (
+        assert_label_claim_not_resting,
         batch_correct,
         forget_owner_label,
         load_owner_labels,
@@ -395,11 +419,22 @@ async def update_owner_label_endpoint(
         changed = await forget_owner_label(session, user.id, label)
         await session.commit()
     else:
+        # GM resting gate first, matching pile or not: with no
+        # matching pile this endpoint used to learn the alias
+        # directly, so future mail naming the resting person
+        # absorbed as the owner's inside the cooldown.
+        try:
+            await assert_label_claim_not_resting(
+                session, user.id, label, body.claim_confirmation)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422, detail=str(exc)) from None
         # FJ: typing the label here is itself the explicit act, so
-        # it satisfies claim friction as type-the-name; routing the
-        # release through batch_correct learns the alias scoped to
-        # that recorded, undoable decision instead of pre-learning
-        # it unscoped.
+        # it satisfies first-claim friction as type-the-name;
+        # routing the release through batch_correct learns the
+        # alias scoped to that recorded, undoable decision
+        # instead of pre-learning it unscoped. A resting label
+        # needs the supplied undo-aware ack instead (above).
         pile = list((await session.execute(sa_select(Capture).where(
             Capture.user_id == user.id,
             Capture.actor_kind == "unknown"))).scalars())
@@ -407,12 +442,27 @@ async def update_owner_label_endpoint(
             "attribution_proposal") or {}).get(
             "guessed_label") or "").strip().casefold() == label.casefold()]
         if matching:
-            result = await batch_correct(
-                session, user.id, matching, actor_kind="owner",
-                claim_confirmation=label)
+            try:
+                result = await batch_correct(
+                    session, user.id, matching, actor_kind="owner",
+                    claim_confirmation=body.claim_confirmation
+                    or label)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail=str(exc)) from None
             released = result["corrected"]
             decision_id = result.get("decision_id")
             changed = label in result.get("owner_labels_learned", [])
+            if not changed:
+                # Post-cooldown resting re-claim of a pile whose
+                # hold reason does not learn an alias in
+                # batch_correct: the undo-aware ack above is the
+                # explicit act, so learn it scoped here.
+                changed = await remember_owner_label(
+                    session, user.id, label,
+                    scope="attribution_claim",
+                    decision_id=decision_id)
+                await session.commit()
         else:
             changed = await remember_owner_label(session, user.id, label)
             await session.commit()

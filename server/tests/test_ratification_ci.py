@@ -254,9 +254,17 @@ async def test_attribution_card_correction_sticks_and_defer_holds(session):
         if k != "attribution_deferred_until"}
     session.add(capture)
     await session.flush()
+    # GM: a named-other pile claims through claim friction
+    # whatever the hold reason -- the ratification tap alone
+    # no longer completes it; typing the name does.
+    with pytest.raises(ValueError, match="type the name"):
+        await decide_ratification(
+            session, user, kind="attribution",
+            proposal_id=card["proposal_id"], decision="wrong")
     decided = await decide_ratification(
         session, user, kind="attribution", proposal_id=card["proposal_id"],
-        decision="wrong")
+        decision="wrong",
+        value={"claim_confirmation": "Robin Ashford"})
     assert decided["state"] == "owner"
     await session.refresh(capture)
     assert capture.actor_kind == "owner"

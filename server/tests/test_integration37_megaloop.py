@@ -5,9 +5,10 @@ Pins the reconciled semantics where lanes compose:
   one override, no wasted review call, override sticky.
 - GD zero-provenance hold x GE breaker hold x GF resting:
   held piles distinct, claim doors distinct -- claiming a pile
-  settles attribution, never ratifies a consequential transfer;
-  the unprovenanced pile has no resting tombstone (nothing to
-  scope trust/alias to), named/shared piles rest (GF tests).
+  settles attribution, never ratifies a consequential transfer.
+  GM supersedes the int37 distinct-door pin: the unprovenanced
+  pile rests on undo like every pile (c37B reclaim completions
+  8/11 were exactly this pile re-claimed with the generic ack).
 - GJ trim attribution x FX counted / FY overflow attribution:
   counted held fold + overflow attribution yield whole at a
   tiny cap instead of popping due names or busting the cap.
@@ -39,6 +40,7 @@ from app.services.model_layer import (
     standing_judge_items,
 )
 from app.services.shared_device import (
+    AttributionClaimRestingRequired,
     capture_quarantined,
     ensure_attribution_review_cards,
     undo_attribution_decision,
@@ -147,7 +149,7 @@ async def test_gc_review_and_gh_guard_compose_no_double_override(
 
 
 @pytest.mark.asyncio
-async def test_gd_claim_never_ratifies_ge_breaker_and_no_resting(
+async def test_gd_claim_never_ratifies_ge_breaker_and_rests(
         async_client: AsyncClient, session: AsyncSession,
         mock_user: User):
     due = (datetime.now(UTC).date() + timedelta(days=6)).isoformat()
@@ -187,14 +189,16 @@ async def test_gd_claim_never_ratifies_ge_breaker_and_no_resting(
         assert row.status == "suggested", row.status
         assert commitment_held(row)
         assert not (row.data or {}).get("breaker_ratified")
-    # GF resting is for named/shared piles (alias/trust to
-    # protect). The unprovenanced pile learned neither, so undo
-    # re-quarantines and the same consequence ack re-claims --
-    # distinct door, counted, never silent trust.
+    # GM: undo rests the unprovenanced pile too. The same
+    # generic consequence ack that claimed it is a replay and
+    # refuses inside the cooldown; the breaker row stays held
+    # behind its own door either way.
     decision_id = card.payload["batch_result"]["decision_id"]
     undone = await undo_attribution_decision(
         session, mock_user.id, decision_id)
     assert undone["restored"] >= 1
+    assert [r["pile_key"] for r in undone["resting"]] == [
+        "__unprovenanced__"]
     capture = await session.get(Capture, capture_id)
     await session.refresh(capture)
     assert capture_quarantined(capture)
@@ -204,15 +208,18 @@ async def test_gd_claim_never_ratifies_ge_breaker_and_no_resting(
     pending = [c for c in cards if c.status == "pending"]
     assert pending
     card = await session.get(ReviewItem, pending[0].id)
-    await decide_review_item(
-        session, card, "attribution_mine",
-        {"claim_confirmation": ACK})
-    await session.commit()
+    assert card.payload["claim_friction"]["resting"][
+        "in_cooldown"] is True
+    with pytest.raises(AttributionClaimRestingRequired):
+        await decide_review_item(
+            session, card, "attribution_mine",
+            {"claim_confirmation": ACK})
+    await session.rollback()
     capture = await session.get(Capture, capture_id)
     await session.refresh(capture)
-    assert capture.actor_kind == "owner"
+    assert capture_quarantined(capture)
     rows = list((await session.execute(select(Commitment).where(
-        Commitment.owner_user_id == mock_user.id))).scalars())
+        Commitment.owner_user_id == capture.user_id))).scalars())
     for row in rows:
         if "gift cards" in row.title.casefold():
             assert row.status == "suggested"
