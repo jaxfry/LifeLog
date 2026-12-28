@@ -194,6 +194,7 @@ async def generate_ask_candidates(
                 ["proposed", "dormant", "ratified"]),
         ))).scalars())
     seen_label_kind: set[tuple[str, str]] = set()
+    seen_identities: set[tuple] = set()
     for row in structures:
         holds = set((row.pattern or {}).get("evidence_holds") or [])
         if (holds & {"label_below_floor", "descriptive_only"}
@@ -213,7 +214,19 @@ async def generate_ask_candidates(
         if label_key in seen_label_kind:
             abstain("structure_duplicate_label")
             continue
+        # PR1 canonical identity: the same facet as project +
+        # schedule-suffixed routine twin gets ONE ask, not one per
+        # surface. Identity is cross-kind core label (people keep
+        # full-name identity); the first (highest-confidence) row
+        # owns the ask, twins abstain counted, never carded.
+        from app.services.canonical_proposals import identity_key
+
+        identity = identity_key(str(row.kind), str(row.label))
+        if identity in seen_identities:
+            abstain("structure_duplicate_identity")
+            continue
         seen_label_kind.add(label_key)
+        seen_identities.add(identity)
         p = float(row.existence_confidence or 0.0)
         if not (0.0 < p < 1.0):
             abstain("structure_p_not_a_probability")

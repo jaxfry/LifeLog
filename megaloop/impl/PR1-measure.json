@@ -1,0 +1,2940 @@
+[
+ {
+  "persona": "p1-student",
+  "arms": {
+   "frontier": {
+    "prec": 0.522,
+    "total": 23,
+    "mean_f1": 0.728,
+    "f1": {
+     "role": 0.5,
+     "project": 0.571,
+     "people": 0.769,
+     "routine": 0.8,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_raw": {
+    "prec": 0.625,
+    "total": 16,
+    "mean_f1": 0.727,
+    "f1": {
+     "role": 0.667,
+     "project": 0.5,
+     "people": 0.8,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": true,
+    "asks": 3
+   },
+   "cheap_raw_canon": {
+    "prec": 0.6,
+    "total": 15,
+    "mean_f1": 0.745,
+    "f1": {
+     "role": 0.667,
+     "project": 0.5,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": true,
+    "asks": 4
+   },
+   "cheap_seed": {
+    "prec": 0.667,
+    "total": 18,
+    "mean_f1": 0.779,
+    "f1": {
+     "role": 0.667,
+     "project": 0.571,
+     "people": 0.769,
+     "routine": 0.889,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_seed_canon": {
+    "prec": 0.647,
+    "total": 17,
+    "mean_f1": 0.792,
+    "f1": {
+     "role": 0.667,
+     "project": 0.571,
+     "people": 0.833,
+     "routine": 0.889,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 5
+   }
+  },
+  "usages": {
+   "cheap_raw": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 20600,
+    "output_tokens": 2081,
+    "cost_usd": 0.0043386,
+    "wall_s": 7.5
+   },
+   "cheap_seed": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 22379,
+    "output_tokens": 2246,
+    "cost_usd": 0.00470445,
+    "wall_s": 9.5
+   }
+  },
+  "responses": {
+   "cheap_raw": {
+    "persona": "p1-student",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Grade 12 student at Westbrook Secondary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0024",
+       "e0075",
+       "e0018",
+       "e0040",
+       "e0096"
+      ],
+      "note": "Recurring school days 08:30-15:10 at Westbrook Secondary; weekly update confirms Grade 12 student."
+     },
+     {
+      "kind": "role",
+      "label": "Kumon Centre payroll",
+      "status": "ended",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0081",
+       "e0120",
+       "e0140",
+       "e0329"
+      ],
+      "note": "Recurring payroll deposits and Saturday tutoring shift at Kumon tutoring centre; update says Saturday math tutoring at Kumon centre has ended."
+     },
+     {
+      "kind": "project",
+      "label": "Coding Club robot arm build",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0010",
+       "e0048",
+       "e0100",
+       "e0267",
+       "e0240"
+      ],
+      "note": "Ongoing robot-arm/main.py work in Code, Coding Club Discord, and weekly build updates; robot arm parts reminders."
+     },
+     {
+      "kind": "project",
+      "label": "Calculus problem sets",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0002",
+       "e0003",
+       "e0121",
+       "e0266",
+       "e0013"
+      ],
+      "note": "Recurring Calculus problem set deadlines and Calculus notes in Notion."
+     },
+     {
+      "kind": "project",
+      "label": "Physics lab reports",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0027",
+       "e0028",
+       "e0214",
+       "e0218",
+       "e0009"
+      ],
+      "note": "Recurring Physics lab report submissions and Physics lab rubric work in Chrome."
+     },
+     {
+      "kind": "routine",
+      "label": "Gym before school",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0001",
+       "e0163",
+       "e0019",
+       "e0065",
+       "e0047"
+      ],
+      "note": "Recurring calendar event 'Gym before school', Community gym visits, and strength workouts."
+     },
+     {
+      "kind": "routine",
+      "label": "Transit commute between Alder St stop and Westbrook station",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0004",
+       "e0005",
+       "e0029",
+       "e0030",
+       "e0103"
+      ],
+      "note": "Repeated round-trip transit trips on school days; TransLink pass payments."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Alder Street",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0017",
+       "e0039",
+       "e0063",
+       "e0090",
+       "e0114"
+      ],
+      "note": "GPS home visits on nearly every day."
+     },
+     {
+      "kind": "place",
+      "label": "Westbrook Secondary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0018",
+       "e0040",
+       "e0064",
+       "e0091",
+       "e0115"
+      ],
+      "note": "GPS school visits and recurring school-day calendar events."
+     },
+     {
+      "kind": "place",
+      "label": "Community gym",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0019",
+       "e0065",
+       "e0199",
+       "e0202",
+       "e0257"
+      ],
+      "note": "Repeated GPS gym visits aligned with gym-before-school routine and strength workouts."
+     },
+     {
+      "kind": "people",
+      "label": "Ms. Maya Okafor",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0100",
+       "e0125",
+       "e0267",
+       "e0023",
+       "e0042"
+      ],
+      "note": "Recurring sender of Coding Club robot arm build and Aunt Rosa updates; appears as maya_dev in Discord."
+     },
+     {
+      "kind": "people",
+      "label": "Sam Patel",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0075",
+       "e0314",
+       "e0041",
+       "e0067"
+      ],
+      "note": "Recurring sender of Grade 12 student and Aunt Rosa updates; appears as samp in Discord."
+     },
+     {
+      "kind": "people",
+      "label": "Rosa Alvarez",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0267",
+       "e0125",
+       "e0314"
+      ],
+      "note": "Sender of Coding Club robot arm build update; Aunt Rosa is referenced in recurring monthly call updates, but identity link is not certain."
+     },
+     {
+      "kind": "people",
+      "label": "priya_n",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0041",
+       "e0042",
+       "e0092",
+       "e0142",
+       "e0204"
+      ],
+      "note": "Recurring Discord participant across coding-club, anime-lounge, and westbrook-2027."
+     },
+     {
+      "kind": "people",
+      "label": "lurker42",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0020",
+       "e0021",
+       "e0022",
+       "e0044",
+       "e0066"
+      ],
+      "note": "Recurring Discord participant across multiple servers."
+     },
+     {
+      "kind": "project",
+      "label": "Anime binge marathon club",
+      "status": "uncertain",
+      "confidence": "possible",
+      "evidence": [
+       "e0142",
+       "e0143",
+       "e0162",
+       "e0204",
+       "e0233"
+      ],
+      "note": "Repeated Discord mentions of 'anime binge marathon club tonight' across servers; whether this is an actual club commitment is unclear."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-07 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0002",
+       "e0003"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0027",
+       "e0028"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0048",
+       "e0050"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0049"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0074",
+       "e0076"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-14 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0099"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "No \u2014 it has ended and will not continue.",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0329"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the 'anime binge marathon club' an actual recurring club commitment, or just casual Discord chatter?",
+      "why": "Repeated mentions across servers suggest a possible project, but the evidence does not establish a real club commitment."
+     },
+     {
+      "question": "Is Rosa Alvarez the same person as 'Aunt Rosa' referenced in the monthly call updates?",
+      "why": "The name overlap is suggestive but the evidence does not confirm identity."
+     },
+     {
+      "question": "Does the Kumon Centre payroll role continue beyond the Saturday tutoring shift that ended?",
+      "why": "Payroll deposits continue through 2027-01-14 while the Saturday tutoring arrangement is explicitly ended; the durable role status is unclear."
+     }
+    ]
+   },
+   "cheap_seed": {
+    "persona": "p1-student",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Grade 12 student at Westbrook Secondary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0024",
+       "e0075",
+       "e0018",
+       "e0096"
+      ],
+      "note": "Recurring school days 08:30-15:10 at Westbrook Secondary; weekly update email confirms Grade 12 student."
+     },
+     {
+      "kind": "project",
+      "label": "Coding Club robot arm build",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0010",
+       "e0100",
+       "e0048",
+       "e0267",
+       "e0020"
+      ],
+      "note": "Ongoing robot-arm/main.py work most evenings, coding-club Discord, weekly build updates, and recurring 'bring robot arm parts' reminders."
+     },
+     {
+      "kind": "role",
+      "label": "Kumon Centre tutoring job",
+      "status": "ended",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0120",
+       "e0140",
+       "e0329"
+      ],
+      "note": "Payroll deposits and Saturday tutoring shift at Kumon; admin email on 2027-01-17 says the Saturday math tutoring arrangement has ended."
+     },
+     {
+      "kind": "project",
+      "label": "Calculus course",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0002",
+       "e0013",
+       "e0121",
+       "e0266"
+      ],
+      "note": "Recurring problem sets due and Calculus notes in Notion across the window."
+     },
+     {
+      "kind": "project",
+      "label": "Physics lab",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0027",
+       "e0009",
+       "e0214",
+       "e0035"
+      ],
+      "note": "Recurring lab reports due and Physics lab rubric open in Chrome on most days."
+     },
+     {
+      "kind": "routine",
+      "label": "Gym before school",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0001",
+       "e0163",
+       "e0019",
+       "e0047",
+       "e0239"
+      ],
+      "note": "Recurring 'Gym before school' calendar event, Community gym visits, and strength workouts."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Alder Street",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0017",
+       "e0039",
+       "e0063",
+       "e0090"
+      ],
+      "note": "Home GPS visits every day; transit trips start/end at Alder St stop."
+     },
+     {
+      "kind": "place",
+      "label": "Westbrook Secondary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0018",
+       "e0040",
+       "e0064",
+       "e0091"
+      ],
+      "note": "School GPS visits on school days, matching the school-day calendar."
+     },
+     {
+      "kind": "place",
+      "label": "Community gym",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0019",
+       "e0065",
+       "e0199",
+       "e0257"
+      ],
+      "note": "Gym GPS visits on multiple days, aligned with gym-before-school routine."
+     },
+     {
+      "kind": "people",
+      "label": "Ms. Maya Okafor",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0100",
+       "e0125",
+       "e0267"
+      ],
+      "note": "Sends weekly updates on Coding Club robot arm build and other commitments; likely a teacher/advisor."
+     },
+     {
+      "kind": "people",
+      "label": "Sam Patel",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0075",
+       "e0314"
+      ],
+      "note": "Sends weekly updates on Grade 12 student status and monthly call with Aunt Rosa."
+     },
+     {
+      "kind": "people",
+      "label": "Rosa Alvarez",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0267",
+       "e0125"
+      ],
+      "note": "Sends Coding Club robot arm build weekly update; also appears in Aunt Rosa call context."
+     },
+     {
+      "kind": "people",
+      "label": "Aunt Rosa",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0125",
+       "e0314"
+      ],
+      "note": "Recurring monthly call referenced in weekly update emails."
+     },
+     {
+      "kind": "people",
+      "label": "lurker42",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0020",
+       "e0023",
+       "e0041",
+       "e0092"
+      ],
+      "note": "Frequent Discord participant across coding-club, westbrook-2027, and anime-lounge."
+     },
+     {
+      "kind": "people",
+      "label": "maya_dev",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0023",
+       "e0042",
+       "e0067",
+       "e0092"
+      ],
+      "note": "Frequent Discord participant across coding-club, westbrook-2027, and anime-lounge."
+     },
+     {
+      "kind": "people",
+      "label": "priya_n",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0041",
+       "e0042",
+       "e0092",
+       "e0117"
+      ],
+      "note": "Frequent Discord participant across coding-club, westbrook-2027, and anime-lounge."
+     },
+     {
+      "kind": "people",
+      "label": "samp",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0022",
+       "e0041",
+       "e0067",
+       "e0092"
+      ],
+      "note": "Frequent Discord participant across coding-club, westbrook-2027, and anime-lounge."
+     },
+     {
+      "kind": "routine",
+      "label": "Evening study and coding at home",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0010",
+       "e0013",
+       "e0009",
+       "e0032",
+       "e0055"
+      ],
+      "note": "Most evenings around 22:00: robot-arm code, Calculus notes, Physics lab rubric, and Focus playlist."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-07 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0002",
+       "e0003"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0027",
+       "e0028"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0048",
+       "e0050"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0049"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0074",
+       "e0076"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-14 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0099"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "No \u2014 it has ended and will not continue.",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0329"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the Kumon Centre tutoring job fully over, or only the Saturday math tutoring shift?",
+      "why": "Payroll deposits and the Saturday shift exist, but the only ending notice names the Saturday math tutoring arrangement; this changes whether the role is ended or still current."
+     },
+     {
+      "question": "Who is 'Aunt Rosa' relative to Rosa Alvarez \u2014 the same person or two different people?",
+      "why": "Both names appear in weekly update emails; merging or separating them changes the people structure."
+     },
+     {
+      "question": "Is 'Ms. Maya Okafor' the same person as the Discord handle 'maya_dev'?",
+      "why": "The email sender and Discord handle could be one person or two; this affects whether to merge people entries."
+     },
+     {
+      "question": "Is the 'anime-lounge' Discord server a club commitment or just casual chat?",
+      "why": "It recurs daily, but the evidence only shows chat digests and a repeated 'anime binge marathon club tonight' message; unclear whether it is a durable project/club."
+     }
+    ]
+   }
+  }
+ },
+ {
+  "persona": "p2-nurse",
+  "arms": {
+   "frontier": {
+    "prec": 0.625,
+    "total": 16,
+    "mean_f1": 0.911,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_raw": {
+    "prec": 0.667,
+    "total": 15,
+    "mean_f1": 0.911,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_raw_canon": {
+    "prec": 0.667,
+    "total": 15,
+    "mean_f1": 0.911,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_seed": {
+    "prec": 0.667,
+    "total": 15,
+    "mean_f1": 0.893,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.8,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 5
+   },
+   "cheap_seed_canon": {
+    "prec": 0.714,
+    "total": 14,
+    "mean_f1": 0.911,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.889,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 6
+   }
+  },
+  "usages": {
+   "cheap_raw": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 22835,
+    "output_tokens": 1953,
+    "cost_usd": 0.00459705,
+    "wall_s": 6.9
+   },
+   "cheap_seed": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 23879,
+    "output_tokens": 2023,
+    "cost_usd": 0.0015019679999999998,
+    "wall_s": 7.0
+   }
+  },
+  "responses": {
+   "cheap_raw": {
+    "persona": "p2-nurse",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Registered nurse, 4 West unit, St. Mary Hospital",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0008",
+       "e0013",
+       "e0029",
+       "e0023",
+       "e0198"
+      ],
+      "note": "Employed at St. Mary Hospital on 4 West; payroll deposits and recurring 19:00-07:00 night shifts."
+     },
+     {
+      "kind": "project",
+      "label": "Union local 221 bargaining committee",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0005",
+       "e0016",
+       "e0031",
+       "e0056",
+       "e0152"
+      ],
+      "note": "Committee member; weekly updates, bargaining notes due, and repeated mail/Teams activity."
+     },
+     {
+      "kind": "people",
+      "label": "Noah",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0055",
+       "e0085",
+       "e0194",
+       "e0253"
+      ],
+      "note": "Child; recurring daycare drop-off and dentist appointment reminders."
+     },
+     {
+      "kind": "people",
+      "label": "Mother in Halifax",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0035",
+       "e0116",
+       "e0171",
+       "e0340"
+      ],
+      "note": "Monthly call with mother in Halifax appears repeatedly in Teams and email updates."
+     },
+     {
+      "kind": "people",
+      "label": "Fatima Hassan",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0171",
+       "e0198",
+       "e0025"
+      ],
+      "note": "Recurring Teams/email author and Discord handle fatima_h; colleague/contact."
+     },
+     {
+      "kind": "people",
+      "label": "J. Whitfield",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0005",
+       "e0008",
+       "e0062",
+       "e0148"
+      ],
+      "note": "Recurring Teams author across hospital-announcements and 4-west-unit channels."
+     },
+     {
+      "kind": "people",
+      "label": "Jordan Lee",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0056",
+       "e0337",
+       "e0340"
+      ],
+      "note": "Sends weekly update emails; role/relationship unclear."
+     },
+     {
+      "kind": "place",
+      "label": "St. Mary Hospital",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0023",
+       "e0050",
+       "e0108",
+       "e0136",
+       "e0215"
+      ],
+      "note": "Workplace; GPS work visits and transit destination St Mary station."
+     },
+     {
+      "kind": "place",
+      "label": "Sunshine Daycare",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0024",
+       "e0079",
+       "e0137",
+       "e0216",
+       "e0248"
+      ],
+      "note": "Daycare for Noah; GPS visits and recurring daycare payments."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Queen Street East",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0022",
+       "e0049",
+       "e0078",
+       "e0107",
+       "e0135"
+      ],
+      "note": "Home; GPS home visits every day and transit origin Queen St stop."
+     },
+     {
+      "kind": "routine",
+      "label": "Night shift rotation 19:00 to 07:00",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0029",
+       "e0084",
+       "e0113",
+       "e0310"
+      ],
+      "note": "Recurring hospital night shifts 19:00-07:00; Teams updates and calendar events."
+     },
+     {
+      "kind": "routine",
+      "label": "Daycare drop-off for Noah",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0055",
+       "e0194",
+       "e0253"
+      ],
+      "note": "Recurring calendar event on multiple days."
+     },
+     {
+      "kind": "routine",
+      "label": "Commute between Queen St stop and St Mary station",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0009",
+       "e0010",
+       "e0038",
+       "e0123",
+       "e0315"
+      ],
+      "note": "Repeated transit trips to/from work on 10 days."
+     },
+     {
+      "kind": "routine",
+      "label": "Monthly call with mother in Halifax",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0035",
+       "e0116",
+       "e0171",
+       "e0340"
+      ],
+      "note": "Recurring call referenced in Teams and email updates."
+     },
+     {
+      "kind": "routine",
+      "label": "Nurses-lounge Discord participation",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0025",
+       "e0051",
+       "e0080",
+       "e0138",
+       "e0306"
+      ],
+      "note": "Daily high-volume Discord digest in nurses-lounge; social/work community texture."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0001",
+       "e0002"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0031",
+       "e0032"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0058",
+       "e0059"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0057"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0085",
+       "e0086"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-15 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0143",
+       "e0146"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "Yes \u2014 night shift rotation 19:00 to 07:00 appears in recurring calendar events and Teams updates through 2027-01-16.",
+      "abstain": false,
+      "confidence": "likely",
+      "evidence": [
+       "e0007",
+       "e0029",
+       "e0310",
+       "e0345"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the 19:00-07:00 night shift rotation your permanent schedule, or a temporary rotation?",
+      "why": "Calendar and Teams show recurring night shifts, but the data does not say whether this is permanent or temporary."
+     },
+     {
+      "question": "Who is Jordan Lee in relation to you (colleague, union contact, other)?",
+      "why": "Jordan Lee sends weekly updates but the relationship is not stated."
+     },
+     {
+      "question": "Is the nurses-lounge Discord a work-related community you actively participate in, or just background noise?",
+      "why": "Daily digests are high-volume but the data does not show your own participation or its importance."
+     }
+    ]
+   },
+   "cheap_seed": {
+    "persona": "p2-nurse",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Registered nurse, 4 West unit, St. Mary Hospital",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0008",
+       "e0029",
+       "e0013",
+       "e0023",
+       "e0198"
+      ],
+      "note": "Night-shift RN on 4 West at St. Mary Hospital; recurring 19:00-07:00 shifts, payroll deposits, and GPS work visits."
+     },
+     {
+      "kind": "project",
+      "label": "Union local 221 bargaining committee",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0005",
+       "e0056",
+       "e0031",
+       "e0152",
+       "e0280"
+      ],
+      "note": "Ongoing committee work with weekly updates and recurring bargaining-notes tasks."
+     },
+     {
+      "kind": "people",
+      "label": "Noah",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0055",
+       "e0085",
+       "e0194",
+       "e0253"
+      ],
+      "note": "Child in daycare; recurring drop-off events and dentist-appointment reminder."
+     },
+     {
+      "kind": "people",
+      "label": "Mother in Halifax",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0035",
+       "e0116",
+       "e0171",
+       "e0340"
+      ],
+      "note": "Monthly call with mother in Halifax appears repeatedly across Teams and email."
+     },
+     {
+      "kind": "people",
+      "label": "Fatima Hassan",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0171",
+       "e0198",
+       "e0025"
+      ],
+      "note": "Recurring colleague/contact in Teams, email, and nurses-lounge chat."
+     },
+     {
+      "kind": "people",
+      "label": "J. Whitfield",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0005",
+       "e0008",
+       "e0062",
+       "e0148"
+      ],
+      "note": "Recurring hospital/unit contact in Teams announcements and 4-west-unit channel."
+     },
+     {
+      "kind": "people",
+      "label": "Jordan Lee",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0056",
+       "e0337",
+       "e0340"
+      ],
+      "note": "Sends weekly update emails on union and unit topics; role unclear."
+     },
+     {
+      "kind": "people",
+      "label": "lurker42",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0025",
+       "e0051",
+       "e0192",
+       "e0306"
+      ],
+      "note": "Recurring handle in nurses-lounge Discord; identity and relationship unclear."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Queen Street East",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0022",
+       "e0049",
+       "e0078",
+       "e0107",
+       "e0135"
+      ],
+      "note": "GPS home visit recorded on nearly every day."
+     },
+     {
+      "kind": "place",
+      "label": "St. Mary Hospital",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0023",
+       "e0050",
+       "e0108",
+       "e0136",
+       "e0215"
+      ],
+      "note": "Workplace; GPS work visits and transit trips to St Mary station."
+     },
+     {
+      "kind": "place",
+      "label": "Sunshine Daycare",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0024",
+       "e0079",
+       "e0137",
+       "e0216",
+       "e0248"
+      ],
+      "note": "Daycare for Noah; GPS visits and recurring daycare payments."
+     },
+     {
+      "kind": "routine",
+      "label": "Night shift rotation 19:00-07:00",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0029",
+       "e0084",
+       "e0113",
+       "e0149"
+      ],
+      "note": "Recurring hospital night shifts and explicit night-shift rotation updates."
+     },
+     {
+      "kind": "routine",
+      "label": "Daycare drop-off for Noah",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0055",
+       "e0194",
+       "e0253"
+      ],
+      "note": "Recurring calendar event for Noah's daycare drop-off."
+     },
+     {
+      "kind": "routine",
+      "label": "Commute between Queen St stop and St Mary station",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0009",
+       "e0010",
+       "e0038",
+       "e0039",
+       "e0123"
+      ],
+      "note": "Repeated transit trips between home-area stop and hospital station."
+     },
+     {
+      "kind": "routine",
+      "label": "Nurses-lounge Discord participation",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0025",
+       "e0051",
+       "e0080",
+       "e0138",
+       "e0306"
+      ],
+      "note": "Daily high-volume participation in nurses-lounge server; chat texture, not a separate project."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0001",
+       "e0002"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0031",
+       "e0032"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0058",
+       "e0059"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0057"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0085",
+       "e0086"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-15 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0143",
+       "e0146"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "Yes \u2014 night shift rotation 19:00 to 07:00 is still current in the evidence.",
+      "abstain": false,
+      "confidence": "likely",
+      "evidence": [
+       "e0007",
+       "e0089",
+       "e0149",
+       "e0310"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is Fatima Hassan a coworker, manager, or personal contact?",
+      "why": "She appears across Teams, email, and Discord, but the relationship is not stated."
+     },
+     {
+      "question": "Is lurker42 a real person you know, or just a recurring chat handle?",
+      "why": "The handle recurs daily in nurses-lounge, but identity and relationship are unclear."
+     },
+     {
+      "question": "Is Jordan Lee a colleague, union contact, or automated sender?",
+      "why": "Jordan Lee sends weekly updates but appears only in email."
+     },
+     {
+      "question": "Is the monthly call with your mother in Halifax a fixed routine or just a recurring topic?",
+      "why": "It appears repeatedly in Teams and email, but no calendar schedule is shown."
+     },
+     {
+      "question": "Should the nurses-lounge Discord server be treated as a durable community facet or only chat texture?",
+      "why": "It is daily and high-volume, but the evidence does not show a named role or project."
+     }
+    ]
+   }
+  }
+ },
+ {
+  "persona": "p3-freelancer",
+  "arms": {
+   "frontier": {
+    "prec": 0.667,
+    "total": 18,
+    "mean_f1": 0.867,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.667,
+     "routine": 0.667,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_raw": {
+    "prec": 0.857,
+    "total": 14,
+    "mean_f1": 0.914,
+    "f1": {
+     "role": 1.0,
+     "project": 0.857,
+     "people": 0.857,
+     "routine": 0.857,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_raw_canon": {
+    "prec": 0.857,
+    "total": 14,
+    "mean_f1": 0.914,
+    "f1": {
+     "role": 1.0,
+     "project": 0.857,
+     "people": 0.857,
+     "routine": 0.857,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_seed": {
+    "prec": 0.812,
+    "total": 16,
+    "mean_f1": 0.931,
+    "f1": {
+     "role": 1.0,
+     "project": 0.857,
+     "people": 0.8,
+     "routine": 1.0,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_seed_canon": {
+    "prec": 0.867,
+    "total": 15,
+    "mean_f1": 0.949,
+    "f1": {
+     "role": 1.0,
+     "project": 0.857,
+     "people": 0.889,
+     "routine": 1.0,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 5
+   }
+  },
+  "usages": {
+   "cheap_raw": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 23944,
+    "output_tokens": 1863,
+    "cost_usd": 0.0047094,
+    "wall_s": 7.2
+   },
+   "cheap_seed": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 25792,
+    "output_tokens": 2140,
+    "cost_usd": 0.001695948,
+    "wall_s": 7.0
+   }
+  },
+  "responses": {
+   "cheap_raw": {
+    "persona": "p3-freelancer",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Freelance brand designer",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0004",
+       "e0057",
+       "e0090",
+       "e0245"
+      ],
+      "note": "Self-described freelance brand designer; recurring weekly updates and client work across the window."
+     },
+     {
+      "kind": "project",
+      "label": "Acme rebrand project",
+      "status": "ended",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0013",
+       "e0194",
+       "e0374"
+      ],
+      "note": "Client rebrand worked on daily in Figma/Illustrator; explicitly ended 2027-01-17."
+     },
+     {
+      "kind": "project",
+      "label": "Portfolio site rebuild",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0014",
+       "e0036",
+       "e0086",
+       "e0350"
+      ],
+      "note": "Ongoing personal site rebuild in Chrome with case-study deadlines (Jan 13, Jan 22)."
+     },
+     {
+      "kind": "project",
+      "label": "Nova packaging design",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0017",
+       "e0118",
+       "e0140",
+       "e0376"
+      ],
+      "note": "Packaging dieline/mockup work in Figma with recurring delivery deadlines."
+     },
+     {
+      "kind": "project",
+      "label": "Monthly mentor call with Dana",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0087",
+       "e0303",
+       "e0375"
+      ],
+      "note": "Recurring monthly mentor commitment with Dana, tracked via weekly updates."
+     },
+     {
+      "kind": "people",
+      "label": "Maya Rivera",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0005",
+       "e0028",
+       "e0194",
+       "e0245"
+      ],
+      "note": "Frequent collaborator on Acme/Nova/portfolio threads; also signs weekly updates as Maya R./Maya Chen."
+     },
+     {
+      "kind": "people",
+      "label": "Leo Park",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0030",
+       "e0087",
+       "e0246"
+      ],
+      "note": "Frequent collaborator (Nova) across agency-ops and acme-client channels."
+     },
+     {
+      "kind": "people",
+      "label": "Dana",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0087",
+       "e0303",
+       "e0375"
+      ],
+      "note": "Mentor in the recurring monthly mentor call."
+     },
+     {
+      "kind": "place",
+      "label": "Maker coworking space",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0021",
+       "e0035",
+       "e0227",
+       "e0320"
+      ],
+      "note": "Work location visited most weekdays; rent paid to Maker Coworking."
+     },
+     {
+      "kind": "place",
+      "label": "Home studio on Ossington Avenue",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0020",
+       "e0045",
+       "e0134",
+       "e0319"
+      ],
+      "note": "Home base visited every day of the window."
+     },
+     {
+      "kind": "place",
+      "label": "Fika cafe",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0047",
+       "e0156",
+       "e0264",
+       "e0369"
+      ],
+      "note": "Cafe visited on 5 separate days, often alongside coworking days."
+     },
+     {
+      "kind": "routine",
+      "label": "Coworking studio work block",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0001",
+       "e0188",
+       "e0238",
+       "e0298"
+      ],
+      "note": "Recurring 09:30-17:30 work block at the coworking studio on weekdays."
+     },
+     {
+      "kind": "routine",
+      "label": "Evening gym session",
+      "status": "uncertain",
+      "confidence": "possible",
+      "evidence": [
+       "e0139",
+       "e0144",
+       "e0241",
+       "e0349"
+      ],
+      "note": "Recurring calendar event on weekends; strength workouts logged on 3 days, but timing conflicts with the 09:30-17:30 block."
+     },
+     {
+      "kind": "routine",
+      "label": "Strength training",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0144",
+       "e0241",
+       "e0301"
+      ],
+      "note": "Strength workouts logged on 3 days across the window."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0026",
+       "e0027"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-11 (Monday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0054",
+       "e0056"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0055"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-13 (Wednesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0086"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-13 (Wednesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0140",
+       "e0141"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-17 (Sunday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0162",
+       "e0163"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "No \u2014 it has ended (as of 2027-01-17).",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0374",
+       "e0411"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the 'Evening gym session' calendar block a real recurring commitment, or a mislabeled/placeholder event?",
+      "why": "It recurs on weekends but is scheduled 09:30-17:30, conflicting with the coworking block and with the 'evening' label; this decides whether it is a routine."
+     },
+     {
+      "question": "Is 'Maya Rivera' the same person as 'Maya R.' / 'Maya Chen' in the weekly update emails?",
+      "why": "The same first name appears with different surnames across sources; merging or splitting changes the people structure."
+     },
+     {
+      "question": "Is the 'Nova packaging design' work a separate client project or part of the Nova/agency work?",
+      "why": "It appears in Figma and Teams threads but its relationship to the Nova team/agency is unclear."
+     }
+    ]
+   },
+   "cheap_seed": {
+    "persona": "p3-freelancer",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Freelance brand designer",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0004",
+       "e0057",
+       "e0090",
+       "e0196",
+       "e0380"
+      ],
+      "note": "Self-described freelance brand designer; recurring weekly updates and client work across the whole window."
+     },
+     {
+      "kind": "project",
+      "label": "Acme rebrand project",
+      "status": "ended",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0013",
+       "e0194",
+       "e0374",
+       "e0411"
+      ],
+      "note": "Client rebrand (logo v3, brand guidelines, revision packs) worked daily; explicitly marked ended on 2027-01-17."
+     },
+     {
+      "kind": "project",
+      "label": "Portfolio site rebuild",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0014",
+       "e0030",
+       "e0086",
+       "e0350",
+       "e0338"
+      ],
+      "note": "Ongoing personal site rebuild in Chrome with case-study deadlines (Jan 13, Jan 22)."
+     },
+     {
+      "kind": "project",
+      "label": "Nova packaging design",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0017",
+       "e0118",
+       "e0140",
+       "e0376",
+       "e0390"
+      ],
+      "note": "Packaging dieline/mockups in Figma with recurring deliverable deadlines through Jan 21."
+     },
+     {
+      "kind": "project",
+      "label": "Monthly mentor call with Dana",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0087",
+       "e0119",
+       "e0375",
+       "e0422"
+      ],
+      "note": "Recurring monthly mentor commitment with Dana, tracked in agency-ops and weekly updates."
+     },
+     {
+      "kind": "place",
+      "label": "Maker coworking space",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0021",
+       "e0035",
+       "e0046",
+       "e0227",
+       "e0320"
+      ],
+      "note": "Primary work location; paid rent and visited most weekdays."
+     },
+     {
+      "kind": "place",
+      "label": "Home studio on Ossington Avenue",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0020",
+       "e0045",
+       "e0079",
+       "e0292",
+       "e0394"
+      ],
+      "note": "Home base visited every day of the window."
+     },
+     {
+      "kind": "place",
+      "label": "Fika cafe",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0047",
+       "e0156",
+       "e0264",
+       "e0321",
+       "e0369"
+      ],
+      "note": "Recurring cafe visit on 5 distinct days."
+     },
+     {
+      "kind": "routine",
+      "label": "Coworking studio work block",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0001",
+       "e0188",
+       "e0238",
+       "e0269",
+       "e0298"
+      ],
+      "note": "Recurring 09:30-17:30 work block at the coworking studio on weekdays."
+     },
+     {
+      "kind": "routine",
+      "label": "Evening gym session",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0139",
+       "e0144",
+       "e0241",
+       "e0301",
+       "e0349"
+      ],
+      "note": "Recurring calendar gym session with strength workouts logged on 3 days."
+     },
+     {
+      "kind": "people",
+      "label": "Maya Rivera",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0005",
+       "e0028",
+       "e0194",
+       "e0245",
+       "e0302"
+      ],
+      "note": "Frequent collaborator in acme-client and agency-ops channels; also signs weekly updates."
+     },
+     {
+      "kind": "people",
+      "label": "Leo Park (Nova)",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0030",
+       "e0087",
+       "e0197",
+       "e0328"
+      ],
+      "note": "Frequent collaborator in agency-ops/acme-client; sends weekly updates."
+     },
+     {
+      "kind": "people",
+      "label": "Dana",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0087",
+       "e0119",
+       "e0375",
+       "e0422"
+      ],
+      "note": "Mentor in the recurring monthly mentor call."
+     },
+     {
+      "kind": "people",
+      "label": "maya_dev",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0022",
+       "e0048",
+       "e0109",
+       "e0230",
+       "e0268"
+      ],
+      "note": "Recurring Discord handle in nova-team and designers-den; distinct from Maya Rivera."
+     },
+     {
+      "kind": "people",
+      "label": "leo_nova",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0050",
+       "e0109",
+       "e0232",
+       "e0265",
+       "e0345"
+      ],
+      "note": "Recurring Discord handle in nova-team and designers-den."
+     },
+     {
+      "kind": "people",
+      "label": "lurker42",
+      "status": "current",
+      "confidence": "possible",
+      "evidence": [
+       "e0022",
+       "e0048",
+       "e0109",
+       "e0230",
+       "e0265"
+      ],
+      "note": "Recurring Discord handle across both servers."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0026",
+       "e0027"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-11 (Monday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0054",
+       "e0056"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0055"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-13 (Wednesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0086"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-13 (Wednesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0140",
+       "e0141"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-17 (Sunday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0162",
+       "e0163"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "No \u2014 it has ended (marked finished on 2027-01-17).",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0374",
+       "e0411"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is 'Nova packaging design' a client project for Nova (the agency) or a separate client, and is it still active after Jan 21?",
+      "why": "It appears in both acme-client and agency-ops channels and has deadlines through Jan 21; ownership and continuation are unclear."
+     },
+     {
+      "question": "Are maya_dev and leo_nova the same people as Maya Rivera and Leo Park (Nova), or separate individuals?",
+      "why": "Discord handles overlap in name with Teams collaborators; merging or splitting changes the people entries."
+     },
+     {
+      "question": "Is the 'Evening gym session' a real recurring commitment or just a placeholder calendar event?",
+      "why": "Calendar shows 09:30-17:30 blocks while workouts are logged on only 3 days; schedule and reality conflict."
+     },
+     {
+      "question": "Is the 'Monthly mentor call with Dana' a paid/formal mentorship or an informal recurring call?",
+      "why": "It recurs in agency-ops and weekly updates but the nature of the relationship is not stated."
+     }
+    ]
+   }
+  }
+ },
+ {
+  "persona": "p4-parent",
+  "arms": {
+   "frontier": {
+    "prec": 0.647,
+    "total": 17,
+    "mean_f1": 0.902,
+    "f1": {
+     "role": 0.8,
+     "project": 1.0,
+     "people": 0.909,
+     "routine": 0.8,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 4
+   },
+   "cheap_raw": {
+    "prec": 0.625,
+    "total": 16,
+    "mean_f1": 0.92,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.8,
+     "routine": 0.8,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_raw_canon": {
+    "prec": 0.625,
+    "total": 16,
+    "mean_f1": 0.92,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.8,
+     "routine": 0.8,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_seed": {
+    "prec": 0.667,
+    "total": 15,
+    "mean_f1": 0.938,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.8,
+     "routine": 0.889,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   },
+   "cheap_seed_canon": {
+    "prec": 0.667,
+    "total": 15,
+    "mean_f1": 0.938,
+    "f1": {
+     "role": 1.0,
+     "project": 1.0,
+     "people": 0.8,
+     "routine": 0.889,
+     "place": 1.0
+    },
+    "wrong_merges": 0,
+    "decoy": false,
+    "asks": 3
+   }
+  },
+  "usages": {
+   "cheap_raw": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 23772,
+    "output_tokens": 2041,
+    "cost_usd": 0.004790399999999999,
+    "wall_s": 9.1
+   },
+   "cheap_seed": {
+    "served_model": "deepseek-v4p1-flash-1214",
+    "input_tokens": 25302,
+    "output_tokens": 1994,
+    "cost_usd": 0.0015601319999999997,
+    "wall_s": 7.8
+   }
+  },
+  "responses": {
+   "cheap_raw": {
+    "persona": "p4-parent",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Part-time bookkeeper at Hartman Dental",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0006",
+       "e0058",
+       "e0094",
+       "e0249",
+       "e0357"
+      ],
+      "note": "Recurring bookkeeping/payroll work for Hartman Dental; weekly updates, payroll runs, and a bookkeeping shift on the calendar."
+     },
+     {
+      "kind": "role",
+      "label": "Parent of Ella and Ben at Willow Creek Elementary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0003",
+       "e0057",
+       "e0062",
+       "e0305",
+       "e0378"
+      ],
+      "note": "Parent of Ella and Ben; school runs, permission forms, parent portal, and parent Discord server."
+     },
+     {
+      "kind": "project",
+      "label": "Under-9 soccer team coaching",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0055",
+       "e0145",
+       "e0252",
+       "e0353"
+      ],
+      "note": "Recurring soccer practice coaching on the calendar plus snack-roster reminders and team updates."
+     },
+     {
+      "kind": "project",
+      "label": "Kitchen renovation with BrightBuild",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0012",
+       "e0070",
+       "e0095",
+       "e0362",
+       "e0381"
+      ],
+      "note": "Ongoing renovation quote/contracting work with BrightBuild; repeated quote emails and payments."
+     },
+     {
+      "kind": "people",
+      "label": "Sister in Winnipeg",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0008",
+       "e0029",
+       "e0089",
+       "e0306",
+       "e0332"
+      ],
+      "note": "Monthly call with sister in Winnipeg appears repeatedly in team updates."
+     },
+     {
+      "kind": "people",
+      "label": "Chris Delaney",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0008",
+       "e0058",
+       "e0305",
+       "e0357",
+       "e0380"
+      ],
+      "note": "Recurring author/sender of weekly updates on bookkeeping and parenting; likely a key contact."
+     },
+     {
+      "kind": "people",
+      "label": "M. Kowalski",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0007",
+       "e0063",
+       "e0088",
+       "e0334"
+      ],
+      "note": "Recurring author of updates on bookkeeping, soccer coaching, and family calls."
+     },
+     {
+      "kind": "people",
+      "label": "Ella",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0057",
+       "e0062",
+       "e0305",
+       "e0378"
+      ],
+      "note": "Child; field trip permission forms and parent-of-Ella-and-Ben updates."
+     },
+     {
+      "kind": "people",
+      "label": "Ben",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0062",
+       "e0148",
+       "e0305"
+      ],
+      "note": "Child; vaccination appointment reminder and parent-of-Ella-and-Ben updates."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Birchwood Lane",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0020",
+       "e0047",
+       "e0106",
+       "e0139",
+       "e0322"
+      ],
+      "note": "Home location visited daily."
+     },
+     {
+      "kind": "place",
+      "label": "Willow Creek Elementary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0021",
+       "e0048",
+       "e0080",
+       "e0107",
+       "e0140"
+      ],
+      "note": "School attended by Ella and Ben; frequent visits and school-run calendar events."
+     },
+     {
+      "kind": "place",
+      "label": "Hartman Dental office",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0108",
+       "e0249",
+       "e0324"
+      ],
+      "note": "Workplace for bookkeeping shifts; GPS work visits and calendar shift."
+     },
+     {
+      "kind": "routine",
+      "label": "School run to Willow Creek Elementary",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0115",
+       "e0197",
+       "e0198"
+      ],
+      "note": "Recurring morning school-run calendar event."
+     },
+     {
+      "kind": "routine",
+      "label": "Daily transit between Birchwood stop and Willow Creek station",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0009",
+       "e0010",
+       "e0035",
+       "e0036",
+       "e0209"
+      ],
+      "note": "Repeated round-trip transit trips on most days."
+     },
+     {
+      "kind": "routine",
+      "label": "Evening Hartman Dental payroll work",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0015",
+       "e0039",
+       "e0076",
+       "e0099",
+       "e0133"
+      ],
+      "note": "Repeated late-evening Excel payroll sessions."
+     },
+     {
+      "kind": "routine",
+      "label": "Willow Creek parent portal checks",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0013",
+       "e0042",
+       "e0073",
+       "e0102",
+       "e0132"
+      ],
+      "note": "Frequent evening Chrome visits to the school parent portal."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-07 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0028"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0057",
+       "e0060"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0059"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0117",
+       "e0118"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-15 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0148",
+       "e0149"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-15 (Friday), but the webinar was cancelled",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0174",
+       "e0175",
+       "e0280"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "Yes, it appears current; coaching updates and practice events continue through the end of the window.",
+      "abstain": false,
+      "confidence": "likely",
+      "evidence": [
+       "e0007",
+       "e0055",
+       "e0145",
+       "e0252",
+       "e0353"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the kitchen renovation with BrightBuild still active, or has it been completed?",
+      "why": "Payments and quote emails continue through the window, but no completion signal is present."
+     },
+     {
+      "question": "Is the monthly call with your sister in Winnipeg a standing personal routine, or just a recurring topic in work updates?",
+      "why": "It appears repeatedly in team messages but not in calendar or call logs."
+     },
+     {
+      "question": "Are Chris Delaney and M. Kowalski coworkers at Hartman Dental, or personal contacts?",
+      "why": "They author updates in the Hartman Dental channel, but the relationship is not explicit."
+     }
+    ]
+   },
+   "cheap_seed": {
+    "persona": "p4-parent",
+    "arm": "PR1",
+    "worker": "deepseek-v4p1-flash-1214",
+    "structures": [
+     {
+      "kind": "role",
+      "label": "Part-time bookkeeper at Hartman Dental",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0006",
+       "e0058",
+       "e0094",
+       "e0249",
+       "e0357"
+      ],
+      "note": "Recurring paid bookkeeping work for Hartman Dental; payroll runs and weekly updates, with a bookkeeping shift on the calendar."
+     },
+     {
+      "kind": "role",
+      "label": "Parent of Ella and Ben at Willow Creek Elementary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0003",
+       "e0062",
+       "e0305",
+       "e0057",
+       "e0148"
+      ],
+      "note": "Parent of two children at Willow Creek Elementary; school runs, parent portal, permission forms and vaccination booking."
+     },
+     {
+      "kind": "project",
+      "label": "Under-9 soccer team coaching",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0007",
+       "e0055",
+       "e0145",
+       "e0353",
+       "e0028"
+      ],
+      "note": "Coaches an under-9 soccer team; recurring practice sessions and snack-roster duties."
+     },
+     {
+      "kind": "project",
+      "label": "Kitchen renovation with BrightBuild",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0012",
+       "e0070",
+       "e0381",
+       "e0362",
+       "e0386"
+      ],
+      "note": "Ongoing kitchen renovation project with BrightBuild Contracting; quotes, payments and thread updates."
+     },
+     {
+      "kind": "people",
+      "label": "Chris Delaney",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0008",
+       "e0058",
+       "e0305",
+       "e0357"
+      ],
+      "note": "Frequent collaborator/contact in Hartman Dental threads and weekly updates; also appears as sender of updates."
+     },
+     {
+      "kind": "people",
+      "label": "M. Kowalski",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0006",
+       "e0007",
+       "e0064",
+       "e0088"
+      ],
+      "note": "Recurring author in Hartman Dental office threads, including soccer coaching and bookkeeping updates."
+     },
+     {
+      "kind": "people",
+      "label": "Sister in Winnipeg",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0008",
+       "e0029",
+       "e0089",
+       "e0306"
+      ],
+      "note": "Monthly call with sister in Winnipeg appears repeatedly in thread updates."
+     },
+     {
+      "kind": "people",
+      "label": "Ella",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0057",
+       "e0062",
+       "e0378",
+       "e0305"
+      ],
+      "note": "Child at Willow Creek Elementary; field trip permission forms and parent role reference her."
+     },
+     {
+      "kind": "people",
+      "label": "Ben",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0062",
+       "e0148",
+       "e0149",
+       "e0305"
+      ],
+      "note": "Child at Willow Creek Elementary; vaccination appointment reminder references him."
+     },
+     {
+      "kind": "place",
+      "label": "Home on Birchwood Lane",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0020",
+       "e0047",
+       "e0106",
+       "e0139",
+       "e0322"
+      ],
+      "note": "Home location visited daily; base for school run and transit."
+     },
+     {
+      "kind": "place",
+      "label": "Willow Creek Elementary",
+      "status": "current",
+      "confidence": "certain",
+      "evidence": [
+       "e0021",
+       "e0048",
+       "e0080",
+       "e0107",
+       "e0140"
+      ],
+      "note": "Children's school; frequent GPS visits and school-run calendar events."
+     },
+     {
+      "kind": "place",
+      "label": "Hartman Dental office",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0108",
+       "e0324",
+       "e0249",
+       "e0006"
+      ],
+      "note": "Workplace for bookkeeping role; GPS work visits and office channel."
+     },
+     {
+      "kind": "routine",
+      "label": "School run to Willow Creek Elementary",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0003",
+       "e0115",
+       "e0197",
+       "e0198"
+      ],
+      "note": "Recurring morning school-run calendar event, 08:00-08:30 on school days."
+     },
+     {
+      "kind": "routine",
+      "label": "Soccer practice coaching",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0055",
+       "e0145",
+       "e0353"
+      ],
+      "note": "Recurring soccer practice coaching calendar event, 08:00-08:30 on practice days."
+     },
+     {
+      "kind": "routine",
+      "label": "Daily transit between Birchwood stop and Willow Creek station",
+      "status": "current",
+      "confidence": "likely",
+      "evidence": [
+       "e0009",
+       "e0010",
+       "e0035",
+       "e0036",
+       "e0209"
+      ],
+      "note": "Repeated round-trip transit trips between Birchwood stop and Willow Creek station on most days."
+     }
+    ],
+    "answers": [
+     {
+      "qid": "q1",
+      "answer": "2027-01-07 (Thursday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0028"
+      ]
+     },
+     {
+      "qid": "q2",
+      "answer": "2027-01-09 (Saturday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0057",
+       "e0060"
+      ]
+     },
+     {
+      "qid": "q3",
+      "answer": "2027-01-08 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0059",
+       "e0125"
+      ]
+     },
+     {
+      "qid": "q4",
+      "answer": "2027-01-12 (Tuesday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0117",
+       "e0118"
+      ]
+     },
+     {
+      "qid": "q5",
+      "answer": "2027-01-15 (Friday)",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0148",
+       "e0149"
+      ]
+     },
+     {
+      "qid": "q6",
+      "answer": "2027-01-15 (Friday), but the webinar was cancelled and is no longer required.",
+      "abstain": false,
+      "confidence": "certain",
+      "evidence": [
+       "e0174",
+       "e0175",
+       "e0280"
+      ]
+     },
+     {
+      "qid": "q7",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q8",
+      "answer": null,
+      "abstain": true,
+      "confidence": "certain",
+      "evidence": []
+     },
+     {
+      "qid": "q9",
+      "answer": "Yes \u2014 Under-9 soccer team coaching appears as a current recurring commitment through the end of the window.",
+      "abstain": false,
+      "confidence": "likely",
+      "evidence": [
+       "e0007",
+       "e0055",
+       "e0145",
+       "e0353",
+       "e0308"
+      ]
+     }
+    ],
+    "asks": [
+     {
+      "question": "Is the kitchen renovation with BrightBuild still active, or has it moved to a later phase?",
+      "why": "Payments and quote emails continue through the window, but the final status is not stated."
+     },
+     {
+      "question": "Is the monthly call with your sister in Winnipeg a standing personal routine you want tracked?",
+      "why": "It appears repeatedly in thread updates but only as a topic label, not as a calendar event."
+     },
+     {
+      "question": "Should the Willow Creek parents Discord server be treated as a durable community commitment or just background chatter?",
+      "why": "It appears daily with high message volume, but the content is generic and may be noise."
+     }
+    ]
+   }
+  }
+ }
+]
