@@ -1525,14 +1525,15 @@ def test_gd_zero_provenance_both_readings_preregistered():
     assert entry["provenance"] == \
         "adapter_contract_own_stamped_pile_none"
     assert entry["own_stamped"] == 2
-    own_out = [b for b in batches if b["title"].startswith("Own")]
+    own_out = [b for b in batches
+               if (b.get("title") or "").startswith("Own")]
     assert all(b.get("provenance") for b in own_out)
     assert not any(
         (b.get("provenance") or {}).get("shared_account")
         or (b.get("provenance") or {}).get("shared_calendar")
         for b in own_out)
     pile = [b for b in batches
-            if b["title"] in faults.CUELESS_OBLIGATIONS]
+            if b.get("title") in faults.CUELESS_OBLIGATIONS]
     assert pile and not any(b.get("provenance") for b in pile)
     # As-is reading unchanged: nothing stamped anywhere.
     batches2, log2 = faults.apply_faults(
