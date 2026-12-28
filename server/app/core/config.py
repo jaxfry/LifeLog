@@ -140,6 +140,12 @@ class Settings(BaseSettings):
     # invents output. Was 180s -- four hangs ate a whole cell.
     FIREWORKS_TIMEOUT_SECONDS: float = 75.0
     FIREWORKS_REASONING_EFFORT: str = "none"
+    # SS stall breaker: after this many consecutive helper
+    # timeouts, abstain fast for the cooldown instead of letting
+    # every sequential lane call stall to the timeout (c38 day-0
+    # hang: ~6 calls x 75s burned a cell with no score).
+    FIREWORKS_BREAKER_THRESHOLD: int = 2
+    FIREWORKS_BREAKER_COOLDOWN_SECONDS: float = 120.0
     # Model lanes (DI defaults-on): tri-state, env is an override,
     # not the only switch. None (unset, default) = auto: the lane is
     # ON for an owner who ratified the model-lane bundle in product

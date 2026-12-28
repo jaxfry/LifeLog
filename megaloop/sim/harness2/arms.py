@@ -913,3 +913,110 @@ def gn_segments() -> list[dict]:
                     "cap_s": GN_SEGMENT_CAP_S,
                     "streams": GN_STREAMS})
     return out
+
+
+# ---- SS segment design (c38 measured walls, stall-breaker era) ----
+# GN anchors were c37 segment-elapsed x0.85 projections; c38
+# measured the real thing (RESULTS-smoke-c38.md): completed cells
+# 284-503s wall (14d ratified), steady-ratified 849-939s (30d),
+# segment walls S1 ~1415 (VM restart), S2 865, S3 1425 (caps
+# timeout), S7 1005 salvage. SS anchors = c38 evidence
+# wall_seconds + ~30s boot/evidence where a score exists;
+# claim/caps/cueless/hostile/rubber cells hung at day 0 in c38
+# (no score) so their anchors are labelled estimates from the
+# nearest completed neighbour (shared/typical class) until the
+# SS verification segment measures them (2026-12-27:
+# claim_undo 356/359, claim_rubberstamp p1 509, hostile p2
+# 360, cueless p2 333, caps_x1 p1 386, claim_owner/mistaken
+# p1 ~420 pair -- those anchors are now measured). Predicted = anchor
+# (no optimism factor: GN's x0.85 under-predicted steady by
+# ~35%). Grouping unchanged from GN (shape was not the failure;
+# the day-0 stall + silent timeout were). Streams is a parameter
+# so the driver can measure 2 vs 3 vs 4 on the same design;
+# budget check applies at the requested stream count.
+_SS_ANCHORS = {
+    # (arm, persona): (anchor_s, measured_in_c38)
+    ("typical_fresh", "p1-student"): (501, True),
+    ("typical_fresh", "p2-nurse"): (431, True),
+    ("typical-42", "p1-student"): (514, True),
+    ("typical-42", "p2-nurse"): (412, True),
+    ("shared", "p1-student"): (438, True),
+    ("shared", "p2-nurse"): (389, True),
+    ("ignorer-42", "p3-freelancer"): (533, True),
+    ("ignorer-42", "p4-parent"): (451, True),
+    ("cold_ignorer", "p1-student"): (149, True),
+    ("cold_ignorer", "p2-nurse"): (167, True),
+    ("ignorer_fresh", "p3-freelancer"): (179, True),
+    ("ignorer_fresh", "p4-parent"): (143, True),
+    ("shared_cueless_zero_provenance_adapter", "p2-nurse"): (396, True),
+    ("shared_cueless_zero_provenance_adapter", "p1-student"): (437, True),
+    ("shared_cueless_zero_provenance", "p1-student"): (347, True),
+    ("shared_cueless_zero_provenance", "p2-nurse"): (314, True),
+    ("steady_ratified_ignorer_30d", "p3-freelancer"): (969, True),
+    ("steady_ratified_ignorer_30d", "p4-parent"): (879, True),
+    ("steady_ignorer_30d", "p3-freelancer"): (235, True),
+    ("steady_ignorer_30d", "p4-parent"): (324, True),
+    ("aged-90d", "p1-student"): (75, True),
+    ("aged-90d", "p2-nurse"): (75, True),
+    # c38 day-0 hang: no score, neighbour-class estimates.
+    ("caps_x1", "p1-student"): (386, True),
+    ("caps_x1", "p2-nurse"): (430, False),
+    ("claim_owner", "p1-student"): (420, True),
+    ("claim_owner", "p2-nurse"): (410, False),
+    ("claim_mistaken", "p1-student"): (421, True),
+    ("claim_mistaken", "p2-nurse"): (430, False),
+    ("claim_undo", "p1-student"): (356, True),
+    ("claim_undo", "p2-nurse"): (359, True),
+    ("shared_cueless", "p2-nurse"): (333, True),
+    ("shared_cueless", "p1-student"): (460, False),
+    ("shared-hostile", "p2-nurse"): (360, True),
+    ("shared-hostile", "p1-student"): (460, False),
+    ("claim_rubberstamp", "p1-student"): (509, True),
+    ("claim_rubberstamp", "p2-nurse"): (430, False),
+    ("shared_rubberstamp", "p1-student"): (440, False),
+    ("shared_rubberstamp", "p2-nurse"): (410, False),
+    ("shared-rubberstamp", "p2-nurse"): (410, False),
+    ("shared-rubberstamp", "p1-student"): (440, False),
+    ("rubberstamp", "p1-student"): (450, False),
+    ("rubberstamp", "p2-nurse"): (420, False),
+    ("hostile", "p1-student"): (460, False),
+    ("hostile", "p2-nurse"): (440, False),
+    ("ignorer_never_ratified", "p3-freelancer"): (180, False),
+    ("ignorer_never_ratified", "p4-parent"): (160, False),
+}
+
+
+def ss_segments(streams: int = 2) -> list[dict]:
+    """SS segments: GN grouping, c38-measured anchors, no optimism.
+
+    Predicted makespan must fit the 1650s budget at the requested
+    stream count; a design that only fits by raising streams
+    beyond the measured-safe count is a finding, not a plan --
+    the caller records which stream count was proven safe.
+    """
+    segments: dict[str, list[dict]] = {}
+    for seg, arm, persona, seed, days, _anchor, _ratified in _GN_CELLS:
+        anchor, measured = _SS_ANCHORS[(arm, persona)]
+        segments.setdefault(seg, []).append({
+            "segment": seg, "arm": arm, "persona": persona,
+            "seed": seed, "days": days, "anchor_s": anchor,
+            "anchor_measured": measured,
+            "predicted_s": anchor,
+            "timeout_s": 1200 if days == 30 else 720,
+            "label": f"{arm}-{seed}-{persona}",
+        })
+    out = []
+    for seg in sorted(segments):
+        cells = sorted(segments[seg],
+                       key=lambda c: -c["predicted_s"])
+        makespan = gn_makespan_s(cells, streams=streams)
+        if makespan > GN_SEGMENT_BUDGET_S:
+            raise ValueError(
+                f"SS segment {seg} predicted {makespan:.0f}s > "
+                f"budget {GN_SEGMENT_BUDGET_S}s at {streams} "
+                "streams: split it, do not raise the cap")
+        out.append({"segment": seg, "cells": cells,
+                    "predicted_makespan_s": makespan,
+                    "cap_s": GN_SEGMENT_CAP_S,
+                    "streams": streams})
+    return out

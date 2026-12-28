@@ -548,3 +548,40 @@ second. GN rules, pre-registered before the next smoke:
   model_lanes_tick), egress payload bytes by purpose, and
   cheap usage by lane operation. A wall regression without
   that split is unmeasured, not explained post-hoc.
+
+## 15. SS smoke speed: stall breaker, attribution, watchdog (c38 day-0 hang)
+
+c38: every claim/caps/cueless/hostile/rubber cell sat at
+`sim day 0/14` (1 log line) to the 720s timeout; no scores, no
+phase attribution. SS could not reproduce the hang (fake,
+cheap single, 2-stream claim pair, 6-cell verification segment
+all pass day 0 in ~13-25s), so the c38 trigger stays UNPROVEN.
+Proven defects that make any provider stall fatal and silent,
+now fixed: (1) no stall breaker -- ~6 sequential lane calls/day
+each stalling to the 75s helper timeout burns a cell inside
+day 0; (2) timed-out helper left running as an orphan;
+(3) progress logged per sim day only, timing evidence written
+only on completion. Fixes: Fireworks stall breaker (2
+consecutive timeouts -> abstain fast 120s, queue as usual,
+probe after cooldown) + kill/reap on timeout/cancel; runner
+logs every action/sub-phase before it runs (last log line =
+timeout attribution), SIGUSR1 stack dump, SIGTERM partial-
+evidence salvage; `harness2.segment_driver` enforces the D6
+watchdog in code (warn 1500s, salvage-kill 2100s, queued cells
+labelled CUT_NOT_STARTED, per-cell timeout dump->term->kill,
+results JSON with predicted vs measured + last_action).
+
+Segment design: `arms.ss_segments(streams)` -- GN grouping,
+c38/SS-measured anchors, no optimism factor; predicted
+makespans at 2 streams 843-1351s, at 3 streams 594-969s.
+Measured stream safety (same 4 cells, cheap, 2026-12-27):
+2 streams cells 333-386s; 3 streams +9-16% per cell;
+4 streams +25-36% per cell, makespan 474s. Rule: **3 streams
+for 14d segments** (heaviest measured cell 509s x1.16 = 590
+< 720 timeout), **2 streams for S7 steady** (969s anchor;
+4 streams would push it past the 1200s timeout, and its
+makespan floor is the longest cell anyway), 4 streams only
+for light segments (S2/S8) when wall matters more than
+per-cell margin. Per-cell TMPDIR/DB isolation unchanged;
+no parallel-lane load invalidation observed (scores present
+at 2/3/4 streams, same arms).

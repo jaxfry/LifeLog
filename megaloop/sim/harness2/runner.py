@@ -848,11 +848,19 @@ async def model_lanes_tick(run: Run, day: int) -> None:
     )
 
     try:
+        # SS sub-phase attribution: last log line names the lane.
+        for _phase in ("extraction_sweep",):
+            run.last_action = f"day{day} model_lanes_tick/{_phase}"
+            print(f"[{run.spec['id']}] action {run.last_action}",
+                  flush=True)
         async with run.factory() as s:
             swept = await run_extraction_sweep(s)
             await s.commit()
         run.ingest_stats[f"model_extraction_captures"] += int(
             swept.get("captures") or 0)
+        run.last_action = f"day{day} model_lanes_tick/nightly_lanes"
+        print(f"[{run.spec['id']}] action {run.last_action}",
+              flush=True)
         async with run.factory() as s:
             lanes = await run_model_nightly_lanes(
                 s, ask_checker=(model_on.make_fake_ask_checker(
@@ -862,6 +870,9 @@ async def model_lanes_tick(run: Run, day: int) -> None:
         for lane in ("adjudication", "stakes_brief", "ask_pipeline"):
             if lane in lanes:
                 run.ingest_stats[f"model_lane_{lane}_ran"] += 1
+        run.last_action = f"day{day} model_lanes_tick/consolidate"
+        print(f"[{run.spec['id']}] action {run.last_action}",
+              flush=True)
         async with run.factory() as s:
             done = await consolidate_dirty_scopes(s)
             await s.commit()
@@ -944,12 +955,58 @@ async def run_persona(args) -> dict:
 
     t0 = time.perf_counter()
     last_progress_day = -1
+    # SS timeout attribution (c38: a hung cell left one log line,
+    # `sim day 0/14`, and no way to name the hung phase). Every
+    # action now logs before it runs, so the last line in a
+    # timed-out cell's log IS the phase attribution; SIGTERM
+    # (segment-driver per-cell timeout) salvages partial timing /
+    # ingest / claim evidence instead of a silent 720s burn.
+    run.last_action = "boot_setup"
+    run.action_started_wall = 0.0
+
+    def _salvage_partial(signum, _frame):
+        partial = {
+            "label": "TIMEOUT_PARTIAL_SALVAGE",
+            "signal": signum,
+            "persona": spec["id"], "arm": run.arm,
+            "actor": args.actor, "days_planned": args.days,
+            "last_action": run.last_action,
+            "action_started_wall_s": round(run.action_started_wall, 1),
+            "wall_s_at_signal": round(time.perf_counter() - t0, 1),
+            "timing": {k: round(v, 2)
+                       for k, v in sorted(run.timing.items())},
+            "timing_counts": dict(run.timing_counts),
+            "ingest": dict(run.ingest_stats),
+            "errors": run.errors[:20],
+            "claim_events": run.claim_events,
+            "brief_days_done": [b.get("day") for b in run.briefs],
+            "recall_probes_done": len(run.recall),
+        }
+        try:
+            (out_dir / f"{spec['id']}-partial-evidence.json").write_text(
+                json.dumps(partial, indent=1, default=str))
+        except Exception:
+            pass
+        print(f"[{spec['id']}] TIMEOUT_PARTIAL_SALVAGE "
+              f"last_action={run.last_action} "
+              f"wall {time.perf_counter() - t0:.0f}s", flush=True)
+        raise SystemExit(124)
+
+    import signal as _signal
+    try:
+        _signal.signal(_signal.SIGTERM, _salvage_partial)
+    except (ValueError, OSError):
+        pass  # not main thread (tests); attribution lines still log
     for day, hhmm, _ord, kind, payload in actions:
         _action_t0 = time.perf_counter()
         if day != last_progress_day:
             last_progress_day = day
             print(f"[{spec['id']}] sim day {day}/{args.days} "
                   f"wall {time.perf_counter() - t0:.0f}s", flush=True)
+        run.last_action = f"day{day} {hhmm} {kind}"
+        run.action_started_wall = time.perf_counter() - t0
+        print(f"[{spec['id']}] action {run.last_action} "
+              f"wall {run.action_started_wall:.0f}s", flush=True)
         hh, mm = map(int, hhmm.split(":"))
         when = clock.local_dt(START + timedelta(days=day), hh, mm)
         if when > clock.sim_now():
@@ -974,6 +1031,10 @@ async def run_persona(args) -> dict:
                 # prod; ASGI in-process has no lifespan, so call the same
                 # owner endpoint the scheduler wraps). 404 on pre-inference
                 # code is tolerated and counted, not an error.
+                run.last_action = f"day{day} {hhmm} inference_run"
+                print(f"[{spec['id']}] action {run.last_action} "
+                      f"wall {time.perf_counter() - t0:.0f}s",
+                      flush=True)
                 _t0 = time.perf_counter()
                 r = await run.client.post("/api/v1/inference/run",
                                           headers=run.auth, json={})
@@ -981,6 +1042,11 @@ async def run_persona(args) -> dict:
                     time.perf_counter() - _t0
                 run.ingest_stats[f"inference_run_{r.status_code}"] += 1
                 if run.model_on != "off":
+                    run.last_action = \
+                        f"day{day} {hhmm} model_lanes_tick"
+                    print(f"[{spec['id']}] action {run.last_action} "
+                          f"wall {time.perf_counter() - t0:.0f}s",
+                          flush=True)
                     _t0 = time.perf_counter()
                     await model_lanes_tick(run, day)
                     run.timing["model_lanes_tick"] += \
@@ -1305,6 +1371,15 @@ def report(scores: list[dict], meta: dict) -> str:
 
 
 def main() -> int:
+    # SS: segment driver sends SIGUSR1 before a timeout kill so a
+    # hung cell dumps its stack (which socket/lock/future) into
+    # its log instead of dying unattributed (c38).
+    try:
+        import faulthandler
+        import signal as _signal
+        faulthandler.register(_signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("tier", choices=["smoke", "standard", "persona"])
     ap.add_argument("--persona", default="p1-student")

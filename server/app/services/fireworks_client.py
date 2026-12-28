@@ -29,6 +29,20 @@ Contract, enforced here so no caller can weaken it:
   raise ``ModelUnavailable`` with a content-free reason. Callers
   already queue/banner on that type; nothing here invents output,
   retries silently, or falls back to another provider.
+- SS stall breaker (smoke c38 day-0 hang): a per-call timeout alone
+  does not bound a tick -- ~6 sequential lane calls/day each
+  stalling to the 75s timeout burns a whole cell inside sim day 0
+  with no score and no attribution, and the timed-out helper was
+  left running as an orphan. Now: a timed-out/cancelled helper is
+  killed and reaped, and after ``breaker_threshold`` consecutive
+  timeouts the circuit opens for ``breaker_cooldown_seconds``
+  (process-wide, keyed by helper+model, because lane callers
+  construct a fresh client per lane run): further calls abstain
+  immediately with a labelled reason and queue exactly like any
+  other ``ModelUnavailable``. After the cooldown the next call is
+  the probe -- success closes the circuit, another timeout
+  re-opens it. Fast failures (nonzero exit, bad JSON) do not trip
+  the breaker; they are already cheap and loud.
 - Cost is the provider-reported ``usage.cost`` when present, else
   computed at the pinned rates ($0.15 in / $0.60 out per 1M) and
   labelled computed. Latency is wall time around the subprocess.
@@ -91,6 +105,20 @@ def fireworks_configured() -> bool:
     return bool(helper) and Path(str(helper)).is_file()
 
 
+BREAKER_THRESHOLD = 2
+BREAKER_COOLDOWN_SECONDS = 120.0
+
+# SS: process-wide stall-breaker state, keyed by (helper, model).
+# Lane callers build a fresh client per lane run, so per-instance
+# state would reset every lane and never bound a tick.
+_BREAKER: dict[tuple[str, str], dict[str, float]] = {}
+
+
+def reset_breaker() -> None:
+    """Test seam: forget all breaker state."""
+    _BREAKER.clear()
+
+
 @dataclass
 class FireworksConfig:
     helper_path: str
@@ -98,6 +126,8 @@ class FireworksConfig:
     max_tokens: int = DEFAULT_MAX_TOKENS
     timeout_seconds: float = 180.0
     reasoning_effort: str = DEFAULT_REASONING_EFFORT
+    breaker_threshold: int = BREAKER_THRESHOLD
+    breaker_cooldown_seconds: float = BREAKER_COOLDOWN_SECONDS
 
     @classmethod
     def from_settings(cls) -> "FireworksConfig":
@@ -114,6 +144,13 @@ class FireworksConfig:
             reasoning_effort=str(
                 getattr(settings, "FIREWORKS_REASONING_EFFORT", None)
                 or DEFAULT_REASONING_EFFORT),
+            breaker_threshold=int(
+                getattr(settings, "FIREWORKS_BREAKER_THRESHOLD", None)
+                or BREAKER_THRESHOLD),
+            breaker_cooldown_seconds=float(
+                getattr(settings, "FIREWORKS_BREAKER_COOLDOWN_SECONDS",
+                        None)
+                or BREAKER_COOLDOWN_SECONDS),
         )
 
 
@@ -141,6 +178,12 @@ class FireworksHelperModelClient:
             self.max_tokens = max(MIN_MAX_TOKENS, self.max_tokens)
         # Content-free per-call metadata for evidence aggregation.
         self.calls: list[dict[str, Any]] = []
+        self.breaker_abstentions = 0
+
+    def _breaker_state(self) -> dict[str, float]:
+        key = (str(self.config.helper_path), self.model)
+        return _BREAKER.setdefault(
+            key, {"consecutive_timeouts": 0.0, "open_until": 0.0})
 
     def effective_max_tokens(self, purpose: str | None) -> int:
         budget = min(self.max_tokens, purpose_max_tokens(purpose)) \
@@ -159,7 +202,17 @@ class FireworksHelperModelClient:
                 "(FIREWORKS_HELPER_PATH); abstaining, no egress")
         text = prompt if prompt is not None else build_prompt(packet)
         max_tokens = self.effective_max_tokens(purpose)
+        breaker = self._breaker_state()
+        now = time.monotonic()
+        if breaker["open_until"] > now:
+            self.breaker_abstentions += 1
+            raise ModelUnavailable(
+                "fireworks stall breaker open after "
+                f"{int(breaker['consecutive_timeouts'])} consecutive "
+                "helper timeouts; abstaining without egress, "
+                f"probe in {breaker['open_until'] - now:.0f}s")
         started = time.monotonic()
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, str(helper), self.model, text,
@@ -169,12 +222,33 @@ class FireworksHelperModelClient:
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(), timeout=self.config.timeout_seconds)
         except TimeoutError as exc:
+            # SS: kill + reap -- a timed-out helper left running is
+            # an orphan still holding the provider request (and, in
+            # smoke, still burning the segment it already killed).
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except (TimeoutError, asyncio.CancelledError):
+                    pass
+            breaker["consecutive_timeouts"] += 1
+            if breaker["consecutive_timeouts"] >= max(
+                    1, self.config.breaker_threshold):
+                breaker["open_until"] = (
+                    time.monotonic()
+                    + self.config.breaker_cooldown_seconds)
             raise ModelUnavailable(
                 f"fireworks helper timed out after "
                 f"{self.config.timeout_seconds:.0f}s; abstaining") from exc
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+            raise
         except OSError as exc:
             raise ModelUnavailable(
                 f"fireworks helper could not start: {exc}") from exc
+        breaker["consecutive_timeouts"] = 0.0
+        breaker["open_until"] = 0.0
         latency_ms = int(round((time.monotonic() - started) * 1000))
         if proc.returncode != 0:
             # stderr tail only: provider/helper errors, never the
