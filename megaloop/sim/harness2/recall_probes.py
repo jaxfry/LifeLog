@@ -82,12 +82,22 @@ def expand_probes(gt: dict, *, days: int) -> list[dict]:
             "answer": ob["due_date"], "obligation": ob["id"],
             "ask_day": ask})
 
-    # facet: active at ask day; question carries no markers
+    # facet: active at ask day; question carries no markers.
+    # GP knowability: structure is inferred from accumulated
+    # evidence and ratified through nightly passes + triage, so a
+    # facet asked on day 3 (or on its from_day, e.g. p2 day-shift
+    # asked the day it starts, announcement still 2 days out) is
+    # not knowable as structure however good recall is. Ask in the
+    # second week when the facet lives that long, always strictly
+    # after from_day; a facet whose window cannot fit is dropped
+    # and counted in the denominator change, never asked early.
+    # Counts/definitions otherwise unchanged.
     facets = [f for f in gt.get("facets", [])
               if not f["id"].startswith("quiet-")][:4]
     for facet, ask in zip(facets, _spread(len(facets), lo, hi)):
-        if facet.get("from_day", 0) > ask:
-            ask = facet["from_day"] + 1
+        ask = max(ask, min(7, hi, facet["to_day"])
+                  if facet.get("to_day") is not None else min(7, hi))
+        ask = max(ask, facet.get("from_day", 0) + 1)
         if ask > hi or (facet.get("to_day") is not None
                         and ask > facet["to_day"]):
             continue
@@ -104,10 +114,17 @@ def expand_probes(gt: dict, *, days: int) -> list[dict]:
             "answer": facet["label"], "facet": facet["id"],
             "expect_any": markers, "expect_min": 2, "ask_day": ask})
 
-    # person: full-name ask, relation markers
+    # person: full-name ask, relation markers. GP: same second-week
+    # knowability floor as facet (a person asked on day 3 may not
+    # have appeared in any rendered source yet). NOTE (GP trace):
+    # the relation word itself is almost never rendered by the
+    # shared harness (people appear as senders/authors; no message
+    # channel states friend/teacher/partner), so this probe grades
+    # relation inference, not record recall -- see GP.md. The
+    # definition is kept, not narrowed to name echo.
     people = [p for p in gt.get("people", [])
               if (p.get("names") or {}).get("email")][:3]
-    for person, ask in zip(people, _spread(len(people), lo, hi)):
+    for person, ask in zip(people, _spread(len(people), max(lo, min(7, hi)), hi)):
         relation = person.get("relation") or ""
         probes.append({
             "kind": "person",

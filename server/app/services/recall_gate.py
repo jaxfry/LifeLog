@@ -59,7 +59,7 @@ say said says remind remember recall know think last first next
 see saw seen meet met meeting talk talked speak spoke get got go
 went going come came happen happened please lifelog hey hi hello
 much many long often ever still already just really thing things whether among
-take took taken being been now
+take took taken being been now involving specifically exactly precisely
 ago yesterday today tomorrow recently day days week weeks month months
 year years one two three four five six seven eight nine ten eleven
 twelve twenty thirty
@@ -126,12 +126,28 @@ def anchor_terms(question: str) -> list[str]:
     March does not answer about April. A missing anchor abstains.
     """
     anchors: list[str] = []
-    for word in re.findall(r"[^\W_]+(?:[-/][^\W_]+)*", question):
+    # GP: a capital at the start of ANY sentence is orthography, not
+    # a name -- "What is my current project involving coding? Name
+    # it specifically." anchored on "name", which no evidence record
+    # contains, so every facet probe abstained at the gate however
+    # good retrieval was (c37 facet 0/4 every cell). Meta terms
+    # (name/current/role/project) name the kind of answer, never
+    # the fact, so they are never anchors either.
+    for match in re.finditer(r"[^\W_]+(?:[-/][^\W_]+)*", question):
+        word = match.group()
         lowered = word.casefold()
+        before = question[:match.start()].rstrip()
+        # Abbreviations ("Ms. Maya Okafor", "St. Mary") end with a
+        # period but do not start a sentence.
+        sentence_initial = not before or (
+            before[-1] in ".!?"
+            and not re.search(r"\b(?:ms|mr|mrs|dr|st|jr|sr)\.$",
+                              before, re.IGNORECASE))
         is_name = (
             word[:1].isupper() and len(word) >= 3
             and lowered not in _SCAFFOLD
-            and not question.lstrip().startswith(word)
+            and lowered not in _META_TERMS
+            and not sentence_initial
         )
         is_date_word = lowered in _WEEKDAYS or (lowered in _MONTHS and lowered != "may")
         is_number = any(char.isdigit() for char in word)
@@ -270,6 +286,15 @@ def expanded_query(question: str) -> str:
     terms = salient_terms(question)
     if not terms:
         return question
+    # GP: meta terms dilute lexical ranking exactly as scaffolding
+    # did ("current project involving coding name specifically"
+    # ranked generic project/name records beside the label record),
+    # so cue terms lead. Meta terms trail as alternates, not
+    # deleted: "what project am I demoing?" retrieves on "project"
+    # (record says "demo", not "demoing" -- battery s-p8).
+    cue = [term for term in terms if term not in _META_TERMS]
+    if cue:
+        terms = [*cue, *[term for term in terms if term in _META_TERMS]]
     alternates: list[str] = []
     for term in terms:
         for member in sorted(_class_members(term)):
@@ -422,7 +447,13 @@ _EXISTENCE_RE = re.compile(
 # without "current". Dropped from the required set only when other
 # terms remain; "name" additionally requires a proper-name value in
 # evidence (below) so "sister called" cannot answer "sister's name".
-_META_TERMS = frozenset({"name", "current"})
+# GP: role/project are answer-kind meta like name/current -- the
+# evidence record states the label ("Coding Club robot arm build"),
+# not the words "project"/"role", so requiring them in an attribute
+# lookup false-abstained every structure question. Dropped only
+# when a real cue term remains ("what is my current project?"
+# still requires project, via the `or terms` fallback).
+_META_TERMS = frozenset({"name", "current", "role", "project"})
 # FZ value-bearing attributes: topic mention is not the value.
 # "Salary review moved" must not pass "what is my salary" (battery
 # t-u2/a-u2 gate-passed at coverage 1.0 on the single term). A digit
@@ -547,7 +578,13 @@ def assess_evidence(question: str, evidence_texts: list[str]) -> GateDecision:
                     and any(char.isdigit() for char in cleaned):
                 support_ok = True
                 break
-    if support_ok and "name" in terms:
+    # GP: the proper-name floor is for name-as-value ("landlord's
+    # name"), not the imperative verb ("Name it specifically") --
+    # the latter demanded a proper name in evidence for every
+    # facet question, on top of the anchor bug above.
+    if support_ok and re.search(
+            r"(?:'s|of|is)\s+name\b|^\s*what\s+name\b",
+            question or "", re.IGNORECASE):
         question_words = {word.casefold() for word in
                           re.findall(r"[^\W_]+", question or "")}
         proper = False

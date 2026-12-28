@@ -1598,6 +1598,73 @@ async def _list_structures(session, args: ListStructuresArgs, *, user_id, area_i
     }
 
 
+async def ratified_structure_evidence(
+    session, *, user_id, area_id, whole_life: bool, question: str,
+    limit: int = 4,
+) -> list[dict]:
+    """GP: ratified life structure as recall evidence for chat.
+
+    Ratified structures were invisible to the recall path: search
+    indexes captures/claims/entities but never inferred_structure,
+    starting evidence is captures only, and the chat agent had no
+    list_structures tool -- so "what is my current project
+    involving coding?" could only be answered if a capture happened
+    to state the label, however firmly the owner had ratified the
+    structure (c37 facet 0/4 every cell, incl. adapter cells with
+    brief 1.0). Only ratified structures enter gate evidence:
+    proposed/candidate inference is not a confirmed fact and must
+    not pass the gate as one (the model may still inspect it via
+    list_structures, hedged). Visibility is _visible_structures'
+    wall unchanged (sensitive consent; area scope ratified-only),
+    so held/other-actor structure cannot leak through here.
+    Matching is cue-term overlap with label/kind/descriptive; a
+    structure with no overlap is not evidence for this question.
+    """
+    from app.services.recall_gate import anchor_terms, salient_terms
+    from app.services.textnorm import tokens as text_tokens
+
+    anchors = set(anchor_terms(question))
+
+    # Cue terms only: answer-kind meta (current/role/project/name)
+    # matches every structure of that kind and would pull unrelated
+    # ratified structure into an unanswerable question's evidence.
+    terms = set(salient_terms(question)) - {
+        "current", "role", "project", "name"}
+    if not terms:
+        return []
+    structures = await _visible_structures(
+        session, user_id=user_id, area_id=area_id, whole_life=whole_life)
+    evidence: list[dict] = []
+    for structure in structures:
+        if structure.state != "ratified":
+            continue
+        summary = _structure_summary(structure)
+        text = " ".join(str(summary.get(key) or "") for key in
+                        ("kind", "label", "descriptive",
+                         "evidence_summary"))
+        if not terms.intersection(text_tokens(text)):
+            continue
+        # A named-person question must not pull in a same-first-name
+        # structure ("Ms. Maya Okafor" vs ratified "Maya Chen"):
+        # every anchor must be in the label itself.
+        if anchors and not anchors.issubset(
+                set(text_tokens(structure.label))):
+            continue
+        evidence.append({
+            "source_type": "inferred_structure",
+            "source_id": str(structure.id),
+            "title": structure.label,
+            "content": (
+                f"Ratified {structure.kind}: {structure.label}. "
+                f"{summary.get('descriptive') or ''} "
+                f"{summary.get('evidence_summary') or ''}").strip(),
+            "occurred_at": summary.get("last_evidence_at"),
+        })
+        if len(evidence) >= limit:
+            break
+    return evidence
+
+
 async def _structure_time_tool(session, args: StructureTimeArgs, *, user_id,
                                area_id, whole_life=False,
                                default_kind: str | None = None) -> dict:
