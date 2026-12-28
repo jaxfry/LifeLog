@@ -558,10 +558,18 @@ def admit_obligations_attributed(
     for entry in ordered:
         group = obligation_group(entry, today)
         bucket = entry.get("bucket") or _entry_bucket(entry, today)
+        # GG: a warranted due-today/tomorrow line is never cap-dropped
+        # at admission (the .909 shape: 13th due-soon line counted
+        # away by BRIEF_NAMED_CAP=12). The cap still bounds every
+        # other group, and render_compact's explicit char budget
+        # still counts overflow whole -- admission is not a budget
+        # bust, it stops the count from being decided before trim
+        # has yielded ambient detail.
+        protected = group in {"due_today", "due_tomorrow"}
         if not named_in_brief(entry, today) \
                 or (group == "overdue_ancient"
                     and ancient_named >= ancient_cap) \
-                or len(shown) >= named_cap:
+                or (not protected and len(shown) >= named_cap):
             overflow[bucket] = overflow.get(bucket, 0) + 1
             append_overflow_item(items, entry, bucket)
             continue
@@ -593,6 +601,29 @@ def admit_obligations(
     shown, overflow, _items = admit_obligations_attributed(
         entries, today, ancient_cap=ancient_cap, cap=cap)
     return shown, overflow
+
+
+def select_unaccepted_shown(
+    entries: list[dict[str, Any]], *, cap: int = 5,
+) -> list[dict[str, Any]]:
+    """Provisional lines the brief names (GG).
+
+    Due today/tomorrow provisional entries always name -- the old
+    flat ``[:5]`` counted the 6th due-soon provisional away even
+    when every shown slot was itself due-soon (brief .909-class
+    drop, counted beside named). The cap still bounds the rest
+    (due-in-2 / recent overdue fill remaining slots; ancient
+    >7d overdue never names, AB x AD decay unchanged). Input is
+    rank-sorted by the caller; order is preserved.
+    """
+    shown: list[dict[str, Any]] = []
+    for entry in entries:
+        days = entry.get("days_until_due", 0)
+        if days < -7:
+            continue
+        if days in {0, 1} or len(shown) < cap:
+            shown.append(entry)
+    return shown
 
 
 _OVERFLOW_KEYS = (

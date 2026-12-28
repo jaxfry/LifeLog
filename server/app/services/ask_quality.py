@@ -1057,6 +1057,36 @@ def plan_asks(items, *, now: datetime | None = None,
         else:
             cards.append(AskCard(item, [item]))
 
+    # GG grouped-member promotion (FX residual): a commitment-digest
+    # member due inside the escalation window (overdue-recent ..
+    # due+72h) must be its own front, decidable card -- grouped
+    # behind the representative it was never decidable, so its
+    # brief/push naming had no decision surface and the slot read
+    # silent/counted (cueless union-2). Promotion is presentation
+    # only: rows, charges and privacy walls are untouched (a
+    # sensitive member stands alone on the owner Inbox; brief/push
+    # still count-only it). Near-duplicate/same-proposal groups are
+    # one decision and do not split.
+    promoted: list[AskCard] = []
+    for card in cards:
+        if card.reason != "digest" or card.member_count <= 1:
+            continue
+        keep = []
+        for member in card.members:
+            due = review_item_due_at(member)
+            if member is not card.representative and due is not None \
+                    and moment.date() - timedelta(days=7) <= due.date() \
+                    <= moment.date() + DUE_ESCALATION_WINDOW:
+                promoted.append(AskCard(member, [member], "promoted_due"))
+            else:
+                keep.append(member)
+        if keep:
+            card.members = keep
+            if card.representative not in keep:
+                card.representative = keep[0]
+            if len(keep) == 1:
+                card.reason = "single"
+    cards.extend(promoted)
     # A group ranks by its best member (the representative, since
     # input was rank-sorted); a card decays only if every member is
     # stale low-value, so one live decision keeps the card front.
@@ -1073,6 +1103,7 @@ def plan_asks(items, *, now: datetime | None = None,
         rep = card.representative
         always_front = (
             getattr(rep, "kind", None) == "attribution_correction"
+            or card.reason == "promoted_due"
             or is_named_s1(rep, now=moment))
         if front_size is None or index < front_size or always_front:
             card.bucket_reason = "front"

@@ -650,6 +650,7 @@ async def compile_context_brief(
         overflow_line,
         render_compact,
         scrub_closed_entries,
+        select_unaccepted_shown,
         series_display_title,
         series_verdict,
         thread_salience,
@@ -2011,9 +2012,9 @@ async def compile_context_brief(
                 str(entry.get("title") or "").casefold())
 
     unaccepted_due.sort(key=_provisional_rank)
-    unaccepted_shown = [
-        e for e in unaccepted_due if e.get("days_until_due", 0) >= -7
-    ][:5]
+    # GG: due today/tomorrow provisionals always name (flat [:5]
+    # counted the 6th due-soon line away); cap bounds the rest.
+    unaccepted_shown = select_unaccepted_shown(unaccepted_due)
     if unaccepted_due_count > len(unaccepted_shown):
         overflow["unaccepted_due"] = (
             overflow.get("unaccepted_due", 0)
